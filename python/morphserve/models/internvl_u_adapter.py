@@ -1194,6 +1194,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             and emit_preempt_ack is not None
             and callable(orig_sched_step)
         )
+        dit_slo_intact = bool(cmd.get("dit_slo_intact", False))
+        dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0)))
         layer_hook_handles: list[Any] = []
         if enable_step_preempt:
             step_counter = 0
@@ -1205,6 +1207,47 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 and self.vlm_pager is not None
                 and self.vmm is not None
             )
+            est_wave_ms = 3200.0 if need_vmm_handoff else 2400.0
+
+            def _can_preempt_within_slo() -> bool:
+                if not dit_slo_intact:
+                    return True
+                return (dit_slo_slack_ms - preempt_yield_ms) >= est_wave_ms
+
+            def _serve_slo_bounded_preempt(polled_cmds: list[dict[str, Any]]) -> int:
+                nonlocal preempt_yield_ms
+                if not polled_cmds:
+                    return 0
+                if not dit_slo_intact:
+                    t_ar0 = time.perf_counter()
+                    served = self._serve_preempted_ar_cmds(polled_cmds, emit_preempt_ack)
+                    preempt_yield_ms += (time.perf_counter() - t_ar0) * 1000.0
+                    return served
+                waves = self._partition_preempt_waves(polled_cmds)
+                now_s = time.perf_counter()
+                served_total = 0
+                for wave in waves:
+                    if (dit_slo_slack_ms - preempt_yield_ms) < est_wave_ms:
+                        break
+                    # Never pause an SLO-intact DiT solely to serve already-expired AR turns;
+                    # unserved commands remain in WorkerRuntime's `pending_inflight` and drain
+                    # immediately once `generate_dit` completes.
+                    has_feasible = False
+                    for c in wave:
+                        if "_slo_budget_ms" not in c:
+                            has_feasible = True
+                            break
+                        recv_s = self.normalized_enqueue_time_s(c, default_s=now_s)
+                        if float(c.get("_slo_budget_ms", 0.0)) - max(0.0, (now_s - recv_s) * 1000.0) >= 0.0:
+                            has_feasible = True
+                            break
+                    if not has_feasible:
+                        continue
+                    t_w0 = time.perf_counter()
+                    served_total += self._serve_preempted_wave(wave, emit_preempt_ack)
+                    preempt_yield_ms += (time.perf_counter() - t_w0) * 1000.0
+                return served_total
+
             dec_mod = getattr(self.pipe, "generation_decoder", None)
             dec_inner = getattr(dec_mod, "decoder", dec_mod) if dec_mod is not None else None
             raw_blocks = (
@@ -1216,15 +1259,22 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 if (raw_blocks is not None and len(raw_blocks) >= 2 and all(hasattr(b, "register_forward_hook") for b in raw_blocks))
                 else []
             )
+            # 512px steps already complete in ~115 ms (< half of 250 ms text TTFT SLO), so mid-step
+            # layer-chunk pacing is only needed for 1024px (~445 ms/step) where 4-block chunks (~88 ms)
+            # protect text TTFT with minimal sync bubbles and wider AR batching windows.
             use_layer_chunk_preempt = bool(
-                (not need_vmm_handoff) and preempt_mode == "layer_chunk" and len(hook_blocks) >= 2
+                (not need_vmm_handoff)
+                and preempt_mode == "layer_chunk"
+                and len(hook_blocks) >= 2
+                and max(gh, gw) >= 1024
             )
             if use_layer_chunk_preempt:
-                # 1024px: ~22 ms/block -> 2-block chunks (~44 ms); 512px: ~8 ms/block -> 4-block chunks (~32 ms).
-                pace_chunk = 2 if max(gh, gw) >= 1024 else min(4, max(2, len(hook_blocks) // 4))
+                pace_chunk = min(4, max(2, len(hook_blocks) // 2))
 
                 def _block_preempt_hook(_mod: Any, _inp: Any, _out: Any) -> None:
-                    nonlocal yield_count, preempt_yield_ms, pace_pending_ev
+                    nonlocal yield_count, pace_pending_ev
+                    if not _can_preempt_within_slo():
+                        return
                     if is_cuda:
                         ev_cur = torch.cuda.current_stream(self.device).record_event()
                         if pace_pending_ev is not None:
@@ -1235,10 +1285,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                         if is_cuda:
                             torch.cuda.current_stream(self.device).synchronize()
                         pace_pending_ev = None
-                        t_ar0 = time.perf_counter()
-                        self._serve_preempted_ar_cmds(polled_mid, emit_preempt_ack)
-                        preempt_yield_ms += (time.perf_counter() - t_ar0) * 1000.0
-                        yield_count += 1
+                        if _serve_slo_bounded_preempt(polled_mid) > 0:
+                            yield_count += 1
 
                 for b_idx in range(pace_chunk - 1, len(hook_blocks) - 1, pace_chunk):
                     layer_hook_handles.append(hook_blocks[b_idx].register_forward_hook(_block_preempt_hook))
@@ -1253,12 +1301,28 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 # On the final denoising step, skip mid-DiT preemption (worker drains immediately after DiT).
                 if steps >= 2 and step_counter >= steps:
                     return step_out
+                if not _can_preempt_within_slo():
+                    return step_out
                 # Under quota-constrained VMM co-paging, amortize the ~1.5 GiB tail swap across
                 # batched ARs after the first yield (first arrival always preempts immediately).
                 if need_vmm_handoff and last_vmm_yield_t > 0.0 and (time.perf_counter() - last_vmm_yield_t) < 0.45:
                     return step_out
                 polled = poll_preempt_cmds()
                 if polled:
+                    if dit_slo_intact:
+                        # Avoid paying a 1.5 GiB VMM unpin/reload handoff if all polled ARs are expired.
+                        now_s = time.perf_counter()
+                        has_any_feasible = any(
+                            ("_slo_budget_ms" not in c)
+                            or (
+                                float(c.get("_slo_budget_ms", 0.0))
+                                - max(0.0, (now_s - self.normalized_enqueue_time_s(c, default_s=now_s)) * 1000.0)
+                                >= 0.0
+                            )
+                            for c in polled
+                        )
+                        if not has_any_feasible:
+                            return step_out
                     t_ar0 = time.perf_counter()
                     if need_vmm_handoff:
                         assert self.vmm is not None and self.pager is not None and self.vlm_pager is not None
@@ -1276,8 +1340,16 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                         self._maybe_empty_cache(min_unused_mib=128)
                     elif self._quota_constrained:
                         self._maybe_empty_cache(min_unused_mib=128)
+                    served_n = 0
                     try:
-                        self._serve_preempted_ar_cmds(polled, emit_preempt_ack)
+                        if dit_slo_intact:
+                            # Account for VMM unpin+reload overhead when deciding how many waves fit.
+                            handoff_pre_ms = (time.perf_counter() - t_ar0) * 1000.0
+                            preempt_yield_ms += handoff_pre_ms
+                            served_n = _serve_slo_bounded_preempt(polled)
+                            t_ar0 = time.perf_counter()
+                        else:
+                            served_n = self._serve_preempted_ar_cmds(polled, emit_preempt_ack)
                     finally:
                         if need_vmm_handoff:
                             assert self.vmm is not None and self.pager is not None and self.vlm_pager is not None
@@ -1301,7 +1373,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                                 self.pager._all_resident_synced = not self.pager._has_pending_async_prefetch
                             last_vmm_yield_t = time.perf_counter()
                     preempt_yield_ms += (time.perf_counter() - t_ar0) * 1000.0
-                    yield_count += 1
+                    if served_n > 0:
+                        yield_count += 1
                 return step_out
 
             sched_obj.step = _step_with_preempt

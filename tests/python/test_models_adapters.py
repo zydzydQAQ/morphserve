@@ -1580,3 +1580,85 @@ def test_bagel_adapter_live_kv_recompute_drop_replay_and_pack_unpack(tmp_path: P
         assert adapter.memory_and_vmm_stats()["kv_recompute_restores"] == 2
     finally:
         adapter.close()
+
+
+def test_internvlu_dit_slo_budget_preemption_guard(tmp_path: Path) -> None:
+    """SLO-intact DiT skips mid-DiT preemption when slack < wave cost and ignores expired AR waves."""
+    torch = pytest.importorskip("torch")
+    from PIL import Image
+
+    class _StepSched:
+        def __init__(self) -> None:
+            self.steps = 0
+
+        def step(self, *args: Any, **kwargs: Any) -> tuple[str]:
+            self.steps += 1
+            return ("ok",)
+
+    class _ImgPipe:
+        def __init__(self) -> None:
+            self.scheduler = _StepSched()
+
+        def __call__(self, *, num_inference_steps: int = 3, **_kwargs: Any) -> Any:
+            for _ in range(int(num_inference_steps)):
+                self.scheduler.step()
+            return SimpleNamespace(images=[Image.new("RGB", (32, 32), color=(10, 20, 30))])
+
+    pipe = SimpleNamespace(
+        processor=SimpleNamespace(image_gen_processor=SimpleNamespace(merge_size=1, patch_size=1)),
+        image_pipeline=_ImgPipe(),
+        generation_decoder=None,
+        vlm=None,
+        vae=None,
+    )
+    pol = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=1,
+        model_family="internvl_u",
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        preemption_mode="layer_chunk",
+    )
+    ad = InternVLUCPTGAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, device=torch.device("cpu"))
+    try:
+        ad._ctx_store["dit_s"] = {"prompt": "cat", "diff_inp": {}, "gh": 512, "gw": 512, "bridge_bytes": 64}
+        served_ids: list[str] = []
+
+        def _fake_batch(batch_cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            for c in batch_cmds:
+                served_ids.append(str(c["cmd_id"]))
+            return [{"text": "ok", "tokens": 2, "ttft_ms": 10.0, "tpots_ms": [5.0], "kv_bytes": 64} for _ in batch_cmds]
+
+        ad.decode_ar_batch = _fake_batch  # type: ignore[method-assign]
+
+        # 1. Low-slack SLO-intact 512px DiT (`slack=1200 < 2400`) MUST NOT preempt!
+        now_s = time.perf_counter()
+        polled_low = [[{"cmd_id": "ar_fresh", "ctx_id": "c1", "prompt": "p", "image_paths": [], "_slo_intact": True, "_rem_turns": 2, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s}]]
+        acks_low: list[dict[str, Any]] = []
+        r1 = ad.generate_dit(
+            "dit_s",
+            {"height": 512, "width": 512, "dit_steps": 3, "seed": 1, "dit_slo_intact": True, "dit_slo_slack_ms": 1200.0},
+            poll_preempt_cmds=lambda: polled_low.pop(0) if polled_low else [],
+            emit_preempt_ack=acks_low.append,
+        )
+        assert r1["status"] == "ok" and r1["yield_count"] == 0 and acks_low == [] and len(polled_low) == 1
+
+        # 2. High-slack SLO-intact DiT (`slack=5000 >= 2400`) serves ONLY feasible AR, skipping expired AR!
+        served_ids.clear()
+        polled_mix = [
+            [
+                {"cmd_id": "ar_exp", "ctx_id": "c2", "prompt": "old", "image_paths": ["a.png"], "_slo_intact": False, "_rem_turns": 2, "_slo_budget_ms": 100.0, "_worker_recv_s": now_s - 5.0},
+                {"cmd_id": "ar_ok", "ctx_id": "c3", "prompt": "fresh", "image_paths": [], "_slo_intact": True, "_rem_turns": 2, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s},
+            ]
+        ]
+        acks_mix: list[dict[str, Any]] = []
+        r2 = ad.generate_dit(
+            "dit_s",
+            {"height": 512, "width": 512, "dit_steps": 3, "seed": 2, "dit_slo_intact": True, "dit_slo_slack_ms": 5000.0},
+            poll_preempt_cmds=lambda: polled_mix.pop(0) if polled_mix else [],
+            emit_preempt_ack=acks_mix.append,
+        )
+        assert r2["status"] == "ok" and r2["yield_count"] == 1
+        assert [a["cmd_id"] for a in acks_mix] == ["ar_ok"]
+    finally:
+        ad.close()

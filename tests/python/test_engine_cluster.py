@@ -1510,3 +1510,40 @@ def test_worker_runtime_compact_recv_pool_reuses_and_reclaims() -> None:
     rec = rt.handle_command({"op": "RECLAIM_HEADROOM", "cmd_id": "rec1", "needed_bytes": 4096})
     assert rec is not None and rec["status"] == "ok"
     assert len(rt._compact_recv_pool) == 0
+
+
+def test_memory_slack_gpu_lock_feasible_wait_floor_and_hard_starvation() -> None:
+    """`feasible_wait_ms` keeps a non-zero locked-holder floor and counts imminent hard-starving waiters."""
+    import asyncio
+    from morphserve.engine.cluster_engine import MemorySlackGpuLock
+
+    async def _run() -> None:
+        lk = MemorySlackGpuLock(0, mode="memory_slack", max_wait_aging_ms=45000.0)
+        try:
+            await lk.acquire(est_exec_ms=1000.0, slo_deadline_ms=0.0, op_priority=1)
+            # Even after elapsed exceeds est_exec_ms (e.g. preemption stretch), locked GPU MUST NOT report <= 1 ms.
+            lk._holder_start_ms = float(time.perf_counter() * 1000.0) - 5000.0
+            now_ms = float(time.perf_counter() * 1000.0)
+            assert lk.feasible_wait_ms(now_ms) >= 250.0
+
+            # Add an expired waiter whose age >= 1.85 * max_wait_aging_ms: it WILL promote ahead of Bucket-0.
+            w_task = asyncio.create_task(
+                lk.acquire(
+                    est_exec_ms=7000.0,
+                    slo_deadline_ms=now_ms - 10000.0,
+                    op_priority=1,
+                    session_slo_intact=False,
+                    remaining_turns=1,
+                )
+            )
+            await asyncio.sleep(0)
+            assert len(lk._waiters) == 1
+            lk._waiters[0][0]["enqueue_ms"] = now_ms - 86000.0
+            assert lk.feasible_wait_ms(now_ms) >= 7250.0
+            lk.release()
+            await w_task
+            lk.release()
+        finally:
+            lk.close()
+
+    asyncio.run(_run())

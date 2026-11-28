@@ -616,9 +616,36 @@ int DualPathMorphRouter::select_initial_gpu(
                 }
             }
             if (!elig.empty()) {
+                auto eff_ar_load = [&](int g) -> int {
+                    const int q_depth = (dit_cnt(g) == 0)
+                                            ? static_cast<int>(std::floor(std::max(0.0, w_map.at(g).queue_wait_ms) / 1800.0))
+                                            : 0;
+                    return pre_cnt(g) + q_depth;
+                };
+                auto crit_tier = [&](int g) -> int {
+                    const int ld = eff_ar_load(g);
+                    return (dit_crit(g) > 0 || ld >= 2) ? 1 : 0;
+                };
+                auto ar_q_tie = [&](int g) -> double {
+                    return (dit_cnt(g) == 0) ? round_3(w_map.at(g).queue_wait_ms) : 0.0;
+                };
                 std::sort(elig.begin(), elig.end(), [&](int a, int b) {
-                    return std::make_tuple(pre_cnt(a), dit_cnt(a) > 0 ? 1 : 0, dit_crit(a), ar_alpha_tier(a), pos_mod(a - cur, n)) <
-                           std::make_tuple(pre_cnt(b), dit_cnt(b) > 0 ? 1 : 0, dit_crit(b), ar_alpha_tier(b), pos_mod(b - cur, n));
+                    return std::make_tuple(
+                               crit_tier(a),
+                               eff_ar_load(a),
+                               dit_cnt(a) > 0 ? 1 : 0,
+                               dit_crit(a),
+                               ar_alpha_tier(a),
+                               ar_q_tie(a),
+                               pos_mod(a - cur, n)) <
+                           std::make_tuple(
+                               crit_tier(b),
+                               eff_ar_load(b),
+                               dit_cnt(b) > 0 ? 1 : 0,
+                               dit_crit(b),
+                               ar_alpha_tier(b),
+                               ar_q_tie(b),
+                               pos_mod(b - cur, n));
                 });
                 const int chosen = elig.front();
                 rr_cursor_ = (chosen + 1) % n;
@@ -655,9 +682,31 @@ int DualPathMorphRouter::select_initial_gpu(
                 }
             }
             if (!elig.empty()) {
+                auto eff_ar_load = [&](int g) -> int {
+                    const int q_depth = (dit_cnt(g) == 0)
+                                            ? static_cast<int>(std::floor(std::max(0.0, w_map.at(g).queue_wait_ms) / 1800.0))
+                                            : 0;
+                    return pre_cnt(g) + q_depth;
+                };
+                auto crit_tier = [&](int g) -> int {
+                    const int ld = eff_ar_load(g);
+                    return (dit_crit(g) > 0 || ld >= 2) ? 1 : 0;
+                };
                 std::sort(elig.begin(), elig.end(), [&](int a, int b) {
-                    return std::make_tuple(pre_cnt(a), dit_cnt(a) > 0 ? 1 : 0, dit_crit(a), eff_queue_ms(a), pos_mod(a - cur, n)) <
-                           std::make_tuple(pre_cnt(b), dit_cnt(b) > 0 ? 1 : 0, dit_crit(b), eff_queue_ms(b), pos_mod(b - cur, n));
+                    return std::make_tuple(
+                               crit_tier(a),
+                               eff_ar_load(a),
+                               dit_cnt(a) > 0 ? 1 : 0,
+                               dit_crit(a),
+                               eff_queue_ms(a),
+                               pos_mod(a - cur, n)) <
+                           std::make_tuple(
+                               crit_tier(b),
+                               eff_ar_load(b),
+                               dit_cnt(b) > 0 ? 1 : 0,
+                               dit_crit(b),
+                               eff_queue_ms(b),
+                               pos_mod(b - cur, n));
                 });
                 const int chosen = elig.front();
                 rr_cursor_ = (chosen + 1) % n;

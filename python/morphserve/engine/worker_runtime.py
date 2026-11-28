@@ -100,7 +100,8 @@ class WorkerRuntime:
         self._compact_recv_pool: list[tuple[Any, Any]] = []
         self._recv_pool_meta: dict[str, Any] = {}
         self._compact_pool_max_slots = 4
-        self._compact_pool_max_bytes = 16 * 1024 * 1024
+        self._compact_pool_max_bytes = 32 * 1024 * 1024
+        self._compact_pool_max_total_bytes = 32 * 1024 * 1024
         self._pool_cpu_for_test = False
         self._stream_send_store: dict[str, tuple[str, list[Any], Any, int]] = {}
         self._stream_recv_store: dict[str, tuple[str, dict[str, Any], list[Any], dict[str, Any], Any]] = {}
@@ -394,17 +395,34 @@ class WorkerRuntime:
                         self._recv_store[recv_id] = (buf, alloc_ev)
                 else:
                     if is_compact and hasattr(self.peer_mesh, "alloc_recv_u8"):
-                        alloc_sz = min(self._compact_pool_max_bytes, max(nbytes, 8 * 1024 * 1024))
-                        full_buf = self.peer_mesh.alloc_recv_u8(alloc_sz)
+                        alloc_sz = (
+                            min(self._compact_pool_max_bytes, max(nbytes, 16 * 1024 * 1024))
+                            if nbytes <= 16 * 1024 * 1024
+                            else min(self._compact_pool_max_bytes, nbytes)
+                        )
+                        mesh_dev = getattr(self.peer_mesh, "device", None)
+                        if mesh_dev is not None and getattr(mesh_dev, "type", "") == "cuda":
+                            import torch
+
+                            torch.cuda.set_device(mesh_dev)
+                            if self._xfer_recv_stream is None:
+                                self._xfer_recv_stream = torch.cuda.Stream(device=mesh_dev)
+                            # Allocate on the dedicated `_xfer_recv_stream` so PyTorch's stream-segregated
+                            # CUDACachingAllocator never returns an in-flight `default_stream` block and
+                            # `alloc_ev` completes immediately without stalling behind queued DiT kernels.
+                            with torch.cuda.stream(self._xfer_recv_stream):
+                                full_buf = self.peer_mesh.alloc_recv_u8(alloc_sz)
+                            alloc_ev = self._xfer_recv_stream.record_event()
+                        else:
+                            full_buf = self.peer_mesh.alloc_recv_u8(alloc_sz)
+                            alloc_ev = _record_default_stream_event_if_cuda(full_buf)
                         if getattr(full_buf, "is_cuda", False) or self._pool_cpu_for_test:
                             buf = full_buf[:nbytes]
-                            alloc_ev = _record_default_stream_event_if_cuda(full_buf)
                             with self._xfer_store_lock:
                                 self._recv_pool_meta[recv_id] = full_buf
                                 self._recv_store[recv_id] = (buf, alloc_ev)
                         else:
                             buf = full_buf[:nbytes]
-                            alloc_ev = _record_default_stream_event_if_cuda(buf)
                             with self._xfer_store_lock:
                                 self._recv_store[recv_id] = (buf, alloc_ev)
                     else:
@@ -959,7 +977,15 @@ class WorkerRuntime:
                             done_ev = torch.cuda.current_stream(full_pooled.device).record_event()
                             done_ev.synchronize()
                         with self._xfer_store_lock:
-                            if len(self._compact_recv_pool) < self._compact_pool_max_slots:
+                            buf_b = _payload_nbytes(full_pooled)
+                            if buf_b <= self._compact_pool_max_total_bytes:
+                                cur_tot = sum(_payload_nbytes(pb) for pb, _ in self._compact_recv_pool)
+                                while self._compact_recv_pool and (
+                                    len(self._compact_recv_pool) >= self._compact_pool_max_slots
+                                    or (cur_tot + buf_b) > self._compact_pool_max_total_bytes
+                                ):
+                                    evicted_buf, _ = self._compact_recv_pool.pop(0)
+                                    cur_tot -= _payload_nbytes(evicted_buf)
                                 self._compact_recv_pool.append((full_pooled, done_ev))
                     del full_pooled
                 return self._emit_ack(

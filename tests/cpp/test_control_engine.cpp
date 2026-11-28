@@ -577,6 +577,22 @@ void test_router_seams() {
         2, "dual_path", "step_preemptive", {}, "ar_only", nullptr, both_busy, both_dit, {{0, 0}, {1, 0}}, 4,
         "bridge_mllm_dit", feas_q, crit_gpu0);
     MS_CHECK(pre_avoid_crit == 1);
+
+    // Even when non-critical GPU 1 already has 1 active preemptor, protect SLO-critical DiT on GPU 0!
+    const int pre_protect_crit = router_hold.select_initial_gpu(
+        2, "dual_path", "step_preemptive", {}, "ar_only", nullptr, both_busy, both_dit, {{0, 0}, {1, 1}}, 4,
+        "bridge_mllm_dit", feas_q, crit_gpu0);
+    MS_CHECK(pre_protect_crit == 1);
+
+    // Non-DiT AR pile-up guard: GPU 0 has `dit_cnt=0, pre_cnt=0` but 8000ms standalone AR backlog;
+    // GPU 1 has `dit_cnt=1, pre_cnt=0, dit_crit=0`. Arriving `ar_only` MUST spill to GPU 1 instead of
+    // piling infinitely onto GPU 0!
+    router_hold.set_worker_state_fields(0, 0.0, 8000.0, 0, 16 * kGiB, 1);
+    router_hold.set_worker_state_fields(1, 1.0, 4000.0, 0, 16 * kGiB, 1);
+    const int pre_avoid_ar_pileup = router_hold.select_initial_gpu(
+        2, "dual_path", "step_preemptive", {}, "ar_only", nullptr, both_busy, {{0, 0}, {1, 1}}, {{0, 0}, {1, 0}}, 4,
+        "bridge_mllm_dit", feas_q, {{0, 0}, {1, 0}});
+    MS_CHECK(pre_avoid_ar_pileup == 1);
 }
 
 void test_preempt_edf_controller() {

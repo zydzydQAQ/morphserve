@@ -304,6 +304,7 @@ class MemorySlackGpuLock:
     ) -> None:
         self.gpu_id = int(gpu_id)
         self.mode = str(mode)
+        self._max_wait_aging_ms = float(max_wait_aging_ms)
         self._free_mem_provider = free_mem_provider
         self._lib = get_core_lib()
         pol_j = {
@@ -349,19 +350,31 @@ class MemorySlackGpuLock:
         """Estimated wait time ahead of an incoming SLO-intact Bucket-0 request on this GPU."""
         t_now = float(time.perf_counter() * 1000.0) if now_ms is None else float(now_ms)
         rem_active = 0.0
-        if self._locked and self._holder_est_exec_ms > 0.0:
-            elapsed = max(0.0, t_now - self._holder_start_ms)
-            rem_active = max(0.0, self._holder_est_exec_ms - elapsed)
+        if self._locked:
+            if self._holder_est_exec_ms > 0.0:
+                elapsed = max(0.0, t_now - self._holder_start_ms)
+                # Keep a non-zero residual floor while locked so preemption-stretched active DiT
+                # holders never masquerade as idle (`<= 1 ms`) peers.
+                rem_active = max(250.0, self._holder_est_exec_ms - elapsed)
+            else:
+                rem_active = 250.0
         queued_feasible = 0.0
+        hard_age_ms = 1.85 * self._max_wait_aging_ms if self._max_wait_aging_ms > 0.0 else 0.0
         for spec, fut in self._waiters:
             if fut.done():
+                continue
+            ex = max(0.0, float(spec.get("est_exec_ms", 0.0)))
+            enq = float(spec.get("enqueue_ms", t_now))
+            # Imminent hard-starvation expired waiters (`waited >= 1.85 * max_wait_aging_ms`)
+            # will be promoted ahead of fresh Bucket-0 arrivals by C++ GpuWaitQueueScheduler.
+            if hard_age_ms > 0.0 and (t_now - enq + rem_active) >= hard_age_ms:
+                queued_feasible += ex
                 continue
             if not bool(spec.get("session_slo_intact", True)):
                 continue
             dl = float(spec.get("slo_deadline_ms", 0.0))
-            ex = float(spec.get("est_exec_ms", 0.0))
             if dl <= 0.0 or (dl - t_now - ex) >= 0.0:
-                queued_feasible += max(0.0, ex)
+                queued_feasible += ex
         return rem_active + queued_feasible
 
     def stats(self) -> dict[str, int]:
@@ -849,7 +862,15 @@ class MorphServeClusterEngine:
         ):
             return {}
         now_ms = float(time.perf_counter() * 1000.0)
-        return {g: self._gpu_locks[g].feasible_wait_ms(now_ms) for g in range(eff_policy.num_gpus)}
+        out: dict[int, float] = {}
+        for g in range(eff_policy.num_gpus):
+            wait_ms = self._gpu_locks[g].feasible_wait_ms(now_ms)
+            inflight_ar = self._inflight_ar_on_gpu.get(g, 0)
+            if inflight_ar > 0 and not self._gpu_locks[g].locked():
+                raw_q = max(0.0, float(self.router.get_worker_state(g).queue_wait_ms))
+                wait_ms += max(250.0, min(raw_q, float(inflight_ar) * 1800.0))
+            out[g] = wait_ms
+        return out
 
     def _pick_initial_gpu(
         self,
@@ -1414,7 +1435,7 @@ class MorphServeClusterEngine:
         logical_bytes = int(meta.get("logical_bytes", wire_bytes))
 
         t_dst_q_acc = 0.0
-        is_compact_bridge = int(wire_bytes) <= (16 * MIB)
+        is_compact_bridge = int(wire_bytes) <= (32 * MIB)
         staging_sem = self._compact_staging_sems[dst_gpu] if is_compact_bridge else self._dst_staging_sems[dst_gpu]
         holding_sem = False
         holding_dst_lock = False
@@ -1682,25 +1703,28 @@ class MorphServeClusterEngine:
         ephemeral_gen_ctx: bool,
         needs_return_ship: bool,
         slo_critical: bool = False,
+        dit_slo_intact: bool = False,
+        dit_slo_slack_ms: float = 0.0,
     ) -> dict[str, Any]:
         self._active_dit_ranks[dst_gpu] += 1
         if slo_critical:
             self._active_dit_slo_critical[dst_gpu] = self._active_dit_slo_critical.get(dst_gpu, 0) + 1
         try:
-            dit_res = await self._rpc(
-                dst_gpu,
-                {
-                    "op": "EXEC_DIT",
-                    "ctx_id": dit_ctx_id,
-                    "prompt": turn.prompt,
-                    "height": turn.height,
-                    "width": turn.width,
-                    "dit_steps": turn.dit_steps,
-                    "seed": 52 + turn_idx,
-                    "save_tmp_image_path": save_tmp,
-                    "release_after_dit": ephemeral_gen_ctx and (not needs_return_ship),
-                },
-            )
+            dit_cmd: dict[str, Any] = {
+                "op": "EXEC_DIT",
+                "ctx_id": dit_ctx_id,
+                "prompt": turn.prompt,
+                "height": turn.height,
+                "width": turn.width,
+                "dit_steps": turn.dit_steps,
+                "seed": 52 + turn_idx,
+                "save_tmp_image_path": save_tmp,
+                "release_after_dit": ephemeral_gen_ctx and (not needs_return_ship),
+            }
+            if dit_slo_intact:
+                dit_cmd["dit_slo_intact"] = True
+                dit_cmd["dit_slo_slack_ms"] = round(max(0.0, float(dit_slo_slack_ms)), 2)
+            dit_res = await self._rpc(dst_gpu, dit_cmd)
             if ephemeral_gen_ctx and dit_res.get("status") != "ok":
                 try:
                     await self._rpc(dst_gpu, {"op": "RELEASE_CTX", "ctx_id": dit_ctx_id})
@@ -2306,8 +2330,20 @@ class MorphServeClusterEngine:
                                 or est_dit_mem_b > self._free_mem_bytes_for_gpu(resident_gpu)
                             )
                         )
+                        # On co-paged quota-constrained `bridge_mllm_dit` (InternVL-U Regime B),
+                        # a VLM-hot rank (`alpha <= 0.01`) must NOT claim a zero-wait held-lock
+                        # shortcut to morph itself into Decoder and evict all VLM layers when
+                        # Decoder-hot peers can serve the compact bridge via Path A.
+                        is_copaged_vlm_hot = bool(
+                            (not is_tight_mot)
+                            and is_quota_constrained
+                            and self.router.get_worker_state(resident_gpu).expert_alpha <= 0.01
+                        )
                         eff_src_lock_held = bool(
-                            holding_src_lock and held_src_gpu == resident_gpu and not will_yield_held_lock
+                            holding_src_lock
+                            and held_src_gpu == resident_gpu
+                            and (not will_yield_held_lock)
+                            and (not is_copaged_vlm_hot)
                         )
                         feas_wait_map = self._feasible_wait_map(
                             eff_policy, session_slo_intact=session_slo_intact
@@ -2426,6 +2462,11 @@ class MorphServeClusterEngine:
                                     turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", ship.get("ship_ms", 0.0)))
                                     turn_q_ms += float(ship.get("queue_ms", 0.0))
                                     dit_slack_ms = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                    dit_slo_intact_now = bool(
+                                        eff_policy.gpu_queue_mode != "fcfs"
+                                        and session_slo_intact
+                                        and dit_slack_ms >= 0.0
+                                    )
                                     dit_slo_crit = bool(
                                         session_slo_intact
                                         and dit_slack_ms >= 0.0
@@ -2440,6 +2481,8 @@ class MorphServeClusterEngine:
                                         ephemeral_gen_ctx=ephemeral_gen_ctx,
                                         needs_return_ship=needs_return_ship,
                                         slo_critical=dit_slo_crit,
+                                        dit_slo_intact=dit_slo_intact_now,
+                                        dit_slo_slack_ms=dit_slack_ms,
                                     )
                             if fallback_in_place:
                                 # Path-A NCCL staging hit OOM while `ctx_id` remained intact on `resident_gpu`:
@@ -2558,6 +2601,11 @@ class MorphServeClusterEngine:
                                     turn_q_ms += max(0.0, (time.perf_counter() - t_dq_dit) * 1000.0)
                                 try:
                                     dit_slack_ms = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                    dit_slo_intact_now = bool(
+                                        eff_policy.gpu_queue_mode != "fcfs"
+                                        and session_slo_intact
+                                        and dit_slack_ms >= 0.0
+                                    )
                                     dit_slo_crit = bool(
                                         session_slo_intact
                                         and dit_slack_ms >= 0.0
@@ -2572,6 +2620,8 @@ class MorphServeClusterEngine:
                                         ephemeral_gen_ctx=ephemeral_gen_ctx,
                                         needs_return_ship=needs_return_ship,
                                         slo_critical=dit_slo_crit,
+                                        dit_slo_intact=dit_slo_intact_now,
+                                        dit_slo_slack_ms=dit_slack_ms,
                                     )
                                 finally:
                                     self._gpu_locks[dst_gpu].release()

@@ -154,7 +154,8 @@ class ExpertPartitionSpec:
         num_layers = len(hook_blocks) if hook_blocks else 20
 
         buckets: list[list[tuple[str, Any]]] = [[] for _ in range(num_layers)]
-        for pname, param in decoder.named_parameters():
+        named_params_fn = getattr(decoder, "named_parameters", None)
+        for pname, param in (named_params_fn() if callable(named_params_fn) else ()):
             lid = 0
             for marker in ("transformer_blocks.", "blocks.", "layers."):
                 if marker in pname:
@@ -212,7 +213,8 @@ class ExpertPartitionSpec:
         vlm = pipeline.vlm
         seen_ids: set[int] = set()
         unique_params: list[tuple[int, str, Any, int, int]] = []
-        for idx, (pname, param) in enumerate(vlm.named_parameters()):
+        named_params_fn = getattr(vlm, "named_parameters", None)
+        for idx, (pname, param) in enumerate(named_params_fn() if callable(named_params_fn) else ()):
             if id(param) in seen_ids:
                 continue
             seen_ids.add(id(param))

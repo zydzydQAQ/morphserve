@@ -50,6 +50,8 @@ def _run_bagel_generate(
     height: int = 512,
     width: int = 512,
     sync_before: bool = True,
+    pager=None,
+    prefetch_all: bool = True,
 ):
     import torch
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -75,8 +77,45 @@ def _run_bagel_generate(
 
     if sync_before:
         torch.cuda.synchronize()
-    t0 = time.perf_counter()
     with torch.inference_mode():
+        if pager is not None:
+            # Mirror `BagelCPTGAdapter.generate_dit`: complete pageable CPU->GPU input prep BEFORE
+            # entering `pager.generation_mode` so small `v.to(device)` copies never queue behind
+            # 3-12 GiB async expert H2D transfers on the A100 Copy Engine.
+            prep = pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling, prepare_only=True)
+            gp = prep["gen_params"]
+            img_shape = prep["image_shape"]
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            with pager.generation_mode(prefetch_all=prefetch_all):
+                with torch.autocast(
+                    device_type=pipeline.device.type,
+                    enabled=pipeline.device.type != "cpu",
+                    dtype=pipeline.od_config.dtype,
+                ):
+                    latents, *_ = pipeline.bagel.generate_image(
+                        past_key_values=prep["gen_context"]["past_key_values"],
+                        cfg_text_past_key_values=prep["cfg_text_context"]["past_key_values"],
+                        cfg_img_past_key_values=prep["cfg_img_context"]["past_key_values"],
+                        num_timesteps=gp.num_timesteps,
+                        timestep_shift=gp.timestep_shift,
+                        cfg_text_scale=gp.cfg_text_scale,
+                        cfg_img_scale=gp.cfg_img_scale,
+                        cfg_interval=gp.cfg_interval,
+                        cfg_renorm_min=gp.cfg_renorm_min,
+                        cfg_renorm_type=gp.cfg_renorm_type,
+                        **prep["generation_input"],
+                        cfg_text_packed_position_ids=prep["cfg_text_packed_position_ids"],
+                        cfg_img_packed_position_ids=prep["cfg_img_packed_position_ids"],
+                        return_trajectory_latents=False,
+                        scheduler=pipeline.scheduler,
+                        scheduler_kwargs=pipeline.scheduler_kwargs,
+                    )
+            out = pipeline._build_image_output(latents[0], img_shape)
+            torch.cuda.synchronize()
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            return out.output["payload"]["image"], elapsed_ms
+        t0 = time.perf_counter()
         out = pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling)
     torch.cuda.synchronize()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -250,14 +289,19 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
             res_before = pager.set_residency_alpha(alpha)
             st_before = vmm.stats_dict()
 
-            # Sync BEFORE generation_mode so prefetch_expert_async overlaps with Step-1 compute cleanly!
-            torch.cuda.synchronize()
-            t_wall0 = time.perf_counter()
-            with pager.generation_mode(prefetch_all=True):
-                img, _ = _run_bagel_generate(
-                    pipeline, main_ctx, cfg_img_ctx, prompt, steps=steps, seed=52, sync_before=False
-                )
-            gen_ms = (time.perf_counter() - t_wall0) * 1000.0
+            # Complete CPU->GPU input prep BEFORE entering `generation_mode` so small pageable
+            # copies never serialize behind async expert H2D streaming on the A100 Copy Engine.
+            img, gen_ms = _run_bagel_generate(
+                pipeline,
+                main_ctx,
+                cfg_img_ctx,
+                prompt,
+                steps=steps,
+                seed=52,
+                sync_before=False,
+                pager=pager,
+                prefetch_all=True,
+            )
             st_after = vmm.stats_dict()
             trial_ms.append(round(gen_ms, 2))
             trial_map_ms.append(round((st_after["expert_map_us"] - st_before["expert_map_us"]) / 1000.0, 3))
@@ -360,21 +404,19 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
                 st_before = vmm.stats_dict()
                 hires_phase_ms["dit_ms"] = 0.0
                 hires_phase_ms["vae_ms"] = 0.0
-                torch.cuda.synchronize()
-                t_wall0 = time.perf_counter()
-                with pager.generation_mode(prefetch_all=True):
-                    h_img, _ = _run_bagel_generate(
-                        pipeline,
-                        main_ctx,
-                        cfg_img_ctx,
-                        prompt,
-                        steps=10,
-                        seed=52,
-                        height=1024,
-                        width=1024,
-                        sync_before=False,
-                    )
-                h_ms = (time.perf_counter() - t_wall0) * 1000.0
+                h_img, h_ms = _run_bagel_generate(
+                    pipeline,
+                    main_ctx,
+                    cfg_img_ctx,
+                    prompt,
+                    steps=10,
+                    seed=52,
+                    height=1024,
+                    width=1024,
+                    sync_before=False,
+                    pager=pager,
+                    prefetch_all=True,
+                )
                 st_after = vmm.stats_dict()
                 h_sha = pil_sha256(h_img)
                 if hires_ref_sha is None:

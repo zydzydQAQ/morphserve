@@ -1452,3 +1452,61 @@ def test_worker_collect_ar_batch_session_srpt_and_barrier_isolation() -> None:
     assert fourth is not None and fourth["op"] == "EXEC_DIT" and fourth["ctx_id"] == "dit_barrier"
     fifth = rt._pop_next_main_cmd(timeout=0.01)
     assert fifth is not None and fifth["ctx_id"] == "after_dit"
+
+
+def test_worker_runtime_compact_recv_pool_reuses_and_reclaims() -> None:
+    """Compact `ALLOC_RECV_BUF` (`<= 16 MiB`) recycles buffers after `UNPACK_CTX` and drops on `RECLAIM_HEADROOM`."""
+    from morphserve.engine.worker_runtime import WorkerRuntime
+
+    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, model_family="synthetic")
+    alloc_calls: list[int] = []
+
+    class _StubMesh:
+        def alloc_recv_u8(self, nbytes: int) -> bytearray:
+            alloc_calls.append(int(nbytes))
+            return bytearray(int(nbytes))
+
+        def recv_u8(
+            self,
+            nbytes: int,
+            src_rank: int,
+            *,
+            out_tensor: Any = None,
+            ready_event: Any = None,
+        ) -> tuple[Any, float]:
+            del src_rank, ready_event
+            buf = out_tensor if out_tensor is not None else bytearray(int(nbytes))
+            return buf[: int(nbytes)], 0.5
+
+    ad = SyntheticCPTGAdapter(rank=1, policy=pol)
+    ad.unpack_state = lambda new_ctx_id, meta, raw: int(meta["total_bytes"])  # type: ignore[method-assign]
+    acks: list[dict[str, Any]] = []
+    rt = WorkerRuntime(rank=1, policy=pol, adapter=ad, peer_mesh=_StubMesh(), ack_sink=acks.append)
+    rt._pool_cpu_for_test = True
+
+    meta = {"total_bytes": 4096, "logical_bytes": 4096}
+    a1 = rt.handle_command({"op": "ALLOC_RECV_BUF", "cmd_id": "a1", "nbytes": 4096})
+    assert a1 is not None and a1["status"] == "ok" and len(alloc_calls) == 1
+    r1 = rt.handle_command({"op": "RECV_NCCL", "cmd_id": "r1", "src_rank": 0, "recv_id": a1["recv_id"], "meta": meta})
+    assert r1 is not None and r1["status"] == "ok"
+    u1 = rt.handle_command(
+        {"op": "UNPACK_CTX", "cmd_id": "u1", "recv_id": a1["recv_id"], "new_ctx_id": "c1", "meta": meta}
+    )
+    assert u1 is not None and u1["status"] == "ok"
+    assert len(rt._compact_recv_pool) == 1
+
+    # Second compact recv MUST hit `_compact_recv_pool` (zero new `alloc_recv_u8` calls!).
+    a2 = rt.handle_command({"op": "ALLOC_RECV_BUF", "cmd_id": "a2", "nbytes": 4096})
+    assert a2 is not None and a2["status"] == "ok" and len(alloc_calls) == 1
+    r2 = rt.handle_command({"op": "RECV_NCCL", "cmd_id": "r2", "src_rank": 0, "recv_id": a2["recv_id"], "meta": meta})
+    assert r2 is not None and r2["status"] == "ok"
+    u2 = rt.handle_command(
+        {"op": "UNPACK_CTX", "cmd_id": "u2", "recv_id": a2["recv_id"], "new_ctx_id": "c2", "meta": meta}
+    )
+    assert u2 is not None and u2["status"] == "ok"
+    assert len(rt._compact_recv_pool) == 1
+
+    # `RECLAIM_HEADROOM` MUST release pooled buffers cleanly.
+    rec = rt.handle_command({"op": "RECLAIM_HEADROOM", "cmd_id": "rec1", "needed_bytes": 4096})
+    assert rec is not None and rec["status"] == "ok"
+    assert len(rt._compact_recv_pool) == 0

@@ -879,12 +879,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 results.append(ar_out)
             return results
 
-        if len(batch_cmds) <= 1 or any(
-            bool(c.get("image_paths"))
-            or bool(c.get("use_prev_image"))
-            or (self._ctx_store.get(str(c["ctx_id"]), {}).get("pil_img") is not None)
-            for c in batch_cmds
-        ):
+        if len(batch_cmds) <= 1 or any(self._is_multimodal_ar_cmd(c) for c in batch_cmds):
             return super().decode_ar_batch(batch_cmds)
 
         t_start = time.perf_counter()
@@ -997,19 +992,67 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         self._update_hwm()
         return total_b
 
-    def _serve_preempted_ar_cmds(
+    def _is_multimodal_ar_cmd(self, cmd: dict[str, Any]) -> bool:
+        """True if `cmd` consumes an image input or requires CoT bridge preparation (serial AR wave)."""
+        if bool(cmd.get("prepare_for_dit")) or bool(cmd.get("image_paths")) or bool(cmd.get("use_prev_image")):
+            return True
+        if cmd.get("use_prev_image") is None:
+            ent = self._ctx_store.get(str(cmd["ctx_id"]))
+            if ent is not None and ent.get("pil_img") is not None:
+                return True
+        return False
+
+    def _partition_preempt_waves(self, ar_cmds: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+        """Order preempted AR commands by SLO feasibility/tightness and separate text-only `[B, L]` waves."""
+        if len(ar_cmds) <= 1:
+            return [ar_cmds] if ar_cmds else []
+        now_s = time.perf_counter()
+        has_slo_meta = any("_slo_intact" in c for c in ar_cmds)
+
+        def _sort_key(c: dict[str, Any]) -> tuple[int, int, int, float, float]:
+            serial = 1 if self._is_multimodal_ar_cmd(c) else 0
+            recv_s = self.normalized_enqueue_time_s(c, default_s=now_s)
+            if not has_slo_meta:
+                return (0, serial, 1, 0.0, recv_s)
+            intact = bool(c.get("_slo_intact", True))
+            rem = max(1, int(c.get("_rem_turns", 1)))
+            budget_ms = float(c.get("_slo_budget_ms", 1e9))
+            slack_ms = budget_ms - max(0.0, (now_s - recv_s) * 1000.0)
+            feasible = slack_ms >= 0.0
+            bucket = 0 if (feasible and intact) else (1 if feasible else 2)
+            return (bucket, serial, rem, slack_ms if feasible else -slack_ms, recv_s)
+
+        ordered = sorted(ar_cmds, key=_sort_key)
+        max_b = max(1, int(getattr(self.policy, "max_ar_batch_size", 8)))
+        waves: list[list[dict[str, Any]]] = []
+        text_buf: list[dict[str, Any]] = []
+        for cmd in ordered:
+            if self._is_multimodal_ar_cmd(cmd):
+                if text_buf:
+                    waves.append(text_buf)
+                    text_buf = []
+                waves.append([cmd])
+            else:
+                text_buf.append(cmd)
+                if len(text_buf) >= max_b:
+                    waves.append(text_buf)
+                    text_buf = []
+        if text_buf:
+            waves.append(text_buf)
+        return waves
+
+    def _serve_preempted_wave(
         self,
-        ar_cmds: list[dict[str, Any]],
+        wave_cmds: list[dict[str, Any]],
         emit_preempt_ack: Callable[[dict[str, Any]], None],
     ) -> int:
-        """Execute mid-DiT preempted VLM AR commands with per-request OOM/error isolation."""
-        if not ar_cmds:
+        if not wave_cmds:
             return 0
         try:
-            batch_outs = self.decode_ar_batch(ar_cmds)
+            batch_outs = self.decode_ar_batch(wave_cmds)
             alpha_now = self.resident_alpha()
             kv_free_now = self.available_kv_bytes()
-            for cmd, ar_res in zip(ar_cmds, batch_outs):
+            for cmd, ar_res in zip(wave_cmds, batch_outs):
                 emit_preempt_ack(
                     {
                         "cmd_id": cmd.get("cmd_id"),
@@ -1022,14 +1065,14 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                         "preempted_mid_dit": True,
                     }
                 )
-            return len(ar_cmds)
+            return len(wave_cmds)
         except BaseException as exc:
-            if len(ar_cmds) > 1:
+            if len(wave_cmds) > 1:
                 served = 0
-                for single in ar_cmds:
-                    served += self._serve_preempted_ar_cmds([single], emit_preempt_ack)
+                for single in wave_cmds:
+                    served += self._serve_preempted_wave([single], emit_preempt_ack)
                 return served
-            cmd = ar_cmds[0]
+            cmd = wave_cmds[0]
             if is_oom_exception(exc):
                 gc.collect()
                 try:
@@ -1060,6 +1103,19 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     }
                 )
             return 0
+
+    def _serve_preempted_ar_cmds(
+        self,
+        ar_cmds: list[dict[str, Any]],
+        emit_preempt_ack: Callable[[dict[str, Any]], None],
+    ) -> int:
+        """Execute mid-DiT preempted VLM AR commands in SLO-ordered waves with per-request OOM/error isolation."""
+        if not ar_cmds:
+            return 0
+        served = 0
+        for wave in self._partition_preempt_waves(ar_cmds):
+            served += self._serve_preempted_wave(wave, emit_preempt_ack)
+        return served
 
     def generate_dit(
         self,
@@ -1118,40 +1174,82 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             and self.vmm.expert_resident_count(self.pager.expert_id) == self.pager.num_layers
         )
 
-        # Service arriving AR commands at DiT denoising step boundaries by temporarily wrapping
-        # `image_pipeline.scheduler.step` (bit-exact lossless: greedy VLM decoding never touches
-        # diffusion latents or the local `torch.Generator`, and avoids upstream
-        # `InternVLUGenerationDecoderPipeline`'s buggy `callback_on_step_end` reference to undefined
-        # `prompt_embeds`/`negative_prompt_embeds`). Under quota-constrained Regime B (12 GiB),
-        # TriPool-VMM temporarily unpins Decoder tail layers so VLM materializes strictly inside
-        # `super_pool` with 0 OOM and resumes Decoder via pipelined async prefetch.
+        # Service arriving AR commands with M4 layer-chunked preemption (Regime A, bubble-free
+        # 1-chunk CUDA Event pacing across `generation_decoder.transformer_blocks` so arriving
+        # text-only VLM turns never wait 445 ms+ behind queued 1024px DiT steps) or step-boundary
+        # preemption (`step_preemptive` / Regime B TriPool-VMM unpin-on-yield co-paging). Both
+        # paths are 100% bit-exact lossless (greedy VLM decoding never touches diffusion latents
+        # or the local `torch.Generator`).
         img_pipe_params = inspect.signature(self.pipe.image_pipeline.__call__).parameters
         sched_obj = getattr(self.pipe.image_pipeline, "scheduler", None)
         orig_sched_step = getattr(sched_obj, "step", None)
+        preempt_mode = str(getattr(self.policy, "preemption_mode", "non_preemptive"))
         can_vmm_copage_preempt = bool(
             self.pager is not None and self.vlm_pager is not None and self.vmm is not None
         )
         enable_step_preempt = (
             ((not self._quota_constrained) or can_vmm_copage_preempt)
-            and str(getattr(self.policy, "preemption_mode", "non_preemptive")) != "non_preemptive"
+            and preempt_mode != "non_preemptive"
             and poll_preempt_cmds is not None
             and emit_preempt_ack is not None
             and callable(orig_sched_step)
         )
+        layer_hook_handles: list[Any] = []
         if enable_step_preempt:
             step_counter = 0
             last_vmm_yield_t = 0.0
+            pace_pending_ev: Any = None
             need_vmm_handoff = bool(
                 self._quota_constrained
                 and self.pager is not None
                 and self.vlm_pager is not None
                 and self.vmm is not None
             )
+            dec_mod = getattr(self.pipe, "generation_decoder", None)
+            dec_inner = getattr(dec_mod, "decoder", dec_mod) if dec_mod is not None else None
+            raw_blocks = (
+                getattr(dec_inner, "transformer_blocks", None)
+                or getattr(dec_inner, "blocks", None)
+            ) if dec_inner is not None else None
+            hook_blocks = (
+                list(raw_blocks)
+                if (raw_blocks is not None and len(raw_blocks) >= 2 and all(hasattr(b, "register_forward_hook") for b in raw_blocks))
+                else []
+            )
+            use_layer_chunk_preempt = bool(
+                (not need_vmm_handoff) and preempt_mode == "layer_chunk" and len(hook_blocks) >= 2
+            )
+            if use_layer_chunk_preempt:
+                # 1024px: ~22 ms/block -> 2-block chunks (~44 ms); 512px: ~8 ms/block -> 4-block chunks (~32 ms).
+                pace_chunk = 2 if max(gh, gw) >= 1024 else min(4, max(2, len(hook_blocks) // 4))
+
+                def _block_preempt_hook(_mod: Any, _inp: Any, _out: Any) -> None:
+                    nonlocal yield_count, preempt_yield_ms, pace_pending_ev
+                    if is_cuda:
+                        ev_cur = torch.cuda.current_stream(self.device).record_event()
+                        if pace_pending_ev is not None:
+                            pace_pending_ev.synchronize()
+                        pace_pending_ev = ev_cur
+                    polled_mid = poll_preempt_cmds()
+                    if polled_mid:
+                        if is_cuda:
+                            torch.cuda.current_stream(self.device).synchronize()
+                        pace_pending_ev = None
+                        t_ar0 = time.perf_counter()
+                        self._serve_preempted_ar_cmds(polled_mid, emit_preempt_ack)
+                        preempt_yield_ms += (time.perf_counter() - t_ar0) * 1000.0
+                        yield_count += 1
+
+                for b_idx in range(pace_chunk - 1, len(hook_blocks) - 1, pace_chunk):
+                    layer_hook_handles.append(hook_blocks[b_idx].register_forward_hook(_block_preempt_hook))
 
             def _step_with_preempt(*s_args: Any, **s_kwargs: Any) -> Any:
-                nonlocal yield_count, preempt_yield_ms, step_counter, last_vmm_yield_t
+                nonlocal yield_count, preempt_yield_ms, step_counter, last_vmm_yield_t, pace_pending_ev
                 step_out = orig_sched_step(*s_args, **s_kwargs)
                 step_counter += 1
+                if use_layer_chunk_preempt and is_cuda and pace_pending_ev is not None:
+                    pace_pending_ev.synchronize()
+                    pace_pending_ev = None
                 # On the final denoising step, skip mid-DiT preemption (worker drains immediately after DiT).
                 if steps >= 2 and step_counter >= steps:
                     return step_out
@@ -1258,6 +1356,11 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                         call_kwargs["generator_device"] = None
                     imgs_t = self.pipe.image_pipeline(**call_kwargs).images
         finally:
+            for h_blk in layer_hook_handles:
+                try:
+                    h_blk.remove()
+                except Exception:
+                    pass
             if enable_step_preempt and sched_obj is not None:
                 sched_obj.step = orig_sched_step
             if is_cuda:

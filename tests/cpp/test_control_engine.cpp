@@ -160,14 +160,14 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(std::abs(p_ms.steady_window_s - 150.0) < 1e-9);
     MS_CHECK(std::abs(p_ms.cooldown_s - 30.0) < 1e-9);
 
-    // InternVL-U Regime A & quota-capped Regime B BOTH enable symmetric step-level preemption
-    // (Regime B via M1 TriPool-VMM unpin-on-yield tail-layer handoff inside 12 GiB quota).
+    // InternVL-U Regime A enables M4 `layer_chunk` mid-step preemption (co-resident VLM+Decoder);
+    // quota-capped Regime B uses `step_preemptive` (via M1 TriPool-VMM unpin-on-yield tail-layer handoff).
     const PolicyConfig p_ivlu_a = PolicyConfig::from_preset("morphserve", 8, {{"model_family", "internvl_u"}});
     const PolicyConfig p_ivlu_b_q = PolicyConfig::from_preset(
         "morphserve", 8, {{"model_family", "internvl_u"}, {"gpu_memory_quota_mib", 12288.0}});
     const PolicyConfig p_ivlu_b_f = PolicyConfig::from_preset(
         "morphserve", 8, {{"model_family", "internvl_u"}, {"gpu_memory_fraction", 0.30}});
-    MS_CHECK(p_ivlu_a.preemption_mode == "step_preemptive");
+    MS_CHECK(p_ivlu_a.preemption_mode == "layer_chunk");
     MS_CHECK(p_ivlu_a.allow_vmm_overflow == true);
     MS_CHECK(p_ivlu_a.super_pool_mib == 2560 && p_ivlu_a.fine_kv_pool_mib == 128);
     MS_CHECK(p_ivlu_b_q.preemption_mode == "step_preemptive");
@@ -555,6 +555,10 @@ void test_router_seams() {
     router_hold.set_worker_state_fields(1, 1.0, 0.0, 0, 16 * kGiB, 1);
     const RouteDecision dec_lh_idle = router_hold.decide(req_lock_held);
     MS_CHECK(dec_lh_idle.path == "state_ship" && dec_lh_idle.dst_gpu == 1);
+    // When src has NO real backlog behind the held lock (<= 500 ms), stay in-place instead of wasting a ship.
+    router_hold.set_worker_state_fields(0, 1.0, 120.0, 0, 16 * kGiB, 1);
+    const RouteDecision dec_lh_uncontended = router_hold.decide(req_lock_held);
+    MS_CHECK(dec_lh_uncontended.path == "in_place_morph" && dec_lh_uncontended.dst_gpu == 0);
 
     // SLO-feasible queue-aware routing & SLO-critical DiT preemption avoidance:
     // GPU 0 has 60s total backlog (expired) but 1s feasible wait; GPU 1 has 20s total & 15s feasible wait.

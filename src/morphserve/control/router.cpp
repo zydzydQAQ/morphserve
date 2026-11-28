@@ -121,7 +121,9 @@ RouteDecision decide_unlocked(
             best_any_dst = cand_id;
         }
         const bool peer_idle = (it->second.queue_wait_ms <= 1.0);
-        const double local_threshold_ms = (req.src_lock_held && !peer_idle) ? t_morph_zero_wait_ms : t_morph_ms;
+        const bool src_has_real_backlog = (src_w.queue_wait_ms > 500.0);
+        const double local_threshold_ms =
+            (req.src_lock_held && !(peer_idle && src_has_real_backlog)) ? t_morph_zero_wait_ms : t_morph_ms;
         if (t_ship < local_threshold_ms && t_ship < best_ship_ms) {
             best_ship_ms = t_ship;
             best_dst = cand_id;

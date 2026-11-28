@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -1233,6 +1234,124 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
         ad_c.pager = None
         ad_c.vlm_pager = None
         ad_c.close()
+
+    # 4. Regime A M4 `layer_chunk` mid-step block preemption + text/multimodal SLO-wave partitioning:
+    #    hooks fire between `transformer_blocks`, text-only AR waves run & ACK BEFORE multimodal VQA,
+    #    and every forward hook is cleanly removed on exit!
+    blocks = torch.nn.ModuleList([torch.nn.Identity() for _ in range(8)])
+    mid_events: list[str] = []
+
+    class _BlockStepScheduler:
+        def __init__(self) -> None:
+            self.steps_called = 0
+
+        def step(self, *args: Any, **kwargs: Any) -> tuple[str]:
+            self.steps_called += 1
+            mid_events.append(f"sched_step:{self.steps_called}")
+            return ("step_ok",)
+
+    class _BlockImagePipe:
+        def __init__(self) -> None:
+            self.scheduler = _BlockStepScheduler()
+
+        def __call__(self, *, num_inference_steps: int = 2, **_kwargs: Any) -> Any:
+            x = torch.zeros(1)
+            for s_idx in range(int(num_inference_steps)):
+                for b_idx, blk in enumerate(blocks):
+                    x = blk(x)
+                    mid_events.append(f"blk:{s_idx}:{b_idx}")
+                self.scheduler.step()
+            return SimpleNamespace(images=[Image.new("RGB", (32, 32), color=(40, 50, 60))])
+
+    block_img_pipe = _BlockImagePipe()
+    pipe_d = SimpleNamespace(
+        processor=SimpleNamespace(image_gen_processor=SimpleNamespace(merge_size=1, patch_size=1)),
+        image_pipeline=block_img_pipe,
+        generation_decoder=SimpleNamespace(decoder=SimpleNamespace(transformer_blocks=blocks)),
+        vlm=None,
+        vae=None,
+    )
+    pol_d = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=1,
+        model_family="internvl_u",
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        preemption_mode="layer_chunk",
+    )
+    ad_d = InternVLUCPTGAdapter(rank=0, policy=pol_d, bench_root=tmp_path, pipeline=pipe_d, device=torch.device("cpu"))
+    try:
+        ad_d._ctx_store["dit_d"] = {
+            "prompt": "draw a mountain",
+            "diff_inp": {},
+            "gh": 1024,
+            "gw": 1024,
+            "bridge_bytes": 64,
+        }
+        wave_calls: list[list[str]] = []
+
+        def _fake_decode_d(batch_cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            ids = [str(c["cmd_id"]) for c in batch_cmds]
+            wave_calls.append(ids)
+            mid_events.append("ar_wave:" + ",".join(ids))
+            return [
+                {"text": f"reply_{cid}", "tokens": 2, "ttft_ms": 10.0, "tpots_ms": [6.0], "kv_bytes": 64}
+                for cid in ids
+            ]
+
+        ad_d.decode_ar_batch = _fake_decode_d  # type: ignore[method-assign]
+        now_s = time.perf_counter()
+        polled_once = [
+            [
+                {
+                    "cmd_id": "vqa_img",
+                    "ctx_id": "c_vqa",
+                    "prompt": "inspect",
+                    "image_paths": ["x.png"],
+                    "_slo_intact": True,
+                    "_rem_turns": 2,
+                    "_slo_budget_ms": 2035.0,
+                    "_worker_recv_s": now_s,
+                },
+                {
+                    "cmd_id": "txt_1",
+                    "ctx_id": "c_t1",
+                    "prompt": "plan 1",
+                    "image_paths": [],
+                    "_slo_intact": True,
+                    "_rem_turns": 3,
+                    "_slo_budget_ms": 250.0,
+                    "_worker_recv_s": now_s,
+                },
+                {
+                    "cmd_id": "txt_2",
+                    "ctx_id": "c_t2",
+                    "prompt": "plan 2",
+                    "image_paths": [],
+                    "_slo_intact": True,
+                    "_rem_turns": 3,
+                    "_slo_budget_ms": 250.0,
+                    "_worker_recv_s": now_s,
+                },
+            ]
+        ]
+        acks_d: list[dict[str, Any]] = []
+        res_d = ad_d.generate_dit(
+            "dit_d",
+            {"height": 1024, "width": 1024, "dit_steps": 2, "seed": 7},
+            poll_preempt_cmds=lambda: polled_once.pop(0) if polled_once else [],
+            emit_preempt_ack=acks_d.append,
+        )
+        assert res_d["status"] == "ok"
+        assert res_d["yield_count"] == 1
+        # Text-only batch MUST execute and ACK BEFORE the multimodal VQA turn, AND BEFORE `sched_step:1`!
+        assert wave_calls == [["txt_1", "txt_2"], ["vqa_img"]]
+        assert [a["cmd_id"] for a in acks_d] == ["txt_1", "txt_2", "vqa_img"]
+        assert mid_events.index("ar_wave:txt_1,txt_2") < mid_events.index("sched_step:1")
+        # All temporary forward hooks MUST be removed in `finally`.
+        assert all(len(blk._forward_hooks) == 0 for blk in blocks)
+    finally:
+        ad_d.close()
 
 
 def test_bagel_static_fission_gen_rank_drops_unused_ar_vit_and_uniform_oom_retry(tmp_path: Path) -> None:

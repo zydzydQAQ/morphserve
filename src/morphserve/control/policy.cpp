@@ -436,7 +436,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.use_naive_offload = false;
         cfg.kv_vmm_only = false;
         cfg.use_idle_kv_swap = true;
-        cfg.preemption_mode = (fam == "internvl_u") ? "step_preemptive" : "layer_chunk";
+        cfg.preemption_mode = (fam == "internvl_u" && is_ivlu_capped) ? "step_preemptive" : "layer_chunk";
         cfg.cost_model_mode = "pipeline_analytical";
         cfg.gpu_queue_mode = "memory_slack";
         cfg.gpu_queue_max_aging_ms = 45000.0;

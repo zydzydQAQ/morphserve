@@ -97,6 +97,11 @@ class WorkerRuntime:
         self._telemetry_seq = 0
         self._packed_store: dict[str, tuple[Any, Any]] = {}
         self._recv_store: dict[str, Any] = {}
+        self._compact_recv_pool: list[tuple[Any, Any]] = []
+        self._recv_pool_meta: dict[str, Any] = {}
+        self._compact_pool_max_slots = 4
+        self._compact_pool_max_bytes = 16 * 1024 * 1024
+        self._pool_cpu_for_test = False
         self._stream_send_store: dict[str, tuple[str, list[Any], Any, int]] = {}
         self._stream_recv_store: dict[str, tuple[str, dict[str, Any], list[Any], dict[str, Any], Any]] = {}
         self._xfer_send_buf: Any = None
@@ -368,10 +373,49 @@ class WorkerRuntime:
                 assert self.peer_mesh is not None
                 nbytes = max(0, int(cmd["nbytes"]))
                 recv_id = f"rbuf_{self.rank}_{cmd_id}"
-                buf = self.peer_mesh.alloc_recv_u8(nbytes) if hasattr(self.peer_mesh, "alloc_recv_u8") else bytearray(nbytes)
-                alloc_ev = _record_default_stream_event_if_cuda(buf)
-                with self._xfer_store_lock:
-                    self._recv_store[recv_id] = (buf, alloc_ev)
+                is_compact = 0 < nbytes <= self._compact_pool_max_bytes
+                pooled_hit: tuple[Any, Any] | None = None
+                if is_compact:
+                    with self._xfer_store_lock:
+                        best_i = -1
+                        best_cap = 0
+                        for idx_p, (p_buf, _p_ev) in enumerate(self._compact_recv_pool):
+                            cap = _payload_nbytes(p_buf)
+                            if cap >= nbytes and (best_i < 0 or cap < best_cap):
+                                best_i = idx_p
+                                best_cap = cap
+                        if best_i >= 0:
+                            pooled_hit = self._compact_recv_pool.pop(best_i)
+                if pooled_hit is not None:
+                    full_buf, alloc_ev = pooled_hit
+                    buf = full_buf[:nbytes]
+                    with self._xfer_store_lock:
+                        self._recv_pool_meta[recv_id] = full_buf
+                        self._recv_store[recv_id] = (buf, alloc_ev)
+                else:
+                    if is_compact and hasattr(self.peer_mesh, "alloc_recv_u8"):
+                        alloc_sz = min(self._compact_pool_max_bytes, max(nbytes, 8 * 1024 * 1024))
+                        full_buf = self.peer_mesh.alloc_recv_u8(alloc_sz)
+                        if getattr(full_buf, "is_cuda", False) or self._pool_cpu_for_test:
+                            buf = full_buf[:nbytes]
+                            alloc_ev = _record_default_stream_event_if_cuda(full_buf)
+                            with self._xfer_store_lock:
+                                self._recv_pool_meta[recv_id] = full_buf
+                                self._recv_store[recv_id] = (buf, alloc_ev)
+                        else:
+                            buf = full_buf[:nbytes]
+                            alloc_ev = _record_default_stream_event_if_cuda(buf)
+                            with self._xfer_store_lock:
+                                self._recv_store[recv_id] = (buf, alloc_ev)
+                    else:
+                        buf = (
+                            self.peer_mesh.alloc_recv_u8(nbytes)
+                            if hasattr(self.peer_mesh, "alloc_recv_u8")
+                            else bytearray(nbytes)
+                        )
+                        alloc_ev = _record_default_stream_event_if_cuda(buf)
+                        with self._xfer_store_lock:
+                            self._recv_store[recv_id] = (buf, alloc_ev)
                 return self._emit_ack(
                     {
                         "cmd_id": cmd_id,
@@ -389,8 +433,10 @@ class WorkerRuntime:
                 return self._emit_ack({"cmd_id": cmd_id, "rank": self.rank, "status": "ok"})
 
             if op == "DROP_RECV_BUF":
+                rid = str(cmd["recv_id"])
                 with self._xfer_store_lock:
-                    buf = self._recv_store.pop(str(cmd["recv_id"]), None)
+                    buf = self._recv_store.pop(rid, None)
+                    self._recv_pool_meta.pop(rid, None)
                 del buf
                 return self._emit_ack({"cmd_id": cmd_id, "rank": self.rank, "status": "ok"})
 
@@ -662,6 +708,8 @@ class WorkerRuntime:
                 )
                 if not probe_only:
                     self.oom_count += 1
+                    with self._xfer_store_lock:
+                        self._compact_recv_pool.clear()
                     gc.collect()
                     _clear_cuda_cache_if_present()
                 return self._emit_ack(
@@ -770,6 +818,8 @@ class WorkerRuntime:
 
             if op == "RECLAIM_HEADROOM":
                 needed_b = max(0, int(cmd.get("needed_bytes", 0)))
+                with self._xfer_store_lock:
+                    self._compact_recv_pool.clear()
                 reclaimed_b = 0
                 reclaim_fn = getattr(self.adapter, "reclaim_driver_headroom", None)
                 if callable(reclaim_fn):
@@ -889,6 +939,8 @@ class WorkerRuntime:
                 meta = cmd["meta"]
                 with self._xfer_store_lock:
                     raw = self._recv_store.pop(recv_id)
+                    full_pooled = self._recv_pool_meta.pop(recv_id, None)
+                unpacked_ok = False
                 try:
                     _record_current_stream_if_cuda_tensor(raw)
                     logical_b = self.adapter.unpack_state(str(cmd["new_ctx_id"]), meta, raw)
@@ -896,8 +948,20 @@ class WorkerRuntime:
                         import torch
 
                         torch.cuda.current_stream(raw.device).synchronize()
+                    unpacked_ok = True
                 finally:
                     del raw
+                    if unpacked_ok and full_pooled is not None:
+                        done_ev = None
+                        if getattr(full_pooled, "is_cuda", False):
+                            import torch
+
+                            done_ev = torch.cuda.current_stream(full_pooled.device).record_event()
+                            done_ev.synchronize()
+                        with self._xfer_store_lock:
+                            if len(self._compact_recv_pool) < self._compact_pool_max_slots:
+                                self._compact_recv_pool.append((full_pooled, done_ev))
+                    del full_pooled
                 return self._emit_ack(
                     {
                         "cmd_id": cmd_id,
@@ -962,6 +1026,8 @@ class WorkerRuntime:
                 with self._xfer_store_lock:
                     self._stream_send_store.clear()
                     self._stream_recv_store.clear()
+                    self._compact_recv_pool.clear()
+                    self._recv_pool_meta.clear()
                 self._xfer_send_buf = None
                 self._xfer_recv_buf = None
                 gc.collect()
@@ -1018,6 +1084,8 @@ class WorkerRuntime:
         with self._xfer_store_lock:
             self._packed_store.clear()
             self._recv_store.clear()
+            self._compact_recv_pool.clear()
+            self._recv_pool_meta.clear()
         return self._emit_ack({"cmd_id": cmd.get("cmd_id"), "rank": self.rank, "status": "ok"})
 
     def handle_command(self, cmd: dict[str, Any]) -> dict[str, Any] | None:

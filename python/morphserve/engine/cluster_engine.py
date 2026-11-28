@@ -1005,6 +1005,17 @@ class MorphServeClusterEngine:
                     "tpot_slo_ms": eff_policy.ar_tpot_slo_ms,
                     "prepare_for_dit": prepare_for_dit,
                 }
+                if eff_policy.gpu_queue_mode != "fcfs":
+                    p_has_img = bool(turn.image_paths or use_prev_image)
+                    p_num_img = len(turn.image_paths) + (1 if use_prev_image else 0)
+                    p_budget_ms = eff_policy.ar_ttft_slo_for(
+                        has_image=p_has_img,
+                        num_images=p_num_img,
+                        image_res=max(turn.height, turn.width),
+                    )
+                    preempt_cmd["_slo_intact"] = bool(session_slo_intact)
+                    preempt_cmd["_rem_turns"] = int(max(1, remaining_turns))
+                    preempt_cmd["_slo_budget_ms"] = float(p_budget_ms)
                 if vlm_history:
                     preempt_cmd["vlm_history"] = vlm_history
                 ar_res = await self._rpc(resident_gpu, preempt_cmd)
@@ -1983,6 +1994,29 @@ class MorphServeClusterEngine:
                         resident_gpu = self._pick_initial_gpu(
                             eff_policy, plan, session_slo_intact=session_slo_intact
                         )
+                    elif (
+                        (not is_tight_mot)
+                        and (not turn_use_prev_image)
+                        and eff_policy.routing_mode == "dual_path"
+                        and resident_gpu is not None
+                        and (
+                            self._gpu_locks[resident_gpu].locked()
+                            or self._inflight_ar_on_gpu.get(resident_gpu, 0) > 0
+                            or self.router.get_worker_state(resident_gpu).queue_wait_ms > 1.0
+                        )
+                    ):
+                        # `bridge_mllm_dit` (InternVL-U) carries multi-turn conversation context in
+                        # lightweight text `bridge_history` rather than a persistent GPU KV tensor;
+                        # when a turn has no `use_prev_image` dependency and `resident_gpu` is busy,
+                        # dispatch directly to the least-loaded/idle GPU with zero state-ship stall.
+                        cand_gpu = self._pick_initial_gpu(
+                            eff_policy, plan, session_slo_intact=session_slo_intact
+                        )
+                        if cand_gpu != resident_gpu:
+                            if src_ctx_alive:
+                                self._schedule_bg_release_ctx(resident_gpu, ctx_id)
+                                src_ctx_alive = False
+                            resident_gpu = cand_gpu
                     if resident_gpu is None:
                         resident_gpu = self._pick_initial_gpu(
                             eff_policy, plan, session_slo_intact=session_slo_intact
@@ -2275,6 +2309,16 @@ class MorphServeClusterEngine:
                         eff_src_lock_held = bool(
                             holding_src_lock and held_src_gpu == resident_gpu and not will_yield_held_lock
                         )
+                        feas_wait_map = self._feasible_wait_map(
+                            eff_policy, session_slo_intact=session_slo_intact
+                        )
+                        if (
+                            eff_src_lock_held
+                            and feas_wait_map
+                            and not self._gpu_locks[resident_gpu].has_waiters()
+                        ):
+                            feas_wait_map = dict(feas_wait_map)
+                            feas_wait_map[resident_gpu] = 0.0
                         trans = self._plan_turn_transition(
                             ctrl_handle,
                             session_id=sess.session_id,
@@ -2290,9 +2334,7 @@ class MorphServeClusterEngine:
                             has_more_edits=has_more_edits,
                             now_ms=now_rel_ms,
                             src_lock_held=eff_src_lock_held,
-                            feasible_queue_wait_ms=self._feasible_wait_map(
-                                eff_policy, session_slo_intact=session_slo_intact
-                            ),
+                            feasible_queue_wait_ms=feas_wait_map,
                         )
                     except BaseException:
                         if holding_src_lock:
@@ -2383,10 +2425,11 @@ class MorphServeClusterEngine:
                                     ship_ms_list.append(float(ship.get("ship_ms", 0.0)))
                                     turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", ship.get("ship_ms", 0.0)))
                                     turn_q_ms += float(ship.get("queue_ms", 0.0))
+                                    dit_slack_ms = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
                                     dit_slo_crit = bool(
                                         session_slo_intact
-                                        and turn.height < 1024
-                                        and (dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms) >= 0.0
+                                        and dit_slack_ms >= 0.0
+                                        and (turn.height < 1024 or dit_slack_ms < 6000.0)
                                     )
                                     dit_res = await self._exec_dit_on_locked_gpu(
                                         dst_gpu,
@@ -2514,10 +2557,11 @@ class MorphServeClusterEngine:
                                     )
                                     turn_q_ms += max(0.0, (time.perf_counter() - t_dq_dit) * 1000.0)
                                 try:
+                                    dit_slack_ms = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
                                     dit_slo_crit = bool(
                                         session_slo_intact
-                                        and turn.height < 1024
-                                        and (dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms) >= 0.0
+                                        and dit_slack_ms >= 0.0
+                                        and (turn.height < 1024 or dit_slack_ms < 6000.0)
                                     )
                                     dit_res = await self._exec_dit_on_locked_gpu(
                                         dst_gpu,

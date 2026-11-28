@@ -322,70 +322,103 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     torch.cuda.synchronize()
     hires_results = []
     hires_ref_sha = None
-    for alpha in (1.0, 0.75, 0.625, 0.50, 0.25, 0.0):
-        h_trials: list[float] = []
-        h_map_trials: list[float] = []
-        h_wait_calls_trials: list[int] = []
-        h_submit_trials: list[float] = []
-        h_stall_trials: list[int] = []
-        last_res_before = 0
-        last_streamed_mib = 0.0
-        last_h_sha = ""
-        last_st_after = {}
-        for _tr in range(3):
-            res_before = pager.set_residency_alpha(alpha)
-            st_before = vmm.stats_dict()
-            torch.cuda.synchronize()
-            t_wall0 = time.perf_counter()
-            with pager.generation_mode(prefetch_all=True):
-                h_img, _ = _run_bagel_generate(
-                    pipeline,
-                    main_ctx,
-                    cfg_img_ctx,
-                    prompt,
-                    steps=10,
-                    seed=52,
-                    height=1024,
-                    width=1024,
-                    sync_before=False,
-                )
-            h_ms = (time.perf_counter() - t_wall0) * 1000.0
-            st_after = vmm.stats_dict()
-            h_sha = pil_sha256(h_img)
-            if hires_ref_sha is None:
-                hires_ref_sha = h_sha
-            h_trials.append(round(h_ms, 2))
-            h_map_trials.append(round((st_after["expert_map_us"] - st_before["expert_map_us"]) / 1000.0, 3))
-            h_wait_calls_trials.append(int(st_after["expert_wait_calls"] - st_before["expert_wait_calls"]))
-            h_submit_trials.append(
-                round((st_after["expert_h2d_submit_us"] - st_before["expert_h2d_submit_us"]) / 1000.0, 3)
-            )
-            h_stall_trials.append(int(st_after["expert_wait_stalls"] - st_before["expert_wait_stalls"]))
-            last_res_before = res_before
-            last_streamed_mib = round((st_after["expert_h2d_bytes_total"] - st_before["expert_h2d_bytes_total"]) / MIB, 2)
-            last_h_sha = h_sha
-            last_st_after = st_after
-            del h_img
+    orig_gen_img = pipeline.bagel.generate_image
+    orig_vae_dec = pipeline.vae.decode
+    hires_phase_ms: dict[str, float] = {"dit_ms": 0.0, "vae_ms": 0.0}
 
-        med_h_ms = round(float(np.median(h_trials)), 2)
-        iqr_h_ms = round(float(np.percentile(h_trials, 75) - np.percentile(h_trials, 25)), 2)
-        hires_results.append(
-            {
-                "alpha": alpha,
-                "resident_layers_before": last_res_before,
-                "streamed_h2d_mib": last_streamed_mib,
-                "gen_total_ms": med_h_ms,
-                "gen_total_iqr_ms": iqr_h_ms,
-                "gen_total_trials_ms": h_trials,
-                "bit_exact_vs_alpha1": last_h_sha == hires_ref_sha,
-                "expert_map_delta_ms": round(float(np.median(h_map_trials)), 3),
-                "expert_wait_calls_delta": int(round(float(np.median(h_wait_calls_trials)))),
-                "expert_h2d_submit_delta_ms": round(float(np.median(h_submit_trials)), 3),
-                "expert_wait_stalls_delta": int(round(float(np.median(h_stall_trials)))),
-                "transient_reclaimed": last_st_after["transient_mapped_handles_current"] == 0,
-                "overflow_creates": last_st_after["overflow_creates"],
-            }
-        )
+    def _timed_gen_img(*a, **kw):
+        t_d0 = time.perf_counter()
+        out = orig_gen_img(*a, **kw)
+        torch.cuda.synchronize()
+        hires_phase_ms["dit_ms"] = (time.perf_counter() - t_d0) * 1000.0
+        return out
+
+    def _timed_vae_dec(*a, **kw):
+        t_v0 = time.perf_counter()
+        out = orig_vae_dec(*a, **kw)
+        torch.cuda.synchronize()
+        hires_phase_ms["vae_ms"] = (time.perf_counter() - t_v0) * 1000.0
+        return out
+
+    pipeline.bagel.generate_image = _timed_gen_img
+    pipeline.vae.decode = _timed_vae_dec
+    try:
+        for alpha in (1.0, 0.75, 0.625, 0.50, 0.25, 0.0):
+            h_trials: list[float] = []
+            h_dit_trials: list[float] = []
+            h_vae_trials: list[float] = []
+            h_map_trials: list[float] = []
+            h_wait_calls_trials: list[int] = []
+            h_submit_trials: list[float] = []
+            h_stall_trials: list[int] = []
+            last_res_before = 0
+            last_streamed_mib = 0.0
+            last_h_sha = ""
+            last_st_after = {}
+            for _tr in range(3):
+                res_before = pager.set_residency_alpha(alpha)
+                st_before = vmm.stats_dict()
+                hires_phase_ms["dit_ms"] = 0.0
+                hires_phase_ms["vae_ms"] = 0.0
+                torch.cuda.synchronize()
+                t_wall0 = time.perf_counter()
+                with pager.generation_mode(prefetch_all=True):
+                    h_img, _ = _run_bagel_generate(
+                        pipeline,
+                        main_ctx,
+                        cfg_img_ctx,
+                        prompt,
+                        steps=10,
+                        seed=52,
+                        height=1024,
+                        width=1024,
+                        sync_before=False,
+                    )
+                h_ms = (time.perf_counter() - t_wall0) * 1000.0
+                st_after = vmm.stats_dict()
+                h_sha = pil_sha256(h_img)
+                if hires_ref_sha is None:
+                    hires_ref_sha = h_sha
+                h_trials.append(round(h_ms, 2))
+                h_dit_trials.append(round(hires_phase_ms["dit_ms"], 2))
+                h_vae_trials.append(round(hires_phase_ms["vae_ms"], 2))
+                h_map_trials.append(round((st_after["expert_map_us"] - st_before["expert_map_us"]) / 1000.0, 3))
+                h_wait_calls_trials.append(int(st_after["expert_wait_calls"] - st_before["expert_wait_calls"]))
+                h_submit_trials.append(
+                    round((st_after["expert_h2d_submit_us"] - st_before["expert_h2d_submit_us"]) / 1000.0, 3)
+                )
+                h_stall_trials.append(int(st_after["expert_wait_stalls"] - st_before["expert_wait_stalls"]))
+                last_res_before = res_before
+                last_streamed_mib = round((st_after["expert_h2d_bytes_total"] - st_before["expert_h2d_bytes_total"]) / MIB, 2)
+                last_h_sha = h_sha
+                last_st_after = st_after
+                del h_img
+
+            med_h_ms = round(float(np.median(h_trials)), 2)
+            iqr_h_ms = round(float(np.percentile(h_trials, 75) - np.percentile(h_trials, 25)), 2)
+            hires_results.append(
+                {
+                    "alpha": alpha,
+                    "resident_layers_before": last_res_before,
+                    "streamed_h2d_mib": last_streamed_mib,
+                    "gen_total_ms": med_h_ms,
+                    "gen_total_iqr_ms": iqr_h_ms,
+                    "gen_total_trials_ms": h_trials,
+                    "dit_only_ms": round(float(np.median(h_dit_trials)), 2),
+                    "dit_only_trials_ms": h_dit_trials,
+                    "vae_only_ms": round(float(np.median(h_vae_trials)), 2),
+                    "bit_exact_vs_alpha1": last_h_sha == hires_ref_sha,
+                    "expert_map_delta_ms": round(float(np.median(h_map_trials)), 3),
+                    "expert_wait_calls_delta": int(round(float(np.median(h_wait_calls_trials)))),
+                    "expert_h2d_submit_delta_ms": round(float(np.median(h_submit_trials)), 3),
+                    "expert_wait_stalls_delta": int(round(float(np.median(h_stall_trials)))),
+                    "transient_reclaimed": last_st_after["transient_mapped_handles_current"] == 0,
+                    "overflow_creates": last_st_after["overflow_creates"],
+                }
+            )
+    finally:
+        pipeline.bagel.generate_image = orig_gen_img
+        pipeline.vae.decode = orig_vae_dec
     t_hires1 = hires_results[0]["gen_total_ms"]
     for item in hires_results:
         item["morph_stall_vs_alpha1_ms"] = round(item["gen_total_ms"] - t_hires1, 2)

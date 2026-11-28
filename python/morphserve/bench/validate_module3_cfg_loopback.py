@@ -300,7 +300,9 @@ def _run_bagel_generate_3branch(
                     scheduler=pipeline.scheduler,
                     scheduler_kwargs=pipeline.scheduler_kwargs,
                 )
-                img_u8 = decode_latent_to_u8_gpu(pipeline.bagel, pipeline.vae, latents[0], img_shape)
+            # Match stock `BagelPipeline._forward_single` (which exits `torch.autocast(bf16)` before
+            # `_build_image_output -> _decode_image_from_latent -> vae.decode`) for exact bit-parity.
+            img_u8 = decode_latent_to_u8_gpu(pipeline.bagel, pipeline.vae, latents[0], img_shape)
             torch.cuda.synchronize()
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             pil_img = Image.fromarray(img_u8.permute(1, 2, 0).contiguous().cpu().numpy())

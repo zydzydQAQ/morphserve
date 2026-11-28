@@ -831,7 +831,8 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition(
     bool has_more_edits,
     double now_ms,
     const std::map<int, bool>& gpu_busy,
-    bool src_lock_held) {
+    bool src_lock_held,
+    const std::map<int, double>& feasible_queue_wait_ms) {
     PreparedTransition prep = prepare_transition_request(
         policy_,
         router_->operator_profile(),
@@ -849,6 +850,7 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition(
         std::nullopt);
     if (src_lock_held) {
         prep.req.src_hold_credit_ms = prep.est_dit_ms;
+        prep.req.src_lock_held = true;
     }
 
     auto [dec, ship_mode] = router_->plan_and_reserve_transition(
@@ -860,7 +862,8 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition(
         nullptr,
         gpu_busy,
         policy_.use_h2d_pacer,
-        now_ms);
+        now_ms,
+        feasible_queue_wait_ms);
 
     return finalize_transition_plan(std::move(dec), ship_mode, prep, base_ctx_id, turn_idx, src_gpu, has_more_turns);
 }

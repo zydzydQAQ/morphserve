@@ -448,6 +448,8 @@ class DualPathMorphRouter:
         active_preemptions: Mapping[int, int] | None = None,
         max_preemptions_per_gpu: int = 4,
         architecture: str = "tight_mot",
+        feasible_queue_wait_ms: Mapping[int, float] | None = None,
+        active_dit_slo_critical: Mapping[int, int] | None = None,
     ) -> int:
         with self._mu:
             req: dict[str, Any] = {
@@ -462,6 +464,10 @@ class DualPathMorphRouter:
                 "max_preemptions_per_gpu": int(max_preemptions_per_gpu),
                 "architecture": str(architecture),
             }
+            if feasible_queue_wait_ms:
+                req["feasible_queue_wait_ms"] = {str(k): float(v) for k, v in feasible_queue_wait_ms.items()}
+            if active_dit_slo_critical:
+                req["active_dit_slo_critical"] = {str(k): int(v) for k, v in active_dit_slo_critical.items()}
             if workers is not None:
                 req["workers"] = {str(g): w.to_dict() for g, w in workers.items()}
             chosen = int(self._lib.ms_router_select_initial_gpu(ctypes.c_void_p(self._handle), encode_json(req)))

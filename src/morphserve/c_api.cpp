@@ -201,6 +201,18 @@ std::map<int, int> parse_int_map(const nlohmann::json& j, const char* key) {
     return out;
 }
 
+std::map<int, double> parse_double_map(const nlohmann::json& j, const char* key) {
+    std::map<int, double> out;
+    if (j.contains(key) && j[key].is_object()) {
+        for (auto it = j[key].begin(); it != j[key].end(); ++it) {
+            if (it.value().is_number()) {
+                out[std::stoi(it.key())] = it.value().get<double>();
+            }
+        }
+    }
+    return out;
+}
+
 std::vector<double> parse_double_vec(const nlohmann::json& j, const char* key) {
     std::vector<double> out;
     if (j.is_object() && j.contains(key) && j[key].is_array()) {
@@ -1737,7 +1749,9 @@ int ms_router_select_initial_gpu(ms_router_t* r, const char* req_json) {
             parse_int_map(j, "active_dit_ranks"),
             parse_int_map(j, "active_preemptions"),
             j.value("max_preemptions_per_gpu", 4),
-            j.value("architecture", std::string("tight_mot")));
+            j.value("architecture", std::string("tight_mot")),
+            parse_double_map(j, "feasible_queue_wait_ms"),
+            parse_int_map(j, "active_dit_slo_critical"));
     }
     MS_CAPI_CATCH_RETURN(-1)
 }
@@ -1981,7 +1995,8 @@ char* ms_ctrl_plan_turn_transition_json(ms_ctrl_t* c, const char* req_json) {
             j.value("has_more_edits", false),
             j.value("now_ms", 0.0),
             parse_bool_map(j, "gpu_busy"),
-            j.value("src_lock_held", false));
+            j.value("src_lock_held", false),
+            parse_double_map(j, "feasible_queue_wait_ms"));
         return dup_json_str(plan.to_json());
     }
     MS_CAPI_CATCH_RETURN(nullptr)

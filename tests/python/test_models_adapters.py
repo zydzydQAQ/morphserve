@@ -996,6 +996,8 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
             latents = torch.zeros((1, 4, 8, 8))
             for step_i in range(num_inference_steps):
                 latents = self.scheduler.step(latents, step_i, latents, return_dict=False)[0]
+            if kwargs.get("output_type") == "latent":
+                return SimpleNamespace(images=latents)
             return SimpleNamespace(images=[Image.new("RGB", (32, 32), color=(40, 80, 120))])
 
     def _make_stub_pipe():
@@ -1117,6 +1119,120 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
         assert acks_b == []
     finally:
         ad_b.close()
+
+    # 3. Regime B WITH TriPool-VMM co-paging (`pager` + `vlm_pager` + `vmm`): MUST safely
+    #    unpin Decoder, serve mid-DiT AR, re-pin & async-prefetch Decoder tail layers with 0 OOM!
+    pipe_c, step_pipe_c = _make_stub_pipe()
+    pol_c = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=1,
+        model_family="internvl_u",
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        preemption_mode="step_preemptive",
+        gpu_memory_quota_mib=12288.0,
+    )
+    ad_c = InternVLUCPTGAdapter(rank=0, policy=pol_c, bench_root=tmp_path, pipeline=pipe_c, device=torch.device("cpu"))
+    try:
+        events: list[str] = []
+
+        class _StubVmm:
+            def __init__(self) -> None:
+                self.pinned: dict[int, bool] = {0: True, 1: False}
+                self.res: dict[int, int] = {0: 4, 1: 2}
+
+            def sync_expert_h2d(self, eid: int) -> None:
+                events.append(f"sync_h2d:{eid}")
+
+            def set_expert_pinned(self, eid: int, flag: bool) -> None:
+                self.pinned[eid] = bool(flag)
+                events.append(f"pin:{eid}:{int(flag)}")
+
+            def expert_resident_count(self, eid: int) -> int:
+                return self.res[eid]
+
+            def prefetch_expert_async(self, eid: int, s: int, e: int) -> int:
+                self.res[eid] = e
+                events.append(f"prefetch:{eid}:{s}:{e}")
+                return 2
+
+            def stats_dict(self) -> dict[str, Any]:
+                return {
+                    "expert_map_us": 0.0,
+                    "expert_h2d_submit_us": 0.0,
+                    "expert_wait_us": 0.0,
+                    "kv_free_bytes": 1024 * 1024 * 1024,
+                    "kv_dit_headroom_bytes": 1024 * 1024 * 1024,
+                }
+
+        class _StubPager:
+            def __init__(self, eid: int) -> None:
+                self.expert_id = eid
+                self.num_layers = 4
+                self._generation_active = True
+                self._all_resident_synced = True
+                self._has_pending_async_prefetch = False
+                self._waited_layers: set[int] = set()
+                self._active_pacer_release_cb = None
+
+            def resident_alpha(self) -> float:
+                return float(vmm_c.res[self.expert_id]) / float(self.num_layers)
+
+            def _ensure_expert_headroom(self, missing: int) -> int:
+                events.append(f"headroom:{self.expert_id}:{missing}")
+                return missing
+
+            def wait_layer_if_needed(self, lid: int, tag: str = "") -> None:
+                events.append(f"wait:{self.expert_id}:{lid}:{tag}")
+
+            def generation_mode(self, **_kw: Any):
+                from contextlib import nullcontext
+                return nullcontext()
+
+            def restore_free_super_layers_async(self) -> int:
+                return 0
+
+        vmm_c = _StubVmm()
+        ad_c.vmm = vmm_c  # type: ignore[assignment]
+        ad_c.pager = _StubPager(0)  # type: ignore[assignment]
+        ad_c.vlm_pager = _StubPager(1)  # type: ignore[assignment]
+        pipe_c.image_pipeline.latents_to_pixels = lambda lat: [Image.new("RGB", (32, 32), color=(10, 20, 30))]  # type: ignore[attr-defined]
+        ad_c._ctx_store["dit_c"] = {
+            "prompt": "draw a fox",
+            "diff_inp": {},
+            "gh": 32,
+            "gw": 32,
+            "bridge_bytes": 64,
+        }
+        ad_c._ctx_store["ar_c"] = {"prompt": "describe", "history": [], "images": [], "bridge_bytes": 64}
+
+        def _fake_ar_c(batch_cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            # Decoder MUST be unpinned while VLM executes; simulate VLM evicting 2 Decoder tail layers!
+            assert vmm_c.pinned[0] is False
+            vmm_c.res[0] = 2
+            events.append("run_ar")
+            return [{"text": "copaged preempt ok", "tokens": 2, "ttft_ms": 15.0, "tpots_ms": [9.0], "kv_bytes": 64}]
+
+        ad_c.decode_ar_batch = _fake_ar_c  # type: ignore[method-assign]
+        q_c = [[{"cmd_id": "c_copage", "ctx_id": "ar_c", "prompt": "describe", "max_ar_tokens": 4}], [], [], []]
+        acks_c: list[dict[str, Any]] = []
+        res_c = ad_c.generate_dit(
+            "dit_c",
+            {"height": 32, "width": 32, "dit_steps": 4, "seed": 7},
+            poll_preempt_cmds=lambda: q_c.pop(0) if q_c else [],
+            emit_preempt_ack=acks_c.append,
+        )
+        assert res_c["status"] == "ok"
+        assert step_pipe_c.step_wrapped_seen == [True]
+        assert res_c["yield_count"] == 1
+        assert len(acks_c) == 1 and acks_c[0]["status"] == "ok" and acks_c[0]["preempted_mid_dit"] is True
+        assert "pin:0:0" in events and "run_ar" in events and "pin:0:1" in events and "prefetch:0:0:4" in events
+        assert vmm_c.pinned[0] is True and vmm_c.res[0] == 4
+    finally:
+        ad_c.vmm = None
+        ad_c.pager = None
+        ad_c.vlm_pager = None
+        ad_c.close()
 
 
 def test_bagel_static_fission_gen_rank_drops_unused_ar_vit_and_uniform_oom_retry(tmp_path: Path) -> None:

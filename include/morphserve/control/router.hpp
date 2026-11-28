@@ -31,6 +31,7 @@ struct CPTGRequestSpec {
     int interleaved_roundtrip_gamma = 1;
     std::string model_family;  // optional ("bagel" | "internvl_u"); inferred from architecture if empty
     double src_hold_credit_ms = 0.0;  // 1-job hysteresis credit when caller already holds warm src GPU lock
+    bool src_lock_held = false;       // true when caller holds src_gpu lock and can start locally with 0 ms wait
 
     int64_t effective_state_bytes() const;
     nlohmann::json to_json() const;
@@ -134,7 +135,9 @@ public:
         const std::map<int, int>& active_dit_ranks = {},
         const std::map<int, int>& active_preemptions = {},
         int max_preemptions_per_gpu = 4,
-        const std::string& architecture = "tight_mot");
+        const std::string& architecture = "tight_mot",
+        const std::map<int, double>& feasible_queue_wait_ms = {},
+        const std::map<int, int>& active_dit_slo_critical = {});
 
     int select_static_gen_gpu(
         const std::string& routing_mode,
@@ -173,7 +176,8 @@ public:
         std::map<int, WorkerState>* ext_workers = nullptr,
         const std::map<int, bool>& gpu_busy = {},
         bool use_pacer = true,
-        double now_ms = 0.0);
+        double now_ms = 0.0,
+        const std::map<int, double>& feasible_queue_wait_ms = {});
 
     void reserve_kv_bytes(
         int gpu_id,

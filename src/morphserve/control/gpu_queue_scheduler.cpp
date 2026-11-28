@@ -137,10 +137,17 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
     }
 
     // 1. Bounded anti-starvation tier: promote waiters that hit max age or feasible max bypass cap.
+    //    - Still-feasible waiters promote at `max_wait_aging_ms` / `max_bypasses` unless a strictly
+    //      higher-priority fitting feasible waiter (e.g. `op_priority=0` AR) is present.
+    //    - Already-expired waiters (`!is_feasible`) wait for the hard `2 * max_wait_aging_ms` bound
+    //      before preempting fresh fitting feasible waiters of equal or higher priority, preventing
+    //      45s expired-DiT promotion waves from cascading SLO misses across fresh Bucket-0 sessions.
     std::vector<size_t> urgent;
     for (size_t i = 0; i < waiters.size(); ++i) {
-        if (is_hard_expired_starving(waiters[i]) ||
-            (is_starving(waiters[i]) && waiters[i].op_priority <= min_feasible_fit_prio)) {
+        const bool feasible_w = is_feasible(waiters[i]);
+        const bool allowed_prio = feasible_w ? (waiters[i].op_priority <= min_feasible_fit_prio)
+                                             : (waiters[i].op_priority < min_feasible_fit_prio);
+        if (is_hard_expired_starving(waiters[i]) || (is_starving(waiters[i]) && allowed_prio)) {
             urgent.push_back(i);
         }
     }

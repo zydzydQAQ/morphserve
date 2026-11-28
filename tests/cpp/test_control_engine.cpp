@@ -160,8 +160,8 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(std::abs(p_ms.steady_window_s - 150.0) < 1e-9);
     MS_CHECK(std::abs(p_ms.cooldown_s - 30.0) < 1e-9);
 
-    // InternVL-U Regime A enables step-level preemption (VLM + Decoder both resident, tight 2.5 GiB VMM super pool);
-    // quota-capped Regime B stays non-preemptive because VLM & Decoder are co-paged.
+    // InternVL-U Regime A & quota-capped Regime B BOTH enable symmetric step-level preemption
+    // (Regime B via M1 TriPool-VMM unpin-on-yield tail-layer handoff inside 12 GiB quota).
     const PolicyConfig p_ivlu_a = PolicyConfig::from_preset("morphserve", 8, {{"model_family", "internvl_u"}});
     const PolicyConfig p_ivlu_b_q = PolicyConfig::from_preset(
         "morphserve", 8, {{"model_family", "internvl_u"}, {"gpu_memory_quota_mib", 12288.0}});
@@ -170,13 +170,13 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_ivlu_a.preemption_mode == "step_preemptive");
     MS_CHECK(p_ivlu_a.allow_vmm_overflow == true);
     MS_CHECK(p_ivlu_a.super_pool_mib == 2560 && p_ivlu_a.fine_kv_pool_mib == 128);
-    MS_CHECK(p_ivlu_b_q.preemption_mode == "non_preemptive");
+    MS_CHECK(p_ivlu_b_q.preemption_mode == "step_preemptive");
     MS_CHECK(p_ivlu_b_q.allow_vmm_overflow == false);
-    MS_CHECK(p_ivlu_b_f.preemption_mode == "non_preemptive");
+    MS_CHECK(p_ivlu_b_f.preemption_mode == "step_preemptive");
     MS_CHECK(p_ivlu_b_f.allow_vmm_overflow == false);
 
     // Symmetric fair `prism_tetriserve_coloc` on InternVL-U: Regime A enables step_preemptive + memory_slack;
-    // quota-capped Regime B stays non_preemptive + memory_slack.
+    // quota-capped Regime B stays non_preemptive + memory_slack (no TriPool-VMM weight pager to unpin-on-yield).
     const PolicyConfig p_prism_ivlu_a = PolicyConfig::from_preset("prism_tetriserve_coloc", 8, {{"model_family", "internvl_u"}});
     const PolicyConfig p_prism_ivlu_b = PolicyConfig::from_preset(
         "prism_tetriserve_coloc", 8, {{"model_family", "internvl_u"}, {"gpu_memory_quota_mib", 12288.0}});
@@ -542,6 +542,37 @@ void test_router_seams() {
     const RouteDecision dec_regb = router_regb.decide(req_regb);
     MS_CHECK(dec_regb.path == "state_ship" && dec_regb.dst_gpu == 1);
     MS_CHECK(dec_regb.t_ship_ms < dec_regb.t_morph_ms);
+
+    // Zero-wait held-lock guard (`src_lock_held=true`): even when src has 45s backlog behind us
+    // and peer 1 has 30s backlog, NEVER discard the 0 ms held lock to queue behind peer 1;
+    // yet when peer 1 is truly idle (<= 1 ms), still offload to increase cluster parallelism!
+    router_hold.set_worker_state_fields(0, 1.0, 45000.0, 0, 16 * kGiB, 1);
+    router_hold.set_worker_state_fields(1, 1.0, 30000.0, 0, 16 * kGiB, 1);
+    CPTGRequestSpec req_lock_held = req_hold;
+    req_lock_held.src_lock_held = true;
+    const RouteDecision dec_lh_busy = router_hold.decide(req_lock_held);
+    MS_CHECK(dec_lh_busy.path == "in_place_morph" && dec_lh_busy.dst_gpu == 0);
+    router_hold.set_worker_state_fields(1, 1.0, 0.0, 0, 16 * kGiB, 1);
+    const RouteDecision dec_lh_idle = router_hold.decide(req_lock_held);
+    MS_CHECK(dec_lh_idle.path == "state_ship" && dec_lh_idle.dst_gpu == 1);
+
+    // SLO-feasible queue-aware routing & SLO-critical DiT preemption avoidance:
+    // GPU 0 has 60s total backlog (expired) but 1s feasible wait; GPU 1 has 20s total & 15s feasible wait.
+    // Dual-path transition & initial placement MUST pick GPU 0, and preempting AR MUST target
+    // non-SLO-critical DiT GPU 1 before SLO-critical GPU 0.
+    router_hold.set_worker_state_fields(0, 1.0, 60000.0, 0, 16 * kGiB, 1);
+    router_hold.set_worker_state_fields(1, 1.0, 20000.0, 0, 16 * kGiB, 1);
+    const std::map<int, double> feas_q = {{0, 1000.0}, {1, 15000.0}};
+    const std::map<int, bool> both_busy = {{0, true}, {1, true}};
+    const int init_feas = router_hold.select_initial_gpu(
+        2, "dual_path", "non_preemptive", {}, "dit_t2i", nullptr, both_busy, {}, {}, 4, "bridge_mllm_dit", feas_q, {});
+    MS_CHECK(init_feas == 0);
+    const std::map<int, int> both_dit = {{0, 1}, {1, 1}};
+    const std::map<int, int> crit_gpu0 = {{0, 1}, {1, 0}};
+    const int pre_avoid_crit = router_hold.select_initial_gpu(
+        2, "dual_path", "step_preemptive", {}, "ar_only", nullptr, both_busy, both_dit, {{0, 0}, {1, 0}}, 4,
+        "bridge_mllm_dit", feas_q, crit_gpu0);
+    MS_CHECK(pre_avoid_crit == 1);
 }
 
 void test_preempt_edf_controller() {
@@ -1270,7 +1301,14 @@ void test_gpu_wait_queue_scheduler() {
     };
     const auto g_ar = guard_sched.select_and_pop(q_ar_guard, 51000.0, 8LL * kGiB);
     MS_CHECK(g_ar.has_value() && g_ar->waiter_id == 73);
-    // At hard 2x aging bound (waited=91s >= 90s), unconditional promotion fires even with AR present.
+    // Already-expired DiT at 1x aging (waited=50s >= 45s, < 90s) MUST NOT kill a fresh feasible Bucket-0 DiT!
+    std::vector<GpuQueueWaiter> q_exp_age = {
+        {76, 1000.0, 1LL * kGiB, 7000.0, 15000.0, 1, 6, false, 1},   // expired (slack < 0), waited=50s >= 45s, < 90s
+        {77, 50500.0, 1LL * kGiB, 2500.0, 58000.0, 1, 0, true, 1},   // fresh feasible Bucket-0 DiT
+    };
+    const auto g_exp_age = guard_sched.select_and_pop(q_exp_age, 51000.0, 8LL * kGiB);
+    MS_CHECK(g_exp_age.has_value() && g_exp_age->waiter_id == 77 && !g_exp_age->starvation_promoted);
+    // At hard 2x aging bound (waited=91s >= 90s), unconditional promotion fires even with AR/fresh DiT present.
     std::vector<GpuQueueWaiter> q_hard = {
         {74, 1000.0, 1LL * kGiB, 7000.0, 10000.0, 1, 6, false, 1},  // waited=91s >= 2*45s
         {75, 91500.0, 0, 500.0, 93000.0, 0, 0, true, 1},

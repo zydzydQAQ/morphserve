@@ -1118,29 +1118,90 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             and self.vmm.expert_resident_count(self.pager.expert_id) == self.pager.num_layers
         )
 
-        # In unconstrained Regime A (VLM & Decoder both 100% resident in HBM), service arriving AR
-        # commands at DiT denoising step boundaries by temporarily wrapping `image_pipeline.scheduler.step`
-        # (bit-exact lossless: greedy VLM decoding never touches diffusion latents or the local
-        # `torch.Generator`, and avoids upstream `InternVLUGenerationDecoderPipeline`'s buggy
-        # `callback_on_step_end` reference to undefined `prompt_embeds`/`negative_prompt_embeds`).
+        # Service arriving AR commands at DiT denoising step boundaries by temporarily wrapping
+        # `image_pipeline.scheduler.step` (bit-exact lossless: greedy VLM decoding never touches
+        # diffusion latents or the local `torch.Generator`, and avoids upstream
+        # `InternVLUGenerationDecoderPipeline`'s buggy `callback_on_step_end` reference to undefined
+        # `prompt_embeds`/`negative_prompt_embeds`). Under quota-constrained Regime B (12 GiB),
+        # TriPool-VMM temporarily unpins Decoder tail layers so VLM materializes strictly inside
+        # `super_pool` with 0 OOM and resumes Decoder via pipelined async prefetch.
         img_pipe_params = inspect.signature(self.pipe.image_pipeline.__call__).parameters
         sched_obj = getattr(self.pipe.image_pipeline, "scheduler", None)
         orig_sched_step = getattr(sched_obj, "step", None)
+        can_vmm_copage_preempt = bool(
+            self.pager is not None and self.vlm_pager is not None and self.vmm is not None
+        )
         enable_step_preempt = (
-            (not self._quota_constrained)
+            ((not self._quota_constrained) or can_vmm_copage_preempt)
             and str(getattr(self.policy, "preemption_mode", "non_preemptive")) != "non_preemptive"
             and poll_preempt_cmds is not None
             and emit_preempt_ack is not None
             and callable(orig_sched_step)
         )
         if enable_step_preempt:
+            step_counter = 0
+            last_vmm_yield_t = 0.0
+            need_vmm_handoff = bool(
+                self._quota_constrained
+                and self.pager is not None
+                and self.vlm_pager is not None
+                and self.vmm is not None
+            )
+
             def _step_with_preempt(*s_args: Any, **s_kwargs: Any) -> Any:
-                nonlocal yield_count, preempt_yield_ms
+                nonlocal yield_count, preempt_yield_ms, step_counter, last_vmm_yield_t
                 step_out = orig_sched_step(*s_args, **s_kwargs)
+                step_counter += 1
+                # On the final denoising step, skip mid-DiT preemption (worker drains immediately after DiT).
+                if steps >= 2 and step_counter >= steps:
+                    return step_out
+                # Under quota-constrained VMM co-paging, amortize the ~1.5 GiB tail swap across
+                # batched ARs after the first yield (first arrival always preempts immediately).
+                if need_vmm_handoff and last_vmm_yield_t > 0.0 and (time.perf_counter() - last_vmm_yield_t) < 0.45:
+                    return step_out
                 polled = poll_preempt_cmds()
                 if polled:
                     t_ar0 = time.perf_counter()
-                    self._serve_preempted_ar_cmds(polled, emit_preempt_ack)
+                    if need_vmm_handoff:
+                        assert self.vmm is not None and self.pager is not None and self.vlm_pager is not None
+                        if callable(getattr(self.vmm, "sync_expert_h2d", None)):
+                            self.vmm.sync_expert_h2d(self.pager.expert_id)
+                        pacer_rel_cb = getattr(self.pager, "_active_pacer_release_cb", None)
+                        if callable(pacer_rel_cb):
+                            pacer_rel_cb(False)
+                        if is_cuda:
+                            torch.cuda.current_stream(self.device).synchronize()
+                        self.pager._generation_active = False
+                        self.pager._all_resident_synced = False
+                        self.pager._waited_layers.clear()
+                        self.vmm.set_expert_pinned(self.pager.expert_id, False)
+                        self._maybe_empty_cache(min_unused_mib=128)
+                    elif self._quota_constrained:
+                        self._maybe_empty_cache(min_unused_mib=128)
+                    try:
+                        self._serve_preempted_ar_cmds(polled, emit_preempt_ack)
+                    finally:
+                        if need_vmm_handoff:
+                            assert self.vmm is not None and self.pager is not None and self.vlm_pager is not None
+                            if self.vlm_pager.expert_id >= 0:
+                                self.vmm.set_expert_pinned(self.vlm_pager.expert_id, False)
+                            self._maybe_empty_cache(min_unused_mib=128)
+                            cur_dec = int(self.vmm.expert_resident_count(self.pager.expert_id))
+                            if cur_dec < self.pager.num_layers:
+                                self.pager._ensure_expert_headroom(self.pager.num_layers - cur_dec)
+                            self.vmm.set_expert_pinned(self.pager.expert_id, True)
+                            self.pager._generation_active = True
+                            self.pager._waited_layers.clear()
+                            if cur_dec < self.pager.num_layers:
+                                queued = int(
+                                    self.vmm.prefetch_expert_async(self.pager.expert_id, 0, self.pager.num_layers)
+                                )
+                                self.pager._has_pending_async_prefetch = bool(queued > 0)
+                                self.pager._all_resident_synced = False
+                                self.pager.wait_layer_if_needed(0, "post_preempt_resume")
+                            else:
+                                self.pager._all_resident_synced = not self.pager._has_pending_async_prefetch
+                            last_vmm_yield_t = time.perf_counter()
                     preempt_yield_ms += (time.perf_counter() - t_ar0) * 1000.0
                     yield_count += 1
                 return step_out

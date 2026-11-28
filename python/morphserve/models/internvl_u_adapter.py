@@ -509,7 +509,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             free_dev_mib = 32_768.0
             base_pt_mib = 0.0
 
-        if self.policy.use_tripool_vmm:
+        if self.policy.use_tripool_vmm and not bool(getattr(self.policy, "kv_vmm_only", False)):
             plan = compute_internvlu_memory_plan(
                 total_dev_mib=total_dev_mib,
                 free_dev_mib=free_dev_mib,

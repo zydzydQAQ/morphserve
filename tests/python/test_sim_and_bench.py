@@ -533,6 +533,36 @@ def test_policy_presets_ablations_static_splits_and_internvlu_budget(tmp_path: P
         q_counts[s.quadrant] = q_counts.get(s.quadrant, 0) + 1
     assert q_counts == {"interleaved_co_creation": 4, "multiturn_edit": 3, "multi_image_vqa": 3}
 
+    # Expanded 16-session (4 quadrants x 4) InternVL-U parity slice vs 4-session 1-GPU smoke slice.
+    ivlu_parity_full = validate_phase2_internvl_u._build_internvlu_parity_slice(
+        ivlu_suite, smoke_1gpu=False, bench_root=None
+    )
+    assert len(ivlu_parity_full.sessions) == 16
+    p_counts: dict[str, int] = {}
+    for s in ivlu_parity_full.sessions:
+        p_counts[s.quadrant] = p_counts.get(s.quadrant, 0) + 1
+    assert p_counts == {
+        "interleaved_co_creation": 4,
+        "multiturn_edit": 4,
+        "multi_image_vqa": 4,
+        "visual_cot_highres": 4,
+    }
+    cot_sessions = [s for s in ivlu_parity_full.sessions if s.quadrant == "visual_cot_highres"]
+    assert all(any(t.modality_plan == "cot_then_dit" for t in s.turns) for s in cot_sessions)
+
+    ivlu_parity_smoke = validate_phase2_internvl_u._build_internvlu_parity_slice(
+        ivlu_suite, smoke_1gpu=True, bench_root=None
+    )
+    assert len(ivlu_parity_smoke.sessions) == 4
+
+    # Live KV recompute variant preset & max_ar_batch_size wiring.
+    p_recomp = EnginePolicyConfig.from_preset("morphserve_kv_recompute", num_gpus=8)
+    assert p_recomp.kv_eviction_mode == "recompute"
+    assert p_recomp.use_idle_kv_swap is True
+    assert p_recomp.max_ar_batch_size == 8
+    p_b1 = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, max_ar_batch_size=1)
+    assert p_b1.max_ar_batch_size == 1
+
 
 # ==================== 3. ExactnessEvaluator Tier-1 & Tier-2 ====================
 

@@ -1260,3 +1260,88 @@ def test_bagel_reported_kv_free_bytes_excludes_unpinned_experts_for_dit_admissio
         ad.pager = None
         ad.device = torch.device("cpu")
         ad.close()
+
+
+def test_bagel_adapter_live_kv_recompute_drop_replay_and_pack_unpack(tmp_path: Path) -> None:
+    """Verify real live `morphserve_kv_recompute`: idle drop frees KV (no host swap), resume replays
+    recorded text+image history on the model with positive recompute wall time, and pack/unpack
+    preserves replay metadata across Path-A transfers."""
+    torch = pytest.importorskip("torch")
+
+    img_path = tmp_path / "recomp_src.png"
+    Image.new("RGB", (32, 32), color=(90, 160, 75)).save(img_path)
+
+    pipe, cache_cls = _build_bagel_stub(torch, num_layers=2, hidden=8)
+    pol = EnginePolicyConfig.from_preset(
+        "morphserve_kv_recompute",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_module3_cow_loopback=False,
+        preemption_mode="non_preemptive",
+    )
+    assert pol.kv_eviction_mode == "recompute"
+    adapter = BagelCPTGAdapter(
+        rank=0,
+        policy=pol,
+        bench_root=tmp_path,
+        pipeline=pipe,
+        naive_cache_cls=cache_cls,
+        device=torch.device("cpu"),
+    )
+    try:
+        adapter.bind_runtime_resources()
+        adapter.prepare_turn(
+            "s_idle",
+            {"prompt": "describe scene", "image_paths": [str(img_path)], "prepare_for_dit": False},
+        )
+        ar_out = adapter.decode_ar("s_idle", max_tokens=3)
+        assert ar_out["tokens"] >= 1
+        adapter.prepare_turn("s_idle", {"prompt": "draw watercolor bridge", "prepare_for_dit": True})
+        dit_out = adapter.generate_dit("s_idle", {"height": 512, "width": 512, "dit_steps": 2, "prompt": "draw watercolor bridge"})
+        assert dit_out["status"] == "ok"
+        adapter.prepare_turn("s_keep", {"prompt": "active request", "prepare_for_dit": False})
+
+        sess_idle = adapter._ctx_store["s_idle"]
+        assert len(sess_idle.replay_events) >= 3
+        text_calls_before = pipe.bagel.text_calls
+        vae_calls_before = pipe.bagel.vae_calls
+
+        # Evict idle context via drop-for-recompute (NOT host swap).
+        reclaimed = adapter.evict_idle_kv_to_host(target_free_bytes=1 << 40, exclude_ctx_ids=("s_keep",))
+        assert reclaimed > 0
+        assert sess_idle.recompute_dropped is True
+        st_drop = adapter.memory_and_vmm_stats()
+        assert st_drop["kv_recompute_evictions"] == 1
+        assert st_drop["kv_recompute_restores"] == 0
+        assert st_drop["kv_host_swap_outs"] == 0
+
+        # Next turn on `s_idle` must transparently replay recorded history and rebuild KV cache!
+        kv_after = adapter.prepare_turn(
+            "s_idle",
+            {"prompt": "inspect generated bridge", "use_prev_image": True, "prepare_for_dit": False},
+        )
+        assert kv_after > 0
+        assert sess_idle.recompute_dropped is False
+        assert pipe.bagel.text_calls > text_calls_before + 1
+        assert pipe.bagel.vae_calls > vae_calls_before
+        st_rest = adapter.memory_and_vmm_stats()
+        assert st_rest["kv_recompute_restores"] == 1
+        assert st_rest["kv_recompute_total_ms"] > 0.0
+        assert st_rest["kv_host_swap_ins"] == 0
+
+        # Path-A pack/unpack must preserve replay_events so a transferred session can still drop & recompute.
+        packed = adapter.pack_state("s_idle")
+        assert isinstance(packed.meta.get("replay_events"), list) and len(packed.meta["replay_events"]) >= 3
+        adapter.unpack_state("s_moved", packed.meta, packed.payload)
+        moved = adapter._ctx_store["s_moved"]
+        assert len(moved.replay_events) == len(packed.meta["replay_events"])
+        reclaimed2 = adapter.evict_idle_kv_to_host(target_free_bytes=1 << 40, exclude_ctx_ids=("s_keep", "s_idle"))
+        assert reclaimed2 > 0
+        assert moved.recompute_dropped is True
+        rebuilt_packed = adapter.pack_state("s_moved")
+        assert rebuilt_packed.logical_bytes > 0
+        assert moved.recompute_dropped is False
+        assert adapter.memory_and_vmm_stats()["kv_recompute_restores"] == 2
+    finally:
+        adapter.close()

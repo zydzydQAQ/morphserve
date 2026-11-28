@@ -29,6 +29,10 @@ inline constexpr std::array<const char*, 3> kStaticSplitPolicies = {
     "static_6und_2gen",
 };
 
+inline constexpr std::array<const char*, 1> kVariantPolicies = {
+    "morphserve_kv_recompute",
+};
+
 bool is_valid_policy_name(const std::string& policy_name) noexcept;
 
 struct PolicyConfig {
@@ -54,6 +58,7 @@ struct PolicyConfig {
     double gpu_queue_max_aging_ms = 45000.0;
     int gpu_queue_max_bypasses = 5;
     std::string kv_eviction_mode = "swap";        // "swap" | "recompute"
+    int max_ar_batch_size = 8;
     std::vector<int> static_und_ranks;
     std::vector<int> static_gen_ranks;
     std::map<int, double> initial_alphas;

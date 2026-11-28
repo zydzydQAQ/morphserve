@@ -591,6 +591,7 @@ def run_multinode_e2e_benchmark(
     gpus_per_node: int = 8,
     num_sessions: int | None = None,
     offered_qps: float = 1.6,
+    qps_points: Sequence[float] | None = None,
     arrival_duration_s: float = 240.0,
     warmup_s: float = 60.0,
     steady_s: float = 150.0,
@@ -638,18 +639,23 @@ def run_multinode_e2e_benchmark(
         socket_bw=socket_bw,
         inter_bw=inter_bw,
     )
-    suite = _prepare_e2e_suite(
-        bench_root=bench_root,
-        suite_json=suite_json,
-        num_sessions=num_sessions,
-        offered_qps=offered_qps,
-        synthetic_e2e=(backend == "inproc_synthetic"),
-        arrival_duration_s=arrival_duration_s,
-        warmup_s=warmup_s,
-        steady_s=steady_s,
-        cooldown_s=cooldown_s,
-        min_sessions=min_sessions,
-    )
+    eff_qps_points = tuple(float(q) for q in qps_points) if qps_points else (float(offered_qps),)
+    primary_qps = float(eff_qps_points[-1])
+    suites_by_qps: dict[float, WorkloadSuite] = {}
+    for q_pt in eff_qps_points:
+        suites_by_qps[q_pt] = _prepare_e2e_suite(
+            bench_root=bench_root,
+            suite_json=suite_json,
+            num_sessions=num_sessions,
+            offered_qps=q_pt,
+            synthetic_e2e=(backend == "inproc_synthetic"),
+            arrival_duration_s=arrival_duration_s,
+            warmup_s=warmup_s,
+            steady_s=steady_s,
+            cooldown_s=cooldown_s,
+            min_sessions=min_sessions,
+        )
+    suite = suites_by_qps[primary_qps]
     quadrant_counts: dict[str, int] = defaultdict(int)
     for s in suite.sessions:
         quadrant_counts[s.quadrant] += 1
@@ -672,6 +678,7 @@ def run_multinode_e2e_benchmark(
     )
     results: list[dict[str, Any]] = []
     summary_by_policy: dict[str, dict[str, Any]] = {}
+    summary_by_qps_and_policy: dict[str, dict[str, dict[str, Any]]] = {str(q): {} for q in eff_qps_points}
     ms_max_inter_ship_bytes = 0
     window_mode = "session_trim" if backend == "inproc_synthetic" else "time"
     eff_steady_s = float(suite.steady_s) if backend == "inproc_synthetic" else effective_steady_window_s(suite)
@@ -708,15 +715,27 @@ def run_multinode_e2e_benchmark(
                 )
 
             cfg = EnginePolicyConfig.from_preset(pol_name, num_gpus=world_size, **pol_overrides)
-            run_opts = RunWindowOptions(
-                steady_window_mode=window_mode,
-                warmup_window_s=float(suite.warmup_s),
-                steady_window_s=eff_steady_s,
-                cooldown_s=eff_cooldown_s,
-            )
+            specs: list[SuiteRunSpec] = []
+            for q_pt in eff_qps_points:
+                s_q = suites_by_qps[q_pt]
+                s_steady = float(s_q.steady_s) if backend == "inproc_synthetic" else effective_steady_window_s(s_q)
+                s_cool = float(getattr(s_q, "cooldown_s", cooldown_s))
+                specs.append(
+                    SuiteRunSpec(
+                        suite=s_q,
+                        target_qps=float(q_pt),
+                        run_options=RunWindowOptions(
+                            steady_window_mode=window_mode,
+                            warmup_window_s=float(s_q.warmup_s),
+                            steady_window_s=s_steady,
+                            cooldown_s=s_cool,
+                        ),
+                    )
+                )
 
             def _on_pol(spec: SuiteRunSpec, rep: Any, compact: dict[str, Any], _pol_name: str = pol_name) -> None:
                 nonlocal ms_max_inter_ship_bytes
+                q_val = float(spec.target_qps if spec.target_qps is not None else primary_qps)
                 if _pol_name == "morphserve":
                     ms_max_inter_ship_bytes = max(
                         ms_max_inter_ship_bytes,
@@ -726,12 +745,15 @@ def run_multinode_e2e_benchmark(
                         for b in s_row.get("cross_node_ship_bytes_list") or ():
                             ms_max_inter_ship_bytes = max(ms_max_inter_ship_bytes, int(b))
 
-                summary_by_policy[_pol_name] = {
+                entry = {
+                    "offered_qps": q_val,
                     "steady_state_window_mode": str(rep.steady_state_window_mode),
                     "steady_window_start_s": float(rep.steady_window_start_s),
                     "steady_window_end_s": float(rep.steady_window_end_s),
                     "steady_state_sessions": int(rep.steady_state_sessions),
                     "steady_oom_sessions": int(rep.steady_oom_sessions),
+                    "steady_turn_slo_attainment_pct": float(rep.steady_turn_slo_attainment_pct),
+                    "steady_turn_slo_goodput_rps": float(rep.steady_turn_slo_goodput_rps),
                     "joint_slo_goodput_rps": float(rep.joint_slo_goodput_rps),
                     "full_trace_goodput_rps": float(rep.full_trace_goodput_rps),
                     "joint_slo_attainment_pct": float(rep.joint_slo_attainment_pct),
@@ -748,10 +770,14 @@ def run_multinode_e2e_benchmark(
                     "max_cross_node_ship_bytes": int(rep.max_cross_node_ship_bytes),
                     "peak_nvml_used_mib": float(rep.peak_nvml_used_mib),
                 }
+                summary_by_qps_and_policy[str(q_val)][_pol_name] = entry
+                if abs(q_val - primary_qps) < 1e-6:
+                    summary_by_policy[_pol_name] = entry
                 errs = compact.get("error_samples") or ()
                 print(
-                    f"[M2.5-E2E-v2] policy={_pol_name} world_size={world_size} n={len(spec.suite.sessions)} qps={offered_qps} "
-                    f"win={rep.steady_state_window_mode} steady_goodput={rep.joint_slo_goodput_rps:.3f} "
+                    f"[M2.5-E2E-v2] policy={_pol_name} world_size={world_size} n={len(spec.suite.sessions)} qps={q_val} "
+                    f"win={rep.steady_state_window_mode} turn_slo={rep.steady_turn_slo_attainment_pct}% "
+                    f"steady_goodput={rep.joint_slo_goodput_rps:.3f} "
                     f"steady_slo={rep.joint_slo_attainment_pct}% steady_surv={rep.steady_state_survival_pct}% "
                     f"active_jct_p95={rep.active_jct_p95_ms}ms swaps={rep.kv_host_swap_outs} xnode_ships={rep.cross_node_ships} "
                     f"steady_oom={rep.steady_oom_sessions} oom={rep.oom_sessions} err={rep.error_sessions}"
@@ -762,7 +788,7 @@ def run_multinode_e2e_benchmark(
             results.extend(
                 runner.run_policy_sweep(
                     cfg,
-                    [SuiteRunSpec(suite=suite, target_qps=float(offered_qps), run_options=run_opts)],
+                    specs,
                     tmp_tag=f"_tmp_m25_{pol_name}",
                     max_error_samples=5,
                     attach_init_shmem=False,
@@ -782,7 +808,9 @@ def run_multinode_e2e_benchmark(
         "world_size": world_size,
         "backend": backend,
         "model_family": eff_family,
-        "offered_qps": float(offered_qps),
+        "offered_qps": primary_qps,
+        "qps_points": list(eff_qps_points),
+        "sessions_by_qps": {str(q): len(suites_by_qps[q].sessions) for q in eff_qps_points},
         "steady_state_window_mode": window_mode,
         "arrival_duration_s": float(suite.arrival_duration_s),
         "warmup_s": float(suite.warmup_s),
@@ -798,6 +826,7 @@ def run_multinode_e2e_benchmark(
         "suppressed_cross_node_multigib_kv": suppressed_multigib,
         "morphserve_max_cross_node_ship_bytes": ms_max_inter_ship_bytes,
         "summary_by_policy": summary_by_policy,
+        "summary_by_qps_and_policy": summary_by_qps_and_policy,
         "results": results,
         "status": "ok" if (all_ok and suppressed_multigib) else "check_failed",
     }
@@ -827,6 +856,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cooldown-s", type=float, default=30.0)
     parser.add_argument("--min-sessions", type=int, default=40)
     parser.add_argument("--qps", type=float, default=1.6)
+    parser.add_argument(
+        "--qps-points",
+        type=str,
+        default=None,
+        help="Optional comma-separated QPS sweep points (e.g. '0.60,1.60'); overrides single --qps when set",
+    )
     parser.add_argument(
         "--policies",
         type=str,
@@ -865,6 +900,11 @@ def main(argv: list[str] | None = None) -> int:
             inter_bw = float(calib.get("inter_node_fabric", inter_bw))
 
     pol_list = tuple(parse_csv_strings(args.policies))
+    parsed_qps_pts = (
+        tuple(float(x.strip()) for x in str(args.qps_points).split(",") if x.strip())
+        if args.qps_points
+        else None
+    )
     e2e_rep = run_multinode_e2e_benchmark(
         args.output_dir,
         model_dir=args.model_dir,
@@ -873,6 +913,7 @@ def main(argv: list[str] | None = None) -> int:
         gpus_per_node=args.gpus_per_node,
         num_sessions=args.num_sessions,
         offered_qps=args.qps,
+        qps_points=parsed_qps_pts,
         arrival_duration_s=args.arrival_duration_s,
         warmup_s=args.warmup_s,
         steady_s=args.steady_s,

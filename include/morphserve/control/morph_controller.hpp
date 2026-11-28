@@ -118,6 +118,7 @@ struct WorkerStatsInput {
     int kv_host_swap_ins = 0;
     int kv_recompute_evictions = 0;
     int kv_recompute_restores = 0;
+    double kv_recompute_total_ms = 0.0;
     int overflow_creates = 0;
     int super_to_fine_carves = 0;
     int expert_auto_evictions_for_kv = 0;

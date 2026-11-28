@@ -237,6 +237,7 @@ def run_worker_process(
             adapter=adapter,
             peer_mesh=mesh,
             ack_sink=ack_q.put,
+            max_ar_batch_size=max(1, int(getattr(policy, "max_ar_batch_size", 8))),
         )
 
         def _inbox_pump() -> None:
@@ -519,6 +520,7 @@ class LocalNodeWorkerHost:
                 peer_mesh=peer_mesh,
                 ack_sink=self.on_ack,
                 shm_bus=self._mem_bus,
+                max_ar_batch_size=max(1, int(getattr(self.policy, "max_ar_batch_size", 8))),
             )
             self._adapters.append(adapter)
             self._runtimes[gr] = rt

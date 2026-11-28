@@ -408,6 +408,106 @@ def _build_windowed_internvlu_suite(
     )
 
 
+def _build_internvlu_parity_slice(
+    base_suite: WorkloadSuite,
+    *,
+    smoke_1gpu: bool,
+    bench_root: Path | None,
+) -> WorkloadSuite:
+    """Build deterministic InternVL-U lossless parity slice (4 sessions in 1-GPU smoke; 16 = 4 quadrants x 4 in 8-GPU)."""
+    if smoke_1gpu:
+        return WorkloadSuite(
+            name="internvlu_multiturn_parity_4",
+            trace_source="deterministic",
+            base_qps=0.5,
+            sessions=base_suite.sessions[:4],
+            schema="morphserve.interleaved_bench.v2",
+            warmup_s=0.0,
+            steady_s=0.0,
+            arrival_duration_s=0.0,
+        )
+
+    by_quad: dict[str, list[InterleavedSession]] = {
+        "interleaved_co_creation": [],
+        "multiturn_edit": [],
+        "multi_image_vqa": [],
+    }
+    for s in base_suite.sessions:
+        if s.quadrant in by_quad and len(by_quad[s.quadrant]) < 4:
+            by_quad[s.quadrant].append(s)
+
+    _, geneval_prompts = _load_optional_bench_prompts(bench_root)
+    cot_pool = geneval_prompts or [
+        "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+        "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+        "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+        "Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+    ]
+    cot_sessions: list[InterleavedSession] = []
+    for idx in range(4):
+        p = cot_pool[idx % len(cot_pool)]
+        res = 1024 if (idx % 2 == 1) else 512
+        cot_sessions.append(
+            InterleavedSession(
+                session_id=f"ivlu_vcot_{idx:03d}",
+                quadrant="visual_cot_highres",
+                source_dataset="geneval" if geneval_prompts else "internvlu_multiturn_fallback",
+                arrival_offset_s=0.0,
+                turns=[
+                    InterleavedTurn(
+                        turn_idx=0,
+                        modality_plan="cot_then_dit",
+                        prompt=p,
+                        image_paths=[],
+                        height=res,
+                        width=res,
+                        dit_steps=16,
+                        max_ar_tokens=48,
+                        use_prev_image=False,
+                    ),
+                    InterleavedTurn(
+                        turn_idx=1,
+                        modality_plan="ar_only",
+                        prompt=POST_DIT_INSPECT_PROMPT,
+                        image_paths=[],
+                        max_ar_tokens=48,
+                        use_prev_image=True,
+                    ),
+                ],
+            )
+        )
+
+    picked: list[InterleavedSession] = []
+    for q_idx in range(4):
+        for q_name in ("interleaved_co_creation", "multiturn_edit", "multi_image_vqa"):
+            if q_idx < len(by_quad[q_name]):
+                picked.append(by_quad[q_name][q_idx])
+        picked.append(cot_sessions[q_idx])
+
+    reindexed: list[InterleavedSession] = []
+    for idx, s in enumerate(picked):
+        reindexed.append(
+            InterleavedSession(
+                session_id=s.session_id,
+                quadrant=s.quadrant,
+                source_dataset=s.source_dataset,
+                arrival_offset_s=round(float(idx) * 2.0, 3),
+                turns=list(s.turns),
+                phase_label=s.phase_label,
+            )
+        )
+    return WorkloadSuite(
+        name=f"internvlu_multiturn_parity_{len(reindexed)}",
+        trace_source="deterministic",
+        base_qps=0.25,
+        sessions=reindexed,
+        schema="morphserve.interleaved_bench.v2",
+        warmup_s=0.0,
+        steady_s=0.0,
+        arrival_duration_s=0.0,
+    )
+
+
 def run_internvlu_generality_validation(
     model_dir: Path,
     vendor_dir: Path,
@@ -458,16 +558,7 @@ def run_internvlu_generality_validation(
         )
     )
     eff_steady_a_s = float(suite_a.steady_s) if smoke_1gpu else effective_steady_window_s(suite_a)
-    parity_slice = WorkloadSuite(
-        name="internvlu_multiturn_parity_4",
-        trace_source="deterministic",
-        base_qps=0.5,
-        sessions=base_suite_a.sessions[:4],
-        schema="morphserve.interleaved_bench.v2",
-        warmup_s=0.0,
-        steady_s=0.0,
-        arrival_duration_s=0.0,
-    )
+    parity_slice = _build_internvlu_parity_slice(base_suite_a, smoke_1gpu=smoke_1gpu, bench_root=bench_root)
     parity_run_opts = RunWindowOptions(
         inter_turn_think_s_range=(0.0, 0.0),
         think_time_dist="constant",
@@ -487,11 +578,12 @@ def run_internvlu_generality_validation(
 
     think_ov = _think_time_overrides(smoke_1gpu)
     # Regime A (40 GiB unconstrained): non-regression / overhead check comparing MorphServe against
-    # monolithic_dp and static_nccl_fission when the full 14 GiB InternVL-U model fits easily in HBM.
+    # monolithic_dp, static_nccl_fission, and symmetric prism_tetriserve_coloc when the full 14 GiB
+    # InternVL-U model fits easily in HBM.
     regime_a_policies = (
         ("morphserve", "monolithic_dp")
         if (smoke_1gpu or num_gpus < 2)
-        else ("morphserve", "monolithic_dp", "static_nccl_fission")
+        else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc")
     )
     regime_a_results: list[dict[str, Any]] = []
     parity_outcomes: dict[str, list[dict[str, Any]]] = {}
@@ -545,7 +637,7 @@ def run_internvlu_generality_validation(
                     p_dir = tmp_base / f"ivlu_parity_{pol_name}"
                     p_rep = sess.run_suite(
                         parity_slice,
-                        target_qps=0.5,
+                        target_qps=0.25,
                         save_outputs_dir=p_dir,
                         run_options=parity_run_opts,
                     )
@@ -581,7 +673,7 @@ def run_internvlu_generality_validation(
         else (
             ("morphserve", "monolithic_dp", "naive_host_offload")
             if num_gpus < 2
-            else ("morphserve", "monolithic_dp", "static_nccl_fission", "naive_host_offload")
+            else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc", "naive_host_offload")
         )
     )
     regime_b_results: list[dict[str, Any]] = []

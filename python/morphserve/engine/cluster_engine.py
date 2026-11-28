@@ -118,6 +118,7 @@ class SessionOutcome:
     total_yields: int = 0
     oom_retries: int = 0
     ar_texts: list[str] = field(default_factory=list)
+    ar_batch_widths: list[int] = field(default_factory=list)
     image_paths_out: list[str] = field(default_factory=list)
     error: str = ""
     arrival_offset_s: float = 0.0
@@ -302,6 +303,7 @@ class MemorySlackGpuLock:
         free_mem_provider: Callable[[int], int] | None = None,
     ) -> None:
         self.gpu_id = int(gpu_id)
+        self.mode = str(mode)
         self._free_mem_provider = free_mem_provider
         self._lib = get_core_lib()
         pol_j = {
@@ -945,7 +947,11 @@ class MorphServeClusterEngine:
             return ar_res, was_mid_dit
 
         t_enq = time.perf_counter()
-        est_ar_ms = default_operator_profile().ar_tpot_ms * max(1, min(turn.max_ar_tokens, 16))
+        op_prof = default_operator_profile()
+        if eff_policy.model_family == "internvl_u":
+            est_ar_ms = op_prof.ar_prefill_ms + op_prof.ar_tpot_ms * max(1, min(turn.max_ar_tokens, 48))
+        else:
+            est_ar_ms = op_prof.ar_tpot_ms * max(1, min(turn.max_ar_tokens, 16))
         self.router.reserve_ar_queue(resident_gpu, est_ar_ms)
         try:
             # Wait only if an exclusive DiT / NCCL operation holds `_gpu_locks`; multiple AR turns
@@ -1328,14 +1334,33 @@ class MorphServeClusterEngine:
 
         t_dst_q_acc = 0.0
         staging_sem = self._dst_staging_sems[dst_gpu]
-        t_sem0 = time.perf_counter()
-        await staging_sem.acquire()
-        t_dst_q_acc += max(0.0, (time.perf_counter() - t_sem0) * 1000.0)
-        holding_sem = True
+        holding_sem = False
         holding_dst_lock = False
         recv_id = None
         packed_consumed = False
         try:
+            # Under `memory_slack`, acquire `_gpu_locks[dst_gpu]` BEFORE the 1-slot FIFO `staging_sem`
+            # so every Path-A shipped DiT turn enters the unified C++ Moore-Hodgson EDF + Session-SRPT
+            # queue directly instead of blocking head-of-line behind a FIFO semaphore (compact bridges
+            # transfer in ~3-5 ms once scheduled and hold zero staging VRAM on `dst_gpu` while queued).
+            if self._gpu_locks[dst_gpu].mode != "fcfs":
+                t_dq0 = time.perf_counter()
+                await self._acquire_exclusive_gpu(
+                    dst_gpu,
+                    est_mem_bytes=dst_est_mem_bytes,
+                    est_exec_ms=dst_est_exec_ms,
+                    slo_deadline_ms=dst_slo_deadline_ms,
+                    op_priority=dst_op_priority,
+                    session_slo_intact=dst_session_slo_intact,
+                    remaining_turns=dst_remaining_turns,
+                )
+                t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
+                holding_dst_lock = True
+
+            t_sem0 = time.perf_counter()
+            await staging_sem.acquire()
+            t_dst_q_acc += max(0.0, (time.perf_counter() - t_sem0) * 1000.0)
+            holding_sem = True
             alloc_res = await self._rpc(dst_gpu, {"op": "ALLOC_RECV_BUF", "nbytes": wire_bytes, "probe_only": True})
             if alloc_res.get("status") != "ok":
                 if not holding_dst_lock:
@@ -1701,6 +1726,7 @@ class MorphServeClusterEngine:
         dit_heights: list[int] = []
         dit_steps_list: list[int] = []
         ar_texts: list[str] = []
+        ar_batch_widths: list[int] = []
         image_paths_out: list[str] = []
         turn_records: list[dict[str, Any]] = []
         path_a_ships = 0
@@ -1784,6 +1810,7 @@ class MorphServeClusterEngine:
                 total_yields=total_yields,
                 oom_retries=oom_retries,
                 ar_texts=ar_texts,
+                ar_batch_widths=ar_batch_widths,
                 image_paths_out=image_paths_out,
                 error=error,
                 arrival_offset_s=float(sess.arrival_offset_s),
@@ -1942,6 +1969,7 @@ class MorphServeClusterEngine:
                         ar_turn_image_res.append(turn_image_res)
                         ar_text_out = str(ar_res.get("text", ""))
                         ar_texts.append(ar_text_out)
+                        ar_batch_widths.append(max(1, int(ar_res.get("batched_width", 1))))
                         if not is_tight_mot:
                             bridge_history.append([str(turn.prompt), ar_text_out])
                         if session_slo_intact:

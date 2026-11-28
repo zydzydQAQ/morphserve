@@ -175,6 +175,26 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_ivlu_b_f.preemption_mode == "non_preemptive");
     MS_CHECK(p_ivlu_b_f.allow_vmm_overflow == false);
 
+    // Symmetric fair `prism_tetriserve_coloc` on InternVL-U: Regime A enables step_preemptive + memory_slack;
+    // quota-capped Regime B stays non_preemptive + memory_slack.
+    const PolicyConfig p_prism_ivlu_a = PolicyConfig::from_preset("prism_tetriserve_coloc", 8, {{"model_family", "internvl_u"}});
+    const PolicyConfig p_prism_ivlu_b = PolicyConfig::from_preset(
+        "prism_tetriserve_coloc", 8, {{"model_family", "internvl_u"}, {"gpu_memory_quota_mib", 12288.0}});
+    MS_CHECK(p_prism_ivlu_a.preemption_mode == "step_preemptive");
+    MS_CHECK(p_prism_ivlu_a.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_prism_ivlu_b.preemption_mode == "non_preemptive");
+    MS_CHECK(p_prism_ivlu_b.gpu_queue_mode == "memory_slack");
+
+    // Live KV recompute variant preset (`morphserve_kv_recompute`) is accepted without changing `kValidPolicies` size (7).
+    MS_CHECK(kValidPolicies.size() == 7);
+    MS_CHECK(is_valid_policy_name("morphserve_kv_recompute"));
+    const PolicyConfig p_recomp = PolicyConfig::from_preset("morphserve_kv_recompute", 8);
+    MS_CHECK(p_recomp.policy_name == "morphserve_kv_recompute");
+    MS_CHECK(p_recomp.routing_mode == "dual_path");
+    MS_CHECK(p_recomp.use_idle_kv_swap == true);
+    MS_CHECK(p_recomp.kv_eviction_mode == "recompute");
+    MS_CHECK(p_recomp.max_ar_batch_size == 8);
+
     // Full override coverage + JSON round-trip.
     const PolicyConfig custom = PolicyConfig::from_preset(
         "morphserve",
@@ -193,6 +213,7 @@ void test_policy_presets_and_overrides() {
             {"cooldown_s", 20.0},
             {"steady_state_trim_frac", 0.2},
             {"gpu_memory_quota_mib", 12288.0},
+            {"max_ar_batch_size", 1},
         });
     const PolicyConfig rt = PolicyConfig::from_json(custom.to_json());
     MS_CHECK(std::abs(rt.dit_slo_scale_k - 3.5) < 1e-9);
@@ -208,6 +229,7 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(std::abs(rt.cooldown_s - 20.0) < 1e-9);
     MS_CHECK(std::abs(rt.steady_state_trim_frac - 0.2) < 1e-9);
     MS_CHECK(rt.gpu_memory_quota_mib.has_value() && std::abs(*rt.gpu_memory_quota_mib - 12288.0) < 1e-9);
+    MS_CHECK(rt.max_ar_batch_size == 1);
 
     // Decoupled 7-mechanism Leave-One-Out M1-M4 + Queue ablation suite & static split suite propagate overrides.
     const auto abl = build_ablation_configs(8, {{"dit_slo_scale_k", 3.5}});
@@ -999,6 +1021,23 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
     MS_CHECK(rep_mod.contains("nvml_mem_util_mean_pct"));
     MS_CHECK(rep_mod.contains("effective_hbm_util_mean_pct"));
     MS_CHECK(rep_mod.contains("kv_swap_hit_rate_pct"));
+
+    // Live KV recompute telemetry aggregation across workers (`kv_recompute_evictions/restores/total_ms`).
+    const nlohmann::json recomp_workers = nlohmann::json::array({
+        {{"kv_recompute_evictions", 3}, {"kv_recompute_restores", 2}, {"kv_recompute_total_ms", 420.5}},
+        {{"kv_recompute_evictions", 1}, {"kv_recompute_restores", 1}, {"kv_recompute_total_ms", 180.25}},
+    });
+    const auto rep_recomp = MorphControlEngine::aggregate_cluster_run_report(
+        PolicyConfig::from_preset("morphserve_kv_recompute", 2),
+        "unit_recomp_agg",
+        1.0,
+        10.0,
+        0.0,
+        nlohmann::json::array({pure_dit_ok}),
+        recomp_workers);
+    MS_CHECK(rep_recomp.at("kv_recompute_evictions").get<int>() == 4);
+    MS_CHECK(rep_recomp.at("kv_recompute_events").get<int>() == 3);
+    MS_CHECK(std::abs(rep_recomp.at("kv_recompute_total_ms").get<double>() - 600.75) < 1e-6);
 }
 
 void test_performance_atlas_3d_and_fallbacks() {
@@ -1211,6 +1250,33 @@ void test_gpu_wait_queue_scheduler() {
     };
     const auto sr0 = sess_sched.select_and_pop(q_rem_first, 5000.0, 8LL * kGiB);
     MS_CHECK(sr0.has_value() && sr0->waiter_id == 63);
+
+    // Anti-priority-inversion & expired-bypass guard:
+    //   1. An already-expired `op_priority=1` DiT waiter (`slack < 0`) with `bypass_count >= max_bypasses`
+    //      must NOT trigger bypass starvation promotion ahead of a fresh feasible DiT turn before `max_wait_aging_ms`.
+    //   2. A starving `op_priority=1` DiT waiter must NOT jump ahead of a fitting feasible `op_priority=0` AR waiter
+    //      before `2 * max_wait_aging_ms`, while `>= 2 * max_wait_aging_ms` still guarantees starvation freedom.
+    GpuWaitQueueScheduler guard_sched(GpuQueuePolicy{"memory_slack", 45000.0, 5});
+    std::vector<GpuQueueWaiter> q_exp = {
+        {70, 1000.0, 1LL * kGiB, 7000.0, 10000.0, 1, 6, false, 2},  // expired at now=15000 (slack=-12000), 6 bypasses, waited=14s < 45s
+        {71, 14000.0, 1LL * kGiB, 2500.0, 21500.0, 1, 0, true, 1},  // fresh feasible (slack=+4000)
+    };
+    const auto g_exp = guard_sched.select_and_pop(q_exp, 15000.0, 8LL * kGiB);
+    MS_CHECK(g_exp.has_value() && g_exp->waiter_id == 71 && !g_exp->starvation_promoted);
+
+    std::vector<GpuQueueWaiter> q_ar_guard = {
+        {72, 1000.0, 1LL * kGiB, 7000.0, 80000.0, 1, 6, true, 1},   // starving feasible DiT (`op_priority=1`, waited=50s >= 45s)
+        {73, 50500.0, 0, 500.0, 52000.0, 0, 0, true, 1},            // fresh feasible AR (`op_priority=0`)
+    };
+    const auto g_ar = guard_sched.select_and_pop(q_ar_guard, 51000.0, 8LL * kGiB);
+    MS_CHECK(g_ar.has_value() && g_ar->waiter_id == 73);
+    // At hard 2x aging bound (waited=91s >= 90s), unconditional promotion fires even with AR present.
+    std::vector<GpuQueueWaiter> q_hard = {
+        {74, 1000.0, 1LL * kGiB, 7000.0, 10000.0, 1, 6, false, 1},  // waited=91s >= 2*45s
+        {75, 91500.0, 0, 500.0, 93000.0, 0, 0, true, 1},
+    };
+    const auto g_hard = guard_sched.select_and_pop(q_hard, 92000.0, 8LL * kGiB);
+    MS_CHECK(g_hard.has_value() && g_hard->waiter_id == 74 && g_hard->starvation_promoted);
 
     // JSON roundtrip & backward-compatible defaults for session_slo_intact / remaining_turns.
     const GpuQueueWaiter w_rt = GpuQueueWaiter::from_json(

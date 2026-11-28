@@ -399,6 +399,7 @@ class BagelSessionContext:
         pending_vae_only_paths: list[str] | None = None,
         last_img_u8: Any = None,
         last_img_pil: Any = None,
+        replay_events: list[dict[str, Any]] | None = None,
     ) -> None:
         self.main_ctx: dict[str, Any] | None = main_ctx
         self.cfg_text_ctx: dict[str, Any] | None = cfg_text_ctx
@@ -411,6 +412,12 @@ class BagelSessionContext:
         self.last_img_u8: Any = last_img_u8
         self.last_img_pil: Any = last_img_pil
         self._swapped_host_bundle: dict[str, Any] | None = None
+        self.replay_events: list[dict[str, Any]] = list(replay_events or [])
+        self.is_dropped_for_recompute: bool = False
+        self._recompute_dropped_bytes: int = 0
+        self._dropped_cfg_snapshot: dict[str, Any] | None = None
+        self._last_dit_cfg_split_idx: int = -1
+        self._last_dit_prompt: str | None = None
 
     @property
     def main_pkv(self) -> Any | None:
@@ -438,7 +445,7 @@ class BagelSessionContext:
         return _cache_seq_len(self.main_pkv, 0)
 
     def has_live_main_kv(self) -> bool:
-        if self.is_swapped or self.main_pkv is None:
+        if self.is_swapped or self.is_dropped_for_recompute or self.main_pkv is None:
             return False
         return self.main_seq_len() > 0
 
@@ -472,6 +479,9 @@ class BagelSessionContext:
         orig_ropes = list(self.main_ctx["ropes"]) if self.main_ctx is not None else [0]
         orig_deferral = self.pending_deferral.copy() if self.pending_deferral is not None else None
         orig_pending_vae_only = list(self.pending_vae_only_paths)
+        orig_replay_len = len(self.replay_events)
+        orig_split_idx = self._last_dit_cfg_split_idx
+        orig_dit_prompt = self._last_dit_prompt
         try:
             yield self
         except BaseException:
@@ -482,6 +492,9 @@ class BagelSessionContext:
                 self.main_ctx["ropes"] = orig_ropes
             self.pending_deferral = orig_deferral
             self.pending_vae_only_paths = orig_pending_vae_only
+            del self.replay_events[orig_replay_len:]
+            self._last_dit_cfg_split_idx = orig_split_idx
+            self._last_dit_prompt = orig_dit_prompt
             raise
 
     def fork_cfg_text(self, aux_cache_factory: Callable[[int], Any], *, use_cow: bool) -> int:
@@ -533,7 +546,9 @@ class BagelSessionContext:
             rebind_cow_prefix(self.main_pkv, self.cfg_img_ctx["past_key_values"])
 
     def logical_bytes(self) -> int:
-        """Compute deduplicated logical bytes across live branches (or swapped host bundle) without swapping in."""
+        """Compute deduplicated logical bytes across live branches (or swapped/dropped KV) without swapping in."""
+        if self.is_dropped_for_recompute:
+            return int(self._recompute_dropped_bytes)
         if self._swapped_host_bundle is not None:
             return int(self._swapped_host_bundle["total_bytes"])
         swapped_vmm_b = 0
@@ -622,6 +637,29 @@ class BagelSessionContext:
         self._swapped_host_bundle = bundle
         return total_bytes, True
 
+    def drop_for_recompute(self) -> int:
+        """Drop live GPU KV tensors completely (`kv_eviction_mode='recompute'`), keeping only lightweight replay history."""
+        if self.is_dropped_for_recompute or self.is_swapped or self.main_ctx is None:
+            return 0
+        import torch
+
+        freed = self.logical_bytes()
+        if self.cfg_text_ctx is not None or self.cfg_img_ctx is not None:
+            self._dropped_cfg_snapshot = {
+                "split_idx": int(self._last_dit_cfg_split_idx),
+                "prompt": self._last_dit_prompt,
+            }
+        else:
+            self._dropped_cfg_snapshot = None
+        _close_ctx_vmm_if_any(self.main_ctx)
+        self.drop_cfg_branches()
+        self.main_ctx = None
+        if self.last_img_u8 is not None and torch.is_tensor(self.last_img_u8) and self.last_img_u8.is_cuda:
+            self.last_img_u8 = self.last_img_u8.detach().cpu()
+        self.is_dropped_for_recompute = True
+        self._recompute_dropped_bytes = int(freed)
+        return int(freed)
+
     def ensure_resident(
         self,
         *,
@@ -683,6 +721,10 @@ class BagelSessionContext:
         self.main_ctx = None
         self.pending_deferral = None
         self.pending_vae_only_paths.clear()
+        self.replay_events.clear()
+        self.is_dropped_for_recompute = False
+        self._recompute_dropped_bytes = 0
+        self._dropped_cfg_snapshot = None
         self.last_img_u8 = None
         self.last_img_pil = None
         return released_host_b
@@ -849,6 +891,49 @@ def collect_bagel_stream_views(
             all_views.append(pil_u8.reshape(-1))
             offset_bytes += nb
 
+    replay_wire: list[dict[str, Any]] = []
+    if session.replay_events:
+        import base64
+        import io
+        from PIL import Image
+
+        for ev in session.replay_events:
+            kind = str(ev.get("kind", ""))
+            if kind == "text":
+                replay_wire.append({"kind": "text", "text": str(ev.get("text", ""))})
+            elif kind == "image_path":
+                replay_wire.append(
+                    {
+                        "kind": "image_path",
+                        "path": str(ev.get("path", "")),
+                        "update_vae": bool(ev.get("update_vae", False)),
+                        "update_vit": bool(ev.get("update_vit", True)),
+                    }
+                )
+            elif kind == "image_cpu_u8" and ev.get("tensor") is not None:
+                arr_hwc = ev["tensor"].detach().cpu().numpy().transpose(1, 2, 0)
+                buf = io.BytesIO()
+                Image.fromarray(arr_hwc).save(buf, format="PNG")
+                replay_wire.append(
+                    {
+                        "kind": "image_png_b64",
+                        "b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+                        "update_vae": bool(ev.get("update_vae", False)),
+                        "update_vit": bool(ev.get("update_vit", True)),
+                    }
+                )
+            elif kind == "image_pil" and ev.get("pil") is not None:
+                buf = io.BytesIO()
+                ev["pil"].convert("RGB").save(buf, format="PNG")
+                replay_wire.append(
+                    {
+                        "kind": "image_png_b64",
+                        "b64": base64.b64encode(buf.getvalue()).decode("ascii"),
+                        "update_vae": bool(ev.get("update_vae", False)),
+                        "update_vit": bool(ev.get("update_vit", True)),
+                    }
+                )
+
     meta = {
         "total_bytes": int(offset_bytes),
         "logical_bytes": int(offset_bytes),
@@ -857,6 +942,7 @@ def collect_bagel_stream_views(
         "cfg_text_kv_lens": cfg_text_kv_lens,
         "include_cfg_text_dup": bool(include_cfg_text_dup),
         "pending_vae_only_paths": list(session.pending_vae_only_paths),
+        **({"replay_events": replay_wire} if replay_wire else {}),
         **defer_meta,
         "sections": sections,
         "image_sections": image_sections,
@@ -973,6 +1059,41 @@ def prealloc_bagel_stream_recv(
     return partial, all_views
 
 
+def _decode_wire_replay_events(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = meta.get("replay_events")
+    if not raw:
+        return []
+    import base64
+    import io
+    from PIL import Image
+
+    out: list[dict[str, Any]] = []
+    for ev in raw:
+        kind = str(ev.get("kind", ""))
+        if kind == "text":
+            out.append({"kind": "text", "text": str(ev.get("text", ""))})
+        elif kind == "image_path":
+            out.append(
+                {
+                    "kind": "image_path",
+                    "path": str(ev.get("path", "")),
+                    "update_vae": bool(ev.get("update_vae", False)),
+                    "update_vit": bool(ev.get("update_vit", True)),
+                }
+            )
+        elif kind == "image_png_b64" and ev.get("b64"):
+            pil = Image.open(io.BytesIO(base64.b64decode(str(ev["b64"])))).convert("RGB")
+            out.append(
+                {
+                    "kind": "image_pil",
+                    "pil": pil,
+                    "update_vae": bool(ev.get("update_vae", False)),
+                    "update_vit": bool(ev.get("update_vit", True)),
+                }
+            )
+    return out
+
+
 def finalize_bagel_stream_recv(
     partial: dict[str, Any],
     meta: dict[str, Any],
@@ -1015,6 +1136,7 @@ def finalize_bagel_stream_recv(
         pending_vae_only_paths=[str(p) for p in (meta.get("pending_vae_only_paths") or [])],
         last_img_u8=last_img_u8,
         last_img_pil=last_img_pil,
+        replay_events=_decode_wire_replay_events(meta),
     )
 
 
@@ -1087,6 +1209,7 @@ def unpack_bagel_multi_context(
         pending_vae_only_paths=[str(p) for p in (meta.get("pending_vae_only_paths") or [])],
         last_img_u8=last_img_u8,
         last_img_pil=last_img_pil,
+        replay_events=_decode_wire_replay_events(meta),
     )
 
 
@@ -1160,6 +1283,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self._kv_host_swap_outs: int = 0
         self._kv_host_swap_ins: int = 0
         self._kv_host_pinned_bytes: int = 0
+        self._kv_recompute_evictions: int = 0
+        self._kv_recompute_restores: int = 0
+        self._kv_recompute_total_ms: float = 0.0
         self._calibrated_ar_step_ms: float | None = None
         self._calibrated_layer_ms_by_hw: dict[tuple[int, int], float] = {}
         self._naive_offload_held_ctx_ids: set[str] = set()
@@ -1250,6 +1376,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
     def _new_aux_ctx(self) -> dict[str, Any]:
         return {"kv_lens": [0], "ropes": [0], "past_key_values": self._aux_cache_factory()(self.num_expert_layers)}
 
+    def _kv_recompute_enabled(self) -> bool:
+        return str(getattr(self.policy, "kv_eviction_mode", "swap")).strip().lower() == "recompute"
+
     def _sync_ctx_vmm_activity(self, cid: str, *, active: bool) -> None:
         with self._ctx_lock:
             session = self._ctx_store.get(cid)
@@ -1257,7 +1386,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             return
         if active:
             session.mark_active()
-        else:
+        elif not self._kv_recompute_enabled():
             session.mark_thinking(trigger_watermark_check=False)
 
     def _pin_ctx_id(self, cid: str) -> None:
@@ -1408,19 +1537,26 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
             candidates.sort(key=lambda item: item[0])
             evicted_total = 0
+            use_recompute = self._kv_recompute_enabled()
             for _, cid, session in candidates:
                 if self.available_kv_bytes(for_dit=for_dit) >= int(target_free_bytes):
                     break
                 if self._active_ctx_pins.get(cid, 0) > 0 or self._ctx_store.get(cid) is not session:
                     continue
-                reclaimed, used_bundle = session.swap_out(
-                    vmm=self.vmm,
-                    use_cow=self.policy.use_module3_cow_loopback,
-                )
-                evicted_total += reclaimed
-                if used_bundle:
-                    self._kv_host_swap_outs += 1
-                    self._kv_host_pinned_bytes += reclaimed
+                if use_recompute:
+                    reclaimed = session.drop_for_recompute()
+                    evicted_total += reclaimed
+                    if reclaimed > 0:
+                        self._kv_recompute_evictions += 1
+                else:
+                    reclaimed, used_bundle = session.swap_out(
+                        vmm=self.vmm,
+                        use_cow=self.policy.use_module3_cow_loopback,
+                    )
+                    evicted_total += reclaimed
+                    if used_bundle:
+                        self._kv_host_swap_outs += 1
+                        self._kv_host_pinned_bytes += reclaimed
         if evicted_total > 0 and self.vmm is None:
             import torch
 
@@ -1550,9 +1686,94 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             torch.cuda.empty_cache()
         return reclaimed
 
+    def _recompute_session_kv(self, ctx_id: str, session: BagelSessionContext) -> None:
+        """Re-execute saved multi-turn text/image prefill history on GPU to rebuild dropped KV cache."""
+        import torch
+
+        is_cuda = torch.cuda.is_available() and getattr(self.device, "type", "cuda") == "cuda"
+        if is_cuda:
+            torch.cuda.synchronize(self.device)
+        t_rec0 = time.perf_counter()
+
+        events = list(session.replay_events)
+        cfg_snap = session._dropped_cfg_snapshot
+        split_idx = int(cfg_snap.get("split_idx", -1)) if isinstance(cfg_snap, dict) else -1
+        dit_prompt = cfg_snap.get("prompt") if isinstance(cfg_snap, dict) else None
+        use_cow = bool(self.policy.use_module3_cow_loopback)
+
+        new_main = self._new_main_ctx()
+        session.main_ctx = new_main
+        session.drop_cfg_branches()
+        session.is_dropped_for_recompute = False
+        session._recompute_dropped_bytes = 0
+        session._dropped_cfg_snapshot = None
+        if self._active_ctx_pins.get(ctx_id, 0) > 0:
+            self._sync_ctx_vmm_activity(ctx_id, active=True)
+
+        has_cfg_hist = False
+        for idx, ev in enumerate(events):
+            if cfg_snap is not None and idx == split_idx:
+                has_cfg_hist = session.fork_cfg_text(self._aux_cache_factory(), use_cow=use_cow) > 0
+            kind = str(ev.get("kind", ""))
+            if kind == "text":
+                txt = str(ev.get("text", ""))
+                if txt:
+                    self._update_text_ctx(new_main, txt)
+            elif kind == "image_path":
+                self._update_image_ctx(
+                    new_main,
+                    self._load_pil(str(ev["path"])),
+                    update_vae=bool(ev.get("update_vae", False)),
+                    update_vit=bool(ev.get("update_vit", True)),
+                )
+            elif kind == "image_cpu_u8" and ev.get("tensor") is not None:
+                u8_t = ev["tensor"]
+                if torch.is_tensor(u8_t) and u8_t.device != self.device:
+                    u8_t = u8_t.to(self.device)
+                self._update_image_ctx(
+                    new_main,
+                    u8_t,
+                    update_vae=bool(ev.get("update_vae", False)),
+                    update_vit=bool(ev.get("update_vit", True)),
+                )
+            elif kind == "image_pil" and ev.get("pil") is not None:
+                self._update_image_ctx(
+                    new_main,
+                    ev["pil"],
+                    update_vae=bool(ev.get("update_vae", False)),
+                    update_vit=bool(ev.get("update_vit", True)),
+                )
+
+        if cfg_snap is not None:
+            session.rebind_cow_branches(use_cow=use_cow)
+            if (not has_cfg_hist) and session.main_seq_len() > 0:
+                session.fork_cfg_img_from_main(self._aux_cache_factory(), use_cow=use_cow)
+            elif dit_prompt:
+                cfg_img_ctx = self._new_aux_ctx()
+                self._update_text_ctx(cfg_img_ctx, str(dit_prompt))
+                session.cfg_img_ctx = cfg_img_ctx
+
+        if is_cuda:
+            torch.cuda.synchronize(self.device)
+        dt_rec_ms = (time.perf_counter() - t_rec0) * 1000.0
+        self._kv_recompute_restores += 1
+        self._kv_recompute_total_ms += dt_rec_ms
+
     def _ensure_ctx_resident(self, ctx_id: str, extra_needed_bytes: int = 0) -> BagelSessionContext:
         session = self._ctx_store[ctx_id]
         allow_auto_swap = self._auto_idle_kv_swap_enabled()
+        if session.is_dropped_for_recompute:
+            req_b = session.logical_bytes() + int(extra_needed_bytes) + 256 * MIB
+            if allow_auto_swap and self.available_kv_bytes() < req_b:
+                self.evict_idle_kv_to_host(req_b, exclude_ctx_ids=(ctx_id,))
+            try:
+                self._recompute_session_kv(ctx_id, session)
+            except BaseException as exc:
+                if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,)):
+                    self._recompute_session_kv(ctx_id, session)
+                else:
+                    raise
+            return session
         if session.is_swapped:
             req_b = session.logical_bytes() + int(extra_needed_bytes) + 256 * MIB
             if allow_auto_swap and self.available_kv_bytes() < req_b:
@@ -1879,6 +2100,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         main_ctx = session.main_ctx
         use_cow = bool(self.policy.use_module3_cow_loopback)
         keep_naive = bool(prep_dit and self.naive_offloader is not None)
+        rec_replay = self._kv_recompute_enabled()
 
         if cmd.get("use_prev_image"):
             if cmd.get("prev_image_path"):
@@ -1892,6 +2114,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     pacer_already_held=pacer_already_held,
                     timing_out=timing_out,
                 )
+                if rec_replay:
+                    session.replay_events.append(
+                        {"kind": "image_path", "path": p_prev, "update_vae": can_run_vae, "update_vit": True}
+                    )
                 if prep_dit and not can_run_vae:
                     session.ensure_deferral().vae_paths.append(p_prev)
             elif use_cow and session.last_img_u8 is not None:
@@ -1904,6 +2130,15 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     pacer_already_held=pacer_already_held,
                     timing_out=timing_out,
                 )
+                if rec_replay:
+                    session.replay_events.append(
+                        {
+                            "kind": "image_cpu_u8",
+                            "tensor": session.last_img_u8.detach().cpu(),
+                            "update_vae": can_run_vae,
+                            "update_vit": True,
+                        }
+                    )
                 if prep_dit and not can_run_vae:
                     session.ensure_deferral().vae_u8 = True
             elif session.last_img_pil is not None:
@@ -1918,6 +2153,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     pacer_already_held=pacer_already_held,
                     timing_out=timing_out,
                 )
+                if rec_replay:
+                    session.replay_events.append(
+                        {"kind": "image_pil", "pil": prev_pil, "update_vae": can_run_vae, "update_vit": True}
+                    )
                 if prep_dit and not can_run_vae:
                     session.ensure_deferral().vae_pil = True
             elif session.last_img_u8 is not None:
@@ -1930,6 +2169,15 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     pacer_already_held=pacer_already_held,
                     timing_out=timing_out,
                 )
+                if rec_replay:
+                    session.replay_events.append(
+                        {
+                            "kind": "image_cpu_u8",
+                            "tensor": session.last_img_u8.detach().cpu(),
+                            "update_vae": can_run_vae,
+                            "update_vit": True,
+                        }
+                    )
                 if prep_dit and not can_run_vae:
                     session.ensure_deferral().vae_u8 = True
 
@@ -1944,6 +2192,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 pacer_already_held=pacer_already_held,
                 timing_out=timing_out,
             )
+            if rec_replay:
+                session.replay_events.append(
+                    {"kind": "image_path", "path": str(rel_img), "update_vae": can_run_vae, "update_vit": True}
+                )
             if prep_dit and not can_run_vae:
                 session.ensure_deferral().vae_paths.append(str(rel_img))
             elif (not prep_dit) and (not can_run_vae):
@@ -1970,14 +2222,23 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         pacer_already_held=pacer_already_held,
                         timing_out=timing_out,
                     )
+                    if rec_replay:
+                        session.replay_events.append(
+                            {"kind": "image_path", "path": str(vae_rel), "update_vae": True, "update_vit": False}
+                        )
                 else:
                     session.ensure_deferral().vae_paths.append(vae_rel)
 
         prompt = str(cmd["prompt"])
         if prep_dit:
             session.drop_cfg_branches()
+            if rec_replay:
+                session._last_dit_cfg_split_idx = len(session.replay_events)
+                session._last_dit_prompt = prompt
             has_hist = session.fork_cfg_text(self._aux_cache_factory(), use_cow=use_cow) > 0
             self._update_text_ctx(main_ctx, prompt)
+            if rec_replay:
+                session.replay_events.append({"kind": "text", "text": prompt})
             session.rebind_cow_branches(use_cow=use_cow)
 
             if (not has_hist) and session.main_seq_len() > 0:
@@ -1988,6 +2249,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 session.cfg_img_ctx = cfg_img_ctx
         else:
             self._update_text_ctx(main_ctx, prompt)
+            if rec_replay:
+                session.replay_events.append({"kind": "text", "text": prompt})
 
     def _prepare_turn_inner(self, ctx_id: str, cmd: dict[str, Any]) -> int:
         existing_session = self._ctx_store.get(ctx_id)
@@ -2204,9 +2467,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 ttft_ms = max(0.0, (stamps[0] - st["t0"]) * 1000.0) if stamps else 0.0
                 tpots_ms = [(stamps[i] - stamps[i - 1]) * 1000.0 for i in range(1, len(stamps))]
                 decoded = self.pipeline.tokenizer.decode(gen_ids) if gen_ids else ""
+                clean_txt = decoded.split("<|im_end|>")[0].split("<|im_start|>")[-1]
+                if self._kv_recompute_enabled() and clean_txt:
+                    session.replay_events.append({"kind": "text", "text": clean_txt})
                 outputs.append(
                     {
-                        "text": decoded.split("<|im_end|>")[0].split("<|im_start|>")[-1],
+                        "text": clean_txt,
                         "tokens": n_tok,
                         "ttft_ms": round(ttft_ms, 2),
                         "tpots_ms": [round(x, 2) for x in tpots_ms],
@@ -2250,6 +2516,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             assert session.main_ctx is not None
             main_ctx = session.main_ctx
             cfg_text_ctx = session.cfg_text_ctx
+            rec_replay = self._kv_recompute_enabled()
             if deferral.vae_u8 and session.last_img_u8 is not None:
                 self._update_image_ctx(
                     main_ctx,
@@ -2260,6 +2527,15 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     pacer_already_held=early_pacer_acquired,
                     timing_out=timing_out,
                 )
+                if rec_replay:
+                    session.replay_events.append(
+                        {
+                            "kind": "image_cpu_u8",
+                            "tensor": session.last_img_u8.detach().cpu(),
+                            "update_vae": True,
+                            "update_vit": False,
+                        }
+                    )
                 if cfg_text_ctx is not None:
                     self._update_image_ctx(
                         cfg_text_ctx,
@@ -2280,6 +2556,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     pacer_already_held=early_pacer_acquired,
                     timing_out=timing_out,
                 )
+                if rec_replay:
+                    session.replay_events.append(
+                        {"kind": "image_pil", "pil": session.last_img_pil, "update_vae": True, "update_vit": False}
+                    )
                 if cfg_text_ctx is not None:
                     self._update_image_ctx(
                         cfg_text_ctx,
@@ -2301,6 +2581,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     pacer_already_held=early_pacer_acquired,
                     timing_out=timing_out,
                 )
+                if rec_replay:
+                    session.replay_events.append(
+                        {"kind": "image_path", "path": str(pend_img), "update_vae": True, "update_vit": False}
+                    )
                 if cfg_text_ctx is not None:
                     self._update_image_ctx(
                         cfg_text_ctx,
@@ -2474,13 +2758,16 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 ar_session.rebind_cow_branches(use_cow=bool(self.policy.use_module3_cow_loopback))
                 if emit_preempt_ack is not None:
                     decoded = self.pipeline.tokenizer.decode(task.generated_token_ids) if task.generated_token_ids else ""
+                    clean_txt = decoded.split("<|im_end|>")[0].split("<|im_start|>")[-1]
+                    if self._kv_recompute_enabled() and clean_txt:
+                        ar_session.replay_events.append({"kind": "text", "text": clean_txt})
                     emit_preempt_ack(
                         {
                             "cmd_id": c_id,
                             "rank": self.rank,
                             "status": "ok",
                             "ctx_id": ar_ctx_id,
-                            "text": decoded.split("<|im_end|>")[0].split("<|im_start|>")[-1],
+                            "text": clean_txt,
                             "tokens": n_tok,
                             "ttft_ms": round(task.ttft_ms(), 2),
                             "tpots_ms": [round(x, 2) for x in task.inter_token_latencies_ms()],
@@ -3023,6 +3310,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
     def reset_for_new_suite(self) -> float:
         self._pending_h2d_weight_ms.clear()
         self._pending_vae_encode_ms.clear()
+        self._kv_recompute_evictions = 0
+        self._kv_recompute_restores = 0
+        self._kv_recompute_total_ms = 0.0
         self._release_naive_hold(force=True)
         return super().reset_for_new_suite()
 
@@ -3032,6 +3322,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         stats["kv_host_swap_outs"] = int(stats["kv_host_swap_outs"]) + self._kv_host_swap_outs
         stats["kv_host_swap_ins"] = int(stats["kv_host_swap_ins"]) + self._kv_host_swap_ins
         stats["kv_host_pinned_bytes"] = int(stats["kv_host_pinned_bytes"]) + self._kv_host_pinned_bytes
+        stats["kv_recompute_evictions"] = int(self._kv_recompute_evictions)
+        stats["kv_recompute_restores"] = int(self._kv_recompute_restores)
+        stats["kv_recompute_total_ms"] = round(float(self._kv_recompute_total_ms), 2)
         return stats
 
     def close(self) -> None:

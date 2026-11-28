@@ -108,16 +108,39 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
     auto fits_mem = [&](const GpuQueueWaiter& w) noexcept {
         return w.est_mem_bytes <= 0 || w.est_mem_bytes <= live_free_mem_bytes;
     };
+    auto is_feasible = [&](const GpuQueueWaiter& w) noexcept {
+        return (w.slo_deadline_ms <= 0.0) || (effective_slack_ms(w, now_ms) >= 0.0);
+    };
+    auto is_hard_expired_starving = [&](const GpuQueueWaiter& w) noexcept {
+        const double waited = std::max(0.0, now_ms - w.enqueue_ms);
+        return policy_.max_wait_aging_ms > 0.0 && waited >= 2.0 * policy_.max_wait_aging_ms;
+    };
     auto is_starving = [&](const GpuQueueWaiter& w) noexcept {
         const double waited = std::max(0.0, now_ms - w.enqueue_ms);
-        return (policy_.max_wait_aging_ms > 0.0 && waited >= policy_.max_wait_aging_ms) ||
-               (policy_.max_bypasses > 0 && w.bypass_count >= policy_.max_bypasses);
+        if (policy_.max_wait_aging_ms > 0.0 && waited >= policy_.max_wait_aging_ms) {
+            return true;
+        }
+        // Only trigger bypass-count anti-starvation while the waiter is still SLO-feasible;
+        // already-expired heavy turns rely on the hard `max_wait_aging_ms` ceiling so they
+        // do not cascade SLO misses across fresh feasible sessions during short bursts.
+        return policy_.max_bypasses > 0 && w.bypass_count >= policy_.max_bypasses && is_feasible(w);
     };
 
-    // 1. Bounded anti-starvation tier: promote waiters that hit max age or max bypass cap.
+    // Never allow a lower-priority starving waiter (e.g. `op_priority=1` DiT) to invert
+    // priority over a memory-fitting, SLO-feasible higher-priority waiter (e.g. `op_priority=0` AR),
+    // except at the hard 2x aging bound that guarantees unconditional starvation freedom.
+    int min_feasible_fit_prio = std::numeric_limits<int>::max();
+    for (const auto& w : waiters) {
+        if (fits_mem(w) && is_feasible(w)) {
+            min_feasible_fit_prio = std::min(min_feasible_fit_prio, w.op_priority);
+        }
+    }
+
+    // 1. Bounded anti-starvation tier: promote waiters that hit max age or feasible max bypass cap.
     std::vector<size_t> urgent;
     for (size_t i = 0; i < waiters.size(); ++i) {
-        if (is_starving(waiters[i])) {
+        if (is_hard_expired_starving(waiters[i]) ||
+            (is_starving(waiters[i]) && waiters[i].op_priority <= min_feasible_fit_prio)) {
             urgent.push_back(i);
         }
     }

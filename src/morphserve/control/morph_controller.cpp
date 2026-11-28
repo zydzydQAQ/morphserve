@@ -725,6 +725,7 @@ WorkerStatsInput WorkerStatsInput::from_json(const nlohmann::json& st) {
     }
     w.kv_recompute_evictions = st.value("kv_recompute_evictions", 0);
     w.kv_recompute_restores = st.value("kv_recompute_restores", 0);
+    w.kv_recompute_total_ms = st.value("kv_recompute_total_ms", 0.0);
     if (st.contains("vmm_stats") && st["vmm_stats"].is_object()) {
         const auto& vs = st["vmm_stats"];
         w.overflow_creates = vs.value("overflow_creates", 0);
@@ -980,6 +981,7 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
     int kv_host_swap_ins = 0;
     int kv_recompute_evictions = 0;
     int kv_recompute_restores = 0;
+    double kv_recompute_total_ms = 0.0;
     int overflow_creates = 0;
     int carves = 0;
     int evict_kv = 0;
@@ -1025,6 +1027,7 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         kv_host_swap_ins += ws.kv_host_swap_ins;
         kv_recompute_evictions += ws.kv_recompute_evictions;
         kv_recompute_restores += ws.kv_recompute_restores;
+        kv_recompute_total_ms += ws.kv_recompute_total_ms;
         overflow_creates += ws.overflow_creates;
         carves += ws.super_to_fine_carves;
         evict_kv += ws.expert_auto_evictions_for_kv;
@@ -1821,7 +1824,7 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         {"kv_swap_hit_rate_pct", kv_swap_hit_rate_pct},
         {"kv_swap_in_mean_ms", 0.0},
         {"kv_swap_in_p95_ms", 0.0},
-        {"kv_recompute_total_ms", 0.0},
+        {"kv_recompute_total_ms", round_2(kv_recompute_total_ms)},
         {"kv_saved_recompute_ms", 0.0},
         {"vmm_overflow_creates", overflow_creates},
         {"vmm_super_to_fine_carves", carves},

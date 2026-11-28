@@ -157,6 +157,8 @@ void apply_policy_overrides(PolicyConfig& cfg, const nlohmann::json& j) {
             if (!v.is_null()) cfg.gpu_queue_max_bypasses = v.get<int>();
         } else if (k == "kv_eviction_mode") {
             if (!v.is_null()) cfg.kv_eviction_mode = v.get<std::string>();
+        } else if (k == "max_ar_batch_size") {
+            if (!v.is_null()) cfg.max_ar_batch_size = std::max(1, v.get<int>());
         } else if (k == "static_und_ranks") {
             if (!v.is_null()) cfg.static_und_ranks = v.get<std::vector<int>>();
         } else if (k == "static_gen_ranks") {
@@ -231,6 +233,11 @@ bool is_valid_policy_name(const std::string& policy_name) noexcept {
         }
     }
     for (const char* name : kStaticSplitPolicies) {
+        if (policy_name == name) {
+            return true;
+        }
+    }
+    for (const char* name : kVariantPolicies) {
         if (policy_name == name) {
             return true;
         }
@@ -315,6 +322,7 @@ nlohmann::json PolicyConfig::to_json() const {
         {"gpu_queue_max_aging_ms", gpu_queue_max_aging_ms},
         {"gpu_queue_max_bypasses", gpu_queue_max_bypasses},
         {"kv_eviction_mode", kv_eviction_mode},
+        {"max_ar_batch_size", max_ar_batch_size},
         {"static_und_ranks", static_und_ranks},
         {"static_gen_ranks", static_gen_ranks},
         {"initial_alphas", alphas},
@@ -401,20 +409,21 @@ PolicyConfig PolicyConfig::from_preset(
     cfg.steady_window_s = 150.0;
     cfg.cooldown_s = 30.0;
 
-    if (policy_name == "morphserve") {
+    const bool has_mem_frac =
+        overrides.is_object() && overrides.contains("gpu_memory_fraction") &&
+        overrides["gpu_memory_fraction"].is_number();
+    const bool has_quota_mib =
+        overrides.is_object() && overrides.contains("gpu_memory_quota_mib") &&
+        overrides["gpu_memory_quota_mib"].is_number();
+    const bool is_ivlu_capped = (fam == "internvl_u") &&
+        ((has_mem_frac && overrides["gpu_memory_fraction"].get<double>() <= 0.5) ||
+         (has_quota_mib && overrides["gpu_memory_quota_mib"].get<double>() > 0.0 &&
+          overrides["gpu_memory_quota_mib"].get<double>() <= 20480.0));
+
+    if (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute") {
         for (int g = 0; g < num_gpus; ++g) {
             cfg.initial_alphas[g] = 1.0;
         }
-        const bool has_mem_frac =
-            overrides.is_object() && overrides.contains("gpu_memory_fraction") &&
-            overrides["gpu_memory_fraction"].is_number();
-        const bool has_quota_mib =
-            overrides.is_object() && overrides.contains("gpu_memory_quota_mib") &&
-            overrides["gpu_memory_quota_mib"].is_number();
-        const bool is_ivlu_capped = (fam == "internvl_u") &&
-            ((has_mem_frac && overrides["gpu_memory_fraction"].get<double>() <= 0.5) ||
-             (has_quota_mib && overrides["gpu_memory_quota_mib"].get<double>() > 0.0 &&
-              overrides["gpu_memory_quota_mib"].get<double>() <= 20480.0));
         const int ivlu_super_mib = is_ivlu_capped ? 4864 : 2560;
 
         cfg.routing_mode = (num_gpus >= 2) ? "dual_path" : "sticky_least_loaded";
@@ -433,7 +442,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.gpu_queue_mode = "memory_slack";
         cfg.gpu_queue_max_aging_ms = 45000.0;
         cfg.gpu_queue_max_bypasses = 5;
-        cfg.kv_eviction_mode = "swap";
+        cfg.kv_eviction_mode = (policy_name == "morphserve_kv_recompute") ? "recompute" : "swap";
         cfg.super_pool_mib = (fam == "internvl_u") ? ivlu_super_mib : 14336;
         cfg.fine_kv_pool_mib = (fam == "internvl_u") ? (is_ivlu_capped ? 64 : 128) : 256;
         cfg.transient_va_gib = 16;
@@ -496,7 +505,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.use_naive_offload = false;
         cfg.kv_vmm_only = true;
         cfg.use_idle_kv_swap = true;
-        cfg.preemption_mode = (fam == "internvl_u") ? "non_preemptive" : "step_preemptive";
+        cfg.preemption_mode = (fam == "internvl_u" && is_ivlu_capped) ? "non_preemptive" : "step_preemptive";
         cfg.cost_model_mode = "legacy_analytical";
         cfg.gpu_queue_mode = "memory_slack";
         cfg.gpu_queue_max_aging_ms = 45000.0;

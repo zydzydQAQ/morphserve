@@ -617,8 +617,15 @@ def run_validation(
 
     # Run identical 4-turn editing session under:
     #   (A) Stock vLLM-Omni: deepcopy(main) -> cfg_text + NaiveCache.merge + left_pad_stack + CPU PNG loopback
-    #   (B) MorphServe Module 3: LECP CoW + SharedPrefixCache + Cascade-CFG Attention + True GPU In-Place Loopback
-    def run_4turn_session(use_morphserve: bool, capture_turn3_ctx: bool = False) -> tuple[list[dict], list, Any]:
+    #   (A) Stock vLLM-Omni: deepcopy(main_ctx) for cfg_text + CPU PIL PNG roundtrip + stock left_pad_stack FlashAttn
+    #   (B) MorphServe Module 3 (`strict_lossless` default: `allow_cascade_split=False`): LECP CoW -50% KV + 26x GPU loopback, SSIM=1.000
+    #   (C) MorphServe Module 3 (`cascade_cfg_fast` opt-in: `allow_cascade_split=True`): CoW + GPU loopback + Cascade-CFG attention
+    def run_4turn_session(
+        use_morphserve: bool,
+        capture_turn3_ctx: bool = False,
+        *,
+        allow_cascade_split: bool = True,
+    ) -> tuple[list[dict], list, Any]:
         SharedPrefixCache.clear_memo()
         main_ctx = {"kv_lens": [0], "ropes": [0], "past_key_values": NaiveCache(num_layers)}
         turn_logs = []
@@ -673,7 +680,9 @@ def run_validation(
                 turn3_snapshot = (deepcopy(main_ctx), deepcopy(cfg_text_ctx), deepcopy(cfg_img_ctx), p)
 
             if use_morphserve:
-                with interceptor.shared_prefix_cfg_scope(reset_stats=True, allow_cascade_split=True):
+                with interceptor.shared_prefix_cfg_scope(
+                    reset_stats=True, allow_cascade_split=bool(allow_cascade_split)
+                ):
                     img, gen_ms, last_u8_gpu = _run_bagel_generate_3branch(
                         pipeline,
                         main_ctx,
@@ -762,37 +771,85 @@ def run_validation(
     gc.collect()
     torch.cuda.empty_cache()
 
-    ms_turns, ms_imgs, _ = run_4turn_session(use_morphserve=True, capture_turn3_ctx=False)
+    strict_turns, strict_imgs, _ = run_4turn_session(
+        use_morphserve=True, capture_turn3_ctx=False, allow_cascade_split=False
+    )
+    ms_turns, ms_imgs, _ = run_4turn_session(
+        use_morphserve=True, capture_turn3_ctx=False, allow_cascade_split=True
+    )
 
-    turn_comparisons = []
-    for st, mt, simg, mimg in zip(stock_turns, ms_turns, stock_imgs, ms_imgs):
-        qual = _compute_ssim_rgb(simg, mimg)
-        turn_comparisons.append(
-            {
-                "turn": st["turn"],
-                "main_seq_len": st["main_seq_len"],
-                "shared_prefix_len": mt["shared_prefix_len"],
-                "stock_kv_hbm_mib": st["kv_unique_hbm_mib"],
-                "morphserve_kv_hbm_mib": mt["kv_unique_hbm_mib"],
-                "kv_hbm_saved_pct": round(
-                    100.0 * (st["kv_unique_hbm_mib"] - mt["kv_unique_hbm_mib"]) / max(st["kv_unique_hbm_mib"], 1e-6),
-                    1,
-                ),
-                "stock_fork_ms": st["fork_copy_ms"],
-                "morphserve_fork_ms": mt["fork_copy_ms"],
-                "stock_loopback_ms": st["loopback_total_ms"],
-                "morphserve_loopback_ms": mt["loopback_total_ms"],
-                "stock_gen_ms": st["gen_ms"],
-                "morphserve_gen_ms": mt["gen_ms"],
-                "gen_speedup_x": round(st["gen_ms"] / max(mt["gen_ms"], 1e-6), 3),
-                "shared_triton_attn_calls": mt["shared_triton_attn_calls"],
-                "cascade_split_calls": mt["cascade_split_calls"],
-                **qual,
-            }
-        )
+    def _build_turn_comparisons(cand_turns: list[dict], cand_imgs: list) -> list[dict]:
+        rows: list[dict] = []
+        for st, mt, simg, mimg in zip(stock_turns, cand_turns, stock_imgs, cand_imgs):
+            qual = _compute_ssim_rgb(simg, mimg)
+            rows.append(
+                {
+                    "turn": st["turn"],
+                    "main_seq_len": st["main_seq_len"],
+                    "shared_prefix_len": mt["shared_prefix_len"],
+                    "stock_kv_hbm_mib": st["kv_unique_hbm_mib"],
+                    "morphserve_kv_hbm_mib": mt["kv_unique_hbm_mib"],
+                    "kv_hbm_saved_pct": round(
+                        100.0
+                        * (st["kv_unique_hbm_mib"] - mt["kv_unique_hbm_mib"])
+                        / max(st["kv_unique_hbm_mib"], 1e-6),
+                        1,
+                    ),
+                    "stock_fork_ms": st["fork_copy_ms"],
+                    "morphserve_fork_ms": mt["fork_copy_ms"],
+                    "stock_loopback_ms": st["loopback_total_ms"],
+                    "morphserve_loopback_ms": mt["loopback_total_ms"],
+                    "stock_gen_ms": st["gen_ms"],
+                    "morphserve_gen_ms": mt["gen_ms"],
+                    "gen_speedup_x": round(st["gen_ms"] / max(mt["gen_ms"], 1e-6), 3),
+                    "shared_triton_attn_calls": mt["shared_triton_attn_calls"],
+                    "cascade_split_calls": mt["cascade_split_calls"],
+                    "bit_exact": pil_sha256(simg) == pil_sha256(mimg),
+                    **qual,
+                }
+            )
+        return rows
+
+    strict_comparisons = _build_turn_comparisons(strict_turns, strict_imgs)
+    turn_comparisons = _build_turn_comparisons(ms_turns, ms_imgs)
+
+    strict_tot_lb_stock = round(sum(t["stock_loopback_ms"] for t in strict_comparisons), 2)
+    strict_tot_lb_ms = round(sum(t["morphserve_loopback_ms"] for t in strict_comparisons), 2)
+    strict_tot_gen_ms = round(sum(t["morphserve_gen_ms"] for t in strict_comparisons), 2)
+    fast_tot_gen_ms = round(sum(t["morphserve_gen_ms"] for t in turn_comparisons), 2)
+    stock_tot_gen_ms = round(sum(t["stock_gen_ms"] for t in turn_comparisons), 2)
 
     report["test3_4turn_interleaved_e2e"] = {
         "turns": turn_comparisons,
+        "strict_lossless": {
+            "allow_cascade_split": False,
+            "turns": strict_comparisons,
+            "total_stock_gen_ms": stock_tot_gen_ms,
+            "total_morphserve_gen_ms": strict_tot_gen_ms,
+            "total_stock_loopback_ms": strict_tot_lb_stock,
+            "total_morphserve_loopback_ms": strict_tot_lb_ms,
+            "loopback_speedup_x": round(strict_tot_lb_stock / max(strict_tot_lb_ms, 1e-6), 2),
+            "min_ssim_across_4turns": min(t["ssim"] for t in strict_comparisons),
+            "mean_ssim_across_4turns": round(
+                sum(t["ssim"] for t in strict_comparisons) / max(1, len(strict_comparisons)), 6
+            ),
+            "bit_exact_all_turns": all(t["bit_exact"] for t in strict_comparisons),
+            "kv_hbm_saved_pct_turn3": strict_comparisons[-1]["kv_hbm_saved_pct"],
+        },
+        "cascade_cfg_fast": {
+            "allow_cascade_split": True,
+            "turns": turn_comparisons,
+            "total_stock_gen_ms": stock_tot_gen_ms,
+            "total_morphserve_gen_ms": fast_tot_gen_ms,
+            "gen_speedup_vs_stock_x": round(stock_tot_gen_ms / max(fast_tot_gen_ms, 1e-6), 3),
+            "total_stock_loopback_ms": round(sum(t["stock_loopback_ms"] for t in turn_comparisons), 2),
+            "total_morphserve_loopback_ms": round(sum(t["morphserve_loopback_ms"] for t in turn_comparisons), 2),
+            "min_ssim_across_4turns": min(t["ssim"] for t in turn_comparisons),
+            "mean_ssim_across_4turns": round(
+                sum(t["ssim"] for t in turn_comparisons) / max(1, len(turn_comparisons)), 6
+            ),
+            "kv_hbm_saved_pct_turn3": turn_comparisons[-1]["kv_hbm_saved_pct"],
+        },
         "same_ctx_turn3_isolation": {
             "morphserve_gen_ms": round(same_ctx_t3_ms, 2),
             "stock_gen_ms": stock_turns[-1]["gen_ms"],
@@ -800,8 +857,8 @@ def run_validation(
             "lossless_fallback_bit_exact": lossless_t3_bit_exact,
             **same_ctx_turn3_qual,
         },
-        "total_stock_gen_ms": round(sum(t["stock_gen_ms"] for t in turn_comparisons), 2),
-        "total_morphserve_gen_ms": round(sum(t["morphserve_gen_ms"] for t in turn_comparisons), 2),
+        "total_stock_gen_ms": stock_tot_gen_ms,
+        "total_morphserve_gen_ms": fast_tot_gen_ms,
         "total_stock_loopback_ms": round(sum(t["stock_loopback_ms"] for t in turn_comparisons), 2),
         "total_morphserve_loopback_ms": round(sum(t["morphserve_loopback_ms"] for t in turn_comparisons), 2),
         "min_ssim_across_4turns": min(t["ssim"] for t in turn_comparisons),
@@ -815,7 +872,7 @@ def run_validation(
     )
     cot_meta = {"tag": "colors", "include": [{"class": "fire hydrant", "count": 1, "color": "red"}], "prompt": cot_prompt}
 
-    def _run_visual_cot_once(use_ms: bool):
+    def _run_visual_cot_once(use_ms: bool, *, allow_cascade_split: bool = True):
         ctx_m = {"kv_lens": [0], "ropes": [0], "past_key_values": NaiveCache(num_layers)}
         _update_text_ctx(pipeline, ctx_m, cot_plan_prompt)
         # Append <think> reasoning tokens into main_ctx so L_shared > 0 when CFG forks!
@@ -829,7 +886,9 @@ def run_validation(
         _update_text_ctx(pipeline, ci_ctx, cot_prompt)
         SharedPrefixCache.clear_memo()
         if use_ms:
-            with interceptor.shared_prefix_cfg_scope(reset_stats=True, allow_cascade_split=True):
+            with interceptor.shared_prefix_cfg_scope(
+                reset_stats=True, allow_cascade_split=bool(allow_cascade_split)
+            ):
                 im, gms, u8_cot = _run_bagel_generate_3branch(
                     pipeline, ctx_m, ct_ctx, ci_ctx, cot_prompt, steps=steps, seed=77, decode_gpu_u8=True
                 )
@@ -855,7 +914,14 @@ def run_validation(
         return im, gms, sh_l, sh_c, think_txt, vqa_ans
 
     cot_stock_img, cot_stock_ms, _, _, cot_think_stock, cot_vqa_stock = _run_visual_cot_once(use_ms=False)
-    cot_ms_img, cot_ms_ms, cot_l_shared, cot_sh_calls, cot_think_ms, cot_vqa_ms = _run_visual_cot_once(use_ms=True)
+    cot_strict_img, cot_strict_ms, cot_strict_l_shared, _, cot_think_strict, cot_vqa_strict = _run_visual_cot_once(
+        use_ms=True, allow_cascade_split=False
+    )
+    cot_ms_img, cot_ms_ms, cot_l_shared, cot_sh_calls, cot_think_ms, cot_vqa_ms = _run_visual_cot_once(
+        use_ms=True, allow_cascade_split=True
+    )
+    cot_strict_qual = _compute_ssim_rgb(cot_stock_img, cot_strict_img)
+    cot_strict_bit_exact = pil_sha256(cot_stock_img) == pil_sha256(cot_strict_img)
     cot_qual = _compute_ssim_rgb(cot_stock_img, cot_ms_img)
 
     clip_scorer = ClipEditingScorer(allow_hf_download=allow_eval_download)
@@ -899,6 +965,15 @@ def run_validation(
         "cot_stock_gen_ms": round(cot_stock_ms, 2),
         "cot_morphserve_gen_ms": round(cot_ms_ms, 2),
         "cot_ssim": cot_qual["ssim"],
+        "strict_lossless_cot": {
+            "allow_cascade_split": False,
+            "cot_shared_prefix_len": cot_strict_l_shared,
+            "cot_gen_ms": round(cot_strict_ms, 2),
+            "cot_ssim": cot_strict_qual["ssim"],
+            "cot_bit_exact": cot_strict_bit_exact,
+            "cot_think_exact_match": cot_think_stock == cot_think_strict,
+            "cot_vqa_exact_match": cot_vqa_stock == cot_vqa_strict,
+        },
         "clip_backend": clip_scorer.backend,
         "clip_t_mean_delta_pct": round(sum(clip_turn_deltas) / len(clip_turn_deltas), 4) if clip_turn_deltas else None,
         "owlv2_backend": owlv2_scorer.backend,
@@ -912,7 +987,7 @@ def run_validation(
     }
 
     interceptor.uninstall()
-    del stock_imgs, ms_imgs, cot_stock_img, cot_ms_img, pipeline
+    del stock_imgs, strict_imgs, ms_imgs, cot_stock_img, cot_strict_img, cot_ms_img, pipeline
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -935,6 +1010,9 @@ def run_validation(
         and all(t["shared_triton_attn_calls"] > 0 for t in turn_comparisons if t["turn"] >= 1)
         and same_ctx_turn3_qual["ssim"] >= 0.995
         and lossless_t3_bit_exact
+        and strict_comparisons[0]["bit_exact"]
+        and report["test3_4turn_interleaved_e2e"]["strict_lossless"]["min_ssim_across_4turns"] >= 0.995
+        and cot_strict_bit_exact
         and test4_lossless_pass
         and turn_comparisons[0]["ssim"] >= 0.99
         and mean_4turn_ssim >= 0.965

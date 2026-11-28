@@ -34,6 +34,8 @@ STATIC_SPLIT_POLICIES = (
     "static_6und_2gen",
 )
 
+VARIANT_POLICIES = ("morphserve_kv_recompute",)
+
 
 def _serialize_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
@@ -91,6 +93,7 @@ class EnginePolicyConfig:
     gpu_queue_max_aging_ms: float = 45000.0
     gpu_queue_max_bypasses: int = 5
     kv_eviction_mode: str = "swap"  # "swap" | "recompute"
+    max_ar_batch_size: int = 8
     static_und_ranks: tuple[int, ...] = ()
     static_gen_ranks: tuple[int, ...] = ()
     initial_alphas: dict[int, float] = field(default_factory=dict)
@@ -256,6 +259,11 @@ class EnginePolicyConfig:
                 d.pop("gpu_queue_max_bypasses")
             else:
                 d["gpu_queue_max_bypasses"] = int(d["gpu_queue_max_bypasses"])
+        if "max_ar_batch_size" in d:
+            if d["max_ar_batch_size"] is None:
+                d.pop("max_ar_batch_size")
+            else:
+                d["max_ar_batch_size"] = max(1, int(d["max_ar_batch_size"]))
         return cls(**d)
 
     @classmethod

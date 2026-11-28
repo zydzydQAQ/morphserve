@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from morphserve._core import call_json, encode_json, get_core_lib
-from morphserve.engine.config import EnginePolicyConfig, STATIC_SPLIT_POLICIES, VALID_POLICIES
+from morphserve.engine.config import EnginePolicyConfig, STATIC_SPLIT_POLICIES, VALID_POLICIES, VARIANT_POLICIES
 from morphserve.router import ClusterTopologyProfile, DualPathMorphRouter
 
 MIB = 1024**2
@@ -454,7 +454,7 @@ def simulate_cluster_point(
     sources_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Execute zero-bias discrete-event simulation natively in C++17 `ClusterSimulator`."""
-    if policy_name not in VALID_POLICIES and policy_name not in STATIC_SPLIT_POLICIES:
+    if policy_name not in VALID_POLICIES and policy_name not in STATIC_SPLIT_POLICIES and policy_name not in VARIANT_POLICIES:
         raise ValueError(f"unknown policy: {policy_name}")
 
     ph = MeasuredPhysicsProfile.from_phase01_results() if physics is None else physics

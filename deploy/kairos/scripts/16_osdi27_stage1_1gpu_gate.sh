@@ -381,6 +381,19 @@ else
     2>&1 | tee "${RUN_DIR}/pytest-a100.txt"
 fi
 
+# (c.3) TriPool-VMM 2 MiB vs 64 MiB cuMemSetAccess granularity microbenchmark -> ${RUN_DIR}/vmm-bench.json
+echo "== [Stage 1 / Step c.3] Running TriPool-VMM 2 MiB vs 64 MiB cuMemSetAccess granularity microbenchmark"
+if [ -x "${MORPHSERVE_BIN_DIR}/tripool_vmm_probe" ]; then
+  "${MORPHSERVE_BIN_DIR}/tripool_vmm_probe" \
+    --device 0 \
+    --spike-gib 4 \
+    --layer-mib 512 \
+    --json-out "${RUN_DIR}/vmm-bench.json"
+else
+  echo "error: tripool_vmm_probe binary missing at ${MORPHSERVE_BIN_DIR}/tripool_vmm_probe" >&2
+  exit 1
+fi
+
 # (d) Module 1 (TriPool-VMM + BAGEL) live A100 validation
 echo "== [Stage 1 / Step d] Validating Module 1 (TriPool-VMM + BAGEL)"
 python3 -m morphserve.bench.validate_module1_bagel \
@@ -589,6 +602,9 @@ import time
 run_dir = Path(sys.argv[1])
 eval_dir = Path(sys.argv[2])
 
+vmm_bench_path = run_dir / "vmm-bench.json"
+vmm_bench = json.loads(vmm_bench_path.read_text(encoding="utf-8")) if vmm_bench_path.is_file() else {}
+vmm_sweep = {int(item.get("handle_mib", 0)): item for item in (vmm_bench.get("granularity_sweep") or [])}
 m1 = json.loads((run_dir / "module1/module1-report.json").read_text(encoding="utf-8"))
 m3 = json.loads((run_dir / "module3/module3-report.json").read_text(encoding="utf-8"))
 m4 = json.loads((run_dir / "module4/module4-report.json").read_text(encoding="utf-8"))
@@ -704,6 +720,15 @@ gates = {
         "status": "ok" if pytest_passed else "check_failed",
         "log_path": str(run_dir / "pytest-a100.txt"),
         "tail": pytest_tail,
+    },
+    "vmm_granularity_probe": {
+        "status": vmm_bench.get("status", "check_failed"),
+        "single_2mb_remap_p50_us": (vmm_bench.get("single_2mb_remap_us") or {}).get("p50"),
+        "vae_4gib_2mib_p50_ms": (vmm_sweep.get(2, {}).get("vae_4gib_acquire_ms") or {}).get("p50"),
+        "vae_4gib_64mib_p50_ms": (vmm_sweep.get(64, {}).get("vae_4gib_acquire_ms") or {}).get("p50"),
+        "vae_4gib_128mib_p50_ms": (vmm_sweep.get(128, {}).get("vae_4gib_acquire_ms") or {}).get("p50"),
+        "h2d_stream_p50_gbps": (vmm_bench.get("h2d_stream_gbps") or {}).get("p50"),
+        "report_path": str(vmm_bench_path),
     },
     "module1_vmm_bagel": {
         "status": m1.get("status", "check_failed"),

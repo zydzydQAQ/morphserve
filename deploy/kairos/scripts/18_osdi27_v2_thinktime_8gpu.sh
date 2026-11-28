@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # OSDI '27 Interleaved-Bench v2 Job R2f (1x8 GPUs):
-#   Think-Time Sensitivity Sweep (0.0 / 5.0 / 20.0 / 60.0 s -> Active-JCT, KV host swap-outs & SLO attainment).
+#   Think-Time Sensitivity Sweep (0.0 / 5.0 / 15.0 / 30.0 s @ 0.60 RPS across 5 primary policies + live morphserve_kv_recompute).
 set -euo pipefail
 
 source /shared/data/MORPHSERVE/scripts/morphserve_common.sh

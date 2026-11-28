@@ -60,7 +60,7 @@ python3 -m morphserve.bench.validate_phase2_multinode_2x8 \
   --mode "${MODE_2X8}" \
   --model-dir "${MODEL_DIR}" \
   --bench-root "${BENCH_DIR}" \
-  --qps "${MORPHSERVE_2X8_QPS:-1.6}" \
+  --qps-points "${MORPHSERVE_2X8_QPS_POINTS:-0.60,1.60}" \
   --output-dir "${RUN_DIR}" \
   --gpus-per-node 8 \
   ${MORPHSERVE_2X8_SESSIONS:+--num-sessions "${MORPHSERVE_2X8_SESSIONS}"} \

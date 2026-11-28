@@ -222,7 +222,7 @@ nlohmann::json WorkerBudgetPlanner::verify_internvlu_memory_quota(
         run_result.contains("vmm_physical_pool_mib") && run_result["vmm_physical_pool_mib"].is_number();
     const double reported_vmm_pool =
         has_reported_vmm_pool ? round_2(run_result["vmm_physical_pool_mib"].get<double>()) : 0.0;
-    if (has_reported_vmm_pool && (reported_vmm_pool > 0.0 || !policy.use_tripool_vmm)) {
+    if (has_reported_vmm_pool && (reported_vmm_pool > 0.0 || !policy.use_tripool_vmm || policy.kv_vmm_only)) {
         vmm_physical_pool_mib = reported_vmm_pool;
     } else if (policy.use_tripool_vmm) {
         const double base_vmm = static_cast<double>(policy.super_pool_mib + policy.fine_kv_pool_mib);

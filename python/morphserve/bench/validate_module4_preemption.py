@@ -214,20 +214,37 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     unloaded_ar_p50_ms = _pct(ar_solo_tpot_all, 50)
     unloaded_ar_p99_ms = _pct(ar_solo_tpot_all, 99)
 
-    # Solo DiT baseline (measure exact reference SHA256 + per-step & per-layer determinism CV!)
-    solo_sched = UnifiedPreemptiveScheduler(pipeline, mode="layer_chunk", tpot_slo_ms=max(40.0, 2.0 * unloaded_ar_p50_ms))
-    torch.cuda.synchronize()
-    t0 = time.perf_counter()
-    with solo_sched.run_session():
-        ref_dit_img = _run_dit(pipeline, dit_main_ctx, None, dit_cfg_img_ctx, dit_prompt, steps=steps, seed=52)
-    torch.cuda.synchronize()
-    solo_dit_ms = (time.perf_counter() - t0) * 1000.0
-    ref_dit_sha = _pil_sha256(ref_dit_img)
+    # Solo DiT baseline (5-trial median for noise-free switching_overhead_pct reference + exact SHA256 + CV!)
+    solo_trials_ms: list[float] = []
+    solo_step_times_all: list[float] = []
+    solo_layer_times_all: list[float] = []
+    ref_dit_img = None
+    ref_dit_sha = ""
+    for _st in range(5):
+        solo_sched = UnifiedPreemptiveScheduler(
+            pipeline, mode="layer_chunk", tpot_slo_ms=max(40.0, 2.0 * unloaded_ar_p50_ms)
+        )
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        with solo_sched.run_session():
+            img_s = _run_dit(pipeline, dit_main_ctx, None, dit_cfg_img_ctx, dit_prompt, steps=steps, seed=52)
+        torch.cuda.synchronize()
+        solo_trials_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
+        solo_step_times_all.extend(solo_sched.step_times_ms)
+        solo_layer_times_all.extend(solo_sched.layer_times_ms)
+        if ref_dit_img is None:
+            ref_dit_img = img_s
+            ref_dit_sha = _pil_sha256(img_s)
+        else:
+            del img_s
+        del solo_sched
+    solo_dit_ms = float(np.median(solo_trials_ms))
+    solo_dit_iqr_ms = round(float(np.percentile(solo_trials_ms, 75) - np.percentile(solo_trials_ms, 25)), 2)
 
-    steady_steps = [x for x in solo_sched.step_times_ms if x > 150.0] or solo_sched.step_times_ms
+    steady_steps = [x for x in solo_step_times_all if x > 150.0] or solo_step_times_all
     step_mean = float(np.mean(steady_steps))
     step_cv_pct = round(100.0 * float(np.std(steady_steps)) / max(step_mean, 1e-6), 2)
-    layer_p50 = _pct(solo_sched.layer_times_ms, 50)
+    layer_p50 = _pct(solo_layer_times_all, 50)
 
     # Physical 1-layer non-preemptible floor (`1 DiT decoder block + 1 AR decode step + guard`)
     min_1layer_slo_ms = round(layer_p50 + unloaded_ar_p50_ms + 6.0, 1)
@@ -248,6 +265,8 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
         "ar1_ref_len": len(ar_ref_tokens["ar1"]),
         "ar2_ref_len": len(ar_ref_tokens["ar2"]),
         "solo_dit_512_ms": round(solo_dit_ms, 2),
+        "solo_dit_512_iqr_ms": solo_dit_iqr_ms,
+        "solo_dit_512_trials_ms": solo_trials_ms,
         "solo_dit_sha256": ref_dit_sha,
         "dit_cfg_step_mean_ms": round(step_mean, 2),
         "dit_cfg_step_cv_pct": step_cv_pct,
@@ -384,7 +403,50 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
             return res_row, all_tpots
         return res_row
 
-    policy_results = [_eval_mixed_run(label, mode, slo_ms) for label, mode, slo_ms in policies]
+    def _eval_mixed_trials(
+        label: str,
+        mode: str,
+        slo_ms: float,
+        *,
+        num_trials: int = 5,
+        arrive_offsets_ms: tuple[float, float] = (500.0, 2100.0),
+    ) -> dict:
+        trials = [_eval_mixed_run(label, mode, slo_ms, arrive_offsets_ms=arrive_offsets_ms) for _ in range(num_trials)]
+        oh_vals = [float(r["switching_overhead_pct"]) for r in trials]
+        oh_ms_vals = [float(r["switching_overhead_ms"]) for r in trials]
+        tpot50_vals = [float(r["ar_tpot_p50_ms"]) for r in trials]
+        tpot95_vals = [float(r["ar_tpot_p95_ms"]) for r in trials]
+        tpot99_vals = [float(r["ar_tpot_p99_ms"]) for r in trials]
+        ttft_vals = [float(r["ar_ttft_max_ms"]) for r in trials]
+        att_vals = [float(r["tpot_slo_attainment_pct"]) for r in trials]
+        dit_vals = [float(r["dit_wall_ms"]) for r in trials]
+        tot_vals = [float(r["total_wall_ms"]) for r in trials]
+        ar_vals = [float(r["ar_compute_ms"]) for r in trials]
+
+        # Pick median-overhead trial as representative template, then override numeric metrics with exact trial medians + IQRs.
+        order = sorted(range(len(trials)), key=lambda i: oh_vals[i])
+        rep = dict(trials[order[len(order) // 2]])
+        rep["num_trials"] = int(num_trials)
+        rep["ar_ttft_max_ms"] = round(float(np.median(ttft_vals)), 2)
+        rep["ar_tpot_p50_ms"] = round(float(np.median(tpot50_vals)), 2)
+        rep["ar_tpot_p50_iqr_ms"] = round(float(np.percentile(tpot50_vals, 75) - np.percentile(tpot50_vals, 25)), 2)
+        rep["ar_tpot_p95_ms"] = round(float(np.median(tpot95_vals)), 2)
+        rep["ar_tpot_p99_ms"] = round(float(np.median(tpot99_vals)), 2)
+        rep["ar_tpot_p99_iqr_ms"] = round(float(np.percentile(tpot99_vals, 75) - np.percentile(tpot99_vals, 25)), 2)
+        rep["tpot_slo_attainment_pct"] = round(float(np.median(att_vals)), 1)
+        rep["dit_wall_ms"] = round(float(np.median(dit_vals)), 2)
+        rep["total_wall_ms"] = round(float(np.median(tot_vals)), 2)
+        rep["ar_compute_ms"] = round(float(np.median(ar_vals)), 2)
+        rep["switching_overhead_ms"] = round(float(np.median(oh_ms_vals)), 2)
+        rep["switching_overhead_pct"] = round(float(np.median(oh_vals)), 2)
+        rep["switching_overhead_pct_iqr"] = round(float(np.percentile(oh_vals, 75) - np.percentile(oh_vals, 25)), 2)
+        rep["switching_overhead_trials_pct"] = [round(x, 2) for x in oh_vals]
+        rep["dit_bit_exact"] = all(bool(r["dit_bit_exact"]) for r in trials)
+        rep["ar1_bit_exact"] = all(bool(r["ar1_bit_exact"]) for r in trials)
+        rep["ar2_bit_exact"] = all(bool(r["ar2_bit_exact"]) for r in trials)
+        return rep
+
+    policy_results = [_eval_mixed_trials(label, mode, slo_ms, num_trials=5) for label, mode, slo_ms in policies]
     report["test1_policy_comparison"] = policy_results
 
     # ==================== 2b. Multi-Tier Strict Interactive TPOT SLO Curve + Concurrent B=2 Burst ====================
@@ -400,10 +462,11 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     )
     strict_curve_rows: list[dict] = []
     for tier_ms in strict_tiers_ms:
-        lc_row = _eval_mixed_run(
+        lc_row = _eval_mixed_trials(
             f"layer_chunk_strict_{int(tier_ms)}ms_b2",
             "layer_chunk",
             tier_ms,
+            num_trials=3,
             arrive_offsets_ms=(450.0, 520.0),
         )
         sp_tpots_att = round(
@@ -413,14 +476,19 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
         strict_curve_rows.append(
             {
                 "strict_tpot_slo_ms": tier_ms,
+                "num_trials": lc_row["num_trials"],
                 "adaptive_chunk_layers": lc_row["adaptive_chunk_layers"],
                 "layer_chunk_attainment_pct": lc_row["tpot_slo_attainment_pct"],
                 "layer_chunk_tpot_p50_ms": lc_row["ar_tpot_p50_ms"],
+                "layer_chunk_tpot_p50_iqr_ms": lc_row["ar_tpot_p50_iqr_ms"],
                 "layer_chunk_tpot_p99_ms": lc_row["ar_tpot_p99_ms"],
+                "layer_chunk_tpot_p99_iqr_ms": lc_row["ar_tpot_p99_iqr_ms"],
                 "layer_chunk_ttft_max_ms": lc_row["ar_ttft_max_ms"],
                 "batched_ar_yields": lc_row["batched_ar_yields"],
                 "max_microbatch_size": lc_row["max_microbatch_size"],
                 "switching_overhead_pct": lc_row["switching_overhead_pct"],
+                "switching_overhead_pct_iqr": lc_row["switching_overhead_pct_iqr"],
+                "switching_overhead_trials_pct": lc_row["switching_overhead_trials_pct"],
                 "step_preemptive_attainment_pct": sp_tpots_att,
                 "step_preemptive_p50_within_tier_pct": sp_tpots_att,
                 "dit_bit_exact": lc_row["dit_bit_exact"],

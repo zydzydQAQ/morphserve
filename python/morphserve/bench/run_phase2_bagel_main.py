@@ -52,10 +52,10 @@ DEFAULT_STEADY_S = 150.0
 DEFAULT_COOLDOWN_S = 30.0
 DEFAULT_MIN_SESSIONS = 40
 
-DEFAULT_SUITE_A_QPS = (0.15, 0.30, 0.50, 0.80, 1.10)
+DEFAULT_SUITE_A_QPS = (0.10, 0.15, 0.25, 0.30, 0.40, 0.50, 0.80, 1.10)
 DEFAULT_LOWQPS_POINTS = (0.05, 0.10, 0.15, 0.25, 0.40, 0.80)
-DEFAULT_THINK_TIME_POLICIES = MAIN_QPS_POLICIES
-DEFAULT_THINK_TIMES_S = (0.0, 5.0, 20.0, 60.0)
+DEFAULT_THINK_TIME_POLICIES = (*MAIN_QPS_POLICIES, "morphserve_kv_recompute")
+DEFAULT_THINK_TIMES_S = (0.0, 5.0, 15.0, 30.0)
 DEFAULT_PHASE_SHIFT_POLICIES = (*MAIN_QPS_POLICIES, "static_2und_6gen", "static_6und_2gen")
 SINGLE_POINT_REFERENCE_POLICIES = ("twostage_shm", "naive_host_offload")
 
@@ -220,7 +220,7 @@ def run_suite_a_qps_and_ablations(
     steady_s: float = DEFAULT_STEADY_S,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     qps_points: tuple[float, ...] = DEFAULT_SUITE_A_QPS,
-    ablation_qps: float = 0.80,
+    ablation_qps: float = 1.10,
     policies: tuple[str, ...] = MAIN_QPS_POLICIES,
     *,
     engine_factory: Callable[..., Any] | None = None,
@@ -365,7 +365,7 @@ def run_suite_a_qps_and_ablations(
                 tmp_tag=f"ms_m23ab_{ab_name}",
                 max_error_samples=5,
                 include_cdf_outcomes=False,
-                attach_init_shmem=False,
+                attach_init_shmem=True,
                 on_result=_log_ab,
             )
         )
@@ -625,12 +625,18 @@ def run_think_time_sweep(
             summary_by_policy[_preset].append(
                 {
                     "think_time_s": t_val,
+                    "kv_eviction_mode": str(getattr(rep, "kv_eviction_mode", "swap")),
                     "kv_host_swap_outs": int(rep.kv_host_swap_outs),
                     "kv_host_swap_ins": int(rep.kv_host_swap_ins),
+                    "kv_recompute_evictions": int(getattr(rep, "kv_recompute_evictions", 0)),
+                    "kv_recompute_events": int(getattr(rep, "kv_recompute_events", 0)),
+                    "kv_recompute_total_ms": float(getattr(rep, "kv_recompute_total_ms", 0.0)),
                     "steady_oom_sessions": int(rep.steady_oom_sessions),
                     "oom_sessions": int(rep.oom_sessions),
                     "steady_state_survival_pct": float(rep.steady_state_survival_pct),
                     "joint_slo_attainment_pct": float(rep.joint_slo_attainment_pct),
+                    "steady_turn_slo_attainment_pct": float(rep.steady_turn_slo_attainment_pct),
+                    "joint_slo_goodput_rps": float(rep.joint_slo_goodput_rps),
                     "active_jct_p95_ms": float(rep.active_jct_p95_ms),
                     "all_session_active_jct_p95_ms": rep.all_session_active_jct_p95_ms,
                     "per_turn_stats": rep.per_turn_stats,
@@ -639,9 +645,11 @@ def run_think_time_sweep(
             )
             print(
                 f"[M2.3-THINK] policy={_preset} qps={offered_qps} think_s={t_val:.1f} n={len(window_suite.sessions)} "
+                f"turn_slo={rep.steady_turn_slo_attainment_pct}% "
                 f"steady_slo={rep.joint_slo_attainment_pct}% steady_surv={rep.steady_state_survival_pct}% "
                 f"active_jct_p95={rep.active_jct_p95_ms}ms "
-                f"swaps={rep.kv_host_swap_outs} nvml_peak={rep.peak_nvml_used_mib}MiB "
+                f"swaps={rep.kv_host_swap_outs} recomp_ev={getattr(rep, 'kv_recompute_events', 0)} "
+                f"recomp_ms={getattr(rep, 'kv_recompute_total_ms', 0.0)} nvml_peak={rep.peak_nvml_used_mib}MiB "
                 f"steady_oom={rep.steady_oom_sessions} err={rep.error_sessions}"
                 + (f" sample_err={errs[0]!r}" if errs else ""),
                 flush=True,
@@ -836,9 +844,10 @@ def run_suite_b_skews_and_parity(
     tier_latencies: dict[str, dict[str, Any]] = {}
 
     tier_specs = (
-        ("monolithic_dp", "monolithic_dp", {"allow_cascade_cfg_split": False}),
-        ("strict_lossless", "morphserve", {"allow_cascade_cfg_split": False}),
-        ("cascade_cfg_fast", "morphserve", {"allow_cascade_cfg_split": True}),
+        ("monolithic_dp", "monolithic_dp", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 1}, 0.20),
+        ("strict_lossless", "morphserve", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 1}, 0.20),
+        ("batched_ar_concurrent", "morphserve", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 8}, 0.80),
+        ("cascade_cfg_fast", "morphserve", {"allow_cascade_cfg_split": True, "max_ar_batch_size": 1}, 0.20),
     )
     acc_run_opts = RunWindowOptions(
         inter_turn_think_s_range=(0.0, 0.0),
@@ -850,7 +859,7 @@ def run_suite_b_skews_and_parity(
     )
 
     try:
-        for tier_label, preset_name, extra_ov in tier_specs:
+        for tier_label, preset_name, extra_ov, tier_qps in tier_specs:
             pol = EnginePolicyConfig.from_preset(
                 preset_name,
                 num_gpus=num_gpus,
@@ -865,14 +874,22 @@ def run_suite_b_skews_and_parity(
             with runner.session(pol, tmp_tag=f"ms_m23_acc_{tier_label}") as sess:
                 rep = sess.run_suite(
                     acc_suite,
-                    target_qps=0.20,
+                    target_qps=float(tier_qps),
                     save_outputs_dir=tmp_acc_root / tier_label,
                     run_options=acc_run_opts,
                 )
                 parity_runs[tier_label] = {s["session_id"]: s for s in rep.sessions}
+                all_b_widths = [
+                    int(w) for s in rep.sessions for w in (s.get("ar_batch_widths") or ())
+                ]
                 tier_latencies[tier_label] = {
                     "policy_preset": preset_name,
                     "allow_cascade_cfg_split": bool(extra_ov["allow_cascade_cfg_split"]),
+                    "max_ar_batch_size": int(extra_ov["max_ar_batch_size"]),
+                    "target_qps": float(tier_qps),
+                    "ar_turns_total": len(all_b_widths),
+                    "batched_ar_turns_b_ge_2": sum(1 for w in all_b_widths if w >= 2),
+                    "max_observed_ar_batch_width": max(all_b_widths) if all_b_widths else 1,
                     "wall_seconds": round(float(rep.wall_seconds), 2),
                     "completed_sessions": int(rep.completed_sessions),
                     "oom_sessions": int(rep.oom_sessions),
@@ -887,7 +904,8 @@ def run_suite_b_skews_and_parity(
                 }
                 acc_err = [str(s.get("error", ""))[:240] for s in rep.sessions if s.get("status") == "error"][:5]
                 print(
-                    f"[M2.3-ACCURACY] tier={tier_label} preset={preset_name} "
+                    f"[M2.3-ACCURACY] tier={tier_label} preset={preset_name} qps={tier_qps} "
+                    f"max_ar_b={extra_ov['max_ar_batch_size']} b>=2={tier_latencies[tier_label]['batched_ar_turns_b_ge_2']} "
                     f"cascade_cfg={extra_ov['allow_cascade_cfg_split']} n={len(acc_suite.sessions)} "
                     f"ok={rep.completed_sessions} dit_p50={rep.dit_turn_p50_ms}ms dit_p95={rep.dit_turn_p95_ms}ms "
                     f"oom={rep.oom_sessions} err={rep.error_sessions}"
@@ -942,17 +960,25 @@ def run_suite_b_skews_and_parity(
             }
 
         strict_summary = _summarize_tier("strict_lossless", strict_ssim_1=True)
+        batched_ar_summary = _summarize_tier("batched_ar_concurrent", strict_ssim_1=False)
         fast_summary = _summarize_tier("cascade_cfg_fast", strict_ssim_1=False)
         ref_dit_p50 = max(1e-6, float(tier_latencies["monolithic_dp"]["dit_turn_p50_ms"]))
         strict_dit_p50 = max(1e-6, float(tier_latencies["strict_lossless"]["dit_turn_p50_ms"]))
         fast_dit_p50 = max(1e-6, float(tier_latencies["cascade_cfg_fast"]["dit_turn_p50_ms"]))
         pareto_comparison = {
             "strict_lossless_dit_p50_ms": tier_latencies["strict_lossless"]["dit_turn_p50_ms"],
+            "batched_ar_concurrent_dit_p50_ms": tier_latencies["batched_ar_concurrent"]["dit_turn_p50_ms"],
             "cascade_cfg_fast_dit_p50_ms": tier_latencies["cascade_cfg_fast"]["dit_turn_p50_ms"],
             "monolithic_dp_dit_p50_ms": tier_latencies["monolithic_dp"]["dit_turn_p50_ms"],
             "cascade_cfg_speedup_vs_strict_x": round(strict_dit_p50 / fast_dit_p50, 3),
             "cascade_cfg_speedup_vs_monolithic_x": round(ref_dit_p50 / fast_dit_p50, 3),
             "strict_lossless_pass": bool(strict_summary["lossless_pass"]),
+            "batched_ar_concurrent_turns_b_ge_2": tier_latencies["batched_ar_concurrent"]["batched_ar_turns_b_ge_2"],
+            "batched_ar_concurrent_max_batch_width": tier_latencies["batched_ar_concurrent"]["max_observed_ar_batch_width"],
+            "batched_ar_concurrent_mmvet_delta_pct": batched_ar_summary.get("mmvet_delta_pct"),
+            "batched_ar_concurrent_geneval_delta_pct": batched_ar_summary.get("geneval_delta_pct"),
+            "batched_ar_concurrent_clip_t_delta_pct": batched_ar_summary.get("clip_t_delta_pct"),
+            "batched_ar_concurrent_mean_ssim": batched_ar_summary["image_mean_ssim"],
             "cascade_cfg_fast_mean_ssim": fast_summary["image_mean_ssim"],
             "cascade_cfg_fast_chained_mean_ssim": fast_summary["chained_multiturn_mean_ssim"],
             "cascade_cfg_fast_post_dit_ar_exact_pct": fast_summary["post_dit_ar_exact_match_pct"],
@@ -995,6 +1021,7 @@ def run_suite_b_skews_and_parity(
             "total_sessions": len(acc_suite.sessions),
             "reference_latency": tier_latencies["monolithic_dp"],
             "strict_lossless": strict_summary,
+            "batched_ar_concurrent": batched_ar_summary,
             "cascade_cfg_fast": fast_summary,
             "pareto_comparison": pareto_comparison,
         },
@@ -1025,10 +1052,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-sessions", type=int, default=DEFAULT_MIN_SESSIONS)
     parser.add_argument("--max-sessions", type=int, default=None)
     parser.add_argument("--qps-points", type=str, default=None)
-    parser.add_argument("--ablation-qps", type=float, default=0.80)
+    parser.add_argument("--ablation-qps", type=float, default=1.10)
     parser.add_argument("--policies", type=str, default=None)
     parser.add_argument("--think-qps", type=float, default=None)
-    parser.add_argument("--think-times", type=str, default="0.0,5.0,20.0,60.0")
+    parser.add_argument("--think-times", type=str, default="0.0,5.0,15.0,30.0")
     parser.add_argument("--phase-shift-qps", type=float, default=None)
     parser.add_argument("--include-static-skews", action="store_true")
     parser.add_argument("--skew-qps", type=float, default=0.80)

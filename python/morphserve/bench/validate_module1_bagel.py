@@ -325,7 +325,7 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     for alpha in (1.0, 0.75, 0.625, 0.50, 0.25, 0.0):
         h_trials: list[float] = []
         h_map_trials: list[float] = []
-        h_wait_trials: list[float] = []
+        h_wait_calls_trials: list[int] = []
         h_submit_trials: list[float] = []
         h_stall_trials: list[int] = []
         last_res_before = 0
@@ -356,7 +356,7 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
                 hires_ref_sha = h_sha
             h_trials.append(round(h_ms, 2))
             h_map_trials.append(round((st_after["expert_map_us"] - st_before["expert_map_us"]) / 1000.0, 3))
-            h_wait_trials.append(round((st_after["expert_wait_us"] - st_before["expert_wait_us"]) / 1000.0, 3))
+            h_wait_calls_trials.append(int(st_after["expert_wait_calls"] - st_before["expert_wait_calls"]))
             h_submit_trials.append(
                 round((st_after["expert_h2d_submit_us"] - st_before["expert_h2d_submit_us"]) / 1000.0, 3)
             )
@@ -379,7 +379,7 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
                 "gen_total_trials_ms": h_trials,
                 "bit_exact_vs_alpha1": last_h_sha == hires_ref_sha,
                 "expert_map_delta_ms": round(float(np.median(h_map_trials)), 3),
-                "expert_wait_delta_ms": round(float(np.median(h_wait_trials)), 3),
+                "expert_wait_calls_delta": int(round(float(np.median(h_wait_calls_trials)))),
                 "expert_h2d_submit_delta_ms": round(float(np.median(h_submit_trials)), 3),
                 "expert_wait_stalls_delta": int(round(float(np.median(h_stall_trials)))),
                 "transient_reclaimed": last_st_after["transient_mapped_handles_current"] == 0,

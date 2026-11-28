@@ -534,8 +534,9 @@ def test_policy_presets_ablations_static_splits_and_internvlu_budget(tmp_path: P
     assert q_counts == {"interleaved_co_creation": 4, "multiturn_edit": 3, "multi_image_vqa": 3}
 
     # Expanded 16-session (4 quadrants x 4) InternVL-U parity slice vs 4-session 1-GPU smoke slice.
+    ivlu_suite_20 = build_internvlu_suite(num_sessions=20, offered_qps=1.6, bench_root=None)
     ivlu_parity_full = validate_phase2_internvl_u._build_internvlu_parity_slice(
-        ivlu_suite, smoke_1gpu=False, bench_root=None
+        ivlu_suite_20, smoke_1gpu=False, bench_root=None
     )
     assert len(ivlu_parity_full.sessions) == 16
     p_counts: dict[str, int] = {}

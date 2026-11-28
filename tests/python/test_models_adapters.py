@@ -1310,7 +1310,7 @@ def test_bagel_adapter_live_kv_recompute_drop_replay_and_pack_unpack(tmp_path: P
         # Evict idle context via drop-for-recompute (NOT host swap).
         reclaimed = adapter.evict_idle_kv_to_host(target_free_bytes=1 << 40, exclude_ctx_ids=("s_keep",))
         assert reclaimed > 0
-        assert sess_idle.recompute_dropped is True
+        assert sess_idle.is_dropped_for_recompute is True
         st_drop = adapter.memory_and_vmm_stats()
         assert st_drop["kv_recompute_evictions"] == 1
         assert st_drop["kv_recompute_restores"] == 0
@@ -1322,7 +1322,7 @@ def test_bagel_adapter_live_kv_recompute_drop_replay_and_pack_unpack(tmp_path: P
             {"prompt": "inspect generated bridge", "use_prev_image": True, "prepare_for_dit": False},
         )
         assert kv_after > 0
-        assert sess_idle.recompute_dropped is False
+        assert sess_idle.is_dropped_for_recompute is False
         assert pipe.bagel.text_calls > text_calls_before + 1
         assert pipe.bagel.vae_calls > vae_calls_before
         st_rest = adapter.memory_and_vmm_stats()
@@ -1338,10 +1338,10 @@ def test_bagel_adapter_live_kv_recompute_drop_replay_and_pack_unpack(tmp_path: P
         assert len(moved.replay_events) == len(packed.meta["replay_events"])
         reclaimed2 = adapter.evict_idle_kv_to_host(target_free_bytes=1 << 40, exclude_ctx_ids=("s_keep", "s_idle"))
         assert reclaimed2 > 0
-        assert moved.recompute_dropped is True
+        assert moved.is_dropped_for_recompute is True
         rebuilt_packed = adapter.pack_state("s_moved")
         assert rebuilt_packed.logical_bytes > 0
-        assert moved.recompute_dropped is False
+        assert moved.is_dropped_for_recompute is False
         assert adapter.memory_and_vmm_stats()["kv_recompute_restores"] == 2
     finally:
         adapter.close()

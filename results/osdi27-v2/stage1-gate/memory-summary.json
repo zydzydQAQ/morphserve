@@ -1,14 +1,14 @@
 {
   "cadence_ms": 100,
   "gpus": {
-    "GPU-7bb0920b-6181-9486-380c-042e9fe68433": {
-      "first_timestamp": "2026/11/27 02:15:59.747",
-      "last_timestamp": "2026/11/27 02:30:07.605",
+    "GPU-56f9344d-f279-ae6b-d287-b9024e4eb7fe": {
+      "first_timestamp": "2026/11/29 09:36:04.528",
+      "last_timestamp": "2026/11/29 10:00:29.633",
       "memory_free_min_mib": 1426.0,
       "memory_total_mib": 40960.0,
       "memory_used_max_mib": 39017.0,
-      "samples": 8423,
-      "utilization_mean_pct": 46.00332423127157
+      "samples": 14576,
+      "utilization_mean_pct": 58.82807354555425
     }
   },
   "invalid_samples": 0,

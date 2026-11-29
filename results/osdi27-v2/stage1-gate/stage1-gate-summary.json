@@ -1,8 +1,8 @@
 {
   "schema": "morphserve.osdi27.stage1_1gpu_gate.v2",
-  "timestamp_utc": "2026-11-27T02:30:07Z",
-  "kairos_run_id": "morphserve-osdi27-v2-r1-4cc5e04-gate1g",
-  "kairos_build": "4cc5e04",
+  "timestamp_utc": "2026-11-29T10:00:29Z",
+  "kairos_run_id": "morphserve-osdi27-v2-r1-b0a2b02-gate1g",
+  "kairos_build": "b0a2b02",
   "eval_models_dir": "/shared/data/MORPHSERVE/eval_models",
   "eval_models_staged": {
     "owlv2-base-patch16-ensemble": true,
@@ -11,7 +11,7 @@
   "gates": {
     "ctest_a100": {
       "status": "ok",
-      "log_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-4cc5e04-gate1g/ctest-a100.txt",
+      "log_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/ctest-a100.txt",
       "tail": [
         "[PASS] test_runtime_transport",
         "[PASS] test_control_engine",
@@ -22,29 +22,49 @@
     },
     "pytest_a100": {
       "status": "ok",
-      "log_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-4cc5e04-gate1g/pytest-a100.txt",
+      "log_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/pytest-a100.txt",
       "tail": [
-        "tests/python/test_models_adapters.py::test_bagel_adapter_cascade_cfg_runtime_wiring_and_atomic_oom_rollback",
+        "tests/python/test_kernels_cfg_loopback.py::test_gpu_loopback_bicubic_vae_norm_and_context_update_parity",
         "/usr/local/lib/python3.12/dist-packages/flashinfer/cute_dsl/availability.py:135: DeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.",
         "from cutlass.base_dsl.arch import Arch",
         "-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html",
-        "======================= 65 passed, 15 warnings in 46.54s ======================="
+        "======================= 99 passed, 15 warnings in 57.52s ======================="
       ]
+    },
+    "vmm_granularity_probe": {
+      "status": "ok",
+      "single_2mb_remap_p50_us": 83.977,
+      "vae_4gib_2mib_p50_ms": 191.747,
+      "vae_4gib_64mib_p50_ms": 5.369,
+      "vae_4gib_128mib_p50_ms": 2.796,
+      "h2d_stream_p50_gbps": 11.035,
+      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/vmm-bench.json"
     },
     "module1_vmm_bagel": {
       "status": "ok",
-      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-4cc5e04-gate1g/module1/module1-report.json"
+      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/module1/module1-report.json"
     },
     "module3_cfg_loopback": {
       "status": "ok",
       "owlv2_backend": "transformers_owlv2",
       "clip_backend": "transformers_clip",
       "mmvet_vqa_parity_valid": true,
-      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-4cc5e04-gate1g/module3/module3-report.json"
+      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/module3/module3-report.json"
     },
     "module4_preemption": {
       "status": "ok",
-      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-4cc5e04-gate1g/module4/module4-report.json"
+      "vmm_solo_ar_allocated_regions": 28,
+      "vmm_solo_ar_mapped_mib": 56.0,
+      "mmvet_batched_ar": {
+        "b1_mmvet_score_pct": 74.45,
+        "b4_mmvet_score_pct": 74.45,
+        "b4_vs_b1_delta_pct": 0.0
+      },
+      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/module4/module4-report.json"
+    },
+    "sim_subablations": {
+      "status": "ok",
+      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/sim_subablations.json"
     },
     "internvlu_1gpu_smoke": {
       "status": "ok",
@@ -53,7 +73,7 @@
       "regime_b_error_sessions": 0,
       "parity_matched_sessions": 4,
       "edit_turns_evaluated": 1,
-      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-4cc5e04-gate1g/internvlu_1gpu/m24-internvlu-report.json"
+      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/internvlu_1gpu/m24-internvlu-report.json"
     },
     "bagel_1gpu_cluster_smoke": {
       "status": "ok",
@@ -61,10 +81,10 @@
       "oom_sessions": 0,
       "preempted_ar_count": 3,
       "total_yields": 32,
-      "active_jct_p95_ms": 17027.05,
-      "peak_gpu_reserved_mib": 32788.44,
-      "peak_pytorch_reserved_mib": 18440.0,
-      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-4cc5e04-gate1g/bagel_1gpu/bagel-1gpu-smoke.json"
+      "active_jct_p95_ms": 16456.23,
+      "peak_gpu_reserved_mib": 35902.44,
+      "peak_pytorch_reserved_mib": 18418.0,
+      "report_path": "/shared/output/MORPHSERVE/runs/morphserve-osdi27-v2-r1-b0a2b02-gate1g/bagel_1gpu/bagel-1gpu-smoke.json"
     }
   },
   "status": "ok"

@@ -363,6 +363,32 @@ def test_gpu_loopback_bicubic_vae_norm_and_context_update_parity() -> None:
     assert updated["kv_lens"] == [10 + (expected_vae_toks + 2) + (expected_vit_toks + 2)]
     assert updated["ropes"] == [3]
 
+    # 5. `_patchify_gpu` uses official BAGEL `nhwpqc` layout and `_patch_vllm_omni_bagel_vit` applies `post_layernorm` idempotently
+    from morphserve.kernels.gpu_loopback import _patchify_gpu
+    from morphserve.models.bagel_adapter import _patch_vllm_omni_bagel_vit
+
+    tiny = torch.arange(3 * 2 * 2, dtype=torch.float32, device=device).reshape(3, 2, 2)
+    patched = _patchify_gpu(tiny, patch_size=2)
+    # Pixel (0,0) channels [0,4,8], pixel (0,1) [1,5,9], pixel (1,0) [2,6,10], pixel (1,1) [3,7,11]
+    assert patched.shape == (1, 12)
+    assert patched[0].tolist() == [0.0, 4.0, 8.0, 1.0, 5.0, 9.0, 2.0, 6.0, 10.0, 3.0, 7.0, 11.0]
+
+    calls = {"ln": 0}
+
+    def _dummy_ln(x: Any) -> Any:
+        calls["ln"] += 1
+        return x * 0.5
+
+    fake_vit = SimpleNamespace(
+        vision_model=SimpleNamespace(post_layernorm=_dummy_ln),
+        forward=lambda x: x + 2.0,
+    )
+    fake_pipe = SimpleNamespace(bagel=SimpleNamespace(vit_model=fake_vit))
+    _patch_vllm_omni_bagel_vit(fake_pipe)
+    _patch_vllm_omni_bagel_vit(fake_pipe)  # idempotent: must NOT apply post_layernorm twice
+    assert float(fake_vit.forward(torch.tensor(4.0)).item()) == 3.0
+    assert calls["ln"] == 1
+
 
 def test_lse_merge_transposed_noncontiguous_and_packed_varlen_dispatch() -> None:
     torch = pytest.importorskip("torch")

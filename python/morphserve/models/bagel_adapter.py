@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import gc
@@ -49,8 +49,8 @@ class _FallbackNaiveCache:
 
     def __init__(self, num_layers: int) -> None:
         self.num_layers = int(num_layers)
-        self.key_cache: dict[int, Any] = {l: None for l in range(self.num_layers)}
-        self.value_cache: dict[int, Any] = {l: None for l in range(self.num_layers)}
+        self.key_cache: dict[int, Any] = {lidx: None for lidx in range(self.num_layers)}
+        self.value_cache: dict[int, Any] = {lidx: None for lidx in range(self.num_layers)}
         self.key_values_lens: list[int] | None = None
 
 
@@ -69,6 +69,48 @@ def apply_vllm_omni_mm_limit() -> None:
         json.dumps({"morphserve_bagel_mm_adapter": True, "supported_mm_limits": {"image": max_images, "img2img": 1}}),
         flush=True,
     )
+
+
+def _patch_vllm_omni_bagel_vit(pipeline: Any) -> None:
+    """Fix two upstream `vllm-omni 0.30.0` `BagelPipeline` ViT bugs symmetrically across all policies:
+    1. `bagel_transformer.patchify` used channel-first `nhwcpq` instead of official BAGEL `nhwpqc`
+       matching `ema.safetensors` `vit_model.vision_model.embeddings.patch_embedding.weight` `(1152, 588)`.
+    2. `SiglipNaViTWrapper.forward` returned raw `vision_model.encoder(...).last_hidden_state` without
+       applying `vision_model.post_layernorm` (exploding ViT std from ~0.28 to ~95.7).
+    """
+    import torch
+
+    try:
+        import vllm_omni.diffusion.models.bagel.bagel_transformer as bt
+    except ImportError:
+        bt = None
+
+    if bt is not None and not getattr(bt, "_morphserve_patchify_pqc_patched", False):
+        def _bagel_patchify_pqc(imgs: Any, p: int) -> Any:
+            is_batch = imgs.ndim == 4
+            if not is_batch:
+                imgs = imgs.unsqueeze(0)
+            x = imgs.reshape(imgs.shape[0], 3, imgs.shape[2] // p, p, imgs.shape[3] // p, p)
+            x = torch.einsum("nchpwq->nhwpqc", x)
+            x = x.reshape(imgs.shape[0], -1, 3 * p * p)
+            return x if is_batch else x.squeeze(0)
+
+        bt.patchify = _bagel_patchify_pqc
+        bt._morphserve_patchify_pqc_patched = True
+
+    bagel = getattr(pipeline, "bagel", None)
+    vit_model = getattr(bagel, "vit_model", None) if bagel is not None else None
+    vision_model = getattr(vit_model, "vision_model", None) if vit_model is not None else None
+    post_ln = getattr(vision_model, "post_layernorm", None) if vision_model is not None else None
+    if vit_model is not None and post_ln is not None and not getattr(vit_model, "_morphserve_post_ln_patched", False):
+        orig_fwd = vit_model.forward
+
+        def _patched_vit_forward(*args: Any, **kwargs: Any) -> Any:
+            out = orig_fwd(*args, **kwargs)
+            return post_ln(out)
+
+        vit_model.forward = _patched_vit_forward
+        vit_model._morphserve_post_ln_patched = True
 
 
 def load_bagel_pipeline(model_dir: Path, device_index: int = 0) -> Any:
@@ -127,6 +169,7 @@ def load_bagel_pipeline(model_dir: Path, device_index: int = 0) -> Any:
             use_hsdp=pc.use_hsdp,
         )
         pipeline = loader.load_model(load_device=f"cuda:{device_index}")
+    _patch_vllm_omni_bagel_vit(pipeline)
     pipeline.eval()
     return pipeline
 
@@ -227,7 +270,7 @@ def pack_bagel_kv_context(
     num_layers = int(pkv.num_layers)
     get_k = pkv.key_cache.get if isinstance(pkv.key_cache, dict) else (lambda i: pkv.key_cache[i])
     get_v = pkv.value_cache.get if isinstance(pkv.value_cache, dict) else (lambda i: pkv.value_cache[i])
-    sample_k = next((get_k(l) for l in range(num_layers) if get_k(l) is not None), None)
+    sample_k = next((get_k(lidx) for lidx in range(num_layers) if get_k(lidx) is not None), None)
     if device is None:
         device = sample_k.device if sample_k is not None else torch.device(f"cuda:{torch.cuda.current_device()}")
 

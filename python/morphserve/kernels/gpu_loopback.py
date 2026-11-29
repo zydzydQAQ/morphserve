@@ -6,14 +6,14 @@ from typing import Any
 
 
 def _patchify_gpu(imgs: Any, patch_size: int) -> Any:
-    """Exact GPU equivalent of `bagel_transformer.patchify` (N, 3, H, W) or (3, H, W)."""
+    """Exact GPU equivalent of official BAGEL `patchify` (`(N, 3, H, W)` or `(3, H, W)` -> `hwpqc`)."""
     import torch
 
     is_batch = imgs.ndim == 4
     if not is_batch:
         imgs = imgs.unsqueeze(0)
     x = imgs.reshape(imgs.shape[0], 3, imgs.shape[2] // patch_size, patch_size, imgs.shape[3] // patch_size, patch_size)
-    x = torch.einsum("nchpwq->nhwcpq", x)
+    x = torch.einsum("nchpwq->nhwpqc", x)
     x = x.reshape(imgs.shape[0], -1, 3 * patch_size * patch_size)
     return x if is_batch else x.squeeze(0)
 

@@ -1207,12 +1207,30 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 and self.vlm_pager is not None
                 and self.vmm is not None
             )
-            est_wave_ms = 3200.0 if need_vmm_handoff else 2400.0
+            est_wave_ms = 2400.0 if need_vmm_handoff else 1600.0
+            generous_aged_slack_ms = est_wave_ms + 2400.0
 
             def _can_preempt_within_slo() -> bool:
                 if not dit_slo_intact:
                     return True
                 return (dit_slo_slack_ms - preempt_yield_ms) >= est_wave_ms
+
+            def _wave_eligible_for_slo_preempt(wave: list[dict[str, Any]], now_s: float, rem_slack_ms: float) -> bool:
+                if rem_slack_ms < est_wave_ms:
+                    return False
+                has_intact = False
+                for c in wave:
+                    if "_slo_budget_ms" not in c:
+                        return True
+                    recv_s = self.normalized_enqueue_time_s(c, default_s=now_s)
+                    if float(c.get("_slo_budget_ms", 0.0)) - max(0.0, (now_s - recv_s) * 1000.0) >= 0.0:
+                        return True
+                    if bool(c.get("_slo_intact", False)):
+                        has_intact = True
+                # When DiT still has generous SLO headroom (`>= est_wave_ms + 2.4s`), rescue
+                # slightly-aged AR turns belonging to SLO-intact sessions so they never stall
+                # 5-8s behind a full DiT while keeping already-expired sessions out of the path.
+                return bool(has_intact and rem_slack_ms >= generous_aged_slack_ms)
 
             def _serve_slo_bounded_preempt(polled_cmds: list[dict[str, Any]]) -> int:
                 nonlocal preempt_yield_ms
@@ -1227,21 +1245,10 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 now_s = time.perf_counter()
                 served_total = 0
                 for wave in waves:
-                    if (dit_slo_slack_ms - preempt_yield_ms) < est_wave_ms:
+                    rem_slack_ms = dit_slo_slack_ms - preempt_yield_ms
+                    if rem_slack_ms < est_wave_ms:
                         break
-                    # Never pause an SLO-intact DiT solely to serve already-expired AR turns;
-                    # unserved commands remain in WorkerRuntime's `pending_inflight` and drain
-                    # immediately once `generate_dit` completes.
-                    has_feasible = False
-                    for c in wave:
-                        if "_slo_budget_ms" not in c:
-                            has_feasible = True
-                            break
-                        recv_s = self.normalized_enqueue_time_s(c, default_s=now_s)
-                        if float(c.get("_slo_budget_ms", 0.0)) - max(0.0, (now_s - recv_s) * 1000.0) >= 0.0:
-                            has_feasible = True
-                            break
-                    if not has_feasible:
+                    if not _wave_eligible_for_slo_preempt(wave, now_s, rem_slack_ms):
                         continue
                     t_w0 = time.perf_counter()
                     served_total += self._serve_preempted_wave(wave, emit_preempt_ack)
@@ -1310,18 +1317,10 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 polled = poll_preempt_cmds()
                 if polled:
                     if dit_slo_intact:
-                        # Avoid paying a 1.5 GiB VMM unpin/reload handoff if all polled ARs are expired.
-                        now_s = time.perf_counter()
-                        has_any_feasible = any(
-                            ("_slo_budget_ms" not in c)
-                            or (
-                                float(c.get("_slo_budget_ms", 0.0))
-                                - max(0.0, (now_s - self.normalized_enqueue_time_s(c, default_s=now_s)) * 1000.0)
-                                >= 0.0
-                            )
-                            for c in polled
-                        )
-                        if not has_any_feasible:
+                        # Avoid paying a 1.5 GiB VMM unpin/reload handoff if no polled AR wave is eligible.
+                        if not _wave_eligible_for_slo_preempt(
+                            polled, time.perf_counter(), dit_slo_slack_ms - preempt_yield_ms
+                        ):
                             return step_out
                     t_ar0 = time.perf_counter()
                     if need_vmm_handoff:

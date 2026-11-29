@@ -1660,5 +1660,32 @@ def test_internvlu_dit_slo_budget_preemption_guard(tmp_path: Path) -> None:
         )
         assert r2["status"] == "ok" and r2["yield_count"] == 1
         assert [a["cmd_id"] for a in acks_mix] == ["ar_ok"]
+
+        # 3. Slightly-aged AR from an SLO-intact session IS rescued when DiT slack is generous (`5000 >= 4000`),
+        #    but skipped when DiT slack is tight (`2500 < 4000`) to protect the DiT SLO margin.
+        polled_aged_hi = [
+            [{"cmd_id": "ar_intact_aged", "ctx_id": "c4", "prompt": "p", "image_paths": [], "_slo_intact": True, "_rem_turns": 2, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s - 0.5}]
+        ]
+        acks_aged_hi: list[dict[str, Any]] = []
+        r3 = ad.generate_dit(
+            "dit_s",
+            {"height": 512, "width": 512, "dit_steps": 3, "seed": 3, "dit_slo_intact": True, "dit_slo_slack_ms": 5000.0},
+            poll_preempt_cmds=lambda: polled_aged_hi.pop(0) if polled_aged_hi else [],
+            emit_preempt_ack=acks_aged_hi.append,
+        )
+        assert r3["status"] == "ok" and r3["yield_count"] == 1
+        assert [a["cmd_id"] for a in acks_aged_hi] == ["ar_intact_aged"]
+
+        polled_aged_lo = [
+            [{"cmd_id": "ar_intact_aged_lo", "ctx_id": "c5", "prompt": "p", "image_paths": [], "_slo_intact": True, "_rem_turns": 2, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s - 0.5}]
+        ]
+        acks_aged_lo: list[dict[str, Any]] = []
+        r4 = ad.generate_dit(
+            "dit_s",
+            {"height": 512, "width": 512, "dit_steps": 3, "seed": 4, "dit_slo_intact": True, "dit_slo_slack_ms": 2500.0},
+            poll_preempt_cmds=lambda: polled_aged_lo.pop(0) if polled_aged_lo else [],
+            emit_preempt_ack=acks_aged_lo.append,
+        )
+        assert r4["status"] == "ok" and r4["yield_count"] == 0 and acks_aged_lo == []
     finally:
         ad.close()

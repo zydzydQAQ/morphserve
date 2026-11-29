@@ -635,3 +635,77 @@ def test_preemption_session_single_light_admit_and_heavy_starvation_barrier() ->
         assert "h1" in admitted
         sched.active_ar_tasks.clear()
         ps._deferred_cmds.clear()
+
+
+def test_module4_mixed_trials_aggregation_and_per_trial_parity_gate() -> None:
+    """Mixed B=1 + staggered-B=2 trials must pass per-trial parity without hiding real B=1 mismatches."""
+    from morphserve.bench.validate_module4_preemption import (
+        _aggregate_mixed_trials,
+        _trial_ar_exact_or_staggered_parity,
+    )
+
+    def _mk_trial(
+        *,
+        oh: float,
+        staggered: bool = False,
+        ar1_exact: bool = True,
+        ar2_exact: bool = True,
+        ar1_pre: bool = True,
+        match_pct: float = 100.0,
+    ) -> dict[str, Any]:
+        return {
+            "policy": "morphserve_layer_chunk_30x",
+            "mode": "layer_chunk",
+            "tpot_slo_ms": 151.3,
+            "adaptive_chunk_layers": 25,
+            "yield_count": 35 if staggered else 40,
+            "batched_ar_yields": 5 if staggered else 0,
+            "max_microbatch_size": 2 if staggered else 1,
+            "ar_steps_executed": 40,
+            "ar_ttft_max_ms": 139.0,
+            "ar_tpot_p50_ms": 139.8,
+            "ar_tpot_p95_ms": 150.5,
+            "ar_tpot_p99_ms": 151.0,
+            "ar_tpot_max_ms": 152.0,
+            "tpot_slo_attainment_pct": 95.0,
+            "dit_wall_ms": 6870.0,
+            "total_wall_ms": 6870.2,
+            "ar_compute_ms": 2000.0,
+            "switching_overhead_ms": -80.0,
+            "switching_overhead_pct": oh,
+            "dit_bit_exact": True,
+            "ar1_bit_exact": ar1_exact,
+            "ar2_bit_exact": ar2_exact,
+            "ar1_greedy_token_match_pct": match_pct,
+            "ar2_greedy_token_match_pct": 100.0,
+            "greedy_token_match_pct": (match_pct + 100.0) / 2.0,
+            "staggered_b2": staggered,
+            "ar1_pre_b2_exact": ar1_pre,
+            "ar2_b2_prefix_exact": True,
+        }
+
+    # Reproduce exact `77f7909` R1 30x case: median trial is B=1 exact, 1 non-median trial is staggered B=2.
+    mixed_ok = [
+        _mk_trial(oh=-1.63, staggered=True, ar1_exact=False, match_pct=95.0),
+        _mk_trial(oh=-1.79),
+        _mk_trial(oh=-1.82),
+        _mk_trial(oh=-1.69),
+        _mk_trial(oh=-1.79),
+    ]
+    agg_ok = _aggregate_mixed_trials(mixed_ok, num_trials=5)
+    assert agg_ok["dit_bit_exact"] is True
+    assert agg_ok["ar1_bit_exact"] is False  # Transparently preserved (never fabricated!)
+    assert agg_ok["staggered_b2"] is True
+    assert agg_ok["max_microbatch_size"] == 2
+    assert agg_ok["ar1_greedy_token_match_pct"] == 95.0
+    assert agg_ok["ar_parity_all_trials_ok"] is True
+
+    # Real B=1 mismatch in one trial MUST fail even when another trial was staggered B=2!
+    mixed_bad = [
+        _mk_trial(oh=-1.63, staggered=True, ar1_exact=False, match_pct=95.0),
+        _mk_trial(oh=-1.79, staggered=False, ar1_exact=False, match_pct=90.0),
+        _mk_trial(oh=-1.82),
+    ]
+    agg_bad = _aggregate_mixed_trials(mixed_bad, num_trials=3)
+    assert agg_bad["ar_parity_all_trials_ok"] is False
+    assert _trial_ar_exact_or_staggered_parity(mixed_bad[1]) is False

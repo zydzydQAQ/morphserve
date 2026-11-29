@@ -2020,7 +2020,7 @@ class MorphServeClusterEngine:
                         )
                     elif (
                         (not is_tight_mot)
-                        and (not turn_use_prev_image)
+                        and ((not turn_use_prev_image) or (prev_tmp_img is not None))
                         and eff_policy.routing_mode == "dual_path"
                         and resident_gpu is not None
                         and (
@@ -2030,13 +2030,16 @@ class MorphServeClusterEngine:
                         )
                     ):
                         # `bridge_mllm_dit` (InternVL-U) carries multi-turn conversation context in
-                        # lightweight text `bridge_history` rather than a persistent GPU KV tensor;
-                        # when a turn has no `use_prev_image` dependency and `resident_gpu` is busy,
-                        # dispatch directly to the least-loaded/idle GPU with zero state-ship stall.
+                        # lightweight text `bridge_history` (plus lossless local `prev_tmp_img` for
+                        # post-DiT visual follow-ups) rather than a persistent GPU KV tensor; when
+                        # `resident_gpu` is busy, dispatch directly to the least-loaded/idle peer
+                        # on the same node with zero state-ship stall.
                         cand_gpu = self._pick_initial_gpu(
                             eff_policy, plan, session_slo_intact=session_slo_intact
                         )
-                        if cand_gpu != resident_gpu:
+                        if cand_gpu != resident_gpu and (
+                            (not turn_use_prev_image) or self.topo.same_node(resident_gpu, cand_gpu)
+                        ):
                             if src_ctx_alive:
                                 self._schedule_bg_release_ctx(resident_gpu, ctx_id)
                                 src_ctx_alive = False
@@ -2395,10 +2398,7 @@ class MorphServeClusterEngine:
                     elif (
                         has_future_prev_image
                         and (not is_tight_mot)
-                        and (
-                            eff_policy.routing_mode in ("twostage_shm", "static_nccl_fission")
-                            or (is_quota_constrained and eff_policy.routing_mode == "dual_path")
-                        )
+                        and eff_policy.routing_mode in ("twostage_shm", "static_nccl_fission", "dual_path")
                     ):
                         save_tmp = str(self.tmp_root / f"{sess.session_id}_t{ti}.png")
                         owned_tmp_imgs.append(save_tmp)

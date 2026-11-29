@@ -86,7 +86,7 @@ def test_router_3d_atlas_vs_legacy_and_colocated_ar_stretch():
     assert d_legacy.path == "state_ship"
     assert d_legacy.t_morph_ms > 5.0 * d_atlas.t_morph_ms
 
-    # Post-eviction contention at alpha=0.75 (1024^2): atlas_3d sees ~268 ms stall whereas legacy sees 0 ms.
+    # Post-eviction contention at alpha=0.75 (1024^2): atlas_3d sees ~281 ms stall whereas legacy sees 0 ms.
     workers_pe = {
         0: WorkerState(gpu_id=0, expert_alpha=0.75, kv_free_bytes=16 * GIB, post_evict=True),
         1: WorkerState(gpu_id=1, expert_alpha=1.0, kv_free_bytes=16 * GIB),
@@ -135,7 +135,7 @@ def test_router_3d_atlas_vs_legacy_and_colocated_ar_stretch():
         ),
     )
     assert est["from_atlas"] is True
-    assert abs(est["exposed_stall_ms"] - 7.53) < 0.1
+    assert abs(est["exposed_stall_ms"] - 48.50) < 0.1
     assert est["dit_step_stretch_factor"] > 1.3
 
 

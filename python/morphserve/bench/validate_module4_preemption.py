@@ -168,8 +168,6 @@ def _prepare_vqa_ctx(pipeline, image_path: Path, question: str):
         new_token_ids=pipeline.new_token_ids,
     )
     vti = {k: (v.to(pipeline.device) if torch.is_tensor(v) else v) for k, v in vti.items()}
-    for k in ("packed_indexes", "packed_key_value_indexes", "key_values_lens"):
-        vti.pop(k, None)
     with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
         ctx["past_key_values"] = pipeline.bagel.forward_cache_update_vit(ctx["past_key_values"], **vti)
     ctx["kv_lens"], ctx["ropes"] = nlv, nrv
@@ -585,16 +583,21 @@ def run_validation(
     # ==================== 2c. Live MM-Vet Downstream VQA Accuracy at B=1 Serial vs B=4 Concurrent Packed AR ====================
     if bench_dir is not None and (bench_dir / "mmvet_questions.json").is_file():
         mmvet_raw = json.loads((bench_dir / "mmvet_questions.json").read_text(encoding="utf-8"))
-        mmvet_subset = [
+        mmvet_valid = [
             it
             for it in mmvet_raw
             if it.get("image_path")
             and (bench_dir / str(it["image_path"])).is_file()
             and str(it.get("answer", "")).strip()
-        ][: max(4, int(mmvet_items_count))]
-        # Round down to a multiple of 4 so every wave runs at full concurrent batch width B=4.
-        n_eval = (len(mmvet_subset) // 4) * 4
-        mmvet_subset = mmvet_subset[:n_eval]
+        ]
+        # Round target count down to a multiple of 4 and stride uniformly across all MM-Vet capabilities
+        # (ocr/math/spat/rec/know/gen) so every wave runs at full concurrent batch width B=4.
+        n_target = (min(len(mmvet_valid), max(4, int(mmvet_items_count))) // 4) * 4
+        if n_target >= 4:
+            stride = max(1, len(mmvet_valid) // n_target)
+            mmvet_subset = [mmvet_valid[(i * stride) % len(mmvet_valid)] for i in range(n_target)]
+        else:
+            mmvet_subset = []
         if mmvet_subset:
             vqa_ctxs = [
                 _prepare_vqa_ctx(pipeline, bench_dir / str(it["image_path"]), str(it["question"]))
@@ -656,7 +659,8 @@ def run_validation(
                     exact_text_matches += 1
                 item_rows.append(
                     {
-                        "id": it.get("id", f"mmvet_{idx_m}"),
+                        "id": it.get("question_id", it.get("id", f"mmvet_{idx_m}")),
+                        "capability": it.get("capability", ""),
                         "expected": str(it["answer"]),
                         "b1_score": b1_scores[idx_m],
                         "b4_score": b4_scores[idx_m],

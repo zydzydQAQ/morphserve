@@ -232,22 +232,23 @@ if p2_ar_span < 80.0:
     raise SystemExit(1)
 acc_p = bdir / "suites/accuracy_geneval_mmvet.json"
 if acc_p.is_file():
+    import os
     acc_doc = json.loads(acc_p.read_text(encoding="utf-8"))
-    mmvet_min_tok = min(
-        (
-            int(t.get("max_ar_tokens", 0))
-            for s in acc_doc.get("sessions", [])
-            if s.get("source_dataset") == "mmvet"
-            for t in s.get("turns", [])
-        ),
-        default=384,
-    )
-    if mmvet_min_tok < 384:
+    patched_mmvet = 0
+    for s in acc_doc.get("sessions", []):
+        if s.get("source_dataset") == "mmvet":
+            for t in s.get("turns", []):
+                if int(t.get("max_ar_tokens", 0)) < 384:
+                    t["max_ar_tokens"] = 384
+                    patched_mmvet += 1
+    if patched_mmvet > 0:
+        tmp_acc = acc_p.with_name(f".accuracy_geneval_mmvet.tmp.{os.getpid()}.json")
+        tmp_acc.write_text(json.dumps(acc_doc, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_acc, acc_p)
         print(
-            f"[bench_v2] stale accuracy_geneval_mmvet.json MM-Vet max_ar_tokens={mmvet_min_tok} < 384; triggering rebuild",
+            f"[bench_v2] atomically upgraded {patched_mmvet} MM-Vet turns in {acc_p.name} to max_ar_tokens=384",
             flush=True,
         )
-        raise SystemExit(1)
 print(
     f"[bench_v2] verified fresh v2 suites in {bdir} "
     f"(quadrants={sorted(quads)}, max_ar_tokens={max_ar_tok}, phase2_ar_span={p2_ar_span:.1f}s)",

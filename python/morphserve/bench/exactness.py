@@ -189,10 +189,14 @@ def _normalize_mmvet_token(text: str) -> str:
 def _token_matches_mmvet(term_tok: str, pred_tokens: set[str]) -> bool:
     if term_tok in pred_tokens:
         return True
-    if len(term_tok) >= 4:
-        if term_tok.endswith("s") and term_tok[:-1] in pred_tokens:
+    if term_tok.isalpha():
+        if len(term_tok) >= 4 and term_tok.endswith("s") and term_tok[:-1] in pred_tokens:
             return True
-        if f"{term_tok}s" in pred_tokens:
+        if len(term_tok) >= 3 and f"{term_tok}s" in pred_tokens:
+            return True
+        if len(term_tok) >= 5 and term_tok.endswith("es") and term_tok[:-2] in pred_tokens:
+            return True
+        if len(term_tok) >= 3 and f"{term_tok}es" in pred_tokens:
             return True
     return False
 

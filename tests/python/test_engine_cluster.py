@@ -39,9 +39,7 @@ from morphserve.engine.cluster_engine import MemorySlackGpuLock
 from morphserve.models import SyntheticCPTGAdapter
 from morphserve.router import (
     CPTGRequestSpec,
-    ClusterTopologyProfile,
     DualPathMorphRouter,
-    OperatorLatencyProfile,
     WorkerState,
     default_operator_profile,
     default_topology_for,
@@ -1106,8 +1104,9 @@ def test_nccl_transfer_guard_reclaims_dst_headroom_after_probe_oom(tmp_path: Pat
 
 
 def test_nccl_dual_oom_preserves_src_ctx_and_falls_back_to_in_place_path_b(tmp_path: Path) -> None:
-    """When `nccl_dual` Path-A hits `PACK_CTX` or `ALLOC_RECV_BUF` OOM, `src_ctx` stays intact and falls back to Path B."""
-    for fail_mode in ("pack_oom", "recv_oom"):
+    """When `nccl_dual` Path-A hits `PACK_CTX` or `ALLOC_RECV_BUF` OOM on Turn 0, `src_ctx` stays intact
+    and falls back to Path B consuming the single symmetric Turn-0 OOM retry budget (no extra Turn>0 retry)."""
+    for fail_mode in ("pack_oom", "recv_oom", "turn1_no_asymmetric_retry"):
         pol = EnginePolicyConfig.from_preset(
             "morphserve",
             num_gpus=2,
@@ -1141,7 +1140,7 @@ def test_nccl_dual_oom_preserves_src_ctx_and_falls_back_to_in_place_path_b(tmp_p
         async def _intercept_rpc(rank: int, payload: dict[str, Any]) -> dict[str, Any]:
             op = str(payload.get("op", ""))
             seen_ops.append((rank, op, dict(payload)))
-            if fail_mode == "pack_oom" and op == "PACK_CTX":
+            if fail_mode in ("pack_oom", "turn1_no_asymmetric_retry") and op == "PACK_CTX":
                 return {"status": "oom", "error": "injected pack_ctx oom"}
             if fail_mode == "recv_oom" and op == "ALLOC_RECV_BUF":
                 return {"status": "oom", "probe_only": bool(payload.get("probe_only", False)), "error": "injected recv oom"}
@@ -1150,6 +1149,31 @@ def test_nccl_dual_oom_preserves_src_ctx_and_falls_back_to_in_place_path_b(tmp_p
         eng._plan_turn_transition = _force_nccl_dual  # type: ignore[method-assign]
         eng._rpc = _intercept_rpc  # type: ignore[method-assign]
         try:
+            turns = (
+                [
+                    InterleavedTurn(turn_idx=0, modality_plan="ar_only", prompt="plan scene", max_ar_tokens=2),
+                    InterleavedTurn(
+                        turn_idx=1,
+                        modality_plan="dit_t2i",
+                        prompt="render scene",
+                        height=512,
+                        width=512,
+                        dit_steps=2,
+                    ),
+                ]
+                if fail_mode == "turn1_no_asymmetric_retry"
+                else [
+                    InterleavedTurn(
+                        turn_idx=0,
+                        modality_plan="cot_then_dit",
+                        prompt="plan and render scene",
+                        max_ar_tokens=2,
+                        height=512,
+                        width=512,
+                        dit_steps=2,
+                    ),
+                ]
+            )
             suite = WorkloadSuite(
                 name=f"fb_{fail_mode}",
                 trace_source="unit",
@@ -1160,17 +1184,7 @@ def test_nccl_dual_oom_preserves_src_ctx_and_falls_back_to_in_place_path_b(tmp_p
                         quadrant="interleaved_co_creation",
                         source_dataset="unit",
                         arrival_offset_s=0.0,
-                        turns=[
-                            InterleavedTurn(turn_idx=0, modality_plan="ar_only", prompt="plan scene", max_ar_tokens=2),
-                            InterleavedTurn(
-                                turn_idx=1,
-                                modality_plan="dit_t2i",
-                                prompt="render scene",
-                                height=512,
-                                width=512,
-                                dit_steps=2,
-                            ),
-                        ],
+                        turns=turns,
                     )
                 ],
             )
@@ -1178,9 +1192,16 @@ def test_nccl_dual_oom_preserves_src_ctx_and_falls_back_to_in_place_path_b(tmp_p
         finally:
             eng.shutdown()
 
+        if fail_mode == "turn1_no_asymmetric_retry":
+            assert rep.completed_sessions == 0
+            assert rep.oom_sessions == 1
+            assert rep.oom_retry_count == 0
+            continue
+
         assert rep.completed_sessions == 1
         assert rep.oom_sessions == 0
         assert rep.error_sessions == 0
+        assert rep.oom_retry_count == 1
         assert rep.path_a_ships == 0
         assert rep.path_b_morphs == 1
         pack_calls = [p for _, op, p in seen_ops if op == "PACK_CTX"]
@@ -1549,13 +1570,15 @@ def test_memory_slack_gpu_lock_feasible_wait_floor_and_hard_starvation() -> None
     asyncio.run(_run())
 
 
-def test_causal_roundtrip_gamma_online_adaptation() -> None:
+def test_causal_roundtrip_gamma_online_adaptation(tmp_path: Path) -> None:
     """Verify causal online sliding-window edit-continuation estimator adapts `gamma = 1 + p_edit` without future peeks."""
     import ctypes
     from morphserve._core import get_core_lib
 
     pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, model_family="synthetic")
-    eng = MorphServeClusterEngine(pol, model_dir="/tmp", bench_root="/tmp")
+    fleet = InProcessWorkerFleet(pol)
+    eng = MorphServeClusterEngine(policy=pol, fleet=fleet, tmp_root=tmp_path / "causal_gamma")
+    eng.start()
     lib = get_core_lib()
     try:
         # Cold start Laplace prior: (1 + 0) / (2 + 0) = 0.5 -> gamma = 1.5
@@ -1581,9 +1604,9 @@ def test_causal_roundtrip_gamma_online_adaptation() -> None:
         g_low = float(lib.ms_ctrl_causal_roundtrip_gamma(ctypes.c_void_p(eng._ctrl_handle)))
         assert 1.0 < g_low < 1.3
 
-        # Now observe 20 multi-turn edit sessions (2 DiT turns each) -> gamma rises above 1.5
+        # Now observe 20 4-turn chained editing sessions (3 edit continuations + 1 end per session -> gamma > 1.5)
         for i in range(20):
-            for ti in (0, 1):
+            for ti in (0, 1, 2, 3):
                 eng._plan_turn_transition(
                     eng._ctrl_handle,
                     session_id=f"s_edit_{i}",
@@ -1591,7 +1614,7 @@ def test_causal_roundtrip_gamma_online_adaptation() -> None:
                     turn_idx=ti,
                     attempt=0,
                     src_gpu=0,
-                    state_bytes=16 * 1024 * 1024 if ti == 1 else 0,
+                    state_bytes=16 * 1024 * 1024 if ti > 0 else 0,
                     modality_plan="dit_t2i" if ti == 0 else "dit_edit",
                     height=512,
                     dit_steps=20,

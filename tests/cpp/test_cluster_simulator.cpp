@@ -141,7 +141,8 @@ void test_static_fission_multiturn_and_asymmetric_splits() {
     const HardwareInterconnectSpec hw_xnode{
         "unit_2node_2gpu", 40.0, 1.0, 10.0, 10.0, 10.0, 10.0, 5.0, 1};
 
-    // 4-turn `multiturn_edit` on 2-node `static_nccl_fission`: 4 forward + 3 return = 7 cross-node ships.
+    // 4-turn `multiturn_edit` on 2-node `static_nccl_fission`: pure causal (no future-turn oracle)
+    // performs 4 forward + 4 return = 8 cross-node ships.
     SimSessionSpec edit_4turn;
     edit_4turn.arrival_ms = 0.0;
     edit_4turn.quadrant = "multiturn_edit";
@@ -168,7 +169,7 @@ void test_static_fission_multiturn_and_asymmetric_splits() {
         &custom_edit);
     MS_CHECK(r_nccl.at("oom_sessions").get<int>() == 0);
     MS_CHECK(r_nccl.at("path_a_ships").get<int>() == 4);
-    MS_CHECK(r_nccl.at("cross_node_ships").get<int>() == 7);
+    MS_CHECK(r_nccl.at("cross_node_ships").get<int>() == 8);
     MS_CHECK(r_nccl.at("per_turn_stats").contains("turn_0") && r_nccl.at("per_turn_stats").contains("turn_3"));
     MS_CHECK(r_nccl.at("per_turn_stats").at("turn_3").at("ok").get<int>() == 1);
 
@@ -432,10 +433,11 @@ void test_lru_kv_eviction_recompute_queue_and_metrics() {
     MS_CHECK(rr.ok && rr.swapped_in_mib == 0.0 && rr.recompute_kv_mib > 1000.0);
     MS_CHECK(recomp_lg.kv_recompute_restores() == 1);
 
-    // 3. End-to-end simulator check: tight 34 GiB 1-GPU multi-turn editing triggers KV swap vs recompute
-    // AND verifies Mean / P99 / HBM utilization / Memory+Slack reordering metrics.
+    // 3. End-to-end simulator check: tight 35 GiB 1-GPU multi-turn editing triggers KV swap vs recompute
+    // (35 GiB fits 1 active 3-turn 1024px session with exact 2 MiB/layer VMM KV quantization while
+    // forcing eviction/reordering across 6 concurrent sessions) AND verifies Mean/P99/HBM/Memory+Slack metrics.
     const HardwareInterconnectSpec hw_tight1{
-        "unit_tight_34g_1gpu", 34.0, 1.0, 12.34, 12.34, 10.0, 10.0, 5.0, 1};
+        "unit_tight_35g_1gpu", 35.0, 1.0, 12.34, 12.34, 10.0, 10.0, 5.0, 1};
     std::vector<SimSessionSpec> burst;
     for (int i = 0; i < 6; ++i) {
         const int res = (i % 2 == 0) ? 1024 : 512;

@@ -53,6 +53,9 @@ def _aggregate_mixed_trials(trials: list[dict], *, num_trials: int) -> dict:
     dit_vals = [float(r["dit_wall_ms"]) for r in trials]
     tot_vals = [float(r["total_wall_ms"]) for r in trials]
     ar_vals = [float(r["ar_compute_ms"]) for r in trials]
+    solo_ar_eq_vals = [float(r.get("solo_ar_equiv_ms", r["ar_compute_ms"])) for r in trials]
+    dit_delta_vals = [float(r.get("dit_stream_delta_ms", r["switching_overhead_ms"])) for r in trials]
+    ar_infl_vals = [float(r.get("ar_interleave_inflation_ms", 0.0)) for r in trials]
 
     # Pick median-overhead trial as representative template, then override numeric metrics with exact trial medians + IQRs.
     order = sorted(range(len(trials)), key=lambda i: oh_vals[i])
@@ -68,6 +71,9 @@ def _aggregate_mixed_trials(trials: list[dict], *, num_trials: int) -> dict:
     rep["dit_wall_ms"] = round(float(np.median(dit_vals)), 2)
     rep["total_wall_ms"] = round(float(np.median(tot_vals)), 2)
     rep["ar_compute_ms"] = round(float(np.median(ar_vals)), 2)
+    rep["solo_ar_equiv_ms"] = round(float(np.median(solo_ar_eq_vals)), 2)
+    rep["dit_stream_delta_ms"] = round(float(np.median(dit_delta_vals)), 2)
+    rep["ar_interleave_inflation_ms"] = round(float(np.median(ar_infl_vals)), 2)
     rep["switching_overhead_ms"] = round(float(np.median(oh_ms_vals)), 2)
     rep["switching_overhead_pct"] = round(float(np.median(oh_vals)), 2)
     rep["switching_overhead_pct_iqr"] = round(float(np.percentile(oh_vals, 75) - np.percentile(oh_vals, 25)), 2)
@@ -329,33 +335,44 @@ def run_validation(
 
     unloaded_ar_p50_ms = _pct(ar_solo_tpot_all, 50)
     unloaded_ar_p99_ms = _pct(ar_solo_tpot_all, 99)
+    solo_ar_step_by_width = {int(r["batch_size"]): float(r["step_p50_ms"]) for r in batched_scaling}
+    solo_ar_step_by_width.setdefault(1, float(unloaded_ar_p50_ms))
 
-    # Solo DiT baseline (5-trial median for noise-free switching_overhead_pct reference + exact SHA256 + CV!)
+    # Clean unhooked Solo DiT baseline (5-trial median with ZERO scheduler/sync hooks) for an honest
+    # end-to-end switching_overhead_ms reference, plus 1 separate calibration trial for per-layer / per-step profiling.
     solo_trials_ms: list[float] = []
-    solo_step_times_all: list[float] = []
-    solo_layer_times_all: list[float] = []
     ref_dit_img = None
     ref_dit_sha = ""
     for _st in range(5):
-        solo_sched = UnifiedPreemptiveScheduler(
-            pipeline, mode="layer_chunk", tpot_slo_ms=max(40.0, 2.0 * unloaded_ar_p50_ms)
-        )
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        with solo_sched.run_session():
-            img_s = _run_dit(pipeline, dit_main_ctx, None, dit_cfg_img_ctx, dit_prompt, steps=steps, seed=52)
+        img_s = _run_dit(pipeline, dit_main_ctx, None, dit_cfg_img_ctx, dit_prompt, steps=steps, seed=52)
         torch.cuda.synchronize()
         solo_trials_ms.append(round((time.perf_counter() - t0) * 1000.0, 2))
-        solo_step_times_all.extend(solo_sched.step_times_ms)
-        solo_layer_times_all.extend(solo_sched.layer_times_ms)
         if ref_dit_img is None:
             ref_dit_img = img_s
             ref_dit_sha = _pil_sha256(img_s)
         else:
             del img_s
-        del solo_sched
     solo_dit_ms = float(np.median(solo_trials_ms))
     solo_dit_iqr_ms = round(float(np.percentile(solo_trials_ms, 75) - np.percentile(solo_trials_ms, 25)), 2)
+
+    cal_sched = UnifiedPreemptiveScheduler(
+        pipeline, mode="layer_chunk", tpot_slo_ms=max(40.0, 2.0 * unloaded_ar_p50_ms)
+    )
+    torch.cuda.synchronize()
+    t_cal0 = time.perf_counter()
+    with cal_sched.run_session():
+        img_cal = _run_dit(pipeline, dit_main_ctx, None, dit_cfg_img_ctx, dit_prompt, steps=steps, seed=52)
+    torch.cuda.synchronize()
+    solo_dit_instrumented_ms = round((time.perf_counter() - t_cal0) * 1000.0, 2)
+    solo_step_times_all = list(cal_sched.step_times_ms)
+    solo_layer_times_all = list(cal_sched.layer_times_ms)
+    cal_ema_cfg_ms = round(float(cal_sched.ema_layer_ms), 2)
+    cal_ema_nocfg_ms = (
+        round(float(cal_sched.ema_layer_ms_nocfg), 2) if cal_sched.ema_layer_ms_nocfg is not None else None
+    )
+    del img_cal, cal_sched
 
     steady_steps = [x for x in solo_step_times_all if x > 150.0] or solo_step_times_all
     step_mean = float(np.mean(steady_steps))
@@ -383,10 +400,13 @@ def run_validation(
         "solo_dit_512_ms": round(solo_dit_ms, 2),
         "solo_dit_512_iqr_ms": solo_dit_iqr_ms,
         "solo_dit_512_trials_ms": solo_trials_ms,
+        "solo_dit_512_instrumented_ms": solo_dit_instrumented_ms,
         "solo_dit_sha256": ref_dit_sha,
         "dit_cfg_step_mean_ms": round(step_mean, 2),
         "dit_cfg_step_cv_pct": step_cv_pct,
         "dit_layer_p50_ms": layer_p50,
+        "dit_ema_layer_cfg_ms": cal_ema_cfg_ms,
+        "dit_ema_layer_nocfg_ms": cal_ema_nocfg_ms,
     }
 
     # ==================== 2. Policy Comparison: Non-Preemptive vs Step-Preemptive vs Layer-Chunk ====================
@@ -438,7 +458,18 @@ def run_validation(
         tpot_within_slo_pct = round(
             100.0 * sum(1 for x in all_tpots if x <= slo_ms) / max(len(all_tpots), 1), 1
         )
-        pure_overhead_ms = total_wall_ms - solo_dit_ms - sched.ar_compute_total_ms
+        # Compute true end-to-end switching overhead against unhooked `solo_dit_ms` + unloaded solo AR
+        # equivalent time (`solo_ar_equiv_ms`) for the exact microbatch width histogram executed, rather
+        # than subtracting inflated in-situ `sched.ar_compute_total_ms` (which absorbs L2/yield penalties).
+        solo_ar_equiv_ms = sum(
+            cnt * solo_ar_step_by_width.get(w, float(unloaded_ar_p50_ms))
+            for w, cnt in sched.ar_batch_width_step_counts.items()
+        )
+        if solo_ar_equiv_ms <= 0.0 and sched.ar_steps_executed > 0:
+            solo_ar_equiv_ms = float(sched.ar_steps_executed) * float(unloaded_ar_p50_ms)
+        pure_overhead_ms = total_wall_ms - solo_dit_ms - solo_ar_equiv_ms
+        dit_stream_delta_ms = total_wall_ms - solo_dit_ms - sched.ar_compute_total_ms
+        ar_interleave_inflation_ms = sched.ar_compute_total_ms - solo_ar_equiv_ms
         overhead_pct = round(100.0 * pure_overhead_ms / max(solo_dit_ms, 1.0), 2)
 
         g1 = list(t_ar1.generated_token_ids)
@@ -500,6 +531,13 @@ def run_validation(
             "dit_wall_ms": round(dit_wall_ms, 2),
             "total_wall_ms": round(total_wall_ms, 2),
             "ar_compute_ms": round(sched.ar_compute_total_ms, 2),
+            "solo_ar_equiv_ms": round(solo_ar_equiv_ms, 2),
+            "dit_stream_delta_ms": round(dit_stream_delta_ms, 2),
+            "ar_interleave_inflation_ms": round(ar_interleave_inflation_ms, 2),
+            "ema_layer_cfg_ms": round(float(sched.ema_layer_ms), 2),
+            "ema_layer_nocfg_ms": (
+                round(float(sched.ema_layer_ms_nocfg), 2) if sched.ema_layer_ms_nocfg is not None else None
+            ),
             "switching_overhead_ms": round(pure_overhead_ms, 2),
             "switching_overhead_pct": overhead_pct,
             "dit_bit_exact": sha == ref_dit_sha,

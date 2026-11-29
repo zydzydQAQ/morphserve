@@ -48,6 +48,7 @@ class ArDecodeTask:
     token_timestamps_s: list[float] = field(default_factory=list)
     last_step_time_s: float = 0.0
     finished: bool = False
+    max_batch_width: int = 1
     _curr_tok_int: int | None = field(default=None, repr=False)
 
     def next_deadline_s(self) -> float:
@@ -166,6 +167,14 @@ class UnifiedPreemptiveScheduler:
         self._step0_h2d_streaming: bool = False
         self._layer_calibrated: bool = False
         self._ar_yield_depth: int = 0
+        # Split per-layer DiT EMA by CFG branch count (`num_branches`: e.g. 2/3 during CFG vs 1 during
+        # non-CFG tail steps under `cfg_interval=[0.4, 1.0]`) so fast non-CFG tail steps never pollute
+        # CFG-active `ema_layer_ms` or Eq. (3) adaptive chunk sizing `k`.
+        self._primary_branches: int = 1
+        self._last_num_branches: int | None = None
+        self._ema_layer_ms_by_branches: dict[int, float] = {}
+        self._cfg_layer_samples: int = 0
+        self._nocfg_layer_samples: int = 0
 
         self._lib = get_core_lib()
         self._edf_handle = int(
@@ -186,6 +195,7 @@ class UnifiedPreemptiveScheduler:
         self.ar_compute_total_ms: float = 0.0
         self.batched_ar_yields: int = 0
         self.max_microbatch_size: int = 0
+        self.ar_batch_width_step_counts: dict[int, int] = {}
         self.layer_times_ms: list[float] = []
         self.step_times_ms: list[float] = []
         self.last_effective_chunk_layers: int = self.compute_adaptive_chunk_layers()
@@ -297,9 +307,15 @@ class UnifiedPreemptiveScheduler:
         self.ar_compute_total_ms = 0.0
         self.batched_ar_yields = 0
         self.max_microbatch_size = 0
+        self.ar_batch_width_step_counts = {}
+        self._primary_branches = 1
+        self._last_num_branches = None
+        self._cfg_layer_samples = 0
+        self._nocfg_layer_samples = 0
         if not preserve_layer_calibration:
             self.layer_times_ms = []
             self._layer_calibrated = False
+            self._ema_layer_ms_by_branches = {}
         self.step_times_ms = []
         self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
         self.active_ar_tasks.clear()
@@ -308,6 +324,36 @@ class UnifiedPreemptiveScheduler:
         self._layers_since_sync = 0
         self._last_sync_is_true_sync = True
         self._reset_pacing(record_anchor=False)
+
+    @property
+    def ema_layer_ms_nocfg(self) -> float | None:
+        if self._primary_branches >= 2 and 1 in self._ema_layer_ms_by_branches:
+            return float(self._ema_layer_ms_by_branches[1])
+        return None
+
+    def _active_layer_ema_ms(self, num_branches: int) -> float:
+        nb = max(1, int(num_branches))
+        if nb >= self._primary_branches:
+            return float(self.ema_layer_ms)
+        if nb in self._ema_layer_ms_by_branches:
+            return float(self._ema_layer_ms_by_branches[nb])
+        return max(1.0, float(self.ema_layer_ms) * float(nb) / float(max(1, self._primary_branches)))
+
+    def _record_layer_obs(self, obs_ms: float, num_branches: int) -> None:
+        if not (1.0 <= obs_ms <= 250.0):
+            return
+        nb = max(1, int(num_branches))
+        if nb >= self._primary_branches:
+            if nb > self._primary_branches:
+                self._primary_branches = nb
+            self._lib.ms_edf_record_layer(ctypes.c_void_p(self._edf_handle), ctypes.c_double(obs_ms))
+            self._ema_layer_ms_by_branches[nb] = float(self.ema_layer_ms)
+            self._cfg_layer_samples += 1
+            self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
+        else:
+            prev = self._ema_layer_ms_by_branches.get(nb)
+            self._ema_layer_ms_by_branches[nb] = obs_ms if prev is None else (0.7 * prev + 0.3 * obs_ms)
+            self._nocfg_layer_samples += 1
 
     @property
     def interceptor(self) -> BagelExecutionInterceptor:
@@ -320,6 +366,8 @@ class UnifiedPreemptiveScheduler:
         self._queued_gpu_ms = 0.0
         self._layers_since_sync = 0
         self._last_sync_is_true_sync = True
+        self._primary_branches = 1
+        self._last_num_branches = None
         self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
         streaming = False
         if self.pager is not None and getattr(self.pager, "vmm", None) is not None:
@@ -467,9 +515,13 @@ class UnifiedPreemptiveScheduler:
                     task.finished = True
 
             n_served = len(live_tasks)
+            for task in live_tasks:
+                if n_served > task.max_batch_width:
+                    task.max_batch_width = n_served
             if n_served > 1:
                 self.batched_ar_yields += 1
             self.max_microbatch_size = max(self.max_microbatch_size, n_served)
+            self.ar_batch_width_step_counts[n_served] = self.ar_batch_width_step_counts.get(n_served, 0) + 1
             self.ar_steps_executed += n_served
             self.ar_compute_total_ms += batch_ms
             self._lib.ms_edf_record_ar_batch(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms))
@@ -482,12 +534,15 @@ class UnifiedPreemptiveScheduler:
         if not live:
             return 0
         if self._step_executor is not None:
-            for t in live:
-                self._step_executor(t)
             n_served = len(live)
+            for t in live:
+                if n_served > t.max_batch_width:
+                    t.max_batch_width = n_served
+                self._step_executor(t)
             if n_served > 1:
                 self.batched_ar_yields += 1
             self.max_microbatch_size = max(self.max_microbatch_size, n_served)
+            self.ar_batch_width_step_counts[n_served] = self.ar_batch_width_step_counts.get(n_served, 0) + 1
             self.ar_steps_executed += n_served
             return n_served
         cap = max(1, self._max_microbatch_cap)
@@ -570,12 +625,30 @@ class UnifiedPreemptiveScheduler:
                     self._finalize_task_if_done(task)
                 self.admit_due_arrivals(time.perf_counter())
 
-    def on_gen_layer_complete(self, layer_idx: int, num_layers: int, t_layer_start_s: float) -> None:
+    def on_gen_layer_complete(
+        self,
+        layer_idx: int,
+        num_layers: int,
+        t_layer_start_s: float,
+        *,
+        num_branches: int | None = None,
+    ) -> None:
         """Invoked by `BagelExecutionInterceptor` after each `mode='gen'` decoder block."""
         dev = getattr(self.pipeline, "device", None)
+        eff_branches = max(1, int(num_branches)) if num_branches is not None else self._primary_branches
+        if eff_branches > self._primary_branches:
+            self._primary_branches = eff_branches
+        if self._last_num_branches is not None and eff_branches != self._last_num_branches:
+            # Never straddle a CFG -> non-CFG branch transition inside a single CUDA-event or sync timing span.
+            self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
+            self._layers_since_sync = 0
+            self._last_sync_is_true_sync = False
+        self._last_num_branches = eff_branches
+
         if (
             not self._layer_calibrated
             and not self._step0_h2d_streaming
+            and eff_branches >= self._primary_branches
             and len(self.layer_times_ms) < num_layers
             and not self.active_ar_tasks
             and not self._pending_arrivals
@@ -584,10 +657,9 @@ class UnifiedPreemptiveScheduler:
             now_s = time.perf_counter()
             dt_l = (now_s - t_layer_start_s) * 1000.0
             self.layer_times_ms.append(dt_l)
-            self._lib.ms_edf_record_layer(ctypes.c_void_p(self._edf_handle), ctypes.c_double(dt_l))
+            self._record_layer_obs(dt_l, eff_branches)
             if len(self.layer_times_ms) >= num_layers:
                 self._layer_calibrated = True
-            self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
             self._last_sync_s = now_s
             self._queued_gpu_ms = 0.0
             self._layers_since_sync = 0
@@ -595,7 +667,7 @@ class UnifiedPreemptiveScheduler:
             self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
             return
 
-        cur_ema_layer_ms = self.ema_layer_ms
+        cur_ema_layer_ms = self._active_layer_ema_ms(eff_branches)
         eff_layer_ms = max(cur_ema_layer_ms, 24.0) if self._step0_h2d_streaming else cur_ema_layer_ms
         self._queued_gpu_ms += eff_layer_ms
         self._layers_since_sync += 1
@@ -624,11 +696,7 @@ class UnifiedPreemptiveScheduler:
                                 ) / float(self._pace_pending_layers)
                             except Exception:
                                 obs_l = 0.0
-                            if 1.0 <= obs_l <= 250.0:
-                                self._lib.ms_edf_record_layer(
-                                    ctypes.c_void_p(self._edf_handle), ctypes.c_double(obs_l)
-                                )
-                                self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
+                            self._record_layer_obs(obs_l, eff_branches)
                         self._pace_anchor_event = self._pace_pending_event
                         self._pace_pending_event = ev_cur
                         self._pace_pending_layers = self._pace_layers_accum
@@ -659,9 +727,7 @@ class UnifiedPreemptiveScheduler:
                 and self._last_sync_s > 0.0
             ):
                 obs_layer_ms = (real_now - self._last_sync_s) * 1000.0 / float(self._layers_since_sync)
-                if 1.0 <= obs_layer_ms <= 250.0:
-                    self._lib.ms_edf_record_layer(ctypes.c_void_p(self._edf_handle), ctypes.c_double(obs_layer_ms))
-                    self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
+                self._record_layer_obs(obs_layer_ms, eff_branches)
             self._last_sync_s = real_now
             self._queued_gpu_ms = 0.0
             self._layers_since_sync = 0
@@ -690,6 +756,7 @@ class UnifiedPreemptiveScheduler:
     def on_dit_step_complete(self, step_start_s: float, ar_compute_before_ms: float) -> None:
         """Invoked by `BagelExecutionInterceptor` after each `bagel.forward` denoising step."""
         dev = getattr(self.pipeline, "device", None)
+        step_branches = self._last_num_branches if self._last_num_branches is not None else self._primary_branches
         if self.mode in ("step_preemptive", "layer_chunk"):
             self.admit_due_arrivals(time.perf_counter())
             need_sync = bool(
@@ -719,9 +786,7 @@ class UnifiedPreemptiveScheduler:
             and self._last_sync_s > 0.0
         ):
             obs_layer_ms = (now_s - self._last_sync_s) * 1000.0 / float(self._layers_since_sync)
-            if 1.0 <= obs_layer_ms <= 250.0:
-                self._lib.ms_edf_record_layer(ctypes.c_void_p(self._edf_handle), ctypes.c_double(obs_layer_ms))
-                self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
+            self._record_layer_obs(obs_layer_ms, step_branches)
         self._last_sync_s = now_s
         self._queued_gpu_ms = 0.0
         self._layers_since_sync = 0
@@ -740,13 +805,13 @@ class UnifiedPreemptiveScheduler:
                     self._queued_gpu_ms = 0.0
                     self._layers_since_sync = 0
                     self._last_sync_is_true_sync = True
-                elif self._should_yield_now(now_s, next_unit_ms=1.6 * self.ema_layer_ms):
+                elif self._should_yield_now(now_s, next_unit_ms=1.6 * self._active_layer_ema_ms(step_branches)):
                     self.service_due_ar_tasks(force_all_urgent=False)
                     if self.active_ar_tasks:
                         recheck_now = time.perf_counter()
                         min_slack_ms = min((t.next_deadline_s() - recheck_now) * 1000.0 for t in self.active_ar_tasks)
                         if min_slack_ms < 0.85 * self.tpot_slo_ms and self._should_yield_now(
-                            recheck_now, next_unit_ms=1.6 * self.ema_layer_ms
+                            recheck_now, next_unit_ms=1.6 * self._active_layer_ema_ms(step_branches)
                         ):
                             self.service_due_ar_tasks(force_all_urgent=False)
                     self._last_sync_s = time.perf_counter()
@@ -811,7 +876,9 @@ class PreemptionSession:
 
     @property
     def calibrated_layer_ms(self) -> float | None:
-        if self.scheduler is not None and self.scheduler.layer_calibrated:
+        if self.scheduler is not None and (
+            self.scheduler.layer_calibrated or self.scheduler._cfg_layer_samples >= 4
+        ):
             return float(self.scheduler.ema_layer_ms)
         return None
 

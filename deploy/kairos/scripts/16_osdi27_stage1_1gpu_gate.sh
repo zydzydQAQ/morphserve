@@ -429,12 +429,13 @@ python3 -m morphserve.bench.validate_module3_cfg_loopback \
   --allow-eval-download
 
 # (f) Module 4 (Layer-Chunk Preemptive AR+DiT Scheduler + Batched AR + MM-Vet B=1 vs B=4 + M1+M3+M4 Stack)
-echo "== [Stage 1 / Step f] Validating Module 4 (Layer-Chunk Preemption + Batched AR + MM-Vet B=1 vs B=4)"
+echo "== [Stage 1 / Step f] Validating Module 4 (Layer-Chunk Preemption + Batched AR + 48-item MM-Vet B=1 vs B=4)"
 python3 -m morphserve.bench.validate_module4_preemption \
   --model-dir "${BAGEL_DIR}" \
   --output-dir "${RUN_DIR}/module4" \
   --bench-dir "${BENCH_DIR}" \
-  --steps 20
+  --steps 20 \
+  --mmvet-items "${MORPHSERVE_STAGE1_MMVET_ITEMS:-48}"
 
 # (f.2) Calibrated C++17 Simulator Sub-Ablations (Table 3 OOS Atlas MAE + Causal Queue + KV Swap + H100 Scaling)
 echo "== [Stage 1 / Step f.2] Running calibrated C++17 simulator sub-ablations against live Module 1 anchors"
@@ -812,6 +813,10 @@ gates = {
         "oom_sessions": bagel_smk.get("oom_sessions"),
         "preempted_ar_count": bagel_smk.get("preempted_ar_count"),
         "total_yields": bagel_smk.get("total_yields"),
+        "max_ar_batch_width": max(
+            (int(w) for s in (bagel_smk.get("sessions") or ()) for w in (s.get("ar_batch_widths") or ())),
+            default=1,
+        ),
         "active_jct_p95_ms": bagel_smk.get("active_jct_p95_ms"),
         "peak_gpu_reserved_mib": bagel_smk.get("peak_gpu_reserved_mib"),
         "peak_pytorch_reserved_mib": bagel_smk.get("peak_pytorch_reserved_mib"),

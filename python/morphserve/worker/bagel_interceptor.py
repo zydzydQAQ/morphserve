@@ -747,6 +747,11 @@ class BagelExecutionInterceptor:
                     }
 
                 num_layers = len(lm.layers)
+                num_branches = (
+                    int(len(query_lens))
+                    if (query_lens is not None and hasattr(query_lens, "__len__") and len(query_lens) > 0)
+                    else 1
+                )
                 for layer_idx, decoder_layer in enumerate(lm.layers):
                     if interceptor.pager is not None and not interceptor.pager.spec.install_module_hooks:
                         interceptor.pager.wait_layer_if_needed(layer_idx, "interceptor_gen")
@@ -761,7 +766,12 @@ class BagelExecutionInterceptor:
                         is_causal=is_causal,
                         **extra_inputs,
                     )
-                    sched.on_gen_layer_complete(layer_idx=layer_idx, num_layers=num_layers, t_layer_start_s=t_l0)
+                    sched.on_gen_layer_complete(
+                        layer_idx=layer_idx,
+                        num_layers=num_layers,
+                        t_layer_start_s=t_l0,
+                        num_branches=num_branches,
+                    )
 
                 if hasattr(lm, "norm"):
                     packed_query_sequence = lm.norm(

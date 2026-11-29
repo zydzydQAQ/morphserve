@@ -758,3 +758,62 @@ def test_preemption_session_dit_slo_guard_defers_infeasible_ar_to_post_dit() -> 
         assert admitted == ["ar_short"]
         assert [c["cmd_id"] for c in ps.rejected_cmds] == ["ar_long"]
     assert aborted == []
+
+
+def test_cfg_interval_branch_split_prevents_nocfg_ema_pollution_and_tracks_batch_width() -> None:
+    """Verify non-CFG tail steps (`num_branches=1` after CFG `num_branches=3`) never decay CFG `ema_layer_ms`,
+    keep Eq. (3) `k` intact, reset pacing across branch transitions, and record `ArDecodeTask.max_batch_width`."""
+    pipe = _make_pure_python_stub_pipeline(num_layers=28)
+    served: list[str] = []
+
+    def _step_exec(task: ArDecodeTask) -> None:
+        served.append(task.req_id)
+        task.generated_token_ids.append(42)
+        task.last_step_time_s = time.perf_counter()
+        if len(task.generated_token_ids) >= task.max_tokens:
+            task.finished = True
+
+    sched = UnifiedPreemptiveScheduler(
+        pipe,
+        mode="layer_chunk",
+        tpot_slo_ms=101.0,
+        guard_ms=12.0,
+        init_layer_ms=10.5,
+        init_ar_step_ms=50.0,
+        step_executor=_step_exec,
+    )
+    sched._layer_calibrated = True
+    sched.begin_session_clock()
+    # Feed 3-branch CFG layer observations (~10.5 ms/layer)
+    for _ in range(12):
+        sched._record_layer_obs(10.5, num_branches=3)
+    k_cfg_before = sched.compute_adaptive_chunk_layers(101.0)
+    ema_cfg_before = sched.ema_layer_ms
+    assert k_cfg_before == 3  # floor((101 - 50 - 12) / 10.5) = floor(39 / 10.5) = 3
+
+    # Transition to non-CFG tail steps (`num_branches=1`, ~3.5 ms/layer): MUST NOT pollute CFG EMA or k!
+    sched._last_num_branches = 3
+    sched._layers_since_sync = 5
+    sched._last_sync_is_true_sync = True
+    sched.on_gen_layer_complete(0, 28, time.perf_counter(), num_branches=1)
+    # Branch change must have reset true-sync span before accumulating the new non-CFG layer.
+    assert sched._last_sync_is_true_sync is False
+    for _ in range(20):
+        sched._record_layer_obs(3.5, num_branches=1)
+    assert abs(sched.ema_layer_ms - ema_cfg_before) < 1e-6
+    assert sched.compute_adaptive_chunk_layers(101.0) == k_cfg_before == 3
+    assert sched.ema_layer_ms_nocfg is not None and abs(sched.ema_layer_ms_nocfg - 3.5) < 0.2
+    assert abs(sched._active_layer_ema_ms(1) - 3.5) < 0.2
+    assert abs(sched._active_layer_ema_ms(3) - 10.5) < 0.2
+
+    # Batched B=2 microbatch must stamp `max_batch_width == 2` on both tasks and histogram `{2: 1}`.
+    now_s = time.perf_counter()
+    ta = ArDecodeTask("a", None, None, None, max_tokens=2, end_token_id=None, tpot_slo_ms=100.0, arrival_time_s=now_s)
+    tb = ArDecodeTask("b", None, None, None, max_tokens=1, end_token_id=None, tpot_slo_ms=100.0, arrival_time_s=now_s)
+    sched._run_ar_microbatch([ta, tb])
+    assert ta.max_batch_width == 2
+    assert tb.max_batch_width == 2
+    assert sched.ar_batch_width_step_counts.get(2) == 1
+    sched._run_ar_microbatch([ta])
+    assert ta.max_batch_width == 2
+    assert sched.ar_batch_width_step_counts.get(1) == 1

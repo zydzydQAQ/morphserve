@@ -637,33 +637,34 @@ def run_validation(
         else:
             mmvet_subset = []
         if mmvet_subset:
-            vqa_ctxs = [
-                _prepare_vqa_ctx(pipeline, bench_dir / str(it["image_path"]), str(it["question"]))
-                for it in mmvet_subset
-            ]
             b1_texts: list[str] = []
             b1_tok_ids: list[list[int]] = []
             b1_scores: list[float] = []
-            for idx_m, (it, ctx_m) in enumerate(zip(mmvet_subset, vqa_ctxs)):
-                tk1 = _make_ar_task(
-                    pipeline, ctx_m, f"mmvet_b1_{idx_m}", max_tokens=int(mmvet_max_ar_tokens), tpot_slo_ms=slo_20x
-                )
-                s1 = UnifiedPreemptiveScheduler(pipeline, mode="non_preemptive")
-                s1.schedule_ar_arrival(0.0, tk1)
-                with s1.run_session(), torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                    s1.drain_remaining_ar_tasks()
-                txt1 = pipeline.tokenizer.decode(tk1.generated_token_ids) if tk1.generated_token_ids else ""
-                b1_texts.append(txt1)
-                b1_tok_ids.append(list(tk1.generated_token_ids))
-                b1_scores.append(float(score_mmvet_answer(txt1, str(it["answer"]))))
-                del tk1, s1
-
             b4_texts: list[str] = []
             b4_tok_ids: list[list[int]] = []
             b4_scores: list[float] = []
+            # Build and evaluate 4 items per wave so 48+ MM-Vet contexts never accumulate simultaneously in HBM.
             for wave_start in range(0, len(mmvet_subset), 4):
                 wave_items = mmvet_subset[wave_start : wave_start + 4]
-                wave_ctxs = vqa_ctxs[wave_start : wave_start + 4]
+                wave_ctxs = [
+                    _prepare_vqa_ctx(pipeline, bench_dir / str(it["image_path"]), str(it["question"]))
+                    for it in wave_items
+                ]
+                for j_m, (it, ctx_m) in enumerate(zip(wave_items, wave_ctxs)):
+                    idx_m = wave_start + j_m
+                    tk1 = _make_ar_task(
+                        pipeline, ctx_m, f"mmvet_b1_{idx_m}", max_tokens=int(mmvet_max_ar_tokens), tpot_slo_ms=slo_20x
+                    )
+                    s1 = UnifiedPreemptiveScheduler(pipeline, mode="non_preemptive")
+                    s1.schedule_ar_arrival(0.0, tk1)
+                    with s1.run_session(), torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        s1.drain_remaining_ar_tasks()
+                    txt1 = pipeline.tokenizer.decode(tk1.generated_token_ids) if tk1.generated_token_ids else ""
+                    b1_texts.append(txt1)
+                    b1_tok_ids.append(list(tk1.generated_token_ids))
+                    b1_scores.append(float(score_mmvet_answer(txt1, str(it["answer"]))))
+                    del tk1, s1
+
                 s4 = UnifiedPreemptiveScheduler(pipeline, mode="non_preemptive")
                 wave_tasks: list[ArDecodeTask] = []
                 for j_m, ctx_m in enumerate(wave_ctxs):
@@ -683,7 +684,9 @@ def run_validation(
                     b4_texts.append(txt4)
                     b4_tok_ids.append(list(tk4.generated_token_ids))
                     b4_scores.append(float(score_mmvet_answer(txt4, str(it["answer"]))))
-                del wave_tasks, s4
+                del wave_tasks, s4, wave_ctxs
+                gc.collect()
+                torch.cuda.empty_cache()
 
             item_rows = []
             tok_match_pcts: list[float] = []
@@ -729,7 +732,6 @@ def run_validation(
                 "b4_vs_b1_mean_token_match_pct": round(sum(tok_match_pcts) / len(tok_match_pcts), 2),
                 "items": item_rows,
             }
-            del vqa_ctxs
             gc.collect()
             torch.cuda.empty_cache()
 

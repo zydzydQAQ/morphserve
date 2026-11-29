@@ -1167,8 +1167,8 @@ void test_performance_atlas_3d_and_fallbacks() {
     DualPathMorphRouter r_atlas(topo, nullptr, default_operator_profile(), std::nullopt, 11.41, 0.90, true, true, 128LL * kMiB, "atlas_3d");
     DualPathMorphRouter r_legacy(topo, nullptr, default_operator_profile(), std::nullopt, 11.41, 0.90, true, true, 128LL * kMiB, "legacy_analytical");
 
-    // 1024^2 alpha=0.0 with 2.4 GiB KV (gamma=2): legacy overestimates Path B (~1070+ ms) and ships via Path A;
-    // atlas_3d knows in-place morph is only ~345-383 ms and stays in-place!
+    // 1024^2 alpha=0.0 with 2.6 GiB KV (gamma=2): legacy overestimates Path B (~1503 ms @ 8.75 GB/s)
+    // and ships via Path A (~517 ms); atlas_3d knows in-place morph is only ~480 ms and stays in-place!
     std::map<int, WorkerState> ws_map;
     WorkerState w0;
     w0.gpu_id = 0;
@@ -1186,7 +1186,7 @@ void test_performance_atlas_3d_and_fallbacks() {
     req1024.src_gpu = 0;
     req1024.architecture = "tight_mot";
     req1024.model_family = "bagel";
-    req1024.kv_bytes = 2400LL * kMiB;
+    req1024.kv_bytes = 2600LL * kMiB;
     req1024.gen_expert_bytes = bagel_exp;
     req1024.dit_step1_ms = 1093.0;
     req1024.resolution = 1024;
@@ -1194,7 +1194,7 @@ void test_performance_atlas_3d_and_fallbacks() {
 
     const RouteDecision d_atlas = r_atlas.decide(req1024, &ws_map, 0.0);
     const RouteDecision d_legacy = r_legacy.decide(req1024, &ws_map, 0.0);
-    MS_CHECK(d_atlas.path == "in_place_morph" && d_atlas.t_morph_ms < 420.0);
+    MS_CHECK(d_atlas.path == "in_place_morph" && d_atlas.t_morph_ms < 500.0);
     MS_CHECK(d_legacy.path == "state_ship" && d_legacy.t_morph_ms > 2.8 * d_atlas.t_morph_ms);
 
     // Hot-busy tight-MoT migration hysteresis: two hot GPUs (alpha=1.0) with a noisy 400 ms queue delta

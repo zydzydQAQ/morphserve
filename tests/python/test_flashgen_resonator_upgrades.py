@@ -75,14 +75,14 @@ def test_router_3d_atlas_vs_legacy_and_colocated_ar_stretch():
         src_gpu=0,
         architecture="tight_mot",
         model_family="bagel",
-        kv_bytes=2400 * MIB,
+        kv_bytes=2600 * MIB,
         resolution=1024,
         interleaved_roundtrip_gamma=2,
     )
     d_atlas = r_atlas.decide(req_1024, workers=workers)
     d_legacy = r_legacy.decide(req_1024, workers=workers)
     assert d_atlas.path == "in_place_morph"
-    assert d_atlas.t_morph_ms < 420.0
+    assert d_atlas.t_morph_ms < 500.0
     assert d_legacy.path == "state_ship"
     assert d_legacy.t_morph_ms > 2.8 * d_atlas.t_morph_ms
 

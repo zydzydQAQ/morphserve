@@ -289,7 +289,7 @@ CPTGRequestSpec CPTGRequestSpec::from_json(const nlohmann::json& j) {
     r.dit_step1_ms = j.value("dit_step1_ms", default_operator_profile().bagel_dit_512_step_ms);
     r.dit_total_steps = j.value("dit_total_steps", 20);
     r.resolution = j.value("resolution", 512);
-    r.interleaved_roundtrip_gamma = j.value("interleaved_roundtrip_gamma", 1);
+    r.interleaved_roundtrip_gamma = j.value("interleaved_roundtrip_gamma", 1.0);
     r.model_family = j.value("model_family", "");
     r.src_hold_credit_ms = std::max(0.0, j.value("src_hold_credit_ms", 0.0));
     r.src_lock_held = j.value("src_lock_held", false);
@@ -900,11 +900,11 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_a_ship_ms(
         (tier == "intra_half") ? concurrent : 1,
         (tier == "inter_socket") ? concurrent : 1,
         (tier == "inter_node") ? concurrent : 1);
-    const int gamma = std::max(1, req.interleaved_roundtrip_gamma);
+    const double gamma = std::max(1.0, req.interleaved_roundtrip_gamma);
     const double handoff = state_handoff_ms_.has_value()
                                ? *state_handoff_ms_
                                : topology_.handoff_ms(src_worker.gpu_id, dst_worker.gpu_id);
-    const double ship_xfer_ms = (static_cast<double>(gamma) * state_bytes / 1e9) / bw_p2p * 1000.0 + handoff;
+    const double ship_xfer_ms = (gamma * state_bytes / 1e9) / bw_p2p * 1000.0 + handoff;
 
     const std::string eff_fam = !req.model_family.empty()
                                     ? req.model_family

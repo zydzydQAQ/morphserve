@@ -8,8 +8,14 @@ import gc
 import json
 from pathlib import Path
 import time
+from typing import Any
 
-from morphserve.bench.exactness import compute_ssim_rgb, percentile as _pct, pil_sha256 as _pil_sha256
+from morphserve.bench.exactness import (
+    compute_ssim_rgb,
+    percentile as _pct,
+    pil_sha256 as _pil_sha256,
+    score_mmvet_answer,
+)
 from morphserve.kernels import (
     GpuInPlaceLoopback,
     SharedPrefixCache,
@@ -140,6 +146,48 @@ def _make_ar_task(
     )
 
 
+def _prepare_vqa_ctx(pipeline, image_path: Path, question: str):
+    from PIL import Image
+    import torch
+    from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
+
+    num_layers = pipeline.bagel.config.llm_config.num_hidden_layers
+    ctx = {"kv_lens": [0], "ropes": [0], "past_key_values": NaiveCache(num_layers)}
+    with Image.open(image_path) as raw:
+        pil_img = raw.convert("RGB")
+        pil_img.load()
+
+    def _vit_tf(v):
+        return pipeline.image_processor(images=v, return_tensors="pt").pixel_values[0]
+
+    vti, nlv, nrv = pipeline.bagel.prepare_vit_images(
+        curr_kvlens=ctx["kv_lens"],
+        curr_rope=ctx["ropes"],
+        images=[pil_img],
+        transforms=_vit_tf,
+        new_token_ids=pipeline.new_token_ids,
+    )
+    vti = {k: (v.to(pipeline.device) if torch.is_tensor(v) else v) for k, v in vti.items()}
+    for k in ("packed_indexes", "packed_key_value_indexes", "key_values_lens"):
+        vti.pop(k, None)
+    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        ctx["past_key_values"] = pipeline.bagel.forward_cache_update_vit(ctx["past_key_values"], **vti)
+    ctx["kv_lens"], ctx["ropes"] = nlv, nrv
+
+    inp, nl, nr = pipeline.bagel.prepare_prompts(
+        curr_kvlens=ctx["kv_lens"],
+        curr_rope=ctx["ropes"],
+        prompts=[question],
+        tokenizer=pipeline.tokenizer,
+        new_token_ids=pipeline.new_token_ids,
+    )
+    inp = {k: (v.to(pipeline.device) if torch.is_tensor(v) else v) for k, v in inp.items()}
+    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        ctx["past_key_values"] = pipeline.bagel.forward_cache_update_text(ctx["past_key_values"], **inp)
+    ctx["kv_lens"], ctx["ropes"] = nl, nr
+    return ctx
+
+
 def _run_dit(pipeline, main_ctx, cfg_text_ctx, cfg_img_ctx, prompt: str, steps: int = 20, seed: int = 52):
     import torch
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -172,7 +220,14 @@ def _run_dit(pipeline, main_ctx, cfg_text_ctx, cfg_img_ctx, prompt: str, steps: 
     return out.output["payload"]["image"]
 
 
-def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
+def run_validation(
+    model_dir: Path,
+    output_dir: Path,
+    steps: int = 20,
+    bench_dir: Path | None = None,
+    mmvet_items_count: int = 12,
+    mmvet_max_ar_tokens: int = 384,
+) -> dict:
     import numpy as np
     import torch
 
@@ -228,6 +283,7 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     batched_scaling: list[dict] = []
     b2_ref_tokens: dict[str, list[int]] = {}
     b1_step_ms = 0.0
+    b1_agg_tps = 0.0
     for b_width in (1, 2, 4, 8):
         interceptor.reset_ar_telemetry()
         b_sched = UnifiedPreemptiveScheduler(pipeline, mode="non_preemptive")
@@ -245,12 +301,14 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
         tb_ms = (time.perf_counter() - tb0) * 1000.0
         step_lat = b_tasks[0].inter_token_latencies_ms()
         p50_step = _pct(step_lat, 50)
+        tot_toks = sum(len(t.generated_token_ids) for t in b_tasks)
+        agg_tps = tot_toks / max(tb_ms / 1000.0, 1e-6)
         if b_width == 1:
             b1_step_ms = max(p50_step, 1e-3)
+            b1_agg_tps = max(agg_tps, 1e-6)
         if b_width == 2:
             b2_ref_tokens["ar1"] = list(b_tasks[0].generated_token_ids)
             b2_ref_tokens["ar2"] = list(b_tasks[1].generated_token_ids)
-        tot_toks = sum(len(t.generated_token_ids) for t in b_tasks)
         matched_toks = 0
         for bi, t in enumerate(b_tasks):
             ref_seq = ar_ref_tokens["ar1" if (bi % 2 == 0) else "ar2"][: len(t.generated_token_ids)]
@@ -261,7 +319,8 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
                 "step_p50_ms": p50_step,
                 "step_p99_ms": _pct(step_lat, 99),
                 "wall_ms": round(tb_ms, 2),
-                "aggregate_tok_per_s": round(tot_toks / max(tb_ms / 1000.0, 1e-6), 2),
+                "aggregate_tok_per_s": round(agg_tps, 2),
+                "wall_throughput_speedup_x": round(agg_tps / max(b1_agg_tps, 1e-6), 2),
                 "speedup_vs_serial_x": round((b_width * b1_step_ms) / max(p50_step, 1e-3), 2),
                 "q1_fast_attn_calls": interceptor.ar_q1_fast_attn_calls,
                 "greedy_token_match_pct": round(100.0 * matched_toks / max(tot_toks, 1), 2),
@@ -354,7 +413,7 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
             pipeline,
             mode=mode,
             tpot_slo_ms=slo_ms,
-            guard_ms=4.0,
+            guard_ms=12.0,
             init_layer_ms=max(layer_p50, 5.0),
             init_ar_step_ms=max(unloaded_ar_p50_ms, 5.0),
             max_ar_tokens_per_yield=1,
@@ -523,6 +582,115 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
         )
     report["test1b_strict_tpot_slo_curve"] = strict_curve_rows
 
+    # ==================== 2c. Live MM-Vet Downstream VQA Accuracy at B=1 Serial vs B=4 Concurrent Packed AR ====================
+    if bench_dir is not None and (bench_dir / "mmvet_questions.json").is_file():
+        mmvet_raw = json.loads((bench_dir / "mmvet_questions.json").read_text(encoding="utf-8"))
+        mmvet_subset = [
+            it
+            for it in mmvet_raw
+            if it.get("image_path")
+            and (bench_dir / str(it["image_path"])).is_file()
+            and str(it.get("answer", "")).strip()
+        ][: max(4, int(mmvet_items_count))]
+        # Round down to a multiple of 4 so every wave runs at full concurrent batch width B=4.
+        n_eval = (len(mmvet_subset) // 4) * 4
+        mmvet_subset = mmvet_subset[:n_eval]
+        if mmvet_subset:
+            vqa_ctxs = [
+                _prepare_vqa_ctx(pipeline, bench_dir / str(it["image_path"]), str(it["question"]))
+                for it in mmvet_subset
+            ]
+            b1_texts: list[str] = []
+            b1_tok_ids: list[list[int]] = []
+            b1_scores: list[float] = []
+            for idx_m, (it, ctx_m) in enumerate(zip(mmvet_subset, vqa_ctxs)):
+                tk1 = _make_ar_task(
+                    pipeline, ctx_m, f"mmvet_b1_{idx_m}", max_tokens=int(mmvet_max_ar_tokens), tpot_slo_ms=slo_20x
+                )
+                s1 = UnifiedPreemptiveScheduler(pipeline, mode="non_preemptive")
+                s1.schedule_ar_arrival(0.0, tk1)
+                with s1.run_session(), torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    s1.drain_remaining_ar_tasks()
+                txt1 = pipeline.tokenizer.decode(tk1.generated_token_ids) if tk1.generated_token_ids else ""
+                b1_texts.append(txt1)
+                b1_tok_ids.append(list(tk1.generated_token_ids))
+                b1_scores.append(float(score_mmvet_answer(txt1, str(it["answer"]))))
+                del tk1, s1
+
+            b4_texts: list[str] = []
+            b4_tok_ids: list[list[int]] = []
+            b4_scores: list[float] = []
+            for wave_start in range(0, len(mmvet_subset), 4):
+                wave_items = mmvet_subset[wave_start : wave_start + 4]
+                wave_ctxs = vqa_ctxs[wave_start : wave_start + 4]
+                s4 = UnifiedPreemptiveScheduler(pipeline, mode="non_preemptive")
+                wave_tasks: list[ArDecodeTask] = []
+                for j_m, ctx_m in enumerate(wave_ctxs):
+                    tk4 = _make_ar_task(
+                        pipeline,
+                        ctx_m,
+                        f"mmvet_b4_{wave_start + j_m}",
+                        max_tokens=int(mmvet_max_ar_tokens),
+                        tpot_slo_ms=slo_20x,
+                    )
+                    wave_tasks.append(tk4)
+                    s4.schedule_ar_arrival(0.0, tk4)
+                with s4.run_session(), torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    s4.drain_remaining_ar_tasks()
+                for it, tk4 in zip(wave_items, wave_tasks):
+                    txt4 = pipeline.tokenizer.decode(tk4.generated_token_ids) if tk4.generated_token_ids else ""
+                    b4_texts.append(txt4)
+                    b4_tok_ids.append(list(tk4.generated_token_ids))
+                    b4_scores.append(float(score_mmvet_answer(txt4, str(it["answer"]))))
+                del wave_tasks, s4
+
+            item_rows = []
+            tok_match_pcts: list[float] = []
+            exact_text_matches = 0
+            for idx_m, it in enumerate(mmvet_subset):
+                t1_ids, t4_ids = b1_tok_ids[idx_m], b4_tok_ids[idx_m]
+                common_n = max(1, max(len(t1_ids), len(t4_ids)))
+                matched_n = sum(1 for a, b in zip(t1_ids, t4_ids) if a == b)
+                tok_match_pcts.append(100.0 * matched_n / common_n)
+                if b1_texts[idx_m] == b4_texts[idx_m]:
+                    exact_text_matches += 1
+                item_rows.append(
+                    {
+                        "id": it.get("id", f"mmvet_{idx_m}"),
+                        "expected": str(it["answer"]),
+                        "b1_score": b1_scores[idx_m],
+                        "b4_score": b4_scores[idx_m],
+                        "b1_tokens": len(t1_ids),
+                        "b4_tokens": len(t4_ids),
+                        "b1_think_closed": "</think>" in b1_texts[idx_m].lower(),
+                        "b4_think_closed": "</think>" in b4_texts[idx_m].lower(),
+                        "b1_tail": b1_texts[idx_m][-160:],
+                        "b4_tail": b4_texts[idx_m][-160:],
+                    }
+                )
+            b1_mean_pct = round(100.0 * sum(b1_scores) / len(b1_scores), 2)
+            b4_mean_pct = round(100.0 * sum(b4_scores) / len(b4_scores), 2)
+            report["test3_mmvet_batched_ar_accuracy"] = {
+                "num_items": len(mmvet_subset),
+                "batch_size": 4,
+                "max_ar_tokens": int(mmvet_max_ar_tokens),
+                "b1_mmvet_score_pct": b1_mean_pct,
+                "b4_mmvet_score_pct": b4_mean_pct,
+                "b4_vs_b1_delta_pct": round(b4_mean_pct - b1_mean_pct, 2),
+                "b1_think_closed_pct": round(
+                    100.0 * sum(1 for t in b1_texts if "</think>" in t.lower()) / len(b1_texts), 1
+                ),
+                "b4_think_closed_pct": round(
+                    100.0 * sum(1 for t in b4_texts if "</think>" in t.lower()) / len(b4_texts), 1
+                ),
+                "b4_vs_b1_exact_text_match_pct": round(100.0 * exact_text_matches / len(mmvet_subset), 1),
+                "b4_vs_b1_mean_token_match_pct": round(sum(tok_match_pcts) / len(tok_match_pcts), 2),
+                "items": item_rows,
+            }
+            del vqa_ctxs
+            gc.collect()
+            torch.cuda.empty_cache()
+
     # ==================== 3. Full Single-GPU Stack Composition (Module 1 + Module 3 + Module 4!) ====================
     loopback = GpuInPlaceLoopback(pipeline)
     ref_u8 = torch.from_numpy(np.array(ref_dit_img.convert("RGB"), dtype=np.uint8, copy=True)).permute(2, 0, 1).to(device)
@@ -584,18 +752,22 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     vmm_solo_p50_ms = _pct(vmm_solo_tpots, 50)
     vmm_solo_p99_ms = _pct(vmm_solo_tpots, 99)
     vmm_solo_exact = vmm_solo_ar.generated_token_ids == ar_ref_tokens["ar1"][: len(vmm_solo_ar.generated_token_ids)]
+    vmm_solo_regions = int(vmm_solo_ar.kv_cache.allocated_regions)
+    vmm_solo_mapped_mib = round(float(vmm_solo_ar.kv_cache.mapped_bytes) / (1024.0**2), 2)
     vmm_solo_ar.kv_cache.close()
     report["solo_baselines"]["vmm_unloaded_ar_tpot_p50_ms"] = vmm_solo_p50_ms
     report["solo_baselines"]["vmm_unloaded_ar_tpot_p99_ms"] = vmm_solo_p99_ms
     report["solo_baselines"]["vmm_ar_kv_step_overhead_ms"] = round(max(0.0, vmm_solo_p50_ms - unloaded_ar_p50_ms), 2)
     report["solo_baselines"]["vmm_solo_ar_bit_exact"] = vmm_solo_exact
+    report["solo_baselines"]["vmm_solo_ar_allocated_regions"] = vmm_solo_regions
+    report["solo_baselines"]["vmm_solo_ar_mapped_mib"] = vmm_solo_mapped_mib
 
     interceptor.reset_ar_telemetry()
     stack_sched = UnifiedPreemptiveScheduler(
         pipeline,
         mode="layer_chunk",
         tpot_slo_ms=slo_20x,
-        guard_ms=4.0,
+        guard_ms=12.0,
         init_layer_ms=max(layer_p50, 8.0),
         init_ar_step_ms=max(unloaded_ar_p50_ms, 5.0),
         pager=pager,
@@ -648,6 +820,14 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     lc15_res = policy_results[2]
     lc20_res = policy_results[3]
     b4_row = next((r for r in batched_scaling if r["batch_size"] == 4), None)
+    mmvet_b_rep = report.get("test3_mmvet_batched_ar_accuracy")
+    mmvet_b_ok = True
+    if isinstance(mmvet_b_rep, dict):
+        mmvet_b_ok = (
+            float(mmvet_b_rep.get("b1_mmvet_score_pct", 0.0)) >= 25.0
+            and abs(float(mmvet_b_rep.get("b4_vs_b1_delta_pct", 100.0))) <= 12.0
+        )
+
     all_pass = (
         all(
             r["dit_bit_exact"]
@@ -663,6 +843,9 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
         and all(r["dit_bit_exact"] for r in strict_curve_rows)
         and any(r["max_microbatch_size"] >= 2 for r in strict_curve_rows)
         and report["solo_baselines"].get("vmm_solo_ar_bit_exact", False)
+        and report["solo_baselines"].get("vmm_solo_ar_allocated_regions") == 28
+        and float(report["solo_baselines"].get("vmm_solo_ar_mapped_mib", 999.0)) <= 56.5
+        and mmvet_b_ok
         and report["test2_full_m1_m3_m4_stack"]["m1_transient_reclaimed"]
         and report["test2_full_m1_m3_m4_stack"]["m1_overflow_creates"] == 0
         and report["test2_full_m1_m3_m4_stack"]["m1_vmm_inplace_ar_appends"] > 0
@@ -705,6 +888,7 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
                     for r in policy_results
                 ],
                 "strict_curve": report["test1b_strict_tpot_slo_curve"],
+                "mmvet_batched_ar": report.get("test3_mmvet_batched_ar_accuracy"),
                 "full_stack": report["test2_full_m1_m3_m4_stack"],
             },
             ensure_ascii=False,
@@ -719,8 +903,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--steps", type=int, default=20)
+    parser.add_argument("--bench-dir", type=Path, default=None)
+    parser.add_argument("--mmvet-items", type=int, default=12)
+    parser.add_argument("--mmvet-max-tokens", type=int, default=384)
     args = parser.parse_args(argv)
-    rep = run_validation(args.model_dir, args.output_dir, steps=args.steps)
+    rep = run_validation(
+        args.model_dir,
+        args.output_dir,
+        steps=args.steps,
+        bench_dir=args.bench_dir,
+        mmvet_items_count=args.mmvet_items,
+        mmvet_max_ar_tokens=args.mmvet_max_tokens,
+    )
     return 0 if rep.get("status") == "ok" else 2
 
 

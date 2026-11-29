@@ -1971,6 +1971,25 @@ void ms_ctrl_destroy(ms_ctrl_t* c) {
     delete c;
 }
 
+void ms_ctrl_observe_session_end(ms_ctrl_t* c, const char* session_id) {
+    clear_err();
+    if (!c || !c->impl || !session_id) {
+        return;
+    }
+    try {
+        c->impl->observe_session_end(std::string(session_id));
+    } catch (...) {
+    }
+}
+
+double ms_ctrl_causal_roundtrip_gamma(const ms_ctrl_t* c) {
+    clear_err();
+    if (!c || !c->impl) {
+        return 1.5;
+    }
+    return c->impl->causal_roundtrip_gamma();
+}
+
 char* ms_ctrl_plan_turn_transition_json(ms_ctrl_t* c, const char* req_json) {
     clear_err();
     if (!c || !c->impl) {
@@ -1991,8 +2010,6 @@ char* ms_ctrl_plan_turn_transition_json(ms_ctrl_t* c, const char* req_json) {
             j.value("modality_plan", std::string("dit_t2i")),
             j.value("height", 512),
             j.value("dit_steps", 20),
-            j.value("has_more_turns", false),
-            j.value("has_more_edits", false),
             j.value("now_ms", 0.0),
             parse_bool_map(j, "gpu_busy"),
             j.value("src_lock_held", false),
@@ -2039,8 +2056,6 @@ char* ms_ctrl_plan_turn_transition_readonly_json(const ms_ctrl_t* c, const char*
             j.value("modality_plan", std::string("dit_t2i")),
             j.value("height", 512),
             j.value("dit_steps", 20),
-            j.value("has_more_turns", false),
-            j.value("has_more_edits", false),
             j.value("now_ms", 0.0),
             has_ext ? &ext : nullptr,
             parse_bool_map(j, "gpu_busy"),

@@ -130,37 +130,95 @@ _MMVET_STOPWORDS = frozenset(
 )
 
 
+_MMVET_NUM_WORDS: dict[str, str] = {
+    "zero": "0",
+    "one": "1",
+    "two": "2",
+    "three": "3",
+    "four": "4",
+    "five": "5",
+    "six": "6",
+    "seven": "7",
+    "eight": "8",
+    "nine": "9",
+    "ten": "10",
+    "eleven": "11",
+    "twelve": "12",
+    "thirteen": "13",
+    "fourteen": "14",
+    "fifteen": "15",
+    "sixteen": "16",
+    "seventeen": "17",
+    "eighteen": "18",
+    "nineteen": "19",
+    "twenty": "20",
+    "thirty": "30",
+    "forty": "40",
+    "fifty": "50",
+    "sixty": "60",
+    "seventy": "70",
+    "eighty": "80",
+    "ninety": "90",
+}
+
+
+def _extract_mmvet_final_answer(text: str) -> str:
+    """Strip chat/thinking wrappers and prefer the final post-`</think>` answer when present."""
+    cleaned = re.sub(r"<\|(?:im_start|im_end|endoftext)\|>", " ", text or "")
+    if "</think>" in cleaned.lower():
+        parts = re.split(r"</think>", cleaned, flags=re.IGNORECASE)
+        tail = re.sub(r"</?think>", " ", parts[-1], flags=re.IGNORECASE).strip()
+        if tail:
+            return tail
+    return re.sub(r"</?think>", " ", cleaned, flags=re.IGNORECASE).strip()
+
+
 def _normalize_mmvet_token(text: str) -> str:
-    cleaned = re.sub(r"(?<=\d),(?=\d)", "", text.lower())
+    cleaned = text.lower().replace("%", " percent ")
+    cleaned = re.sub(r"(?<=\d),(?=\d)", "", cleaned)
     cleaned = re.sub(r"(?<!\d)\.|\.(?!\d)", " ", cleaned)
     # Preserve numeric minus signs (`-1`, `-5`) and numeric fractions (`5/4`) while separating punctuation.
     cleaned = re.sub(r"(?<![\s(^])-(?=\d)", " -", cleaned)
     cleaned = re.sub(r"-(?!\d)", " ", cleaned)
     cleaned = re.sub(r"(?<!\d)/|/(?!\d)", " ", cleaned)
     cleaned = re.sub(r"[^\w\s.\-/]", " ", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    toks = [_MMVET_NUM_WORDS.get(tok, tok) for tok in cleaned.split()]
+    return " ".join(toks).strip()
+
+
+def _token_matches_mmvet(term_tok: str, pred_tokens: set[str]) -> bool:
+    if term_tok in pred_tokens:
+        return True
+    if len(term_tok) >= 4:
+        if term_tok.endswith("s") and term_tok[:-1] in pred_tokens:
+            return True
+        if f"{term_tok}s" in pred_tokens:
+            return True
+    return False
 
 
 def _mmvet_term_score(pred_norm: str, pred_tokens: set[str], term: str) -> float:
     if f" {term} " in pred_norm:
         return 1.0
     toks = term.split()
-    if len(toks) < 2:
-        return 0.0
+    if len(toks) == 1:
+        return 1.0 if _token_matches_mmvet(toks[0], pred_tokens) else 0.0
     content = [t for t in toks if t not in _MMVET_STOPWORDS] or toks
-    matched = sum(1 for t in content if t in pred_tokens)
+    matched = sum(1 for t in content if _token_matches_mmvet(t, pred_tokens))
     return matched / float(len(content))
 
 
 def score_mmvet_answer(prediction: str, expected_answer: str) -> float:
     """Evaluate MMVet VQA answer against `<AND>` / `<OR>` structured ground-truth rubric (`[0.0, 1.0]`).
 
-    Uses exact word-boundary matching for short/numeric terms (preserving negative signs & fractions)
-    and normalized content-token recall for multi-word reference phrases.
+    Extracts post-`</think>` final answers (when emitted by CoT models such as BAGEL-7B-MoT),
+    normalizes number words and percentages, uses word-boundary matching for short/numeric terms
+    (preserving negative signs & fractions), and computes normalized content-token recall for
+    multi-word reference phrases.
     """
     if not expected_answer.strip():
-        return 1.0 if prediction.strip() else 0.0
-    pred_clean = _normalize_mmvet_token(prediction)
+        return 1.0 if _extract_mmvet_final_answer(prediction) else 0.0
+    pred_clean = _normalize_mmvet_token(_extract_mmvet_final_answer(prediction))
     pred_norm = f" {pred_clean} "
     pred_tokens = set(pred_clean.split())
     or_groups = [g.strip() for g in expected_answer.split("<OR>") if g.strip()]

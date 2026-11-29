@@ -1309,7 +1309,6 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
                     "prompt": "inspect",
                     "image_paths": ["x.png"],
                     "_slo_intact": True,
-                    "_rem_turns": 2,
                     "_slo_budget_ms": 2035.0,
                     "_worker_recv_s": now_s,
                 },
@@ -1319,7 +1318,6 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
                     "prompt": "plan 1",
                     "image_paths": [],
                     "_slo_intact": True,
-                    "_rem_turns": 3,
                     "_slo_budget_ms": 250.0,
                     "_worker_recv_s": now_s,
                 },
@@ -1329,7 +1327,6 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
                     "prompt": "plan 2",
                     "image_paths": [],
                     "_slo_intact": True,
-                    "_rem_turns": 3,
                     "_slo_budget_ms": 250.0,
                     "_worker_recv_s": now_s,
                 },
@@ -1633,7 +1630,7 @@ def test_internvlu_dit_slo_budget_preemption_guard(tmp_path: Path) -> None:
 
         # 1. Low-slack SLO-intact 512px DiT (`slack=1200 < 2400`) MUST NOT preempt!
         now_s = time.perf_counter()
-        polled_low = [[{"cmd_id": "ar_fresh", "ctx_id": "c1", "prompt": "p", "image_paths": [], "_slo_intact": True, "_rem_turns": 2, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s}]]
+        polled_low = [[{"cmd_id": "ar_fresh", "ctx_id": "c1", "prompt": "p", "image_paths": [], "_slo_intact": True, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s}]]
         acks_low: list[dict[str, Any]] = []
         r1 = ad.generate_dit(
             "dit_s",
@@ -1647,8 +1644,8 @@ def test_internvlu_dit_slo_budget_preemption_guard(tmp_path: Path) -> None:
         served_ids.clear()
         polled_mix = [
             [
-                {"cmd_id": "ar_exp", "ctx_id": "c2", "prompt": "old", "image_paths": ["a.png"], "_slo_intact": False, "_rem_turns": 2, "_slo_budget_ms": 100.0, "_worker_recv_s": now_s - 5.0},
-                {"cmd_id": "ar_ok", "ctx_id": "c3", "prompt": "fresh", "image_paths": [], "_slo_intact": True, "_rem_turns": 2, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s},
+                {"cmd_id": "ar_exp", "ctx_id": "c2", "prompt": "old", "image_paths": ["a.png"], "_slo_intact": False, "_slo_budget_ms": 100.0, "_worker_recv_s": now_s - 5.0},
+                {"cmd_id": "ar_ok", "ctx_id": "c3", "prompt": "fresh", "image_paths": [], "_slo_intact": True, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s},
             ]
         ]
         acks_mix: list[dict[str, Any]] = []
@@ -1664,7 +1661,7 @@ def test_internvlu_dit_slo_budget_preemption_guard(tmp_path: Path) -> None:
         # 3. Slightly-aged AR from an SLO-intact session IS rescued when DiT slack is generous (`5000 >= 4000`),
         #    but skipped when DiT slack is tight (`2500 < 4000`) to protect the DiT SLO margin.
         polled_aged_hi = [
-            [{"cmd_id": "ar_intact_aged", "ctx_id": "c4", "prompt": "p", "image_paths": [], "_slo_intact": True, "_rem_turns": 2, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s - 0.5}]
+            [{"cmd_id": "ar_intact_aged", "ctx_id": "c4", "prompt": "p", "image_paths": [], "_slo_intact": True, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s - 0.5}]
         ]
         acks_aged_hi: list[dict[str, Any]] = []
         r3 = ad.generate_dit(
@@ -1677,7 +1674,7 @@ def test_internvlu_dit_slo_budget_preemption_guard(tmp_path: Path) -> None:
         assert [a["cmd_id"] for a in acks_aged_hi] == ["ar_intact_aged"]
 
         polled_aged_lo = [
-            [{"cmd_id": "ar_intact_aged_lo", "ctx_id": "c5", "prompt": "p", "image_paths": [], "_slo_intact": True, "_rem_turns": 2, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s - 0.5}]
+            [{"cmd_id": "ar_intact_aged_lo", "ctx_id": "c5", "prompt": "p", "image_paths": [], "_slo_intact": True, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s - 0.5}]
         ]
         acks_aged_lo: list[dict[str, Any]] = []
         r4 = ad.generate_dit(

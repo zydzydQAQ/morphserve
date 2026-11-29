@@ -28,7 +28,7 @@ struct CPTGRequestSpec {
     double dit_step1_ms = 287.0;
     int dit_total_steps = 20;
     int resolution = 512;
-    int interleaved_roundtrip_gamma = 1;
+    double interleaved_roundtrip_gamma = 1.0;
     std::string model_family;  // optional ("bagel" | "internvl_u"); inferred from architecture if empty
     double src_hold_credit_ms = 0.0;  // 1-job hysteresis credit when caller already holds warm src GPU lock
     bool src_lock_held = false;       // true when caller holds src_gpu lock and can start locally with 0 ms wait

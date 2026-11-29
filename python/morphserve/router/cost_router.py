@@ -30,7 +30,7 @@ class CPTGRequestSpec:
     dit_step1_ms: float | None = None
     dit_total_steps: int = 20
     resolution: int = 512
-    interleaved_roundtrip_gamma: int = 1
+    interleaved_roundtrip_gamma: float = 1.0
     model_family: str = ""
 
     def __post_init__(self) -> None:
@@ -60,7 +60,7 @@ class CPTGRequestSpec:
             "dit_step1_ms": float(self.dit_step1_ms or 0.0),
             "dit_total_steps": int(self.dit_total_steps),
             "resolution": int(self.resolution),
-            "interleaved_roundtrip_gamma": int(self.interleaved_roundtrip_gamma),
+            "interleaved_roundtrip_gamma": float(self.interleaved_roundtrip_gamma),
             "model_family": str(self.model_family),
         }
 

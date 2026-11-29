@@ -77,7 +77,9 @@ void configure_static_fission_ranks(
     cfg.use_idle_kv_swap = false;
     cfg.preemption_mode = "non_preemptive";
     cfg.cost_model_mode = "legacy_analytical";
-    cfg.gpu_queue_mode = "fcfs";
+    cfg.gpu_queue_mode = "memory_slack";
+    cfg.gpu_queue_max_aging_ms = 45000.0;
+    cfg.gpu_queue_max_bypasses = 5;
     cfg.kv_eviction_mode = "swap";
     for (int g = 0; g < num_gpus; ++g) {
         const bool is_und = std::find(cfg.static_und_ranks.begin(), cfg.static_und_ranks.end(), g) !=
@@ -460,7 +462,9 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.use_idle_kv_swap = (policy_name == "monolithic_kv_swap");
         cfg.preemption_mode = "non_preemptive";
         cfg.cost_model_mode = "legacy_analytical";
-        cfg.gpu_queue_mode = "fcfs";
+        cfg.gpu_queue_mode = "memory_slack";
+        cfg.gpu_queue_max_aging_ms = 45000.0;
+        cfg.gpu_queue_max_bypasses = 5;
         cfg.kv_eviction_mode = "swap";
         for (int g = 0; g < num_gpus; ++g) {
             cfg.initial_alphas[g] = 1.0;
@@ -483,7 +487,9 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.use_idle_kv_swap = false;
         cfg.preemption_mode = "non_preemptive";
         cfg.cost_model_mode = "legacy_analytical";
-        cfg.gpu_queue_mode = "fcfs";
+        cfg.gpu_queue_mode = "memory_slack";
+        cfg.gpu_queue_max_aging_ms = 45000.0;
+        cfg.gpu_queue_max_bypasses = 5;
         cfg.kv_eviction_mode = "swap";
         for (int g = 0; g < num_gpus; ++g) {
             cfg.initial_alphas[g] = ((g % 2) == 0) ? 0.0 : 1.0;
@@ -530,7 +536,9 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.use_idle_kv_swap = false;
         cfg.preemption_mode = "non_preemptive";
         cfg.cost_model_mode = "legacy_analytical";
-        cfg.gpu_queue_mode = "fcfs";
+        cfg.gpu_queue_mode = "memory_slack";
+        cfg.gpu_queue_max_aging_ms = 45000.0;
+        cfg.gpu_queue_max_bypasses = 5;
         cfg.kv_eviction_mode = "swap";
         for (int g = 0; g < num_gpus; ++g) {
             cfg.initial_alphas[g] = 0.0;

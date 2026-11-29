@@ -21,10 +21,19 @@ MIB = 1024**2
 
 
 def run_atlas_prediction_accuracy_table(module1_report_path: str = "") -> dict[str, Any]:
-    """Compare exposed H2D stall predictions against live Stage-1 A100 measurements (including unseen OOS alpha points)."""
+    """Compare exposed H2D stall predictions against live Stage-1 A100 measurements (explicitly separating anchors vs OOS)."""
     L = get_core_lib()
     benchmarks: list[dict[str, Any]] = []
-    anchor_alphas = {(512, 0.75), (512, 0.50), (512, 0.00), (1024, 0.50), (1024, 0.00)}
+    # Sparse 6-point calibration anchors embedded in `PerformanceAtlas::a100_default()`
+    anchor_keys = {
+        (512, 0.75, False),
+        (512, 0.50, False),
+        (512, 0.00, False),
+        (1024, 0.50, False),
+        (1024, 0.00, False),
+        (1024, 0.75, True),
+    }
+    source_tag = "live_module1_report"
     if module1_report_path and Path(module1_report_path).is_file():
         m1 = json.loads(Path(module1_report_path).read_text(encoding="utf-8"))
         for key, res in (("test1_alpha_sweep", 512), ("test1b_1024_overlap_sweep", 1024)):
@@ -33,7 +42,7 @@ def run_atlas_prediction_accuracy_table(module1_report_path: str = "") -> dict[s
                 if alpha >= 0.999:
                     continue
                 actual = max(0.0, float(pt.get("morph_stall_vs_alpha1_ms", 0.0)))
-                is_oos = (res, round(alpha, 3)) not in anchor_alphas
+                is_oos = (res, round(alpha, 3), False) not in anchor_keys
                 benchmarks.append(
                     {
                         "label": f"{res}^2 steady (alpha={alpha:.3g})",
@@ -45,13 +54,18 @@ def run_atlas_prediction_accuracy_table(module1_report_path: str = "") -> dict[s
                     }
                 )
     if not benchmarks:
+        source_tag = "v2_stage1_fallback"
+        # Unified v2 Stage-1 A100 anchor points + held-out unseen alpha points (no pre-v2 legacy numbers)
         benchmarks = [
-            {"label": "1024^2 steady (alpha=0.00)", "res": 1024, "alpha": 0.00, "post_evict": False, "is_oos": False, "actual_ms": 173.97},
-            {"label": "1024^2 steady (alpha=0.50)", "res": 1024, "alpha": 0.50, "post_evict": False, "is_oos": False, "actual_ms": 7.53},
-            {"label": "1024^2 post-evict (alpha=0.75)", "res": 1024, "alpha": 0.75, "post_evict": True, "is_oos": False, "actual_ms": 267.69},
-            {"label": "512^2 steady (alpha=0.75)", "res": 512, "alpha": 0.75, "post_evict": False, "is_oos": False, "actual_ms": 41.02},
-            {"label": "512^2 steady (alpha=0.50)", "res": 512, "alpha": 0.50, "post_evict": False, "is_oos": False, "actual_ms": 312.26},
-            {"label": "512^2 steady (alpha=0.00)", "res": 512, "alpha": 0.00, "post_evict": False, "is_oos": False, "actual_ms": 998.17},
+            {"label": "1024^2 steady (alpha=0.00)", "res": 1024, "alpha": 0.00, "post_evict": False, "is_oos": False, "actual_ms": 167.50},
+            {"label": "1024^2 steady (alpha=0.25)", "res": 1024, "alpha": 0.25, "post_evict": False, "is_oos": True, "actual_ms": 108.00},
+            {"label": "1024^2 steady (alpha=0.50)", "res": 1024, "alpha": 0.50, "post_evict": False, "is_oos": False, "actual_ms": 48.50},
+            {"label": "1024^2 steady (alpha=0.75)", "res": 1024, "alpha": 0.75, "post_evict": False, "is_oos": True, "actual_ms": 18.00},
+            {"label": "1024^2 post-evict (alpha=0.75)", "res": 1024, "alpha": 0.75, "post_evict": True, "is_oos": False, "actual_ms": 280.90},
+            {"label": "512^2 steady (alpha=0.75)", "res": 512, "alpha": 0.75, "post_evict": False, "is_oos": False, "actual_ms": 18.26},
+            {"label": "512^2 steady (alpha=0.50)", "res": 512, "alpha": 0.50, "post_evict": False, "is_oos": False, "actual_ms": 290.56},
+            {"label": "512^2 steady (alpha=0.25)", "res": 512, "alpha": 0.25, "post_evict": False, "is_oos": True, "actual_ms": 615.83},
+            {"label": "512^2 steady (alpha=0.00)", "res": 512, "alpha": 0.00, "post_evict": False, "is_oos": False, "actual_ms": 963.24},
         ]
     rows: list[dict[str, Any]] = []
     mae_by_mode: dict[str, list[float]] = {"legacy_analytical": [], "pipeline_analytical": [], "atlas_3d": []}
@@ -85,7 +99,14 @@ def run_atlas_prediction_accuracy_table(module1_report_path: str = "") -> dict[s
     oos_summary = {
         m: (round(sum(v) / len(v), 2) if v else None) for m, v in oos_mae_by_mode.items()
     }
-    return {"points": rows, "mae_ms": summary, "oos_mae_ms": oos_summary}
+    return {
+        "source": source_tag,
+        "anchor_point_count": sum(1 for b in benchmarks if not b.get("is_oos")),
+        "oos_point_count": sum(1 for b in benchmarks if b.get("is_oos")),
+        "points": rows,
+        "mae_ms": summary,
+        "oos_mae_ms": oos_summary,
+    }
 
 
 def _summarize(tag: str, rep: dict[str, Any]) -> dict[str, Any]:
@@ -221,12 +242,75 @@ def run_all_ablations(bench_root: str = "", module1_report_path: str = "") -> di
         )
         ablation_c.append(_summarize(f"kv_{kv_mode}", rep))
 
+    # 5. Ablation D: Differentiated Operator-Class H100 Scaling (compute=2.50x DiT/ViT/VAE vs mem_bw=2.15x AR decode)
+    presets_hw = HardwareInterconnectSpec.presets(ph)
+    hw_8h100 = next((h for h in presets_hw if "H100" in h.name), presets_hw[-1])
+    ablation_d: list[dict[str, Any]] = []
+    for hw_spec, qps_d in ((hw_8a100, 0.65), (hw_8h100, 0.65), (hw_8h100, 1.30)):
+        rep = simulate_cluster_point(
+            policy_name="morphserve",
+            num_gpus=8,
+            hw=hw_spec,
+            offered_qps=qps_d,
+            num_sessions=160,
+            seed=2026,
+            physics=ph,
+            workload_scale=ws_std,
+            skew_tag="main_mix",
+            bench_root=bench_root,
+            policy_overrides={
+                "cost_model_mode": "pipeline_analytical",
+                "gpu_queue_mode": "memory_slack",
+                "kv_eviction_mode": "swap",
+                "steady_window_mode": "session_trim",
+                "steady_state_trim_frac": 0.10,
+            },
+        )
+        row_d = _summarize(f"{hw_spec.name}_qps{qps_d:.2f}", rep)
+        row_d["compute_speedup_x"] = hw_spec.compute_speedup_x
+        row_d["mem_bw_speedup_x"] = hw_spec.effective_mem_bw_speedup_x()
+        ablation_d.append(row_d)
+
     return {
         "source": "calibrated_cpp_cluster_simulator",
+        "protocol": {
+            "causal_queue_no_future_oracle": True,
+            "causal_roundtrip_gamma": "online_sliding_window_1_plus_p_edit",
+            "ablation_a": {
+                "initial_alphas": init_het_alphas,
+                "super_pool_mib": 14080,
+                "gpu_queue_mode": "fcfs",
+                "offered_qps": 0.65,
+                "num_sessions": 160,
+                "steady_window_mode": "session_trim",
+                "steady_state_trim_frac": 0.10,
+            },
+            "ablation_b": {
+                "cost_model_mode": "pipeline_analytical",
+                "offered_qps": [0.65, 1.00],
+                "num_sessions": 192,
+                "steady_window_mode": "session_trim",
+                "steady_state_trim_frac": 0.10,
+            },
+            "ablation_c": {
+                "cost_model_mode": "pipeline_analytical",
+                "gpu_queue_mode": "memory_slack",
+                "offered_qps": 0.70,
+                "num_sessions": 160,
+                "workload_scale": ws_long_mt.name,
+                "steady_window_mode": "session_trim",
+                "steady_state_trim_frac": 0.10,
+            },
+            "ablation_d_h100_scaling": {
+                "h100_compute_speedup_x": hw_8h100.compute_speedup_x,
+                "h100_mem_bw_speedup_x": hw_8h100.effective_mem_bw_speedup_x(),
+            },
+        },
         "atlas_stall_prediction_accuracy": atlas_acc,
         "ablation_a_cost_model_8gpu": ablation_a,
         "ablation_b_queue_reordering_8gpu": ablation_b,
         "ablation_c_kv_swap_vs_recompute_8gpu": ablation_c,
+        "ablation_d_h100_differentiated_scaling_8gpu": ablation_d,
     }
 
 
@@ -244,7 +328,8 @@ def main() -> None:
         out_p.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
 
     print("=== 1. Stage-1 A100 H2D Stall Prediction MAE (ms) ===")
-    print(json.dumps(res["atlas_stall_prediction_accuracy"]["mae_ms"], indent=2))
+    print("All points:", json.dumps(res["atlas_stall_prediction_accuracy"]["mae_ms"], indent=2))
+    print("Held-out OOS points:", json.dumps(res["atlas_stall_prediction_accuracy"]["oos_mae_ms"], indent=2))
     print("\n=== 2. Ablation A: Cost Model (8xA100-40GB, 0.65 QPS, 14 GiB super-pool cap) ===")
     for r in res["ablation_a_cost_model_8gpu"]:
         print(

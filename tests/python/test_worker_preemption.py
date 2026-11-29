@@ -709,3 +709,52 @@ def test_module4_mixed_trials_aggregation_and_per_trial_parity_gate() -> None:
     agg_bad = _aggregate_mixed_trials(mixed_bad, num_trials=3)
     assert agg_bad["ar_parity_all_trials_ok"] is False
     assert _trial_ar_exact_or_staggered_parity(mixed_bad[1]) is False
+
+
+def test_preemption_session_dit_slo_guard_defers_infeasible_ar_to_post_dit() -> None:
+    """Verify `can_poll_cmds` / `can_admit_cmd` protect intact DiT turns by rejecting infeasible AR commands
+    into `rejected_cmds` (leaving them un-acked for WorkerRuntime post-DiT drain) without aborting them."""
+    pipe = _make_pure_python_stub_pipeline(num_layers=8)
+    sched = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk")
+    assert abs(sched.tpot_slo_ms - 101.4) < 1e-6
+    assert abs(sched.guard_ms - 12.0) < 1e-6
+
+    inbox = [
+        {"cmd_id": "ar_short", "ctx_id": "c1", "max_ar_tokens": 8},
+        {"cmd_id": "ar_long", "ctx_id": "c2", "max_ar_tokens": 128},
+    ]
+    admitted: list[str] = []
+    aborted: list[str] = []
+
+    def _poll() -> list[dict[str, Any]]:
+        out = list(inbox)
+        inbox.clear()
+        return out
+
+    def _admit(cmd: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, str]:
+        admitted.append(str(cmd["cmd_id"]))
+        t = ArDecodeTask(
+            req_id=str(cmd["cmd_id"]),
+            kv_cache=None,
+            curr_tokens=None,
+            pos_ids=None,
+            max_tokens=1,
+            end_token_id=None,
+            tpot_slo_ms=101.4,
+            arrival_time_s=now_s,
+            last_step_time_s=now_s,
+        )
+        t.finished = True
+        return t, str(cmd["cmd_id"])
+
+    with PreemptionSession(
+        sched,
+        poll_cmds=_poll,
+        admit_cmd=_admit,
+        can_admit_cmd=lambda cmd: int(cmd.get("max_ar_tokens", 0)) <= 32,
+        on_abort_cmd=lambda cmd, _exc: aborted.append(str(cmd["cmd_id"])),
+    ) as ps:
+        sched.admit_due_arrivals(sched.begin_session_clock())
+        assert admitted == ["ar_short"]
+        assert [c["cmd_id"] for c in ps.rejected_cmds] == ["ar_long"]
+    assert aborted == []

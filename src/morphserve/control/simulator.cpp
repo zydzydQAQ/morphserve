@@ -289,17 +289,20 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
     const PolicyConfig policy = PolicyConfig::from_preset(policy_name, num_gpus, overrides);
     const ClusterTopologyProfile topo = hw.to_topology(num_gpus);
     auto pacer = std::make_shared<runtime::HalfNodeH2DPacer>(topo.gpu_to_group_map(), 1);
-    const double sp = hw.compute_speedup_x;
+    const double sp = std::max(0.1, hw.compute_speedup_x);
+    const double sp_membw = std::max(0.1, (hw.mem_bw_speedup_x > 0.0) ? hw.mem_bw_speedup_x : hw.compute_speedup_x);
     const double cscale = ws.compute_scale;
     const double slo_time_scale = cscale / sp;
+    const double ar_tpot_time_scale = cscale / sp_membw;
 
     const PerformanceAtlas gt_atlas = PerformanceAtlas::a100_default();
+    // Host-CPU / CUDA-driver `cuMemSetAccess` map ioctl latency is host/PCIe-MMIO bound (not Tensor Core scaled).
     auto router = std::make_shared<DualPathMorphRouter>(
         topo,
         pacer,
         default_operator_profile(),
         std::nullopt,
-        (ph.vmm_full_expert_map_ms * ws.weight_scale) / sp,
+        ph.vmm_full_expert_map_ms * ws.weight_scale,
         0.90,
         true,
         true,
@@ -308,10 +311,14 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
         gt_atlas);
     MorphControlEngine ctrl(policy, topo, router);
 
+    // Operator-class differentiated roofline scaling:
+    //   - HBM memory-bandwidth-bound (`sp_membw`): AR decode steps, KV attention HBM reads, GPU KV pack.
+    //   - Compute-bound (`sp`): DiT denoising steps/layers, ViT, FLUX VAE encode/decode, AR prefill.
+    //   - Host/driver-bound (`1.0x`): CUDA VMM map ioctls, CPU Pillow loopback prep.
     const double vmm_ar_ovh = policy.use_tripool_vmm ? ph.vmm_ar_kv_step_overhead_ms : 0.0;
-    const double ar_tok_p50_ms = ((ph.ar_unloaded_tpot_p50_ms + vmm_ar_ovh) * cscale) / sp;
-    const double ar_tok_p99_ms = ((ph.ar_unloaded_tpot_p99_ms + vmm_ar_ovh) * cscale) / sp;
-    const double ar_batch2_step_ms = ((ph.ar_batched2_step_p50_ms + vmm_ar_ovh) * cscale) / sp;
+    const double ar_tok_p50_ms = ((ph.ar_unloaded_tpot_p50_ms + vmm_ar_ovh) * cscale) / sp_membw;
+    const double ar_tok_p99_ms = ((ph.ar_unloaded_tpot_p99_ms + vmm_ar_ovh) * cscale) / sp_membw;
+    const double ar_batch2_step_ms = ((ph.ar_batched2_step_p50_ms + vmm_ar_ovh) * cscale) / sp_membw;
     const double ar_prefill_ms = (ph.ar_prefill_ms * cscale) / sp;
     const double vae512_ms = (ph.vae_512_ms * ws.vae_spike_scale) / sp;
     const double vae1024_ms = (ph.vae_1024_ms * ws.vae_spike_scale) / sp;
@@ -326,7 +333,7 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
     const double dit1024_step_ms = (ph.dit_1024_step_ms * cscale) / sp;
     const double dit1024_base_core_20_ms = std::max(0.0, 20.0 * dit1024_step_ms - vae1024_ms);
 
-    const double host_hook_scale = (num_gpus >= 2) ? (1.0 / sp) : 0.0;
+    const double host_hook_scale = (num_gpus >= 2) ? 1.0 : 0.0;
     const double pager_hook_per_layer_ms = policy.use_expert_pager ? (0.032 * host_hook_scale) : 0.0;
     const double sched_poll_per_layer_ms = (policy.preemption_mode == "layer_chunk") ? (0.018 * host_hook_scale) : 0.0;
 
@@ -335,13 +342,13 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
 
     const double layer512_ms = (ph.dit_512_layer_p50_ms * cscale) / sp;
     const double layer1024_ms = layer512_ms * (ph.dit_1024_step_ms / std::max(1.0, ph.dit_512_cfg_step_mean_ms));
-    const double ar_tpot_slo = policy.ar_tpot_slo_ms * slo_time_scale;
+    const double ar_tpot_slo = policy.ar_tpot_slo_ms * ar_tpot_time_scale;
 
-    // Shared `PreemptEdfController` (`guard_ms = 24.0 * slo_time_scale`, aligned with live `bagel_adapter.py`).
+    // Shared `PreemptEdfController` (`guard_ms = 12.0 * ar_tpot_time_scale`, aligned with live `bagel_adapter.py`).
     const PreemptEdfController edf_512 = MorphControlEngine::make_edf_controller(
-        ph.num_expert_layers, ar_tpot_slo, layer512_ms, ar_tok_p50_ms, slo_time_scale);
+        ph.num_expert_layers, ar_tpot_slo, layer512_ms, ar_tok_p50_ms, ar_tpot_time_scale);
     const PreemptEdfController edf_1024 = MorphControlEngine::make_edf_controller(
-        ph.num_expert_layers, ar_tpot_slo, layer1024_ms, ar_tok_p50_ms, slo_time_scale);
+        ph.num_expert_layers, ar_tpot_slo, layer1024_ms, ar_tok_p50_ms, ar_tpot_time_scale);
     const int chunk_layers_512 = edf_512.compute_adaptive_chunk_layers();
     const int chunk_layers_1024 = edf_1024.compute_adaptive_chunk_layers();
     const double chunk_q_512_ms = static_cast<double>(chunk_layers_512) * layer512_ms;
@@ -579,6 +586,7 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
             return true;
         }
         record_oom(usid_idx, turn_idx, oom_time_ms);
+        ctrl.observe_session_end("s" + std::to_string(sid_i));
         return false;
     };
 
@@ -667,7 +675,7 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
             (has_shared_prefix_cfg && policy.allow_cascade_cfg_split) ? pure_ms_kv_slope : pure_stock_kv_slope;
         const double q_scale = is_1024 ? (4098.0 / 1026.0) : 1.0;
         const double kv_tokens = std::max(0.0, static_cast<double>(main_seq_tokens) - 18.0);
-        const double kv_attn_ms = ((slope_512 * q_scale * kv_tokens * steps_ratio) * cscale) / sp;
+        const double kv_attn_ms = ((slope_512 * q_scale * kv_tokens * steps_ratio) * cscale) / sp_membw;
         const double base_20_ms = is_1024 ? dit1024_base_core_20_ms : dit512_base_core_20_ms;
         const int n_branches = has_3branch_cfg ? 3 : 2;
         const double layer_calls = static_cast<double>(ph.num_expert_layers * n_branches * std::max(1, dit_steps));
@@ -774,7 +782,7 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
         } else if (!prepare_for_dit && loopback_prev_dit_img) {
             const double loop_prep_saving =
                 policy.use_module3_cow_loopback
-                    ? std::max(0.0, ((ph.cpu_pil_prep_only_ms - ph.gpu_inplace_prep_only_ms) * cscale) / sp)
+                    ? std::max(0.0, (ph.cpu_pil_prep_only_ms - (ph.gpu_inplace_prep_only_ms / sp)) * cscale)
                     : 0.0;
             const double eff_vit_ms = std::max(50.0, vit_only_img_ms - loop_prep_saving);
             prefill_ms = eff_vit_ms + ar_prefill_ms;
@@ -1176,6 +1184,7 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
             if (old_g >= 0) {
                 ledgers[static_cast<size_t>(old_g)].release_session(sid);
             }
+            ctrl.observe_session_end("s" + std::to_string(sid));
             continue;
         }
 
@@ -1190,7 +1199,6 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
             w.slo_deadline_ms = p.t_turn0 + policy.dit_turn_slo_for(turn.height, turn.dit_steps) * slo_time_scale;
             w.op_priority = 1;
             w.session_slo_intact = sess_slo_intact[usid];
-            w.remaining_turns = std::max(1, static_cast<int>(built_sessions[usid].turns.size()) - p.ti);
             PendingGpuWork work;
             work.sid = sid;
             work.is_prep = true;
@@ -1202,14 +1210,9 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
         if (cur_ev.kind == EV_DIT_READY) {
             const auto p = std::get<EvDitReady>(cur_ev.payload);
             const double dit_ready_ms = ev_ms;
-            const bool has_more_turns = (p.ti + 1) < p.n_turns;
-            const auto& sess_spec = built_sessions[usid];
-            bool has_more_edits = false;
-            for (int nxt = p.ti + 1; nxt < p.n_turns; ++nxt) {
-                if (sess_spec.turns[static_cast<size_t>(nxt)].modality_plan == "dit_edit") {
-                    has_more_edits = true;
-                    break;
-                }
+            const std::string sim_sid = "s" + std::to_string(sid);
+            if (p.attempt == 0) {
+                ctrl.observe_dit_turn(sim_sid, p.plan);
             }
 
             std::map<int, bool> busy_at_dit;
@@ -1224,9 +1227,9 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
             const double est_dit_res_ms =
                 (default_operator_profile().unloaded_dit_turn_ms(fam, p.height, p.dit_steps) * cscale) / sp;
 
-            // Single source of truth for cross-paradigm transition planning (read-only query; zero router/pacer mutation).
+            // Single source of truth for cross-paradigm transition planning (pure causal, zero lookahead).
             const TurnTransitionPlan tplan = ctrl.plan_turn_transition_readonly(
-                "s" + std::to_string(sid),
+                sim_sid,
                 "ctx_s" + std::to_string(sid),
                 p.ti,
                 p.attempt,
@@ -1235,8 +1238,6 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
                 p.plan,
                 p.height,
                 p.dit_steps,
-                has_more_turns,
-                has_more_edits,
                 dit_ready_ms,
                 &workers,
                 busy_at_dit,
@@ -1285,7 +1286,7 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
                 const size_t usrc = static_cast<size_t>(p.cur_gpu);
                 const double state_on_wire_mib =
                     p.deferred_full_turn ? std::max(4.0, sess_main_kv_mib[usid]) : p.cand_main_kv;
-                const double pack_ms = (0.05 * state_on_wire_mib) / sp;
+                const double pack_ms = (0.05 * state_on_wire_mib) / sp_membw;
                 const double src_pack_done = dit_ready_ms + pack_ms;
                 if (tplan.release_src_on_fwd) {
                     ledgers[usrc].release_session(sid);
@@ -1330,7 +1331,7 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
                         expert_bytes_scaled,
                         bw_gt,
                         p.step_base,
-                        (ph.vmm_full_expert_map_ms * ws.weight_scale) / sp,
+                        ph.vmm_full_expert_map_ms * ws.weight_scale,
                         0.90,
                         ph.num_expert_layers);
                     const double morph_ovh = std::max(0.0, pacer_wait_ms + gt_est.map_ms + gt_est.exposed_stall_ms);
@@ -1438,7 +1439,6 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
             w.slo_deadline_ms = p.t_turn0 + policy.dit_turn_slo_for(p.height, p.dit_steps) * slo_time_scale;
             w.op_priority = 1;
             w.session_slo_intact = sess_slo_intact[usid];
-            w.remaining_turns = std::max(1, p.n_turns - p.ti);
             PendingGpuWork work;
             work.sid = sid;
             work.is_prep = false;
@@ -1941,7 +1941,8 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
                   slo_time_scale,
                   sess_ar_has_image[s],
                   sess_ar_num_images[s],
-                  sess_ar_image_res[s]);
+                  sess_ar_image_res[s],
+                  ar_tpot_time_scale);
 
         outcomes_array.push_back({
             {"session_id", s_spec.session_id.empty() ? ("sim_" + std::to_string(s)) : s_spec.session_id},
@@ -2063,7 +2064,8 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
         worker_stats_array,
         slo_time_scale,
         sim_extra,
-        /*include_sessions=*/false);
+        /*include_sessions=*/false,
+        ar_tpot_time_scale);
 }
 
 }  // namespace morphserve::control

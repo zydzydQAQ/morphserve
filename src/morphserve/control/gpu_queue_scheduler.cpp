@@ -41,7 +41,6 @@ nlohmann::json GpuQueueWaiter::to_json() const {
         {"op_priority", op_priority},
         {"bypass_count", bypass_count},
         {"session_slo_intact", session_slo_intact},
-        {"remaining_turns", remaining_turns},
     };
 }
 
@@ -55,7 +54,6 @@ GpuQueueWaiter GpuQueueWaiter::from_json(const nlohmann::json& j) {
     w.op_priority = j.value("op_priority", 1);
     w.bypass_count = j.value("bypass_count", 0);
     w.session_slo_intact = j.value("session_slo_intact", true);
-    w.remaining_turns = std::max(1, j.value("remaining_turns", 1));
     return w;
 }
 
@@ -185,16 +183,14 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
 
     size_t chosen = fifo_idx;
     if (!fitting.empty()) {
-        // Session-SLO-aware Moore-Hodgson Session-SRPT + EDF-Feasible-Pair Interchange (Autellix/Parrot):
-        // Partition fitting waiters into 3 buckets:
-        //   0: SLO-feasible (`slack >= 0` or unprioritized) AND `session_slo_intact` (preserves BOTH Turn & Joint SLO)
-        //      - Primary winner `best_srpt`: minimizes remaining session work `rem_turns * max(1, est_exec_ms)`
-        //        so overload banks maximum completed multi-turn sessions per GPU-second (preventing EDF
-        //        processor-sharing collapse across half-finished sessions and protecting short 512px turns
-        //        from heavy 1024px turns).
-        //      - EDF-Feasible-Pair Interchange: a tighter-slack Bucket-0 waiter `u` may run before `best_srpt`
-        //        IFF `best_srpt` remains comfortably feasible after `u` executes (`slack(best_srpt) >= safety * u.exec`),
-        //        preserving Liu-Layland EDF optimality under non-overloaded load so BOTH finish within SLO!
+        // Causal Moore-Hodgson Current-Turn SRPT + Joint EDF-Feasibility Admission:
+        // Partition fitting waiters into 3 causal buckets (zero future-turn lookahead):
+        //   0: SLO-feasible (`slack >= 0` or unprioritized) AND `session_slo_intact` (prior turns met SLO)
+        //      - When all Bucket-0 waiters are jointly EDF-feasible (Liu-Layland / Jackson), dispatch
+        //        earliest deadline (EDF) so every feasible waiter finishes on time.
+        //      - Under true overload (`!all_edf_feasible`), dispatch pure causal current-turn SRPT
+        //        (`est_exec_ms` ascending, tie-breaking by tightest feasible slack, then FIFO `enqueue_ms`)
+        //        so short 512px/prep turns complete per GPU-second instead of collapsing behind heavy 1024px turns.
         //   1: SLO-feasible (`slack >= 0`) with prior turn SLO missed (`!session_slo_intact`; tightest slack EDF)
         //   2: Already-expired (`slack < 0`), ordered by SRPT (`est_exec_ms` ascending).
         auto waiter_bucket = [&](const GpuQueueWaiter& w) noexcept {
@@ -224,15 +220,12 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
         }
 
         if (best_bucket == 0) {
-            // Exact Moore-Hodgson Joint EDF-Feasibility Admission + Multi-Turn Session-SRPT:
+            // Exact Moore-Hodgson Joint EDF-Feasibility Admission + Causal Current-Turn SRPT:
             //   1. Test whether ALL Bucket-0 waiters can finish within their SLO deadlines in EDF
-            //      order (Jackson / Liu-Layland theorem). Under non-overload (e.g., q <= 0.30),
-            //      `all_edf_feasible == true` so EDF dispatches the tightest-deadline waiter and
-            //      banks 100% of Bucket-0 sessions on time.
-            //   2. Under true overload (`all_edf_feasible == false`), pairwise EDF interchange would
-            //      chase tight deadlines across multi-turn jobs and collapse Joint SLO; instead,
-            //      dispatch pure Session-SRPT (`rem_work = rem_turns * max(1, est_exec_ms)`) to
-            //      maximize completed multi-turn sessions per GPU-second (Moore-Hodgson / Autellix).
+            //      order (Jackson / Liu-Layland theorem). Under non-overload, `all_edf_feasible == true`
+            //      so EDF dispatches the tightest-deadline waiter and finishes all Bucket-0 turns on time.
+            //   2. Under true overload (`all_edf_feasible == false`), dispatch pure current-turn SRPT
+            //      ordered strictly by causal `(est_exec_ms, slack, enqueue_ms, waiter_id)`.
             auto edf_key = [&](size_t idx) noexcept {
                 const auto& w = waiters[idx];
                 const double dl =
@@ -256,15 +249,12 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
             if (all_edf_feasible) {
                 chosen = edf_order.front();
             } else {
-                // Under true overload, prioritize minimum `remaining_turns` FIRST (never let a
-                // 4-turn session whose current turn happens to be short starve a 1-turn session
-                // about to bank Joint SLO), then shortest current turn `exec_ms` (512px before
-                // 1024px), then tightest feasible slack.
+                // Under true overload, prioritize shortest current-turn `est_exec_ms` (e.g., 512px before
+                // 1024px), then tightest feasible slack, then FIFO arrival (`enqueue_ms`, `waiter_id`).
                 auto srpt_key = [&](const GpuQueueWaiter& w) noexcept {
-                    const int rem = std::max(1, w.remaining_turns);
                     const double exec_ms = std::max(1.0, w.est_exec_ms);
                     const double slack = effective_slack_ms(w, now_ms);
-                    return std::make_tuple(rem, exec_ms, slack, w.enqueue_ms, w.waiter_id);
+                    return std::make_tuple(exec_ms, slack, w.enqueue_ms, w.waiter_id);
                 };
                 size_t best_srpt = top_group.front();
                 for (size_t idx : top_group) {

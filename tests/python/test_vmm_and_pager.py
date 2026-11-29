@@ -512,3 +512,73 @@ def test_expert_pager_restore_free_super_layers_async_bounded_by_free_handles() 
     pager.vmm = _FakeVmm(resident=28, free_super=64)
     assert pager.restore_free_super_layers_async() == 0
     assert prefetch_calls == []
+
+
+def test_vmm_naive_cache_split_half_56mib_floor_swap_and_promotion() -> None:
+    """Verify split-half shared 2 MiB K/V regions halve BAGEL's 28-layer floor from 112 MiB to 56 MiB,
+    preserve 100% bit-exactness across Host Pinned DRAM swap-out/in, and promote seamlessly above 1 MiB/kind."""
+    vmm = _make_sim_vmm(super_pool_mib=16, fine_kv_pool_mib=128, super_handle_mib=8)
+    cache = VmmNaiveCache(num_layers=28, vmm=vmm, max_seq_len=4096)
+    try:
+        rng = np.random.default_rng(777)
+        # BAGEL 4x128 float16 = 1024 B/token -> 256 tokens = 256 KiB <= 1 MiB half-page
+        k_init = [rng.standard_normal((256, 4, 128)).astype(np.float16) for _ in range(28)]
+        v_init = [rng.standard_normal((256, 4, 128)).astype(np.float16) for _ in range(28)]
+        for lidx in range(28):
+            cache.append_kv(lidx, k_init[lidx], v_init[lidx])
+
+        # Exact 28 shared regions = 56 MiB physical floor (halving 112 MiB!)
+        assert cache.allocated_regions == 28
+        assert cache.mapped_bytes == 56 * MIB
+        k0, v0, ln0 = cache.get_layer_kv(0)
+        assert ln0 == 256
+        assert int(v0.data_ptr()) - int(k0.data_ptr()) == 1 * MIB
+        assert np.array_equal(np.asarray(k0), k_init[0])
+        assert np.array_equal(np.asarray(v0), v_init[0])
+
+        # Swap out to Host Pinned DRAM and swap back in: BOTH K and V must survive bit-exact!
+        reclaimed = cache.swap_out_async()
+        assert reclaimed == 56 * MIB
+        assert cache.is_swapped is True
+        assert cache.mapped_bytes == 0
+        restored = cache.swap_in_async()
+        assert restored == 56 * MIB
+        assert cache.is_swapped is False
+        for lidx in (0, 13, 27):
+            kr, vr, lr = cache.get_layer_kv(lidx)
+            assert lr == 256
+            assert np.array_equal(np.asarray(kr), k_init[lidx])
+            assert np.array_equal(np.asarray(vr), v_init[lidx])
+
+        # Grow layer 0 past the 1 MiB (1,024-token) split-half boundary -> seamless promotion to 2 dedicated regions!
+        k_more = rng.standard_normal((900, 4, 128)).astype(np.float16)
+        v_more = rng.standard_normal((900, 4, 128)).astype(np.float16)
+        cache.append_kv(0, k_more, v_more)
+        assert cache.allocated_regions == 29  # 27 shared + 2 dedicated for layer 0
+        assert cache.mapped_bytes == (27 * 2 + 2 * 2) * MIB
+        k0_p, v0_p, ln0_p = cache.get_layer_kv(0)
+        assert ln0_p == 1156
+        assert np.array_equal(np.asarray(k0_p[:256]), k_init[0])
+        assert np.array_equal(np.asarray(k0_p[256:]), k_more)
+        assert np.array_equal(np.asarray(v0_p[:256]), v_init[0])
+        assert np.array_equal(np.asarray(v0_p[256:]), v_more)
+
+        # Fast-AR decode path works across mixed shared (layers 1..27) and promoted (layer 0) layers!
+        assert cache.prepare_fast_ar_decode(reserve_tokens=16) is True
+        step_k = rng.standard_normal((4, 128)).astype(np.float16)
+        step_v = rng.standard_normal((4, 128)).astype(np.float16)
+        for lidx in range(28):
+            cache.append_ar_token_fast(lidx, step_k, step_v)
+        cache.flush_fast_ar()
+        assert cache.peek_seq_len(0) == 1157
+        assert cache.peek_seq_len(1) == 257
+        assert np.array_equal(np.asarray(cache.get_layer_kv(1)[0][-1]), step_k)
+        assert np.array_equal(np.asarray(cache.get_layer_kv(1)[1][-1]), step_v)
+
+        # Truncate to 0 releases all regions cleanly
+        cache.truncate(0)
+        assert cache.allocated_regions == 0
+        assert cache.mapped_bytes == 0
+    finally:
+        cache.close()
+        vmm.shutdown()

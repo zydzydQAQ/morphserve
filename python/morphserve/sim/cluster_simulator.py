@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import ctypes
-from dataclasses import asdict, dataclass, field, fields, is_dataclass, replace
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -200,6 +200,10 @@ class HardwareInterconnectSpec:
     inter_socket_p2p_gbps: float
     inter_node_rdma_gbps: float
     gpus_per_node: int = 8
+    mem_bw_speedup_x: float | None = None
+
+    def effective_mem_bw_speedup_x(self) -> float:
+        return float(self.compute_speedup_x if self.mem_bw_speedup_x is None else self.mem_bw_speedup_x)
 
     @classmethod
     def presets(cls, physics: MeasuredPhysicsProfile | None = None) -> tuple["HardwareInterconnectSpec", ...]:
@@ -209,6 +213,7 @@ class HardwareInterconnectSpec:
                 name="A100_PCIe_Gen4_RDMA100G",
                 gpu_hbm_gib=40.0,
                 compute_speedup_x=1.0,
+                mem_bw_speedup_x=1.0,
                 solo_h2d_gbps=ph.pcie_solo_h2d_gbps,
                 agg_h2d_gbps=ph.pcie_half0_agg_h2d_gbps,
                 intra_half_p2p_gbps=ph.pcie_intra_half_p2p_gbps,
@@ -219,6 +224,7 @@ class HardwareInterconnectSpec:
                 name="A100_SXM4_NVLink600G_RDMA200G",
                 gpu_hbm_gib=40.0,
                 compute_speedup_x=1.08,
+                mem_bw_speedup_x=1.05,
                 solo_h2d_gbps=22.9,
                 agg_h2d_gbps=24.5,
                 intra_half_p2p_gbps=265.0,
@@ -228,7 +234,8 @@ class HardwareInterconnectSpec:
             cls(
                 name="H100_SXM5_NVLink900G_RDMA400G",
                 gpu_hbm_gib=80.0,
-                compute_speedup_x=2.25,
+                compute_speedup_x=2.50,
+                mem_bw_speedup_x=2.15,
                 solo_h2d_gbps=52.0,
                 agg_h2d_gbps=56.0,
                 intra_half_p2p_gbps=410.0,
@@ -462,10 +469,12 @@ def simulate_cluster_point(
     b_root = DEFAULT_BENCH_ROOT if bench_root is None else Path(bench_root)
     s_dir = DEFAULT_SOURCES_DIR if sources_dir is None else Path(sources_dir)
 
+    hw_dict = asdict(hw)
+    hw_dict["mem_bw_speedup_x"] = hw.effective_mem_bw_speedup_x()
     req: dict[str, Any] = {
         "policy_name": policy_name,
         "num_gpus": int(num_gpus),
-        "hw": asdict(hw),
+        "hw": hw_dict,
         "offered_qps": float(offered_qps),
         "num_sessions": int(num_sessions),
         "seed": int(seed),

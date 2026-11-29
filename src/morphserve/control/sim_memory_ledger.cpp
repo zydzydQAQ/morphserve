@@ -85,12 +85,26 @@ double SimGpuMemoryLedger::expert_alpha() const noexcept {
 double SimGpuMemoryLedger::active_kv_mib() const noexcept {
     double sum = 0.0;
     if (policy_.use_tripool_vmm) {
-        // Each `VmmNaiveCache` allocates 28 layer slabs at `2 MiB` physical `cuMemCreate` granularity;
-        // without LECP CoW, edit/CoT turns instantiate separate `main`/`cfg` caches (`38 MiB` slab rounding).
-        const double slab_step_mib = policy_.use_module3_cow_loopback ? 16.0 : 56.0;
-        const double non_cow_slab_rem_mib = policy_.use_module3_cow_loopback ? 0.0 : 38.0;
+        // Each `VmmNaiveCache` merges K and V into one shared `2 MiB` physical VMM page per layer
+        // whenever per-kind bytes <= `1 MiB` (`<= 1,024` tokens -> `2 * L = 56 MiB` floor for BAGEL `L=28`),
+        // and promotes each layer to dedicated K/V `2 MiB`-quantized regions once per-kind bytes exceed `1 MiB`.
+        // Without LECP CoW, edit/CoT turns instantiate a separate `cfg` cache (adding a second `56 MiB` floor).
+        const double layers = static_cast<double>(std::max(1, num_expert_layers_));
+        const double single_cache_floor_mib = 2.0 * layers;  // 56 MiB for L=28 BAGEL
         for (const auto& [_, v] : session_kv_mib_) {
-            sum += std::max(slab_step_mib, 2.0 * std::ceil(std::max(0.01, v) / 2.0) + non_cow_slab_rem_mib);
+            const double logical_mib = std::max(0.01, v);
+            const double per_kind_mib = logical_mib / (2.0 * layers);
+            double phys_mib = 0.0;
+            if (per_kind_mib <= 1.0) {
+                phys_mib = single_cache_floor_mib;
+            } else {
+                // Dedicated contiguous K and V regions per layer, each quantized to 2 MiB pages.
+                phys_mib = 4.0 * layers * std::ceil(per_kind_mib / 2.0);
+            }
+            if (!policy_.use_module3_cow_loopback) {
+                phys_mib += single_cache_floor_mib;
+            }
+            sum += phys_mib;
         }
     } else {
         for (const auto& [_, v] : session_kv_mib_) {

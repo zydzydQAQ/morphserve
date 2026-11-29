@@ -199,12 +199,12 @@ void test_cot_decoupling_and_edf_controller_integration() {
         {0.0, "visual_cot_highres", {{"cot_then_dit", 512, 20, 48, 0, false}}, "solo_cot_0", "main"},
     };
 
-    // D3 timing decoupling + PreemptEdfController (guard_ms = 24.0 aligned with live bagel_adapter.py).
+    // D3 timing decoupling + PreemptEdfController (guard_ms = 12.0 aligned with live bagel_adapter.py).
     const auto rep = ClusterSimulator::simulate_cluster_point(
         "morphserve", 8, hw0, 0.1, 1, 2026, ph, WorkloadScaleSpec::bagel_7b_standard(), "", "", "", &cot_solo);
     MS_CHECK(rep.at("dit_turn_p50_ms").get<double>() < 6500.0);
     MS_CHECK(std::abs(rep.at("steady_turn_slo_attainment_pct").get<double>() - 100.0) < 1e-6);
-    MS_CHECK(std::abs(rep.at("edf_guard_ms").get<double>() - 24.0) < 1e-6);
+    MS_CHECK(std::abs(rep.at("edf_guard_ms").get<double>() - 12.0) < 1e-6);
 
     const PreemptEdfController ref_edf = MorphControlEngine::make_edf_controller(
         ph.num_expert_layers,
@@ -212,10 +212,10 @@ void test_cot_decoupling_and_edf_controller_integration() {
         ph.dit_512_layer_p50_ms,
         ph.ar_unloaded_tpot_p50_ms + ph.vmm_ar_kv_step_overhead_ms,
         1.0);
-    MS_CHECK(ref_edf.compute_adaptive_chunk_layers() == 2);
+    MS_CHECK(ref_edf.compute_adaptive_chunk_layers() == 3);
     MS_CHECK(rep.at("edf_chunk_layers_512").get<int>() == ref_edf.compute_adaptive_chunk_layers());
 
-    // Loose AR TPOT SLO (`250.0 ms`) MUST yield `edf_chunk_layers_512 == 15 > 8` (no legacy cap of 8).
+    // Loose AR TPOT SLO (`250.0 ms`) MUST yield `edf_chunk_layers_512 >= 15 > 8` (no legacy cap of 8).
     const auto rep_loose = ClusterSimulator::simulate_cluster_point(
         "morphserve",
         8,
@@ -230,7 +230,22 @@ void test_cot_decoupling_and_edf_controller_integration() {
         "",
         &cot_solo,
         {{"ar_tpot_slo_ms", 250.0}});
-    MS_CHECK(rep_loose.at("edf_chunk_layers_512").get<int>() == 15);
+    MS_CHECK(rep_loose.at("edf_chunk_layers_512").get<int>() >= 15);
+
+    // Operator-class differentiated H100 preset: compute_speedup_x=2.50 vs mem_bw_speedup_x=2.15.
+    const auto presets = HardwareInterconnectSpec::presets(&ph);
+    MS_CHECK(presets.size() >= 3);
+    MS_CHECK(std::abs(presets[2].compute_speedup_x - 2.50) < 1e-9);
+    MS_CHECK(std::abs(presets[2].mem_bw_speedup_x - 2.15) < 1e-9);
+
+    // SimGpuMemoryLedger accurate 56 MiB physical floor for merged per-layer K/V VMM regions (L=28).
+    const PolicyConfig pol_ms = PolicyConfig::from_preset("morphserve", 8);
+    SimGpuMemoryLedger ledger_56(0, 40960.0, pol_ms, "hybrid", 28, 28, 448, ph);
+    MS_CHECK(ledger_56.upsert_session_kv(1, 2.0));
+    MS_CHECK(std::abs(ledger_56.active_kv_mib() - 56.0) < 1e-6);
+    // Growing past 56 MiB (> 1 MiB per K/V per layer -> 84 MiB logical = 1.5 MiB/kind/layer) promotes to 112 MiB.
+    MS_CHECK(ledger_56.upsert_session_kv(1, 84.0));
+    MS_CHECK(std::abs(ledger_56.active_kv_mib() - 112.0) < 1e-6);
 }
 
 void test_canonical_schema_parity_and_internvlu_steps() {

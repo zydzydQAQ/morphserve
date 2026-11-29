@@ -1070,7 +1070,7 @@ def build_m3_active_accuracy_suite(
                         modality_plan="ar_only",
                         prompt=q_txt,
                         image_paths=[str(item["image_path"])] if item.get("image_path") else [],
-                        max_ar_tokens=192,
+                        max_ar_tokens=384,
                         expected_answer=str(item.get("answer", "")),
                         use_prev_image=False,
                     )
@@ -1321,7 +1321,7 @@ def build_interleaved_bench(sources_dir: Path, output_dir: Path, tmp_dir: Path) 
                         modality_plan="ar_only",
                         prompt=mv["question"],
                         image_paths=[mv["image_path"]],
-                        max_ar_tokens=64,
+                        max_ar_tokens=384,
                         expected_answer=mv["answer"],
                         use_prev_image=False,
                     )

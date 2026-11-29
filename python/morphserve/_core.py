@@ -667,6 +667,10 @@ def _bind_all_symbols(L: ctypes.CDLL) -> None:
     L.ms_ctrl_create.restype = ctypes.c_void_p
     L.ms_ctrl_destroy.argtypes = [ctypes.c_void_p]
     L.ms_ctrl_destroy.restype = None
+    L.ms_ctrl_observe_session_end.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    L.ms_ctrl_observe_session_end.restype = None
+    L.ms_ctrl_causal_roundtrip_gamma.argtypes = [ctypes.c_void_p]
+    L.ms_ctrl_causal_roundtrip_gamma.restype = ctypes.c_double
     L.ms_ctrl_plan_turn_transition_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     L.ms_ctrl_plan_turn_transition_json.restype = ctypes.c_void_p
     L.ms_ctrl_plan_turn_transition_readonly_json.argtypes = [ctypes.c_void_p, ctypes.c_char_p]

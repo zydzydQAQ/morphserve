@@ -10,10 +10,10 @@ class PreemptEdfController {
 public:
     PreemptEdfController(
         int num_layers = 28,
-        double tpot_slo_ms = 125.6,
-        double guard_ms = 14.0,
+        double tpot_slo_ms = 101.4,
+        double guard_ms = 12.0,
         double init_layer_ms = 10.5,
-        double init_ar_step_ms = 66.0,
+        double init_ar_step_ms = 51.0,
         int max_microbatch_cap = 8) noexcept;
 
     int num_layers() const noexcept { return num_layers_; }
@@ -45,10 +45,10 @@ public:
 
 private:
     int num_layers_ = 28;
-    double tpot_slo_ms_ = 125.6;
-    double guard_ms_ = 14.0;
+    double tpot_slo_ms_ = 101.4;
+    double guard_ms_ = 12.0;
     double ema_layer_ms_ = 10.5;
-    double ema_ar_step_ms_ = 66.0;
+    double ema_ar_step_ms_ = 51.0;
     int max_microbatch_cap_ = 8;
 };
 

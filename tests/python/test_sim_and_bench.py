@@ -1118,3 +1118,94 @@ def test_phase2_cli_arg_parsers_and_deprecated_flag_removal() -> None:
     p_smk = validate_phase2_engine_smoke.build_arg_parser()
     a_smk = p_smk.parse_args(["--model-dir", "/m", "--bench-root", "/b", "--output-dir", "/o", "--num-gpus", "8"])
     assert a_smk.num_gpus == 8 and a_smk.qps == 0.8
+
+
+def test_mmvet_think_tag_extraction_and_normalization() -> None:
+    """Verify `score_mmvet_answer` extracts post-`</think>` answers, normalizes number words/percents/plurals."""
+    from morphserve.bench.exactness import score_mmvet_answer
+
+    # BAGEL-7B-MoT `<think>...</think>` output with final answer after closing tag
+    cot_pred = "<|im_start|><think>\nLet me count carefully: one, two, three dogs.\n</think>\nThere are three dogs.<|im_end|>"
+    assert score_mmvet_answer(cot_pred, "3") == 1.0
+    assert score_mmvet_answer(cot_pred, "dog") == 1.0
+
+    # Percentage normalization and negative/fraction preservation
+    assert score_mmvet_answer("<think>calc</think> About 45%.", "45 percent") == 1.0
+    assert score_mmvet_answer("<think>check</think> The slope is -5/4.", "-5/4") == 1.0
+
+    # Wrong answer inside `<think>` MUST NOT leak when post-`</think>` gives a different final answer
+    contradict = "<think>Maybe blue? No, definitely red.</think>\nRed"
+    assert score_mmvet_answer(contradict, "red") == 1.0
+    assert score_mmvet_answer(contradict, "blue") == 0.0
+
+
+def test_h100_differentiated_scaling_and_oos_atlas_mae() -> None:
+    """Verify H100 uses differentiated compute vs memory-bandwidth scaling and atlas table reports genuine OOS MAE."""
+    from morphserve.bench.run_flashgen_resonator_ablations import run_atlas_prediction_accuracy_table
+
+    ph = MeasuredPhysicsProfile()
+    presets = HardwareInterconnectSpec.presets(ph)
+    h100 = next(h for h in presets if "H100" in h.name)
+    assert h100.compute_speedup_x > h100.effective_mem_bw_speedup_x() > 1.5
+
+    acc = run_atlas_prediction_accuracy_table()
+    assert acc["oos_point_count"] >= 3
+    assert acc["oos_mae_ms"]["pipeline_analytical"] is not None
+    assert acc["oos_mae_ms"]["atlas_3d"] is not None
+    assert acc["oos_mae_ms"]["pipeline_analytical"] < acc["oos_mae_ms"]["legacy_analytical"]
+
+
+def test_vanilla_vllm_omni_baseline_8gpu_dry_run_and_mock(tmp_path: Path) -> None:
+    """Verify vanilla upstream `vLLM-Omni` 8-GPU driver supports `--dry-run` and `--backend mock` through C++ aggregator."""
+    from morphserve.bench.interleaved_bench import InterleavedSession, InterleavedTurn, WorkloadSuite
+    from morphserve.bench.run_vllm_omni_baseline_8gpu import run_vllm_omni_baseline
+
+    suite = WorkloadSuite(
+        name="unit_vllm_omni_8gpu",
+        trace_source="synthetic",
+        base_qps=0.6,
+        schema="morphserve.interleaved_bench.v2",
+        sessions=[
+            InterleavedSession(
+                session_id=f"vo_s{i}",
+                quadrant="interleaved_co_creation",
+                source_dataset="unit",
+                arrival_offset_s=float(i) * 1.5,
+                turns=[
+                    InterleavedTurn(turn_idx=0, modality_plan="ar_only", prompt="Plan.", max_ar_tokens=16),
+                    InterleavedTurn(turn_idx=1, modality_plan="dit_t2i", prompt="Render.", height=512, width=512, dit_steps=20),
+                ],
+            )
+            for i in range(6)
+        ],
+    )
+    suite_p = tmp_path / "suite.json"
+    suite.save_json(suite_p)
+
+    dry = run_vllm_omni_baseline(
+        suite_path=suite_p,
+        model_dir=tmp_path,
+        bench_root=tmp_path,
+        output_path=tmp_path / "dry.json",
+        num_gpus=8,
+        offered_qps=0.8,
+        dry_run=True,
+    )
+    assert dry["status"] == "dry_run_ok"
+    assert dry["morphserve_hooks_enabled"] is False
+    assert dry["num_sessions"] == 6
+
+    rep = run_vllm_omni_baseline(
+        suite_path=suite_p,
+        model_dir=tmp_path,
+        bench_root=tmp_path,
+        output_path=tmp_path / "mock.json",
+        num_gpus=8,
+        offered_qps=0.8,
+        backend="mock",
+    )
+    assert rep["status"] == "ok"
+    assert rep["morphserve_hooks_enabled"] is False
+    assert rep["completed_sessions"] == 6
+    assert rep["oom_sessions"] == 0
+    assert rep["steady_turn_slo_attainment_pct"] >= 0.0

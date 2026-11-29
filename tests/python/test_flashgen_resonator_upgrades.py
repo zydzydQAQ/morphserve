@@ -36,8 +36,10 @@ def test_policy_preset_defaults_and_roundtrip_new_modes():
     assert ms.gpu_queue_max_bypasses == 5
     assert ms.kv_eviction_mode == "swap"
     assert mono.cost_model_mode == "legacy_analytical"
-    assert mono.gpu_queue_mode == "fcfs"
+    assert mono.gpu_queue_mode == "memory_slack"
     assert prism.gpu_queue_mode == "memory_slack"
+    for b_name in ("monolithic_kv_swap", "static_nccl_fission", "twostage_shm", "naive_offload"):
+        assert EnginePolicyConfig.from_preset(b_name, num_gpus=8).gpu_queue_mode == "memory_slack"
     assert prism.gpu_queue_max_aging_ms == 45000.0
     assert prism.gpu_queue_max_bypasses == 5
     assert prism.super_pool_mib == 0 and prism.fine_kv_pool_mib == 64

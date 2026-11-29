@@ -424,6 +424,8 @@ double ms_router_crossover_kv_mib(
 
 ms_ctrl_t* ms_ctrl_create(const char* policy_json, const char* topology_json, ms_router_t* opt_router);
 void ms_ctrl_destroy(ms_ctrl_t* c);
+void ms_ctrl_observe_session_end(ms_ctrl_t* c, const char* session_id);
+double ms_ctrl_causal_roundtrip_gamma(const ms_ctrl_t* c);
 char* ms_ctrl_plan_turn_transition_json(ms_ctrl_t* c, const char* req_json);
 char* ms_ctrl_plan_turn_transition_readonly_json(const ms_ctrl_t* c, const char* req_json);
 char* ms_ctrl_evaluate_session_slos_json(const char* policy_json, const char* req_json);

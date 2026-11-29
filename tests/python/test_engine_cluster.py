@@ -1421,13 +1421,14 @@ def test_worker_collect_ar_batch_session_srpt_and_barrier_isolation() -> None:
     )
     now_s = time.perf_counter()
 
-    # Enqueue: dead 4-turn text -> intact 3-turn image -> intact 1-turn text -> intact 1-turn text -> EXEC_DIT barrier -> post-barrier AR.
-    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "dead4", "_slo_intact": False, "_rem_turns": 4, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
-    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "img3", "image_paths": ["a.png"], "_slo_intact": True, "_rem_turns": 3, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
-    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "txt1a", "_slo_intact": True, "_rem_turns": 1, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
-    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "txt1b", "_slo_intact": True, "_rem_turns": 1, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
+    # Enqueue: dead text -> intact image -> intact text -> intact text -> EXEC_DIT barrier -> post-barrier AR.
+    # Purely causal ordering: intact text batches first, then intact serial image, then broken-SLO text (no `_rem_turns` oracle).
+    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "dead4", "_slo_intact": False, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
+    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "img3", "image_paths": ["a.png"], "_slo_intact": True, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
+    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "txt1a", "_slo_intact": True, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
+    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "txt1b", "_slo_intact": True, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
     rt.main_cmd_q.put({"op": "EXEC_DIT", "ctx_id": "dit_barrier"})
-    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "after_dit", "_slo_intact": True, "_rem_turns": 1, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
+    rt.main_cmd_q.put({"op": "EXEC_AR", "ctx_id": "after_dit", "_slo_intact": True, "_slo_budget_ms": 5000.0, "_worker_recv_s": now_s})
 
     # Wave 1: ONLY intact rem=1 text ARs batch together (no img3 poisoning, no dead4 hitchhiking!).
     first = rt._pop_next_main_cmd(timeout=0.01)
@@ -1533,7 +1534,6 @@ def test_memory_slack_gpu_lock_feasible_wait_floor_and_hard_starvation() -> None
                     slo_deadline_ms=now_ms - 10000.0,
                     op_priority=1,
                     session_slo_intact=False,
-                    remaining_turns=1,
                 )
             )
             await asyncio.sleep(0)
@@ -1547,3 +1547,58 @@ def test_memory_slack_gpu_lock_feasible_wait_floor_and_hard_starvation() -> None
             lk.close()
 
     asyncio.run(_run())
+
+
+def test_causal_roundtrip_gamma_online_adaptation() -> None:
+    """Verify causal online sliding-window edit-continuation estimator adapts `gamma = 1 + p_edit` without future peeks."""
+    import ctypes
+    from morphserve._core import get_core_lib
+
+    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, model_family="synthetic")
+    eng = MorphServeClusterEngine(pol, model_dir="/tmp", bench_root="/tmp")
+    lib = get_core_lib()
+    try:
+        # Cold start Laplace prior: (1 + 0) / (2 + 0) = 0.5 -> gamma = 1.5
+        g0 = float(lib.ms_ctrl_causal_roundtrip_gamma(ctypes.c_void_p(eng._ctrl_handle)))
+        assert abs(g0 - 1.5) < 1e-6
+
+        # Observe 10 single-turn DiT sessions (no follow-up edit -> gamma drops below 1.3)
+        for i in range(10):
+            eng._plan_turn_transition(
+                eng._ctrl_handle,
+                session_id=f"s_noedit_{i}",
+                base_ctx_id=f"ctx_noedit_{i}",
+                turn_idx=0,
+                attempt=0,
+                src_gpu=0,
+                state_bytes=0,
+                modality_plan="dit_t2i",
+                height=512,
+                dit_steps=20,
+                now_ms=float(i * 100),
+            )
+            lib.ms_ctrl_observe_session_end(ctypes.c_void_p(eng._ctrl_handle), f"s_noedit_{i}".encode("utf-8"))
+        g_low = float(lib.ms_ctrl_causal_roundtrip_gamma(ctypes.c_void_p(eng._ctrl_handle)))
+        assert 1.0 < g_low < 1.3
+
+        # Now observe 20 multi-turn edit sessions (2 DiT turns each) -> gamma rises above 1.5
+        for i in range(20):
+            for ti in (0, 1):
+                eng._plan_turn_transition(
+                    eng._ctrl_handle,
+                    session_id=f"s_edit_{i}",
+                    base_ctx_id=f"ctx_edit_{i}",
+                    turn_idx=ti,
+                    attempt=0,
+                    src_gpu=0,
+                    state_bytes=16 * 1024 * 1024 if ti == 1 else 0,
+                    modality_plan="dit_t2i" if ti == 0 else "dit_edit",
+                    height=512,
+                    dit_steps=20,
+                    now_ms=float(2000 + i * 100 + ti * 10),
+                )
+            lib.ms_ctrl_observe_session_end(ctypes.c_void_p(eng._ctrl_handle), f"s_edit_{i}".encode("utf-8"))
+        g_hi = float(lib.ms_ctrl_causal_roundtrip_gamma(ctypes.c_void_p(eng._ctrl_handle)))
+        assert g_hi > g_low and g_hi > 1.5
+    finally:
+        eng.shutdown()

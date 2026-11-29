@@ -209,13 +209,14 @@ struct WorkloadScaleSpec {
 struct HardwareInterconnectSpec {
     std::string name = "A100_PCIe_Gen4_RDMA100G";
     double gpu_hbm_gib = 40.0;
-    double compute_speedup_x = 1.0;
+    double compute_speedup_x = 1.0;  // Compute-bound ops: DiT denoising, ViT, VAE, AR prefill
     double solo_h2d_gbps = 8.755;
     double agg_h2d_gbps = 10.348;
     double intra_half_p2p_gbps = 10.581;
     double inter_socket_p2p_gbps = 9.55;
     double inter_node_rdma_gbps = 11.5;
     int gpus_per_node = 8;
+    double mem_bw_speedup_x = 1.0;   // HBM bandwidth-bound ops: AR decode tokens, KV attention reads, GPU pack
 
     ClusterTopologyProfile to_topology(int num_gpus) const;
     nlohmann::json to_json() const;

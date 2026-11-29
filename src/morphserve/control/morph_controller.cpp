@@ -312,14 +312,16 @@ bool evaluate_outcome_at_k(
     const SessionOutcomeInput& out,
     double k_ar,
     double k_dit,
-    double slo_time_scale) {
+    double slo_time_scale,
+    double ar_tpot_time_scale = -1.0) {
     if (out.status != "ok") {
         return false;
     }
+    const double tpot_scale = (ar_tpot_time_scale > 0.0) ? ar_tpot_time_scale : slo_time_scale;
     const std::string fam = (policy.model_family == "internvl_u") ? "internvl_u" : "bagel";
     const auto slo = default_operator_profile().slo_thresholds_ms(k_ar, fam);
     const double ttft_cap = slo.at("ar_ttft_slo_ms") * slo_time_scale;
-    const double tpot_cap = slo.at("ar_tpot_slo_ms") * slo_time_scale;
+    const double tpot_cap = slo.at("ar_tpot_slo_ms") * tpot_scale;
     const std::vector<double> per_turn_caps = build_session_ar_ttft_caps(policy, out, k_ar, slo_time_scale);
     const ArTpotFlags ar_flags = eval_ar_slos(
         out.ar_ttfts_ms, out.ar_tpots_ms, out.ar_turn_tpots_ms, ttft_cap, tpot_cap, per_turn_caps);
@@ -454,7 +456,7 @@ SessionTurnCounts evaluate_session_turn_counts(
 struct PreparedTransition {
     CPTGRequestSpec req;
     double est_dit_ms = 0.0;
-    int gamma = 1;
+    double gamma = 1.0;
     bool is_tight_mot = true;
 };
 
@@ -469,15 +471,16 @@ PreparedTransition prepare_transition_request(
     const std::string& modality_plan,
     int height,
     int dit_steps,
-    bool has_more_edits,
+    double causal_gamma,
     std::optional<int64_t> gen_expert_bytes_override,
     std::optional<double> dit_step1_ms_override,
     std::optional<double> est_dit_ms_override) {
+    (void)modality_plan;
     PreparedTransition prep;
     const std::string arch = policy.cptg_architecture();
     prep.is_tight_mot = (arch == "tight_mot");
     const std::string fam = (arch == "bridge_mllm_dit") ? "internvl_u" : "bagel";
-    prep.gamma = (modality_plan == "dit_edit" && has_more_edits) ? 2 : 1;
+    prep.gamma = std::max(1.0, causal_gamma);
 
     prep.req.req_id = session_id + "_t" + std::to_string(turn_idx) + "_a" + std::to_string(attempt);
     prep.req.src_gpu = src_gpu;
@@ -507,16 +510,18 @@ TurnTransitionPlan finalize_transition_plan(
     const PreparedTransition& prep,
     const std::string& base_ctx_id,
     int turn_idx,
-    int src_gpu,
-    bool has_more_turns) {
+    int src_gpu) {
     const int dst_gpu = dec.dst_gpu;
     const bool ephemeral_gen_ctx = (ship_mode == "nccl_static" || ship_mode == "shm_static");
-    const bool needs_return_ship = ephemeral_gen_ctx && has_more_turns && prep.is_tight_mot;
+    // Pure causal policy: a server cannot know in advance whether the user will send another turn.
+    // Static disaggregated tight-MoT always return-ships updated KV to the understanding rank;
+    // static disaggregated bridge-MLLM retains the source VLM context until session teardown.
+    const bool needs_return_ship = ephemeral_gen_ctx && prep.is_tight_mot;
     bool release_src = false;
     if (ship_mode == "nccl_dual") {
         release_src = true;
     } else if (ephemeral_gen_ctx) {
-        release_src = prep.is_tight_mot ? true : (!has_more_turns);
+        release_src = prep.is_tight_mot;
     }
 
     TurnTransitionPlan out;
@@ -762,7 +767,7 @@ PreemptEdfController MorphControlEngine::make_edf_controller(
     double init_ar_step_ms,
     double time_scale,
     int max_microbatch_cap) noexcept {
-    constexpr double kDefaultGuardMs = 24.0;
+    constexpr double kDefaultGuardMs = 12.0;
     const double eff_scale = (time_scale > 0.0) ? time_scale : 1.0;
     return PreemptEdfController(
         num_layers,
@@ -771,6 +776,40 @@ PreemptEdfController MorphControlEngine::make_edf_controller(
         init_layer_ms,
         init_ar_step_ms,
         max_microbatch_cap);
+}
+
+void MorphControlEngine::observe_dit_turn(const std::string& session_id, const std::string& modality_plan) {
+    std::lock_guard<std::mutex> lock(causal_mu_);
+    if (!session_id.empty()) {
+        if (active_dit_sessions_.count(session_id) > 0) {
+            const uint8_t is_edit = (modality_plan == "dit_edit") ? 1 : 0;
+            if (edit_cont_window_.size() >= kEditContWindowSize) {
+                edit_cont_pos_ -= edit_cont_window_.front();
+                edit_cont_window_.pop_front();
+            }
+            edit_cont_window_.push_back(is_edit);
+            edit_cont_pos_ += is_edit;
+        }
+        active_dit_sessions_.insert(session_id);
+    }
+}
+
+void MorphControlEngine::observe_session_end(const std::string& session_id) {
+    std::lock_guard<std::mutex> lock(causal_mu_);
+    if (!session_id.empty() && active_dit_sessions_.erase(session_id) > 0) {
+        if (edit_cont_window_.size() >= kEditContWindowSize) {
+            edit_cont_pos_ -= edit_cont_window_.front();
+            edit_cont_window_.pop_front();
+        }
+        edit_cont_window_.push_back(0);
+    }
+}
+
+double MorphControlEngine::estimated_edit_continuation_prob() const noexcept {
+    std::lock_guard<std::mutex> lock(causal_mu_);
+    // Laplace-smoothed online sliding-window continuation probability (cold prior = 0.5 -> gamma = 1.5).
+    return (1.0 + static_cast<double>(edit_cont_pos_)) /
+           (2.0 + static_cast<double>(edit_cont_window_.size()));
 }
 
 double MorphControlEngine::deterministic_think_s(
@@ -827,12 +866,14 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition(
     const std::string& modality_plan,
     int height,
     int dit_steps,
-    bool has_more_turns,
-    bool has_more_edits,
     double now_ms,
     const std::map<int, bool>& gpu_busy,
     bool src_lock_held,
     const std::map<int, double>& feasible_queue_wait_ms) {
+    if (attempt == 0) {
+        observe_dit_turn(session_id, modality_plan);
+    }
+    const double gamma = causal_roundtrip_gamma();
     PreparedTransition prep = prepare_transition_request(
         policy_,
         router_->operator_profile(),
@@ -844,7 +885,7 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition(
         modality_plan,
         height,
         dit_steps,
-        has_more_edits,
+        gamma,
         std::nullopt,
         std::nullopt,
         std::nullopt);
@@ -865,7 +906,7 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition(
         now_ms,
         feasible_queue_wait_ms);
 
-    return finalize_transition_plan(std::move(dec), ship_mode, prep, base_ctx_id, turn_idx, src_gpu, has_more_turns);
+    return finalize_transition_plan(std::move(dec), ship_mode, prep, base_ctx_id, turn_idx, src_gpu);
 }
 
 TurnTransitionPlan MorphControlEngine::plan_turn_transition_readonly(
@@ -878,14 +919,13 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition_readonly(
     const std::string& modality_plan,
     int height,
     int dit_steps,
-    bool has_more_turns,
-    bool has_more_edits,
     double now_ms,
     const std::map<int, WorkerState>* ext_workers,
     const std::map<int, bool>& gpu_busy,
     std::optional<int64_t> gen_expert_bytes_override,
     std::optional<double> dit_step1_ms_override,
     std::optional<double> est_dit_ms_override) const {
+    const double gamma = causal_roundtrip_gamma();
     const PreparedTransition prep = prepare_transition_request(
         policy_,
         router_->operator_profile(),
@@ -897,7 +937,7 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition_readonly(
         modality_plan,
         height,
         dit_steps,
-        has_more_edits,
+        gamma,
         gen_expert_bytes_override,
         dit_step1_ms_override,
         est_dit_ms_override);
@@ -912,7 +952,7 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition_readonly(
         gpu_busy,
         now_ms);
 
-    return finalize_transition_plan(std::move(dec), ship_mode, prep, base_ctx_id, turn_idx, src_gpu, has_more_turns);
+    return finalize_transition_plan(std::move(dec), ship_mode, prep, base_ctx_id, turn_idx, src_gpu);
 }
 
 nlohmann::json MorphControlEngine::evaluate_session_slos(
@@ -926,8 +966,10 @@ nlohmann::json MorphControlEngine::evaluate_session_slos(
     double slo_time_scale,
     const std::vector<int>& ar_turn_has_image,
     const std::vector<int>& ar_turn_num_images,
-    const std::vector<int>& ar_turn_image_res) {
+    const std::vector<int>& ar_turn_image_res,
+    double ar_tpot_time_scale) {
     const double scale = (slo_time_scale > 0.0) ? slo_time_scale : 1.0;
+    const double tpot_scale = (ar_tpot_time_scale > 0.0) ? ar_tpot_time_scale : scale;
     std::vector<double> per_turn_ttft_caps;
     if (!ar_turn_has_image.empty() || !ar_turn_num_images.empty()) {
         const size_t n = std::max({ar_ttfts_ms.size(), ar_turn_has_image.size(), ar_turn_num_images.size()});
@@ -946,7 +988,7 @@ nlohmann::json MorphControlEngine::evaluate_session_slos(
         ar_tpots_ms,
         ar_turn_tpots_ms,
         policy.ar_ttft_slo_ms * scale,
-        policy.ar_tpot_slo_ms * scale,
+        policy.ar_tpot_slo_ms * tpot_scale,
         per_turn_ttft_caps);
     const bool ar_ok = select_ar_slo_by_mode(ar_flags, policy.ar_tpot_slo_mode);
     const bool dit_ok = evaluate_dit_turns_ok(policy, dit_turns_ms, dit_heights, dit_steps, std::nullopt, scale);
@@ -970,10 +1012,12 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
     const nlohmann::json& worker_stats_array,
     double slo_time_scale,
     const nlohmann::json& sim_extra_fields,
-    bool include_sessions) {
+    bool include_sessions,
+    double ar_tpot_time_scale) {
     const double scale = (slo_time_scale > 0.0) ? slo_time_scale : 1.0;
+    const double tpot_scale = (ar_tpot_time_scale > 0.0) ? ar_tpot_time_scale : scale;
     const double eff_ar_ttft_slo_ms = policy.ar_ttft_slo_ms * scale;
-    const double eff_ar_tpot_slo_ms = policy.ar_tpot_slo_ms * scale;
+    const double eff_ar_tpot_slo_ms = policy.ar_tpot_slo_ms * tpot_scale;
 
     double peak_res_mib = 0.0;
     double peak_nvml_mib = 0.0;
@@ -1512,12 +1556,12 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
     for (const auto& [k_label, k_val] : std::vector<std::pair<std::string, double>>{
              {"1.5x", 1.5}, {"2.0x", 2.0}, {"2.5x", 2.5}, {"3.0x", 3.0}}) {
         const auto slo_k = default_operator_profile().slo_thresholds_ms(k_val, eff_fam);
-        const double tpot_k = slo_k.at("ar_tpot_slo_ms") * scale;
+        const double tpot_k = slo_k.at("ar_tpot_slo_ms") * tpot_scale;
         size_t k_cnt = 0;
         size_t k_turn_ok = 0;
         size_t k_turn_tot = 0;
         for (size_t idx : core_indices) {
-            const bool s_ok = evaluate_outcome_at_k(policy, parsed_outcomes[idx], k_val, k_val, scale);
+            const bool s_ok = evaluate_outcome_at_k(policy, parsed_outcomes[idx], k_val, k_val, scale, tpot_scale);
             if (s_ok) {
                 ++k_cnt;
             }
@@ -1551,7 +1595,8 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         size_t t_ok_cnt = 0;
         size_t t_tot_cnt = 0;
         for (size_t idx : core_indices) {
-            const bool s_ok = evaluate_outcome_at_k(policy, parsed_outcomes[idx], policy.slo_scale_k, k_dit, scale);
+            const bool s_ok = evaluate_outcome_at_k(
+                policy, parsed_outcomes[idx], policy.slo_scale_k, k_dit, scale, tpot_scale);
             if (s_ok) {
                 ++s_ok_cnt;
             }

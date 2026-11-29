@@ -56,27 +56,30 @@ PerformanceAtlas PerformanceAtlas::a100_default() {
     atlas.ref_num_layers_ = 28;
 
     constexpr double kRawFull = 1058.50;
-    constexpr double kMapFull = 11.71;
+    constexpr double kMapFull = 11.77;
 
-    // Live Stage-1 A100 measurements (`tab:eval_microbench`): BAGEL 1024^2 steady.
-    // alpha=0.00 -> 173.97 ms (83.6% hidden); alpha=0.50 -> 7.53 ms (98.6% hidden).
-    atlas.add_morph_entry({"bagel", 1024, 0.00, false, kRawFull, 173.97, kMapFull});
-    atlas.add_morph_entry({"bagel", 1024, 0.50, false, 0.50 * kRawFull, 7.53, 0.50 * kMapFull});
+    // Live Stage-1 v2 A100 sparse anchor points (`tab:eval_microbench`): BAGEL 1024^2 steady.
+    // alpha=0.00 -> 167.50 ms (84.2% hidden); alpha=0.50 -> 48.50 ms (90.8% hidden).
+    // Intermediate alpha=0.25 (55.10 ms) is intentionally held out for out-of-sample (OOS) evaluation.
+    atlas.add_morph_entry({"bagel", 1024, 0.00, false, kRawFull, 167.50, kMapFull});
+    atlas.add_morph_entry({"bagel", 1024, 0.50, false, 0.50 * kRawFull, 48.50, 0.50 * kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 0.75, false, 0.25 * kRawFull, 0.00, 0.25 * kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 1.00, false, 0.00, 0.00, 0.00});
 
-    // Live Stage-1 A100 measurements (`tab:eval_microbench` footnote): BAGEL 1024^2 post-eviction.
-    // alpha=0.75 incurs 267.69 ms wall delta (0% hidden due to VMM remap/eviction contention).
+    // Live Stage-1 v2 A100 measurements (`tab:eval_microbench` footnote): BAGEL 1024^2 post-eviction.
+    // alpha=0.75 incurs 280.90 ms wall delta (0% hidden due to VMM remap/eviction contention);
+    // alpha=0.625 (418.60 ms) is held out for OOS evaluation.
     atlas.add_morph_entry({"bagel", 1024, 0.00, true, kRawFull, kRawFull, kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 0.50, true, 0.50 * kRawFull, 0.50 * kRawFull, 0.50 * kMapFull});
-    atlas.add_morph_entry({"bagel", 1024, 0.75, true, 0.25 * kRawFull, 267.69, 0.25 * kMapFull});
+    atlas.add_morph_entry({"bagel", 1024, 0.75, true, 0.25 * kRawFull, 280.90, 0.25 * kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 1.00, true, 0.00, 0.00, 0.00});
 
-    // Live Stage-1 A100 measurements (`tab:eval_microbench` footnote): BAGEL 512^2 steady.
-    // Hidden fractions: 84.5% (alpha=0.75), 41.0% (alpha=0.50), 5.7% (alpha=0.00).
-    atlas.add_morph_entry({"bagel", 512, 0.00, false, kRawFull, kRawFull * (1.0 - 0.057), kMapFull});
-    atlas.add_morph_entry({"bagel", 512, 0.50, false, 0.50 * kRawFull, 0.50 * kRawFull * (1.0 - 0.410), 0.50 * kMapFull});
-    atlas.add_morph_entry({"bagel", 512, 0.75, false, 0.25 * kRawFull, 0.25 * kRawFull * (1.0 - 0.845), 0.25 * kMapFull});
+    // Live Stage-1 v2 A100 sparse anchor points (`tab:eval_microbench` footnote): BAGEL 512^2 steady.
+    // Hidden fractions: 93.1% (alpha=0.75 -> 18.26 ms), 45.1% (alpha=0.50 -> 290.56 ms), 9.0% (alpha=0.00 -> 963.24 ms).
+    // Intermediate points alpha in {0.625, 0.375, 0.25} are held out for OOS evaluation.
+    atlas.add_morph_entry({"bagel", 512, 0.00, false, kRawFull, kRawFull * (1.0 - 0.090), kMapFull});
+    atlas.add_morph_entry({"bagel", 512, 0.50, false, 0.50 * kRawFull, 0.50 * kRawFull * (1.0 - 0.451), 0.50 * kMapFull});
+    atlas.add_morph_entry({"bagel", 512, 0.75, false, 0.25 * kRawFull, 0.25 * kRawFull * (1.0 - 0.931), 0.25 * kMapFull});
     atlas.add_morph_entry({"bagel", 512, 1.00, false, 0.00, 0.00, 0.00});
 
     // Post-eviction 512^2 conservative zero-overlap curve.

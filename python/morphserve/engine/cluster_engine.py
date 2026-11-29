@@ -396,7 +396,6 @@ class MemorySlackGpuLock:
         slo_deadline_ms: float = 0.0,
         op_priority: int = 1,
         session_slo_intact: bool = True,
-        remaining_turns: int = 1,
     ) -> bool:
         if not self._locked and not self._waiters:
             self._locked = True
@@ -415,7 +414,6 @@ class MemorySlackGpuLock:
             "op_priority": int(op_priority),
             "bypass_count": 0,
             "session_slo_intact": bool(session_slo_intact),
-            "remaining_turns": int(max(1, remaining_turns)),
         }
         entry = (spec, fut)
         self._waiters.append(entry)
@@ -536,6 +534,7 @@ class MorphServeClusterEngine:
         self._ar_drained_events: list[asyncio.Event] = []
         self._active_dit_ranks: dict[int, int] = {}
         self._active_dit_slo_critical: dict[int, int] = {}
+        self._active_dit_slack_budget_ms: dict[int, float | None] = {}
         self._active_preemptions: dict[int, int] = {}
         self._suites_completed = 0
         self._started = False
@@ -786,6 +785,7 @@ class MorphServeClusterEngine:
         self._init_router_workers_from_acks(init_summary.get("workers") or {})
         self._active_dit_ranks = {g: 0 for g in range(n)}
         self._active_dit_slo_critical = {g: 0 for g in range(n)}
+        self._active_dit_slack_budget_ms = {g: None for g in range(n)}
         self._active_preemptions = {g: 0 for g in range(n)}
         self._inflight_ar_on_gpu = {g: 0 for g in range(n)}
         self._started = True
@@ -919,8 +919,6 @@ class MorphServeClusterEngine:
         modality_plan: str,
         height: int,
         dit_steps: int,
-        has_more_turns: bool,
-        has_more_edits: bool,
         now_ms: float,
         src_lock_held: bool = False,
         feasible_queue_wait_ms: Mapping[int, float] | None = None,
@@ -935,8 +933,6 @@ class MorphServeClusterEngine:
             "modality_plan": str(modality_plan),
             "height": int(height),
             "dit_steps": int(dit_steps),
-            "has_more_turns": bool(has_more_turns),
-            "has_more_edits": bool(has_more_edits),
             "now_ms": float(now_ms),
             "gpu_busy": {str(k): bool(v) for k, v in self._gpu_busy_map().items()},
             "src_lock_held": bool(src_lock_held),
@@ -1003,13 +999,28 @@ class MorphServeClusterEngine:
         *,
         vlm_history: list[list[str]] | None = None,
         session_slo_intact: bool = True,
-        remaining_turns: int = 1,
     ) -> tuple[dict[str, Any], bool]:
         """Dispatch AR via mid-DiT preemption OR continuous-batched `EXEC_AR` without single-AR lock serialization."""
+        op_prof = default_operator_profile()
+        if eff_policy.model_family == "internvl_u":
+            est_ar_ms = op_prof.ar_prefill_ms + op_prof.ar_tpot_ms * max(1, min(turn.max_ar_tokens, 48))
+        else:
+            est_ar_ms = op_prof.ar_tpot_ms * max(1, min(turn.max_ar_tokens, 32))
+            if turn.image_paths or use_prev_image:
+                est_ar_ms += 400.0
+        active_dit_slack = self._active_dit_slack_budget_ms.get(resident_gpu)
+        # Protect intact BAGEL DiT turns from preemption over-starvation: only inject a mid-DiT AR
+        # when the active DiT turn is either already non-intact or has enough remaining SLO slack
+        # to absorb this AR turn without breaching its own DiT deadline.
+        dit_slack_allows_preempt = True
+        if eff_policy.cptg_architecture == "tight_mot" and active_dit_slack is not None:
+            active_pre = self._active_preemptions.get(resident_gpu, 0)
+            dit_slack_allows_preempt = active_dit_slack >= (est_ar_ms + 1500.0 + active_pre * 1200.0)
         can_preempt = (
             self._supports_mid_dit_preemption(eff_policy)
             and (self._gpu_locks[resident_gpu].locked() or self._active_dit_ranks.get(resident_gpu, 0) > 0)
             and self._active_preemptions.get(resident_gpu, 0) < 4
+            and dit_slack_allows_preempt
         )
         if can_preempt:
             self._active_preemptions[resident_gpu] += 1
@@ -1035,7 +1046,6 @@ class MorphServeClusterEngine:
                         image_res=max(turn.height, turn.width),
                     )
                     preempt_cmd["_slo_intact"] = bool(session_slo_intact)
-                    preempt_cmd["_rem_turns"] = int(max(1, remaining_turns))
                     preempt_cmd["_slo_budget_ms"] = float(p_budget_ms)
                 if vlm_history:
                     preempt_cmd["vlm_history"] = vlm_history
@@ -1049,11 +1059,6 @@ class MorphServeClusterEngine:
             return ar_res, was_mid_dit
 
         t_enq = time.perf_counter()
-        op_prof = default_operator_profile()
-        if eff_policy.model_family == "internvl_u":
-            est_ar_ms = op_prof.ar_prefill_ms + op_prof.ar_tpot_ms * max(1, min(turn.max_ar_tokens, 48))
-        else:
-            est_ar_ms = op_prof.ar_tpot_ms * max(1, min(turn.max_ar_tokens, 16))
         self.router.reserve_ar_queue(resident_gpu, est_ar_ms)
         try:
             # Wait only if an exclusive DiT / NCCL operation holds `_gpu_locks`; multiple AR turns
@@ -1074,7 +1079,6 @@ class MorphServeClusterEngine:
                     slo_deadline_ms=ar_dl_ms,
                     op_priority=0,
                     session_slo_intact=session_slo_intact,
-                    remaining_turns=remaining_turns,
                 )
                 try:
                     coord_queue_wait_ms = max(0.0, (time.perf_counter() - t_enq) * 1000.0)
@@ -1099,7 +1103,6 @@ class MorphServeClusterEngine:
                 }
                 if eff_policy.gpu_queue_mode != "fcfs":
                     ar_cmd["_slo_intact"] = bool(session_slo_intact)
-                    ar_cmd["_rem_turns"] = int(max(1, remaining_turns))
                     ar_cmd["_slo_budget_ms"] = max(0.0, float(ar_budget_ms) - coord_queue_wait_ms)
                 if vlm_history:
                     ar_cmd["vlm_history"] = vlm_history
@@ -1129,7 +1132,6 @@ class MorphServeClusterEngine:
         slo_deadline_ms: float = 0.0,
         op_priority: int = 1,
         session_slo_intact: bool = True,
-        remaining_turns: int = 1,
     ) -> None:
         """Acquire exclusive GPU lock via C++ Memory+Slack scheduler after standalone AR drains."""
         await self._gpu_locks[gpu].acquire(
@@ -1138,7 +1140,6 @@ class MorphServeClusterEngine:
             slo_deadline_ms=slo_deadline_ms,
             op_priority=op_priority,
             session_slo_intact=session_slo_intact,
-            remaining_turns=remaining_turns,
         )
         try:
             await self._ar_drained_events[gpu].wait()
@@ -1164,7 +1165,6 @@ class MorphServeClusterEngine:
         dst_slo_deadline_ms: float = 0.0,
         dst_op_priority: int = 1,
         dst_session_slo_intact: bool = True,
-        dst_remaining_turns: int = 1,
     ):
         """Async context manager executing decoupled NCCL transfer while owning lock/semaphore lifetime.
 
@@ -1204,7 +1204,6 @@ class MorphServeClusterEngine:
                     slo_deadline_ms=dst_slo_deadline_ms,
                     op_priority=dst_op_priority,
                     session_slo_intact=dst_session_slo_intact,
-                    remaining_turns=dst_remaining_turns,
                 )
                 t_dst_q_acc = max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
                 holding_dst_lock = True
@@ -1402,7 +1401,6 @@ class MorphServeClusterEngine:
                 slo_deadline_ms=dst_slo_deadline_ms,
                 op_priority=0,
                 session_slo_intact=dst_session_slo_intact,
-                remaining_turns=dst_remaining_turns,
             )
             src_queue_ms = max(0.0, (time.perf_counter() - t_src_q0) * 1000.0)
             t_pack0 = time.perf_counter()
@@ -1457,7 +1455,6 @@ class MorphServeClusterEngine:
                     slo_deadline_ms=dst_slo_deadline_ms,
                     op_priority=dst_op_priority,
                     session_slo_intact=dst_session_slo_intact,
-                    remaining_turns=dst_remaining_turns,
                 )
                 t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
                 holding_dst_lock = True
@@ -1477,7 +1474,6 @@ class MorphServeClusterEngine:
                         slo_deadline_ms=dst_slo_deadline_ms,
                         op_priority=dst_op_priority,
                         session_slo_intact=dst_session_slo_intact,
-                        remaining_turns=dst_remaining_turns,
                     )
                     t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
                     holding_dst_lock = True
@@ -1533,7 +1529,6 @@ class MorphServeClusterEngine:
                     slo_deadline_ms=dst_slo_deadline_ms,
                     op_priority=dst_op_priority,
                     session_slo_intact=dst_session_slo_intact,
-                    remaining_turns=dst_remaining_turns,
                 )
                 t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq1) * 1000.0)
                 holding_dst_lock = True
@@ -1709,6 +1704,8 @@ class MorphServeClusterEngine:
         self._active_dit_ranks[dst_gpu] += 1
         if slo_critical:
             self._active_dit_slo_critical[dst_gpu] = self._active_dit_slo_critical.get(dst_gpu, 0) + 1
+        prev_slack_budget = self._active_dit_slack_budget_ms.get(dst_gpu)
+        self._active_dit_slack_budget_ms[dst_gpu] = float(dit_slo_slack_ms) if dit_slo_intact else None
         try:
             dit_cmd: dict[str, Any] = {
                 "op": "EXEC_DIT",
@@ -1735,6 +1732,7 @@ class MorphServeClusterEngine:
             self._active_dit_ranks[dst_gpu] -= 1
             if slo_critical:
                 self._active_dit_slo_critical[dst_gpu] = max(0, self._active_dit_slo_critical.get(dst_gpu, 1) - 1)
+            self._active_dit_slack_budget_ms[dst_gpu] = prev_slack_budget
 
     async def _retry_or_fail_oom(
         self,
@@ -1992,13 +1990,6 @@ class MorphServeClusterEngine:
                 cur_turn_num_images = turn_num_images
                 cur_turn_image_res = turn_image_res
 
-                has_more_turns = (ti + 1) < len(sess.turns)
-                has_more_edits = any(t.modality_plan == "dit_edit" for t in sess.turns[ti + 1 :])
-                has_future_prev_image = any(
-                    bool(t.use_prev_image) or (t.modality_plan == "dit_edit") for t in sess.turns[ti + 1 :]
-                )
-                rem_turns = max(1, planned_turns - ti)
-
                 attempt = 0
                 while True:
                     # On quota-constrained `bridge_mllm_dit` (InternVL-U Regime B) where VLM and Decoder
@@ -2066,7 +2057,6 @@ class MorphServeClusterEngine:
                             prev_image_path=eff_prev_img,
                             vlm_history=eff_vlm_hist,
                             session_slo_intact=session_slo_intact,
-                            remaining_turns=rem_turns,
                         )
                         if ar_res["status"] == "oom":
                             src_ctx_alive = False
@@ -2182,7 +2172,6 @@ class MorphServeClusterEngine:
                             prev_image_path=eff_prev_img,
                             vlm_history=eff_vlm_hist,
                             session_slo_intact=session_slo_intact,
-                            remaining_turns=rem_turns,
                         )
                         if cot_res["status"] == "oom":
                             src_ctx_alive = False
@@ -2254,7 +2243,6 @@ class MorphServeClusterEngine:
                                     else 1
                                 ),
                                 session_slo_intact=session_slo_intact,
-                                remaining_turns=rem_turns,
                             )
                             holding_src_lock = True
                             held_src_gpu = resident_gpu
@@ -2369,8 +2357,6 @@ class MorphServeClusterEngine:
                             modality_plan=plan,
                             height=turn.height,
                             dit_steps=turn.dit_steps,
-                            has_more_turns=has_more_turns,
-                            has_more_edits=has_more_edits,
                             now_ms=now_rel_ms,
                             src_lock_held=eff_src_lock_held,
                             feasible_queue_wait_ms=feas_wait_map,
@@ -2396,10 +2382,12 @@ class MorphServeClusterEngine:
                     if save_outputs_dir is not None:
                         save_tmp = str(save_outputs_dir / f"{sess.session_id}_t{ti}.png")
                     elif (
-                        has_future_prev_image
-                        and (not is_tight_mot)
+                        (not is_tight_mot)
                         and eff_policy.routing_mode in ("twostage_shm", "static_nccl_fission", "dual_path")
                     ):
+                        # Purely causal: bridge_mllm_dit always checkpoints the latest generated image in
+                        # case the user issues a subsequent visual turn; superseded PNGs are unlinked below
+                        # and the final PNG is unlinked in `finally:`.
                         save_tmp = str(self.tmp_root / f"{sess.session_id}_t{ti}.png")
                         owned_tmp_imgs.append(save_tmp)
 
@@ -2426,7 +2414,6 @@ class MorphServeClusterEngine:
                                 dst_slo_deadline_ms=dit_dl_ms,
                                 dst_op_priority=1,
                                 dst_session_slo_intact=session_slo_intact,
-                                dst_remaining_turns=rem_turns,
                             ) as ship:
                                 if release_src_on_fwd and ship.get("src_ctx_released", ship.get("packed_ok")):
                                     src_ctx_alive = False
@@ -2441,8 +2428,13 @@ class MorphServeClusterEngine:
                                     if (
                                         ship_mode == "nccl_dual"
                                         and ship.get("src_ctx_preserved")
-                                        and oom_retries < eff_policy.max_oom_retries
+                                        and attempt < eff_policy.max_oom_retries
+                                        and ti == 0
                                     ):
+                                        # Symmetric Turn-0 OOM retry budget: Path-A->Path-B fallback
+                                        # consumes the exact same `attempt` & `oom_retries` slot as
+                                        # `_retry_or_fail_oom` (`max_oom_retries = 1`).
+                                        attempt += 1
                                         oom_retries += 1
                                         fallback_in_place = True
                                     else:
@@ -2462,11 +2454,7 @@ class MorphServeClusterEngine:
                                     turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", ship.get("ship_ms", 0.0)))
                                     turn_q_ms += float(ship.get("queue_ms", 0.0))
                                     dit_slack_ms = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
-                                    dit_slo_intact_now = bool(
-                                        eff_policy.gpu_queue_mode != "fcfs"
-                                        and session_slo_intact
-                                        and dit_slack_ms >= 0.0
-                                    )
+                                    dit_slo_intact_now = bool(session_slo_intact and dit_slack_ms >= 0.0)
                                     dit_slo_crit = bool(
                                         session_slo_intact
                                         and dit_slack_ms >= 0.0
@@ -2504,10 +2492,16 @@ class MorphServeClusterEngine:
                                     slo_deadline_ms=dit_dl_ms,
                                     op_priority=1,
                                     session_slo_intact=session_slo_intact,
-                                    remaining_turns=rem_turns,
                                 )
                                 turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                 try:
+                                    fb_slack_ms = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                    fb_slo_intact_now = bool(session_slo_intact and fb_slack_ms >= 0.0)
+                                    fb_slo_crit = bool(
+                                        session_slo_intact
+                                        and fb_slack_ms >= 0.0
+                                        and (turn.height < 1024 or fb_slack_ms < 6000.0)
+                                    )
                                     dit_res = await self._exec_dit_on_locked_gpu(
                                         dst_gpu,
                                         dit_ctx_id,
@@ -2516,6 +2510,9 @@ class MorphServeClusterEngine:
                                         save_tmp=save_tmp,
                                         ephemeral_gen_ctx=False,
                                         needs_return_ship=False,
+                                        slo_critical=fb_slo_crit,
+                                        dit_slo_intact=fb_slo_intact_now,
+                                        dit_slo_slack_ms=fb_slack_ms,
                                     )
                                 finally:
                                     self._gpu_locks[dst_gpu].release()
@@ -2596,16 +2593,11 @@ class MorphServeClusterEngine:
                                         slo_deadline_ms=dit_dl_ms,
                                         op_priority=1,
                                         session_slo_intact=session_slo_intact,
-                                        remaining_turns=rem_turns,
                                     )
                                     turn_q_ms += max(0.0, (time.perf_counter() - t_dq_dit) * 1000.0)
                                 try:
                                     dit_slack_ms = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
-                                    dit_slo_intact_now = bool(
-                                        eff_policy.gpu_queue_mode != "fcfs"
-                                        and session_slo_intact
-                                        and dit_slack_ms >= 0.0
-                                    )
+                                    dit_slo_intact_now = bool(session_slo_intact and dit_slack_ms >= 0.0)
                                     dit_slo_crit = bool(
                                         session_slo_intact
                                         and dit_slack_ms >= 0.0
@@ -2727,6 +2719,13 @@ class MorphServeClusterEngine:
                     if not needs_return_ship:
                         kv_bytes = int(dit_res.get("kv_bytes", kv_bytes))
                     if save_tmp is not None:
+                        if (
+                            prev_tmp_img is not None
+                            and prev_tmp_img != save_tmp
+                            and prev_tmp_img in owned_tmp_imgs
+                        ):
+                            Path(prev_tmp_img).unlink(missing_ok=True)
+                            owned_tmp_imgs.remove(prev_tmp_img)
                         prev_tmp_img = save_tmp
                         if save_outputs_dir is not None:
                             image_paths_out.append(save_tmp)
@@ -2831,6 +2830,12 @@ class MorphServeClusterEngine:
             )
             return _make_outcome("error", error=f"{type(exc).__name__}: {exc}")
         finally:
+            try:
+                self._lib.ms_ctrl_observe_session_end(
+                    ctypes.c_void_p(ctrl_handle), sess.session_id.encode("utf-8")
+                )
+            except Exception:
+                pass
             if resident_gpu is not None and src_ctx_alive:
                 try:
                     await self._rpc(resident_gpu, {"op": "RELEASE_CTX", "ctx_id": ctx_id})
@@ -2855,6 +2860,8 @@ class MorphServeClusterEngine:
         self._dst_staging_sems = [asyncio.Semaphore(1) for _ in range(n_gpus)]
         self._inflight_ar_on_gpu = {g: 0 for g in range(n_gpus)}
         self._active_dit_ranks = {g: 0 for g in range(n_gpus)}
+        self._active_dit_slo_critical = {g: 0 for g in range(n_gpus)}
+        self._active_dit_slack_budget_ms = {g: None for g in range(n_gpus)}
         self._active_preemptions = {g: 0 for g in range(n_gpus)}
         self._ar_drained_events = []
         for _ in range(n_gpus):

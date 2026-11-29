@@ -146,7 +146,9 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(std::abs(p_ms.gpu_queue_max_aging_ms - 45000.0) < 1e-9);
     MS_CHECK(p_ms.gpu_queue_max_bypasses == 5);
     MS_CHECK(p_mono.use_idle_kv_swap == false);
+    MS_CHECK(p_mono.gpu_queue_mode == "memory_slack");
     MS_CHECK(p_mono_swap.use_idle_kv_swap == true);
+    MS_CHECK(p_mono_swap.gpu_queue_mode == "memory_slack");
     MS_CHECK(p_mono_swap.routing_mode == p_mono.routing_mode && !p_mono_swap.use_tripool_vmm && !p_mono_swap.use_scoped_vae);
     MS_CHECK(p_prism.use_idle_kv_swap == true);
     MS_CHECK(p_prism.gpu_queue_mode == "memory_slack");
@@ -154,8 +156,11 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_prism.gpu_queue_max_bypasses == 5);
     MS_CHECK(p_prism.super_pool_mib == 0 && p_prism.fine_kv_pool_mib == 64);
     MS_CHECK(p_shm.use_idle_kv_swap == false);
+    MS_CHECK(p_shm.gpu_queue_mode == "memory_slack");
     MS_CHECK(p_naive.use_idle_kv_swap == false);
+    MS_CHECK(p_naive.gpu_queue_mode == "memory_slack");
     MS_CHECK(p44.use_idle_kv_swap == false);
+    MS_CHECK(p44.gpu_queue_mode == "memory_slack");
     MS_CHECK(std::abs(p_ms.warmup_window_s - 60.0) < 1e-9);
     MS_CHECK(std::abs(p_ms.steady_window_s - 150.0) < 1e-9);
     MS_CHECK(std::abs(p_ms.cooldown_s - 30.0) < 1e-9);
@@ -713,9 +718,10 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
     MorphControlEngine eng_fission(pol_fission, topo, r_fission);
 
     const auto ro_plan = eng_fission.plan_turn_transition_readonly(
-        "sess_f0", "ctx_f0", 0, 0, 0, 320 * kMiB, "dit_edit", 512, 20, true, true, 0.0);
+        "sess_f0", "ctx_f0", 0, 0, 0, 320 * kMiB, "dit_edit", 512, 20, 0.0);
     MS_CHECK(ro_plan.ship_mode == "nccl_static");
-    MS_CHECK(ro_plan.interleaved_roundtrip_gamma == 2);
+    // Pure causal cold Laplace prior: p_edit_hat = 0.5 -> gamma = 1.5
+    MS_CHECK(std::abs(ro_plan.interleaved_roundtrip_gamma - 1.5) < 1e-9);
     MS_CHECK(ro_plan.needs_return_ship == true);
     MS_CHECK(ro_plan.ephemeral_gen_ctx == true);
     MS_CHECK(ro_plan.release_src_on_fwd == true);
@@ -726,10 +732,21 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
     MS_CHECK(r_fission->get_worker_state(ro_plan.dst_gpu).kv_free_bytes == 16 * kGiB);
 
     const auto mut_plan = eng_fission.plan_turn_transition(
-        "sess_f0", "ctx_f0", 0, 0, 0, 320 * kMiB, "dit_edit", 512, 20, true, true, 0.0);
+        "sess_f0", "ctx_f0", 0, 0, 0, 320 * kMiB, "dit_edit", 512, 20, 0.0);
     MS_CHECK(mut_plan.dst_gpu == ro_plan.dst_gpu);
     MS_CHECK(r_fission->get_worker_state(mut_plan.dst_gpu).queue_wait_ms > 0.0);
     MS_CHECK(r_fission->get_worker_state(mut_plan.dst_gpu).kv_free_bytes < 16 * kGiB);
+
+    // Online causal sliding edit-continuation estimator adapts purely from past observations:
+    // Follow-up `dit_edit` raises gamma > 1.5; closing 1-turn T2I sessions lowers gamma < 1.5.
+    eng_fission.observe_dit_turn("sess_f0", "dit_edit");  // second DiT turn on sess_f0 -> +1 edit continuation
+    MS_CHECK(eng_fission.causal_roundtrip_gamma() > 1.60);
+    for (int i = 0; i < 8; ++i) {
+        const std::string t2i_sid = "t2i_1turn_" + std::to_string(i);
+        eng_fission.observe_dit_turn(t2i_sid, "dit_t2i");
+        eng_fission.observe_session_end(t2i_sid);
+    }
+    MS_CHECK(eng_fission.causal_roundtrip_gamma() < 1.35);
 
     // `twostage_shm` ships over SHM WITHOUT redundant CFG duplication on wire (`include_cfg_dup_on_wire == false`).
     const PolicyConfig pol_shm = PolicyConfig::from_preset("twostage_shm", 8);
@@ -742,15 +759,16 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
          {4, 16 * kGiB}, {5, 16 * kGiB}, {6, 16 * kGiB}, {7, 16 * kGiB}});
     MorphControlEngine eng_shm(pol_shm, topo, r_shm);
     const auto shm_plan = eng_shm.plan_turn_transition_readonly(
-        "sess_shm", "ctx_shm", 1, 0, 0, 320 * kMiB, "dit_edit", 512, 20, true, true, 0.0);
+        "sess_shm", "ctx_shm", 1, 0, 0, 320 * kMiB, "dit_edit", 512, 20, 0.0);
     MS_CHECK(shm_plan.ship_mode == "shm_static");
     MS_CHECK(shm_plan.include_cfg_dup_on_wire == false);
     MS_CHECK(shm_plan.ephemeral_gen_ctx == true);
+    MS_CHECK(shm_plan.needs_return_ship == true);
     MS_CHECK(shm_plan.dit_ctx_id == "ctx_shm_gen_t1");
 
     // `bridge_mllm_dit` (InternVL-U):
     // - under `morphserve` (`nccl_dual`): ships compact bridge, no return ship, preserves base ctx id.
-    // - under `static_nccl_fission` (`nccl_static`): ephemeral gen ctx, no return ship, keeps source VLM ctx when `has_more_turns=true`.
+    // - under `static_nccl_fission` (`nccl_static`): ephemeral gen ctx, no return ship, causally keeps source VLM ctx until teardown.
     const PolicyConfig pol_ivl = PolicyConfig::from_preset("morphserve", 8, {{"model_family", "internvl_u"}});
     auto r_ivl = std::make_shared<DualPathMorphRouter>(topo);
     r_ivl->init_workers(
@@ -761,7 +779,7 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
          {4, 16 * kGiB}, {5, 16 * kGiB}, {6, 16 * kGiB}, {7, 16 * kGiB}});
     MorphControlEngine eng_ivl(pol_ivl, topo, r_ivl);
     const auto bridge_plan = eng_ivl.plan_turn_transition_readonly(
-        "sess_ivl", "ctx_ivl", 0, 0, 0, 16 * kMiB, "dit_t2i", 1024, 16, true, true, 0.0);
+        "sess_ivl", "ctx_ivl", 0, 0, 0, 16 * kMiB, "dit_t2i", 1024, 16, 0.0);
     MS_CHECK(bridge_plan.decision.path == "state_ship");
     MS_CHECK(bridge_plan.ship_mode == "nccl_dual");
     MS_CHECK(bridge_plan.ephemeral_gen_ctx == false);
@@ -780,7 +798,7 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
          {4, 16 * kGiB}, {5, 16 * kGiB}, {6, 16 * kGiB}, {7, 16 * kGiB}});
     MorphControlEngine eng_ivl_fis(pol_ivl_fis, topo, r_ivl_fis);
     const auto bridge_fis = eng_ivl_fis.plan_turn_transition_readonly(
-        "sess_ivl_f", "ctx_ivl_f", 2, 0, 0, 16 * kMiB, "dit_t2i", 1024, 16, true, true, 0.0);
+        "sess_ivl_f", "ctx_ivl_f", 2, 0, 0, 16 * kMiB, "dit_t2i", 1024, 16, 0.0);
     MS_CHECK(bridge_fis.ship_mode == "nccl_static");
     MS_CHECK(bridge_fis.ephemeral_gen_ctx == true);
     MS_CHECK(bridge_fis.needs_return_ship == false);
@@ -1097,20 +1115,20 @@ void test_performance_atlas_3d_and_fallbacks() {
     const PerformanceAtlas atlas = PerformanceAtlas::a100_default();
     const int64_t bagel_exp = 12446LL * kMiB;
 
-    // 1. Live A100 Stage-1 calibrated anchors: 1024^2 alpha=0.0 -> 173.97 ms (vs legacy ~1058 ms).
-    const auto a1024_0 = atlas.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 12.34, 939.804, 11.71);
-    const auto leg1024_0 = PerformanceAtlas::estimate_legacy_analytical(0.0, bagel_exp, 12.34, 939.804, 11.71, 0.90);
+    // 1. Live A100 Stage-1 v2 calibrated anchors: 1024^2 alpha=0.0 -> 167.50 ms (vs legacy ~1058 ms).
+    const auto a1024_0 = atlas.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 12.34, 939.804, 11.77);
+    const auto leg1024_0 = PerformanceAtlas::estimate_legacy_analytical(0.0, bagel_exp, 12.34, 939.804, 11.77, 0.90);
     MS_CHECK(a1024_0.from_atlas);
-    MS_CHECK(std::abs(a1024_0.exposed_stall_ms - 173.97) < 0.05);
+    MS_CHECK(std::abs(a1024_0.exposed_stall_ms - 167.50) < 0.05);
     MS_CHECK(leg1024_0.exposed_stall_ms > 1000.0);
     MS_CHECK(leg1024_0.exposed_stall_ms > 5.0 * a1024_0.exposed_stall_ms);
 
-    // 2. Live A100 1024^2 alpha=0.5 steady (7.53 ms) and post-eviction alpha=0.75 (267.69 ms vs legacy 0 ms).
-    const auto a1024_50 = atlas.estimate_morph_stall("bagel", 1024, 0.50, false, bagel_exp, 12.34, 939.804, 11.71);
-    MS_CHECK(a1024_50.from_atlas && std::abs(a1024_50.exposed_stall_ms - 7.53) < 0.05);
-    const auto a1024_pe = atlas.estimate_morph_stall("bagel", 1024, 0.75, true, bagel_exp, 12.34, 939.804, 11.71);
-    const auto leg1024_75 = PerformanceAtlas::estimate_legacy_analytical(0.75, bagel_exp, 12.34, 939.804, 11.71, 0.90);
-    MS_CHECK(a1024_pe.from_atlas && std::abs(a1024_pe.exposed_stall_ms - 267.69) < 0.05);
+    // 2. Live A100 1024^2 alpha=0.5 steady (48.50 ms) and post-eviction alpha=0.75 (280.90 ms vs legacy 0 ms).
+    const auto a1024_50 = atlas.estimate_morph_stall("bagel", 1024, 0.50, false, bagel_exp, 12.34, 939.804, 11.77);
+    MS_CHECK(a1024_50.from_atlas && std::abs(a1024_50.exposed_stall_ms - 48.50) < 0.05);
+    const auto a1024_pe = atlas.estimate_morph_stall("bagel", 1024, 0.75, true, bagel_exp, 12.34, 939.804, 11.77);
+    const auto leg1024_75 = PerformanceAtlas::estimate_legacy_analytical(0.75, bagel_exp, 12.34, 939.804, 11.77, 0.90);
+    MS_CHECK(a1024_pe.from_atlas && std::abs(a1024_pe.exposed_stall_ms - 280.90) < 0.05);
     MS_CHECK(leg1024_75.exposed_stall_ms < 1e-6);
 
     // 3. Smooth piecewise-linear interpolation at intermediate alpha=0.25 and resolution=768.
@@ -1192,7 +1210,7 @@ void test_performance_atlas_3d_and_fallbacks() {
     // JSON round-trip preserves exact entries.
     const PerformanceAtlas rt = PerformanceAtlas::from_json(atlas.to_json());
     const auto rt_pt = rt.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 12.34, 939.804, 11.71);
-    MS_CHECK(rt_pt.from_atlas && std::abs(rt_pt.exposed_stall_ms - 173.97) < 0.05);
+    MS_CHECK(rt_pt.from_atlas && std::abs(rt_pt.exposed_stall_ms - 167.50) < 0.05);
 }
 
 void test_gpu_wait_queue_scheduler() {
@@ -1255,24 +1273,23 @@ void test_gpu_wait_queue_scheduler() {
     const auto d3 = dom_sched.select_and_pop(q_dom, 5000.0, 8LL * kGiB);
     MS_CHECK(d3.has_value() && d3->waiter_id == 30);
 
-    // Session-SLO-aware Moore-Hodgson Session-SRPT + EDF-Feasible-Pair Interchange:
-    // 1. Under overload (running tighter-slack multi-turn job would break best_srpt's deadline):
-    //    best_srpt (minimum remaining session work `rem_turns * est_exec_ms`) runs FIRST!
-    // 2. Under non-overload (best_srpt stays comfortably feasible after tighter-slack job runs):
-    //    EDF interchange runs tighter-slack job first so BOTH finish on time!
+    // Causal Moore-Hodgson Current-Turn SRPT + Joint EDF-Feasibility Admission (zero future-turn lookahead):
+    // 1. Under overload (`all_edf_feasible == false`): shortest current-turn `est_exec_ms` (SRPT) runs FIRST,
+    //    tie-breaking by tightest feasible slack, then FIFO `enqueue_ms`.
+    // 2. Under non-overload (`all_edf_feasible == true`): EDF dispatches tightest deadline first so ALL finish on time!
     // 3. Bucket 0 (intact) > Bucket 1 (prior turn missed, EDF) > Bucket 2 (expired, SRPT).
     GpuWaitQueueScheduler sess_sched(GpuQueuePolicy{"memory_slack", 120000.0, 16});
     std::vector<GpuQueueWaiter> q_overload = {
-        {40, 100.0, 1LL * kGiB, 5000.0, 11000.0, 1, 0, false, 1}, // Bucket 1: feasible slack=+1000, prior missed
-        {41, 110.0, 1LL * kGiB, 5000.0, 11000.0, 1, 0, true, 3},  // Bucket 0: slack=+1000, work=15000 (would kill 44!)
-        {44, 115.0, 1LL * kGiB, 5000.0, 12000.0, 1, 0, true, 1},  // Bucket 0: slack=+2000, work=5000 (best_srpt!)
-        {42, 120.0, 1LL * kGiB, 7100.0, 24000.0, 1, 0, true, 1},  // Bucket 0: heavy 1024px work=7100, slack=+11900
-        {43, 130.0, 1LL * kGiB, 3000.0, 6000.0, 1, 0, true, 1},   // Bucket 2: expired slack=-2000
+        {40, 100.0, 1LL * kGiB, 5000.0, 11000.0, 1, 0, false},  // Bucket 1: feasible slack=+1000, prior missed
+        {41, 110.0, 1LL * kGiB, 7000.0, 13000.0, 1, 0, true},   // Bucket 0: heavy 7s, tight deadline (slack=+1000)
+        {44, 115.0, 1LL * kGiB, 4000.0, 11500.0, 1, 0, true},   // Bucket 0: short 4s, slack=+2500 -> EDF 4000+7000=11000 > 13000? wait 5000+4000+7000=16000 > 13000 (OVERLOAD!)
+        {42, 120.0, 1LL * kGiB, 7100.0, 26000.0, 1, 0, true},   // Bucket 0: heavy 1024px 7.1s, loose slack
+        {43, 130.0, 1LL * kGiB, 3000.0, 6000.0, 1, 0, true},    // Bucket 2: expired slack=-2000
     };
     const auto s0 = sess_sched.select_and_pop(q_overload, 5000.0, 8LL * kGiB);
-    MS_CHECK(s0.has_value() && s0->waiter_id == 44);  // 44.slack(2000) < 41.exec(5000) -> 44 banks Joint SLO!
+    MS_CHECK(s0.has_value() && s0->waiter_id == 44);  // Overload -> pure current-turn SRPT picks shortest (4s)!
     const auto s1 = sess_sched.select_and_pop(q_overload, 5000.0, 8LL * kGiB);
-    MS_CHECK(s1.has_value() && s1->waiter_id == 41);  // Now best_srpt=42 (slack=11900 >= 1.0*5000) -> 41 EDF-interchanges cleanly!
+    MS_CHECK(s1.has_value() && s1->waiter_id == 41);  // Remaining {41, 42} jointly EDF-feasible (5000+7000<=13000, +7100<=26000) -> EDF picks 41!
     const auto s2 = sess_sched.select_and_pop(q_overload, 5000.0, 8LL * kGiB);
     MS_CHECK(s2.has_value() && s2->waiter_id == 42);
     const auto s3 = sess_sched.select_and_pop(q_overload, 5000.0, 8LL * kGiB);
@@ -1280,27 +1297,24 @@ void test_gpu_wait_queue_scheduler() {
     const auto s4 = sess_sched.select_and_pop(q_overload, 5000.0, 8LL * kGiB);
     MS_CHECK(s4.has_value() && s4->waiter_id == 43);
 
-    // 3-waiter overload anti-chasing: two tight-slack 3-turn jobs (51, 52) cannot both meet their
-    // deadlines -> EDF is jointly infeasible -> pure Session-SRPT banks 1-turn job 53 immediately
-    // even though 53 alone could tolerate one interchange!
+    // 3-waiter overload anti-chasing: two heavy jobs (51, 52) cannot both meet their deadlines ->
+    // EDF is jointly infeasible -> pure causal SRPT banks short 512px turn 53 (3s) immediately!
     std::vector<GpuQueueWaiter> q_chase = {
-        {51, 100.0, 1LL * kGiB, 5000.0, 11000.0, 1, 0, true, 3},   // EDF: 5000+5000=10000 <= 11000
-        {52, 110.0, 1LL * kGiB, 5000.0, 12000.0, 1, 0, true, 3},   // EDF: 10000+5000=15000 > 12000 (OVERLOAD!)
-        {53, 120.0, 1LL * kGiB, 5000.0, 22000.0, 1, 0, true, 1},   // best_srpt (rem_work=5000)
+        {51, 100.0, 1LL * kGiB, 5000.0, 11000.0, 1, 0, true},   // EDF: 5000+5000=10000 <= 11000
+        {52, 110.0, 1LL * kGiB, 5000.0, 12000.0, 1, 0, true},   // EDF: 10000+5000=15000 > 12000 (OVERLOAD!)
+        {53, 120.0, 1LL * kGiB, 3000.0, 22000.0, 1, 0, true},   // shortest current turn (3s) -> MUST win!
     };
     const auto sc0 = sess_sched.select_and_pop(q_chase, 5000.0, 8LL * kGiB);
     MS_CHECK(sc0.has_value() && sc0->waiter_id == 53);
 
-    // Under overload, minimum `remaining_turns` runs BEFORE `rem_turns * current_exec_ms`:
-    // a 1-turn 1024px session (18s) must not be starved behind a 4-turn session whose current
-    // turn happens to be a cheap 512px turn (4s * 4 = 16s < 18s)!
-    std::vector<GpuQueueWaiter> q_rem_first = {
-        {61, 100.0, 1LL * kGiB, 4000.0, 10000.0, 1, 0, true, 4},   // 4 turns left, short current turn
-        {62, 110.0, 1LL * kGiB, 4000.0, 10500.0, 1, 0, true, 4},   // EDF: 5000+4000+4000=13000 > 10500 (OVERLOAD!)
-        {63, 120.0, 1LL * kGiB, 18000.0, 40000.0, 1, 0, true, 1},  // 1 turn left, heavy 1024px -> MUST win!
+    // Under overload with equal current-turn exec_ms, tighter feasible slack wins cleanly:
+    std::vector<GpuQueueWaiter> q_tie = {
+        {61, 100.0, 1LL * kGiB, 4000.0, 12000.0, 1, 0, true},   // slack=+3000
+        {62, 110.0, 1LL * kGiB, 4000.0, 10500.0, 1, 0, true},   // slack=+1500 (tighter!)
+        {63, 120.0, 1LL * kGiB, 18000.0, 40000.0, 1, 0, true},  // heavy 1024px (18s) -> causes EDF overload
     };
-    const auto sr0 = sess_sched.select_and_pop(q_rem_first, 5000.0, 8LL * kGiB);
-    MS_CHECK(sr0.has_value() && sr0->waiter_id == 63);
+    const auto sr0 = sess_sched.select_and_pop(q_tie, 5000.0, 8LL * kGiB);
+    MS_CHECK(sr0.has_value() && sr0->waiter_id == 62);
 
     // Anti-priority-inversion & expired-bypass guard:
     //   1. An already-expired `op_priority=1` DiT waiter (`slack < 0`) with `bypass_count >= max_bypasses`
@@ -1309,39 +1323,40 @@ void test_gpu_wait_queue_scheduler() {
     //      before `2 * max_wait_aging_ms`, while `>= 2 * max_wait_aging_ms` still guarantees starvation freedom.
     GpuWaitQueueScheduler guard_sched(GpuQueuePolicy{"memory_slack", 45000.0, 5});
     std::vector<GpuQueueWaiter> q_exp = {
-        {70, 1000.0, 1LL * kGiB, 7000.0, 10000.0, 1, 6, false, 2},  // expired at now=15000 (slack=-12000), 6 bypasses, waited=14s < 45s
-        {71, 14000.0, 1LL * kGiB, 2500.0, 21500.0, 1, 0, true, 1},  // fresh feasible (slack=+4000)
+        {70, 1000.0, 1LL * kGiB, 7000.0, 10000.0, 1, 6, false},  // expired at now=15000 (slack=-12000), 6 bypasses, waited=14s < 45s
+        {71, 14000.0, 1LL * kGiB, 2500.0, 21500.0, 1, 0, true},  // fresh feasible (slack=+4000)
     };
     const auto g_exp = guard_sched.select_and_pop(q_exp, 15000.0, 8LL * kGiB);
     MS_CHECK(g_exp.has_value() && g_exp->waiter_id == 71 && !g_exp->starvation_promoted);
 
     std::vector<GpuQueueWaiter> q_ar_guard = {
-        {72, 1000.0, 1LL * kGiB, 7000.0, 80000.0, 1, 6, true, 1},   // starving feasible DiT (`op_priority=1`, waited=50s >= 45s)
-        {73, 50500.0, 0, 500.0, 52000.0, 0, 0, true, 1},            // fresh feasible AR (`op_priority=0`)
+        {72, 1000.0, 1LL * kGiB, 7000.0, 80000.0, 1, 6, true},   // starving feasible DiT (`op_priority=1`, waited=50s >= 45s)
+        {73, 50500.0, 0, 500.0, 52000.0, 0, 0, true},            // fresh feasible AR (`op_priority=0`)
     };
     const auto g_ar = guard_sched.select_and_pop(q_ar_guard, 51000.0, 8LL * kGiB);
     MS_CHECK(g_ar.has_value() && g_ar->waiter_id == 73);
     // Already-expired DiT at 1x aging (waited=50s >= 45s, < 90s) MUST NOT kill a fresh feasible Bucket-0 DiT!
     std::vector<GpuQueueWaiter> q_exp_age = {
-        {76, 1000.0, 1LL * kGiB, 7000.0, 15000.0, 1, 6, false, 1},   // expired (slack < 0), waited=50s >= 45s, < 90s
-        {77, 50500.0, 1LL * kGiB, 2500.0, 58000.0, 1, 0, true, 1},   // fresh feasible Bucket-0 DiT
+        {76, 1000.0, 1LL * kGiB, 7000.0, 15000.0, 1, 6, false},   // expired (slack < 0), waited=50s >= 45s, < 90s
+        {77, 50500.0, 1LL * kGiB, 2500.0, 58000.0, 1, 0, true},   // fresh feasible Bucket-0 DiT
     };
     const auto g_exp_age = guard_sched.select_and_pop(q_exp_age, 51000.0, 8LL * kGiB);
     MS_CHECK(g_exp_age.has_value() && g_exp_age->waiter_id == 77 && !g_exp_age->starvation_promoted);
     // At hard 2x aging bound (waited=91s >= 90s), unconditional promotion fires even with AR/fresh DiT present.
     std::vector<GpuQueueWaiter> q_hard = {
-        {74, 1000.0, 1LL * kGiB, 7000.0, 10000.0, 1, 6, false, 1},  // waited=91s >= 2*45s
-        {75, 91500.0, 0, 500.0, 93000.0, 0, 0, true, 1},
+        {74, 1000.0, 1LL * kGiB, 7000.0, 10000.0, 1, 6, false},  // waited=91s >= 2*45s
+        {75, 91500.0, 0, 500.0, 93000.0, 0, 0, true},
     };
     const auto g_hard = guard_sched.select_and_pop(q_hard, 92000.0, 8LL * kGiB);
     MS_CHECK(g_hard.has_value() && g_hard->waiter_id == 74 && g_hard->starvation_promoted);
 
-    // JSON roundtrip & backward-compatible defaults for session_slo_intact / remaining_turns.
-    const GpuQueueWaiter w_rt = GpuQueueWaiter::from_json(
-        GpuQueueWaiter{99, 10.0, 2LL * kGiB, 100.0, 500.0, 1, 0, false, 3}.to_json());
-    MS_CHECK(w_rt.session_slo_intact == false && w_rt.remaining_turns == 3);
+    // JSON roundtrip & backward-compatible defaults for session_slo_intact (no remaining_turns oracle field).
+    const auto rt_j = GpuQueueWaiter{99, 10.0, 2LL * kGiB, 100.0, 500.0, 1, 0, false}.to_json();
+    MS_CHECK(!rt_j.contains("remaining_turns"));
+    const GpuQueueWaiter w_rt = GpuQueueWaiter::from_json(rt_j);
+    MS_CHECK(w_rt.session_slo_intact == false);
     const GpuQueueWaiter w_legacy = GpuQueueWaiter::from_json(nlohmann::json{{"waiter_id", 7}});
-    MS_CHECK(w_legacy.session_slo_intact == true && w_legacy.remaining_turns == 1);
+    MS_CHECK(w_legacy.session_slo_intact == true);
 }
 
 }  // namespace

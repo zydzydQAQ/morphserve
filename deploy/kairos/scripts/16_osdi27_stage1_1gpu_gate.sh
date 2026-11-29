@@ -230,6 +230,24 @@ if p2_ar_span < 80.0:
         flush=True,
     )
     raise SystemExit(1)
+acc_p = bdir / "suites/accuracy_geneval_mmvet.json"
+if acc_p.is_file():
+    acc_doc = json.loads(acc_p.read_text(encoding="utf-8"))
+    mmvet_min_tok = min(
+        (
+            int(t.get("max_ar_tokens", 0))
+            for s in acc_doc.get("sessions", [])
+            if s.get("source_dataset") == "mmvet"
+            for t in s.get("turns", [])
+        ),
+        default=384,
+    )
+    if mmvet_min_tok < 384:
+        print(
+            f"[bench_v2] stale accuracy_geneval_mmvet.json MM-Vet max_ar_tokens={mmvet_min_tok} < 384; triggering rebuild",
+            flush=True,
+        )
+        raise SystemExit(1)
 print(
     f"[bench_v2] verified fresh v2 suites in {bdir} "
     f"(quadrants={sorted(quads)}, max_ar_tokens={max_ar_tok}, phase2_ar_span={p2_ar_span:.1f}s)",
@@ -409,12 +427,20 @@ python3 -m morphserve.bench.validate_module3_cfg_loopback \
   --steps 20 \
   --allow-eval-download
 
-# (f) Module 4 (Layer-Chunk Preemptive AR+DiT Scheduler + Batched AR + M1+M3+M4 Stack)
-echo "== [Stage 1 / Step f] Validating Module 4 (Layer-Chunk Preemption + Batched AR)"
+# (f) Module 4 (Layer-Chunk Preemptive AR+DiT Scheduler + Batched AR + MM-Vet B=1 vs B=4 + M1+M3+M4 Stack)
+echo "== [Stage 1 / Step f] Validating Module 4 (Layer-Chunk Preemption + Batched AR + MM-Vet B=1 vs B=4)"
 python3 -m morphserve.bench.validate_module4_preemption \
   --model-dir "${BAGEL_DIR}" \
   --output-dir "${RUN_DIR}/module4" \
+  --bench-dir "${BENCH_DIR}" \
   --steps 20
+
+# (f.2) Calibrated C++17 Simulator Sub-Ablations (Table 3 OOS Atlas MAE + Causal Queue + KV Swap + H100 Scaling)
+echo "== [Stage 1 / Step f.2] Running calibrated C++17 simulator sub-ablations against live Module 1 anchors"
+python3 -m morphserve.bench.run_flashgen_resonator_ablations \
+  --bench-root "${BENCH_DIR}" \
+  --module1-report "${RUN_DIR}/module1/module1-report.json" \
+  --out "${RUN_DIR}/sim_subablations.json"
 
 # (g.1) 1-GPU InternVL-U end-to-end smoke (Multi-Turn VLM_TEXT + Bridge + Decoder + 12 GiB quota + Parity)
 echo "== [Stage 1 / Step g.1] Running 1-GPU InternVL-U end-to-end smoke"
@@ -743,7 +769,22 @@ gates = {
     },
     "module4_preemption": {
         "status": m4.get("status", "check_failed"),
+        "vmm_solo_ar_allocated_regions": (m4.get("solo_baselines") or {}).get("vmm_solo_ar_allocated_regions"),
+        "vmm_solo_ar_mapped_mib": (m4.get("solo_baselines") or {}).get("vmm_solo_ar_mapped_mib"),
+        "mmvet_batched_ar": (
+            {
+                "b1_mmvet_score_pct": m4["test3_mmvet_batched_ar_accuracy"].get("b1_mmvet_score_pct"),
+                "b4_mmvet_score_pct": m4["test3_mmvet_batched_ar_accuracy"].get("b4_mmvet_score_pct"),
+                "b4_vs_b1_delta_pct": m4["test3_mmvet_batched_ar_accuracy"].get("b4_vs_b1_delta_pct"),
+            }
+            if isinstance(m4.get("test3_mmvet_batched_ar_accuracy"), dict)
+            else None
+        ),
         "report_path": str(run_dir / "module4/module4-report.json"),
+    },
+    "sim_subablations": {
+        "status": "ok" if (run_dir / "sim_subablations.json").is_file() else "check_failed",
+        "report_path": str(run_dir / "sim_subablations.json"),
     },
     "internvlu_1gpu_smoke": {
         "status": "ok" if ivlu_gate_ok else "check_failed",

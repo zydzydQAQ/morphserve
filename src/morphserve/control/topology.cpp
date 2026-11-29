@@ -965,6 +965,7 @@ nlohmann::json HardwareInterconnectSpec::to_json() const {
         {"name", name},
         {"gpu_hbm_gib", gpu_hbm_gib},
         {"compute_speedup_x", compute_speedup_x},
+        {"mem_bw_speedup_x", mem_bw_speedup_x},
         {"solo_h2d_gbps", solo_h2d_gbps},
         {"agg_h2d_gbps", agg_h2d_gbps},
         {"intra_half_p2p_gbps", intra_half_p2p_gbps},
@@ -979,6 +980,11 @@ HardwareInterconnectSpec HardwareInterconnectSpec::from_json(const nlohmann::jso
     hw.name = j.value("name", hw.name);
     hw.gpu_hbm_gib = j.value("gpu_hbm_gib", hw.gpu_hbm_gib);
     hw.compute_speedup_x = j.value("compute_speedup_x", hw.compute_speedup_x);
+    if (j.contains("mem_bw_speedup_x") && j["mem_bw_speedup_x"].is_number()) {
+        hw.mem_bw_speedup_x = j["mem_bw_speedup_x"].get<double>();
+    } else {
+        hw.mem_bw_speedup_x = hw.compute_speedup_x;
+    }
     hw.solo_h2d_gbps = j.value("solo_h2d_gbps", hw.solo_h2d_gbps);
     hw.agg_h2d_gbps = j.value("agg_h2d_gbps", hw.agg_h2d_gbps);
     hw.intra_half_p2p_gbps = j.value("intra_half_p2p_gbps", hw.intra_half_p2p_gbps);
@@ -1002,7 +1008,8 @@ std::vector<HardwareInterconnectSpec> HardwareInterconnectSpec::presets(
             ph.pcie_intra_half_p2p_gbps,
             ph.pcie_cross_half_p2p_gbps,
             11.5,
-            8},
+            8,
+            1.0},
         HardwareInterconnectSpec{
             "A100_SXM4_NVLink600G_RDMA200G",
             40.0,
@@ -1012,17 +1019,19 @@ std::vector<HardwareInterconnectSpec> HardwareInterconnectSpec::presets(
             265.0,
             265.0,
             23.0,
-            8},
+            8,
+            1.05},
         HardwareInterconnectSpec{
             "H100_SXM5_NVLink900G_RDMA400G",
             80.0,
-            2.25,
+            2.50,  // Compute-bound DiT/ViT/VAE/prefill sustained BF16 Tensor Core speedup vs A100 PCIe
             52.0,
             56.0,
             410.0,
             410.0,
             46.0,
-            8},
+            8,
+            2.15}, // HBM3 (3,350 GB/s) vs A100 HBM2e (1,555 GB/s) memory-bandwidth-bound AR decode speedup
     };
 }
 

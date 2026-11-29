@@ -8,10 +8,13 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace morphserve::control {
@@ -23,7 +26,7 @@ struct TurnTransitionPlan {
     int dst_gpu = 0;
     double est_dit_ms = 0.0;
     int64_t reserved_kv_bytes = 0;
-    int interleaved_roundtrip_gamma = 1;
+    double interleaved_roundtrip_gamma = 1.0;
     bool ephemeral_gen_ctx = false;
     bool needs_return_ship = false;
     bool release_src_on_fwd = false;
@@ -140,7 +143,7 @@ public:
     std::shared_ptr<DualPathMorphRouter> router() const noexcept { return router_; }
 
     // Canonical `PreemptEdfController` constructor shared across live workers and `ClusterSimulator`
-    // (aligned with live `bagel_adapter.py`: `guard_ms = 24.0 * time_scale`).
+    // (aligned with live `bagel_adapter.py`: `guard_ms = 12.0 * time_scale`).
     static PreemptEdfController make_edf_controller(
         int num_layers,
         double tpot_slo_ms,
@@ -148,6 +151,12 @@ public:
         double init_ar_step_ms,
         double time_scale = 1.0,
         int max_microbatch_cap = 8) noexcept;
+
+    // Pure-causal online sliding-window edit-continuation estimator (`gamma = 1 + p_edit_hat`).
+    void observe_dit_turn(const std::string& session_id, const std::string& modality_plan);
+    void observe_session_end(const std::string& session_id);
+    double estimated_edit_continuation_prob() const noexcept;
+    double causal_roundtrip_gamma() const noexcept { return 1.0 + estimated_edit_continuation_prob(); }
 
     static double deterministic_think_s(const std::string& session_id, int turn_idx, double lo_s, double hi_s);
     static double deterministic_think_ms_sim(int sid, int turn_idx, double lo_s, double hi_s);
@@ -168,7 +177,8 @@ public:
         double median_s = 6.0,
         double sigma = 0.75);
 
-    // Plans and atomically reserves router/pacer transition state for live coordinator execution.
+    // Plans and atomically reserves router/pacer transition state for live coordinator execution
+    // using strictly causal online telemetry (zero future-turn lookahead).
     TurnTransitionPlan plan_turn_transition(
         const std::string& session_id,
         const std::string& base_ctx_id,
@@ -179,8 +189,6 @@ public:
         const std::string& modality_plan,
         int height,
         int dit_steps,
-        bool has_more_turns,
-        bool has_more_edits,
         double now_ms,
         const std::map<int, bool>& gpu_busy = {},
         bool src_lock_held = false,
@@ -197,8 +205,6 @@ public:
         const std::string& modality_plan,
         int height,
         int dit_steps,
-        bool has_more_turns,
-        bool has_more_edits,
         double now_ms,
         const std::map<int, WorkerState>* ext_workers = nullptr,
         const std::map<int, bool>& gpu_busy = {},
@@ -217,7 +223,8 @@ public:
         double slo_time_scale = 1.0,
         const std::vector<int>& ar_turn_has_image = {},
         const std::vector<int>& ar_turn_num_images = {},
-        const std::vector<int>& ar_turn_image_res = {});
+        const std::vector<int>& ar_turn_image_res = {},
+        double ar_tpot_time_scale = -1.0);
 
     // Single canonical report aggregator shared by live `MorphServeClusterEngine` and `ClusterSimulator`.
     static nlohmann::json aggregate_cluster_run_report(
@@ -230,12 +237,19 @@ public:
         const nlohmann::json& worker_stats_array,
         double slo_time_scale = 1.0,
         const nlohmann::json& sim_extra_fields = nlohmann::json::object(),
-        bool include_sessions = true);
+        bool include_sessions = true,
+        double ar_tpot_time_scale = -1.0);
 
 private:
     PolicyConfig policy_;
     ClusterTopologyProfile topology_;
     std::shared_ptr<DualPathMorphRouter> router_;
+
+    mutable std::mutex causal_mu_;
+    std::unordered_set<std::string> active_dit_sessions_;
+    std::deque<uint8_t> edit_cont_window_;
+    size_t edit_cont_pos_ = 0;
+    static constexpr size_t kEditContWindowSize = 64;
 };
 
 }  // namespace morphserve::control

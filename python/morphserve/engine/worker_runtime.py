@@ -167,12 +167,12 @@ class WorkerRuntime:
         return bool(cmd.get("prepare_for_dit") or cmd.get("image_paths") or cmd.get("use_prev_image"))
 
     def _collect_ar_batch(self, first_cmd: dict[str, Any]) -> list[dict[str, Any]]:
-        """Coalesce queued `EXEC_AR` commands with Session-SRPT ordering & clean text/multimodal separation.
+        """Coalesce queued `EXEC_AR` commands with causal current-turn SRPT/EDF ordering & text/multimodal separation.
 
         Never crosses a non-`EXEC_AR` barrier command (`EXEC_DIT`, `PREP_DIT`, `RESET_SUITE`, `SHUTDOWN`),
         preventing barrier starvation while ensuring:
-          1. Under `memory_slack`, intact `rem_turns = 1` AR sessions jump ahead of expired or
-             multi-turn sessions inside `main_cmd_q` (clock-skew-free via relative `_slo_budget_ms`).
+          1. Under `memory_slack`, intact SLO-feasible text-only AR waves jump ahead of heavy serial
+             multimodal or expired AR commands inside `main_cmd_q` (purely causal, zero future lookahead).
           2. Text-only AR requests batch into `[B, L]` without being poisoned into serial execution by
              one multimodal/CoT request, and multimodal/CoT requests emit their ACK immediately.
         """
@@ -204,14 +204,14 @@ class WorkerRuntime:
 
             def _ar_prio_key(c: dict[str, Any]) -> tuple[int, int, float, float]:
                 intact = bool(c.get("_slo_intact", True))
-                rem = max(1, int(c.get("_rem_turns", 1)))
+                serial = 1 if self._is_serial_ar_cmd(c) else 0
                 recv_s = float(c.get("_worker_recv_s", now_s))
                 budget_ms = float(c.get("_slo_budget_ms", 1e9))
                 slack_ms = budget_ms - max(0.0, (now_s - recv_s) * 1000.0)
                 feasible = slack_ms >= 0.0
                 bucket = 0 if (feasible and intact) else (1 if feasible else 2)
                 buckets[id(c)] = bucket
-                return (bucket, rem, slack_ms if feasible else -slack_ms, recv_s)
+                return (bucket, serial, slack_ms if feasible else -slack_ms, recv_s)
 
             ready_ars.sort(key=_ar_prio_key)
 

@@ -394,19 +394,19 @@ void test_router_and_control_engine_c_api() {
         {"modality_plan", "dit_edit"},
         {"height", 512},
         {"dit_steps", 10},
-        {"has_more_turns", true},
-        {"has_more_edits", true},
         {"now_ms", 200.0},
     };
     const auto ctrl_ro = take_json(ms_ctrl_plan_turn_transition_readonly_json(ctrl, turn_req.dump().c_str()));
     // Custom operator profile: 10 * 500 + 300 + 100 = 5400 ms (proves `ms_router_create` parsed `operator_profile`!)
     MS_CHECK(std::fabs(ctrl_ro.at("est_dit_ms").get<double>() - 5400.0) < 1e-6);
-    MS_CHECK(ctrl_ro.at("interleaved_roundtrip_gamma").get<int>() == 2);
+    MS_CHECK(std::fabs(ctrl_ro.at("interleaved_roundtrip_gamma").get<double>() - 1.5) < 1e-6);
     const auto ws_after_ctrl_ro = take_json(ms_router_get_workers_json(router));
     MS_CHECK(ws_after_ctrl_ro == after_ar);
 
     const auto ctrl_res = take_json(ms_ctrl_plan_turn_transition_json(ctrl, turn_req.dump().c_str()));
     MS_CHECK(std::fabs(ctrl_res.at("est_dit_ms").get<double>() - 5400.0) < 1e-6);
+    ms_ctrl_observe_session_end(ctrl, "sess_42");
+    MS_CHECK(ms_ctrl_causal_roundtrip_gamma(ctrl) < 1.5);
     const int dst_gpu = ctrl_res.at("dst_gpu").get<int>();
     const auto ws_after_ctrl_res = take_json(ms_router_get_workers_json(router));
     MS_CHECK(ws_after_ctrl_res.at(std::to_string(dst_gpu)).at("queue_wait_ms").get<double>() >= 5400.0 - 1e-6);

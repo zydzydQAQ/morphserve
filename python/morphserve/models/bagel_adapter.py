@@ -1612,9 +1612,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             0,
             int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)),
         )
-        # Defragment PyTorch's caching allocator FIRST when raw driver free is short so we measure
-        # real driver free (fragmented unused_pt that survives empty_cache() cannot satisfy large allocs).
-        if int(free_drv) < needed and unused_pt >= 256 * MIB:
+        # Only defragment PyTorch's caching allocator when raw driver free is genuinely tight
+        # (avoiding unnecessary low-load allocator thrashing when free_drv already exceeds 1.5 GiB
+        # and combined free_drv + unused_pt comfortably covers `needed`).
+        if int(free_drv) < needed and unused_pt >= 256 * MIB and (
+            int(free_drv) < 1536 * MIB or (int(free_drv) + unused_pt) < needed
+        ):
             self._update_hwm()
             torch.cuda.empty_cache()
             free_drv, _ = torch.cuda.mem_get_info(self.device)
@@ -1649,7 +1652,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             0,
             int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)),
         )
-        if int(free_drv) < min(needed, 3072 * MIB) and unused_pt >= 512 * MIB:
+        if int(free_drv) < min(needed, 1536 * MIB) and unused_pt >= 512 * MIB:
             self._update_hwm()
             torch.cuda.empty_cache()
         return trimmed
@@ -1887,9 +1890,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self.pipeline,
                 mode=self.policy.preemption_mode,
                 tpot_slo_ms=self.policy.ar_tpot_slo_ms,
-                guard_ms=26.0,
+                guard_ms=12.0,
                 init_layer_ms=10.5,
-                init_ar_step_ms=66.0,
+                init_ar_step_ms=51.0,
                 pager=self.pager,
             )
 
@@ -1913,7 +1916,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self._calibrated_ar_step_ms = max(5.0, min(66.0, float(tpots[-1])))
                 if self.sched is not None:
                     self.sched.ema_ar_step_ms = self._calibrated_ar_step_ms
-                    self.sched.guard_ms = 26.0
+                    self.sched.guard_ms = 12.0
                     self.sched.last_effective_chunk_layers = self.sched.compute_adaptive_chunk_layers()
             self.release_context("__warm_ar__")
 
@@ -2866,6 +2869,44 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
             hw_key = (height, width)
             has_prior_hw = hw_key in self._calibrated_layer_ms_by_hw
+            dit_slo_intact = bool(cmd.get("dit_slo_intact", False))
+            dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0)))
+
+            def _remaining_dit_slack_ms() -> float:
+                if self.sched is None:
+                    return dit_slo_slack_ms
+                rem_active_toks = max(
+                    (max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in self.sched.active_ar_tasks),
+                    default=0,
+                )
+                est_active_rem_ms = float(rem_active_toks) * float(self.sched.ema_ar_step_ms)
+                return dit_slo_slack_ms - float(self.sched.ar_compute_total_ms) - est_active_rem_ms
+
+            def _can_poll_preempt_cmds() -> bool:
+                if not dit_slo_intact:
+                    return True
+                return _remaining_dit_slack_ms() >= 900.0
+
+            def _can_admit_preempt_cmd(ar_msg: dict[str, Any]) -> bool:
+                if not dit_slo_intact:
+                    return True
+                rem_slack = _remaining_dit_slack_ms()
+                req_toks = max(1, int(ar_msg.get("max_ar_tokens", 32)))
+                prefill_ms = 140.0 if _is_heavy_preempt_cmd(ar_msg) else 45.0
+                ema_ar = float(self.sched.ema_ar_step_ms) if self.sched is not None else 51.0
+                if self.sched is not None and self.sched.active_ar_tasks:
+                    rem_active_toks = max(
+                        max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in self.sched.active_ar_tasks
+                    )
+                    overlap_toks = min(req_toks, rem_active_toks)
+                    extra_tail_toks = max(0, req_toks - rem_active_toks)
+                    est_marginal_ms = prefill_ms + overlap_toks * 14.0 + extra_tail_toks * ema_ar
+                else:
+                    est_marginal_ms = prefill_ms + req_toks * ema_ar
+                # Protect intact DiT turns against already-broken AR sessions with a wider margin.
+                ar_intact = bool(ar_msg.get("_slo_intact", True))
+                safety_margin_ms = 800.0 if ar_intact else 2000.0
+                return rem_slack >= (est_marginal_ms + safety_margin_ms)
 
             def _make_preempt_session() -> PreemptionSession:
                 return PreemptionSession(
@@ -2878,6 +2919,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     on_abort_cmd=_abort_preempt_cmd,
                     on_oom_reclaim=_reclaim_for_preempt if self._auto_idle_kv_swap_enabled() else None,
                     is_heavy_cmd=_is_heavy_preempt_cmd,
+                    can_poll_cmds=_can_poll_preempt_cmds if dit_slo_intact else None,
+                    can_admit_cmd=_can_admit_preempt_cmd if dit_slo_intact else None,
                     drain_context_factory=lambda: torch.autocast(
                         device_type=dev_type, enabled=is_cuda, dtype=torch.bfloat16
                     ),
@@ -2919,6 +2962,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 if (
                                     (int(img_shape[0]) >= 1024 or int(img_shape[1]) >= 1024)
                                     and is_cuda
+                                    and int(torch.cuda.mem_get_info(self.device)[0]) < 2048 * MIB
                                     and (
                                         int(torch.cuda.memory_reserved(self.device))
                                         - int(torch.cuda.memory_allocated(self.device))

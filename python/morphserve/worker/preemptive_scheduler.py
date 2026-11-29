@@ -120,10 +120,10 @@ class UnifiedPreemptiveScheduler:
         self,
         pipeline: Any,
         mode: str = "layer_chunk",
-        tpot_slo_ms: float = 125.6,
-        guard_ms: float = 14.0,
+        tpot_slo_ms: float = 101.4,
+        guard_ms: float = 12.0,
         init_layer_ms: float = 10.5,
-        init_ar_step_ms: float = 66.0,
+        init_ar_step_ms: float = 51.0,
         max_ar_tokens_per_yield: int = 1,
         max_microbatch_cap: int = 8,
         pager: Any | None = None,
@@ -671,10 +671,16 @@ class UnifiedPreemptiveScheduler:
             if self.active_ar_tasks:
                 self.service_due_ar_tasks(force_all_urgent=False)
                 # Bounded 1x immediate post-admit re-check: if a new AR arrival just finished text prefill
-                # during `service_due_ar_tasks` and tightened earliest deadline below 1 DiT layer, pack and
-                # service it once before resuming DiT (prevents 43ms prefill + 34ms layer TPOT spikes).
-                if self.active_ar_tasks and self._should_yield_now(time.perf_counter(), next_unit_ms=eff_layer_ms):
-                    self.service_due_ar_tasks(force_all_urgent=False)
+                # during `service_due_ar_tasks` and tightened earliest deadline below 1 DiT layer (strictly
+                # below 0.85*tpot_slo_ms so freshly-stepped 1024^2 tasks don't trigger redundant double-steps),
+                # pack and service it once before resuming DiT.
+                if self.active_ar_tasks:
+                    recheck_now = time.perf_counter()
+                    min_slack_ms = min((t.next_deadline_s() - recheck_now) * 1000.0 for t in self.active_ar_tasks)
+                    if min_slack_ms < 0.85 * self.tpot_slo_ms and self._should_yield_now(
+                        recheck_now, next_unit_ms=eff_layer_ms
+                    ):
+                        self.service_due_ar_tasks(force_all_urgent=False)
                 self._last_sync_s = time.perf_counter()
                 self._queued_gpu_ms = 0.0
                 self._layers_since_sync = 0
@@ -736,10 +742,13 @@ class UnifiedPreemptiveScheduler:
                     self._last_sync_is_true_sync = True
                 elif self._should_yield_now(now_s, next_unit_ms=1.6 * self.ema_layer_ms):
                     self.service_due_ar_tasks(force_all_urgent=False)
-                    if self.active_ar_tasks and self._should_yield_now(
-                        time.perf_counter(), next_unit_ms=1.6 * self.ema_layer_ms
-                    ):
-                        self.service_due_ar_tasks(force_all_urgent=False)
+                    if self.active_ar_tasks:
+                        recheck_now = time.perf_counter()
+                        min_slack_ms = min((t.next_deadline_s() - recheck_now) * 1000.0 for t in self.active_ar_tasks)
+                        if min_slack_ms < 0.85 * self.tpot_slo_ms and self._should_yield_now(
+                            recheck_now, next_unit_ms=1.6 * self.ema_layer_ms
+                        ):
+                            self.service_due_ar_tasks(force_all_urgent=False)
                     self._last_sync_s = time.perf_counter()
                     self._queued_gpu_ms = 0.0
                     self._layers_since_sync = 0
@@ -770,6 +779,8 @@ class PreemptionSession:
         on_abort_cmd: Callable[[dict[str, Any], BaseException | None], None] | None = None,
         on_oom_reclaim: Callable[[list[ArDecodeTask]], int] | None = None,
         is_heavy_cmd: Callable[[dict[str, Any]], bool] | None = None,
+        can_poll_cmds: Callable[[], bool] | None = None,
+        can_admit_cmd: Callable[[dict[str, Any]], bool] | None = None,
         drain_context_factory: Callable[[], Any] | None = None,
         init_layer_ms: float | None = None,
         preserve_layer_calibration: bool = False,
@@ -784,6 +795,8 @@ class PreemptionSession:
         self._on_abort_cmd = on_abort_cmd
         self._on_oom_reclaim = on_oom_reclaim
         self._is_heavy_cmd = is_heavy_cmd or (lambda cmd: bool(cmd.get("image_paths") or cmd.get("use_prev_image")))
+        self._can_poll_cmds = can_poll_cmds
+        self._can_admit_cmd = can_admit_cmd
         self._drain_context_factory = drain_context_factory
         self._init_layer_ms = init_layer_ms
         self._preserve_layer_calibration = bool(preserve_layer_calibration)
@@ -792,6 +805,8 @@ class PreemptionSession:
         self._inflight: dict[int, Any] = {}
         self._deferred_cmds: list[dict[str, Any]] = []
         self._deferred_since_s: dict[int, float] = {}
+        self.rejected_cmds: list[dict[str, Any]] = []
+        self._draining: bool = False
         self._prev_oom_reclaim: Any = None
 
     @property
@@ -813,13 +828,20 @@ class PreemptionSession:
     def _poll_external(self, now_s: float) -> list[ArDecodeTask]:
         if self.scheduler is None or self._admit_cmd is None:
             return []
-        if self._poll_cmds is None and not self._deferred_cmds:
+        allow_poll_new = (
+            self._poll_cmds is not None
+            and (
+                (not self._draining and (self._can_poll_cmds is None or self._can_poll_cmds()))
+                or (self._draining and self._can_poll_cmds is None)
+            )
+        )
+        if not allow_poll_new and not self._deferred_cmds:
             return []
         incoming: list[dict[str, Any]] = []
         if self._deferred_cmds:
             incoming.extend(self._deferred_cmds)
             self._deferred_cmds.clear()
-        if self._poll_cmds is not None:
+        if allow_poll_new and self._poll_cmds is not None:
             incoming.extend(self._poll_cmds())
         if not incoming:
             return []
@@ -828,8 +850,8 @@ class PreemptionSession:
         has_live_ar = bool(existing_active)
         min_dl_s = min((t.next_deadline_s() for t in existing_active), default=0.0)
         tight_thresh_ms = min(
-            float(self.scheduler.ema_ar_step_ms) + 24.0,
-            0.72 * float(self.scheduler.tpot_slo_ms),
+            float(self.scheduler.ema_ar_step_ms) + float(self.scheduler.guard_ms) + 28.0,
+            0.90 * float(self.scheduler.tpot_slo_ms),
         )
         # Writer-starvation-free barrier for heavy AR turns (image VQA / swapped KV): if a deferred
         # heavy command has waited >= 400 ms while light AR turns keep arriving, stop letting new
@@ -851,6 +873,12 @@ class PreemptionSession:
         tasks: list[ArDecodeTask] = []
         admitted_while_active = 0
         for idx, ar_msg in enumerate(incoming):
+            if (not self._draining) and self._can_admit_cmd is not None and (not self._can_admit_cmd(ar_msg)):
+                # Leave command un-acked so WorkerRuntime re-queues it immediately after EXEC_DIT ACKs,
+                # preserving the enclosing intact DiT turn's SLO without dropping or stalling the AR turn.
+                self._deferred_since_s.pop(id(ar_msg), None)
+                self.rejected_cmds.append(ar_msg)
+                continue
             is_heavy = bool(self._is_heavy_cmd(ar_msg))
             cur_now = time.perf_counter() if admitted_while_active > 0 else now_s
             if has_live_ar:
@@ -916,14 +944,19 @@ class PreemptionSession:
             return
         self.flush_completed()
         ctx_factory = self._drain_context_factory or nullcontext
-        while self._deferred_cmds or self.scheduler.active_ar_tasks:
-            if self._deferred_cmds and not self.scheduler.active_ar_tasks:
-                self.scheduler.admit_due_arrivals(time.perf_counter())
-                if not self.scheduler.active_ar_tasks:
-                    break
-            with ctx_factory():
-                self.scheduler.drain_remaining_ar_tasks()
-            self.flush_completed()
+        prev_draining = self._draining
+        self._draining = True
+        try:
+            while self._deferred_cmds or self.scheduler.active_ar_tasks:
+                if self._deferred_cmds and not self.scheduler.active_ar_tasks:
+                    self.scheduler.admit_due_arrivals(time.perf_counter())
+                    if not self.scheduler.active_ar_tasks:
+                        break
+                with ctx_factory():
+                    self.scheduler.drain_remaining_ar_tasks()
+                self.flush_completed()
+        finally:
+            self._draining = prev_draining
         if stop_polling_after:
             self.scheduler.external_arrival_poll = None
 

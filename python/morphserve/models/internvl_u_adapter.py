@@ -1009,18 +1009,17 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         now_s = time.perf_counter()
         has_slo_meta = any("_slo_intact" in c for c in ar_cmds)
 
-        def _sort_key(c: dict[str, Any]) -> tuple[int, int, int, float, float]:
+        def _sort_key(c: dict[str, Any]) -> tuple[int, int, float, float]:
             serial = 1 if self._is_multimodal_ar_cmd(c) else 0
             recv_s = self.normalized_enqueue_time_s(c, default_s=now_s)
             if not has_slo_meta:
-                return (0, serial, 1, 0.0, recv_s)
+                return (0, serial, 0.0, recv_s)
             intact = bool(c.get("_slo_intact", True))
-            rem = max(1, int(c.get("_rem_turns", 1)))
             budget_ms = float(c.get("_slo_budget_ms", 1e9))
             slack_ms = budget_ms - max(0.0, (now_s - recv_s) * 1000.0)
             feasible = slack_ms >= 0.0
             bucket = 0 if (feasible and intact) else (1 if feasible else 2)
-            return (bucket, serial, rem, slack_ms if feasible else -slack_ms, recv_s)
+            return (bucket, serial, slack_ms if feasible else -slack_ms, recv_s)
 
         ordered = sorted(ar_cmds, key=_sort_key)
         max_b = max(1, int(getattr(self.policy, "max_ar_batch_size", 8)))

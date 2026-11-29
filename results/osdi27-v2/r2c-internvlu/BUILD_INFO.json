@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "b0a2b0220342077a78e72c5978bc76bc9b0d53b5",
+  "short_commit": "b0a2b02",
+  "subject": "fix(bagel,m3): patch upstream vllm-omni ViT nhwpqc patchify & post_layernorm symmetrically",
+  "built_utc": "2026-11-29T09:35:53+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 273,
+  "bytes": 12042497
+}

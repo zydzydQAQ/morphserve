@@ -1156,7 +1156,8 @@ def test_h100_differentiated_scaling_and_oos_atlas_mae() -> None:
 
 
 def test_vanilla_vllm_omni_baseline_8gpu_dry_run_and_mock(tmp_path: Path) -> None:
-    """Verify vanilla upstream `vLLM-Omni` 8-GPU driver supports `--dry-run` and `--backend mock` through C++ aggregator."""
+    """Verify vanilla upstream `vLLM-Omni` 8-GPU driver aligns v2 think-time, runs AR `<think>` in `cot_then_dit`,
+    and aggregates token-level TTFT/TPOT through C++ `MorphControlEngine`."""
     from morphserve.bench.interleaved_bench import InterleavedSession, InterleavedTurn, WorkloadSuite
     from morphserve.bench.run_vllm_omni_baseline_8gpu import run_vllm_omni_baseline
 
@@ -1168,13 +1169,29 @@ def test_vanilla_vllm_omni_baseline_8gpu_dry_run_and_mock(tmp_path: Path) -> Non
         sessions=[
             InterleavedSession(
                 session_id=f"vo_s{i}",
-                quadrant="interleaved_co_creation",
+                quadrant="visual_cot_highres" if (i % 2 == 1) else "interleaved_co_creation",
                 source_dataset="unit",
                 arrival_offset_s=float(i) * 1.5,
-                turns=[
-                    InterleavedTurn(turn_idx=0, modality_plan="ar_only", prompt="Plan.", max_ar_tokens=16),
-                    InterleavedTurn(turn_idx=1, modality_plan="dit_t2i", prompt="Render.", height=512, width=512, dit_steps=20),
-                ],
+                turns=(
+                    [
+                        InterleavedTurn(
+                            turn_idx=0,
+                            modality_plan="cot_then_dit",
+                            prompt="Think then render.",
+                            max_ar_tokens=16,
+                            height=512,
+                            width=512,
+                            dit_steps=20,
+                        )
+                    ]
+                    if (i % 2 == 1)
+                    else [
+                        InterleavedTurn(turn_idx=0, modality_plan="ar_only", prompt="Plan.", max_ar_tokens=16),
+                        InterleavedTurn(
+                            turn_idx=1, modality_plan="dit_t2i", prompt="Render.", height=512, width=512, dit_steps=20
+                        ),
+                    ]
+                ),
             )
             for i in range(6)
         ],
@@ -1193,6 +1210,11 @@ def test_vanilla_vllm_omni_baseline_8gpu_dry_run_and_mock(tmp_path: Path) -> Non
     )
     assert dry["status"] == "dry_run_ok"
     assert dry["morphserve_hooks_enabled"] is False
+    assert dry["symmetric_vit_fix_enabled"] is True
+    assert dry["think_range_s"] == [2.0, 25.0]
+    assert dry["think_dist"] == "lognormal"
+    assert abs(dry["think_median_s"] - 6.0) < 1e-6
+    assert abs(dry["think_sigma"] - 0.75) < 1e-6
     assert dry["num_sessions"] == 6
 
     rep = run_vllm_omni_baseline(
@@ -1209,3 +1231,12 @@ def test_vanilla_vllm_omni_baseline_8gpu_dry_run_and_mock(tmp_path: Path) -> Non
     assert rep["completed_sessions"] == 6
     assert rep["oom_sessions"] == 0
     assert rep["steady_turn_slo_attainment_pct"] >= 0.0
+    # Verify `cot_then_dit` sessions executed the AR `<think>` phase and recorded real token-level TTFT/TPOT.
+    cot_sessions = [s for s in rep["sessions"] if s["quadrant"] == "visual_cot_highres"]
+    assert len(cot_sessions) == 3
+    for cs in cot_sessions:
+        assert len(cs["ar_ttfts_ms"]) == 1 and cs["ar_ttfts_ms"][0] > 0.0
+        assert len(cs["ar_tpots_ms"]) == 15
+        assert len(cs["dit_turns_ms"]) == 1 and cs["dit_turns_ms"][0] > 0.0
+        assert cs["turn_records"][0]["ar_ttft_ms"] is not None
+        assert cs["turn_records"][0]["dit_ms"] is not None

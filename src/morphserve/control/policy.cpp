@@ -510,7 +510,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.use_naive_offload = false;
         cfg.kv_vmm_only = true;
         cfg.use_idle_kv_swap = true;
-        cfg.preemption_mode = (fam == "internvl_u" && is_ivlu_capped) ? "non_preemptive" : "step_preemptive";
+        cfg.preemption_mode = "step_preemptive";
         cfg.cost_model_mode = "legacy_analytical";
         cfg.gpu_queue_mode = "memory_slack";
         cfg.gpu_queue_max_aging_ms = 45000.0;

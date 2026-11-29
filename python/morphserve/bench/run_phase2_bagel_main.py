@@ -836,8 +836,14 @@ def run_suite_b_skews_and_parity(
                 )
             )
 
-    # ---- Part 2: Two-Tier Accuracy & Lossless Suite (144 sessions across all 4 v2 quadrants) ----
-    acc_suite = build_m3_active_accuracy_suite(bench_root)
+    # ---- Part 2: Two-Tier Accuracy & Lossless Suite (48 MM-Vet, 48 GenEval, 45 4-turn Edits, 36 Co-Creation) ----
+    acc_suite = build_m3_active_accuracy_suite(
+        bench_root,
+        num_co_creation=36,
+        num_edit_4turn=45,
+        num_multiturn_mmvet=48,
+        num_cot_geneval=36,
+    )
     tmp_acc_root = tmp_base / "ms_m23_parity_outputs"
     shutil.rmtree(tmp_acc_root, ignore_errors=True)
     parity_runs: dict[str, dict[str, dict[str, Any]]] = {}

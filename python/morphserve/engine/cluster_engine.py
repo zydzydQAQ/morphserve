@@ -2211,6 +2211,7 @@ class MorphServeClusterEngine:
                         ar_turn_has_image.append(turn_has_image)
                         ar_turn_num_images.append(turn_num_images)
                         ar_turn_image_res.append(turn_image_res)
+                        ar_batch_widths.append(max(1, int(cot_res.get("batched_width", 1))))
                         cot_text_pending = str(cot_res.get("text", ""))
                         if session_slo_intact:
                             cot_ttft_cap = eff_policy.ar_ttft_slo_for(

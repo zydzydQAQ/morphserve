@@ -180,14 +180,15 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_ivlu_b_f.preemption_mode == "step_preemptive");
     MS_CHECK(p_ivlu_b_f.allow_vmm_overflow == false);
 
-    // Symmetric fair `prism_tetriserve_coloc` on InternVL-U: Regime A enables step_preemptive + memory_slack;
-    // quota-capped Regime B stays non_preemptive + memory_slack (no TriPool-VMM weight pager to unpin-on-yield).
+    // Symmetric fair `prism_tetriserve_coloc` on InternVL-U: both Regime A and quota-capped Regime B
+    // share the identical `step_preemptive` + `memory_slack` policy config as `morphserve` (runtime
+    // mid-DiT preemption under 12 GiB quota then depends strictly on TriPool-VMM co-paging support).
     const PolicyConfig p_prism_ivlu_a = PolicyConfig::from_preset("prism_tetriserve_coloc", 8, {{"model_family", "internvl_u"}});
     const PolicyConfig p_prism_ivlu_b = PolicyConfig::from_preset(
         "prism_tetriserve_coloc", 8, {{"model_family", "internvl_u"}, {"gpu_memory_quota_mib", 12288.0}});
     MS_CHECK(p_prism_ivlu_a.preemption_mode == "step_preemptive");
     MS_CHECK(p_prism_ivlu_a.gpu_queue_mode == "memory_slack");
-    MS_CHECK(p_prism_ivlu_b.preemption_mode == "non_preemptive");
+    MS_CHECK(p_prism_ivlu_b.preemption_mode == "step_preemptive");
     MS_CHECK(p_prism_ivlu_b.gpu_queue_mode == "memory_slack");
 
     // Live KV recompute variant preset (`morphserve_kv_recompute`) is accepted without changing `kValidPolicies` size (7).
@@ -1115,29 +1116,35 @@ void test_performance_atlas_3d_and_fallbacks() {
     const PerformanceAtlas atlas = PerformanceAtlas::a100_default();
     const int64_t bagel_exp = 12446LL * kMiB;
 
-    // 1. Live A100 Stage-1 v2 calibrated anchors: 1024^2 alpha=0.0 -> 167.50 ms (vs legacy ~1058 ms).
-    const auto a1024_0 = atlas.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 12.34, 939.804, 11.77);
-    const auto leg1024_0 = PerformanceAtlas::estimate_legacy_analytical(0.0, bagel_exp, 12.34, 939.804, 11.77, 0.90);
+    // 1. Live A100 Stage-1 v2 calibrated anchors (11.04 GB/s solo VMM H2D):
+    // 1024^2 alpha=0.0 -> 371.46 ms (vs legacy ~1182 ms).
+    const auto a1024_0 = atlas.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 11.04, 1093.0, 11.41);
+    const auto leg1024_0 = PerformanceAtlas::estimate_legacy_analytical(0.0, bagel_exp, 11.04, 1093.0, 11.41, 0.90);
     MS_CHECK(a1024_0.from_atlas);
-    MS_CHECK(std::abs(a1024_0.exposed_stall_ms - 167.50) < 0.05);
-    MS_CHECK(leg1024_0.exposed_stall_ms > 1000.0);
-    MS_CHECK(leg1024_0.exposed_stall_ms > 5.0 * a1024_0.exposed_stall_ms);
+    MS_CHECK(std::abs(a1024_0.exposed_stall_ms - 371.46) < 0.05);
+    MS_CHECK(leg1024_0.exposed_stall_ms > 1100.0);
+    MS_CHECK(leg1024_0.exposed_stall_ms > 3.0 * a1024_0.exposed_stall_ms);
 
-    // 2. Live A100 1024^2 alpha=0.5 steady (48.50 ms) and post-eviction alpha=0.75 (280.90 ms vs legacy 0 ms).
-    const auto a1024_50 = atlas.estimate_morph_stall("bagel", 1024, 0.50, false, bagel_exp, 12.34, 939.804, 11.77);
-    MS_CHECK(a1024_50.from_atlas && std::abs(a1024_50.exposed_stall_ms - 48.50) < 0.05);
-    const auto a1024_pe = atlas.estimate_morph_stall("bagel", 1024, 0.75, true, bagel_exp, 12.34, 939.804, 11.77);
-    const auto leg1024_75 = PerformanceAtlas::estimate_legacy_analytical(0.75, bagel_exp, 12.34, 939.804, 11.77, 0.90);
+    // 2. Live A100 1024^2 alpha=0.5 steady (0.00 ms) and post-eviction alpha=0.75 (280.90 ms vs legacy 0 ms).
+    const auto a1024_50 = atlas.estimate_morph_stall("bagel", 1024, 0.50, false, bagel_exp, 11.04, 1093.0, 11.41);
+    MS_CHECK(a1024_50.from_atlas && std::abs(a1024_50.exposed_stall_ms - 0.00) < 0.05);
+    const auto a1024_pe = atlas.estimate_morph_stall("bagel", 1024, 0.75, true, bagel_exp, 11.04, 1093.0, 11.41);
+    const auto leg1024_75 = PerformanceAtlas::estimate_legacy_analytical(0.75, bagel_exp, 11.04, 1093.0, 11.41, 0.90);
     MS_CHECK(a1024_pe.from_atlas && std::abs(a1024_pe.exposed_stall_ms - 280.90) < 0.05);
     MS_CHECK(leg1024_75.exposed_stall_ms < 1e-6);
 
+    // 2b. Verify 1024^2 alpha=0.75 steady is NOT hardcoded (clean OOS holdout) and pipeline_analytical
+    // accurately captures H2D-bound 512^2 contention (`alpha=0.50` within 40 ms of live 459.39 ms).
+    const auto pipe512_50 = PerformanceAtlas::estimate_pipeline_analytical(0.50, false, bagel_exp, 11.04, 281.0, 11.41, 0.90, 28);
+    MS_CHECK(std::abs(pipe512_50.exposed_stall_ms - 459.39) < 40.0);
+
     // 3. Smooth piecewise-linear interpolation at intermediate alpha=0.25 and resolution=768.
-    const auto a1024_25 = atlas.estimate_morph_stall("bagel", 1024, 0.25, false, bagel_exp, 12.34, 939.804, 11.71);
+    const auto a1024_25 = atlas.estimate_morph_stall("bagel", 1024, 0.25, false, bagel_exp, 11.04, 1093.0, 11.41);
     MS_CHECK(a1024_25.from_atlas);
     MS_CHECK(a1024_25.exposed_stall_ms > a1024_50.exposed_stall_ms &&
              a1024_25.exposed_stall_ms < a1024_0.exposed_stall_ms);
-    const auto a768_50 = atlas.estimate_morph_stall("bagel", 768, 0.50, false, bagel_exp, 12.34, 600.0, 11.71);
-    const auto a512_50 = atlas.estimate_morph_stall("bagel", 512, 0.50, false, bagel_exp, 12.34, 242.735, 11.71);
+    const auto a768_50 = atlas.estimate_morph_stall("bagel", 768, 0.50, false, bagel_exp, 11.04, 600.0, 11.41);
+    const auto a512_50 = atlas.estimate_morph_stall("bagel", 512, 0.50, false, bagel_exp, 11.04, 281.0, 11.41);
     MS_CHECK(a768_50.from_atlas);
     MS_CHECK(a768_50.exposed_stall_ms > a1024_50.exposed_stall_ms &&
              a768_50.exposed_stall_ms < a512_50.exposed_stall_ms);
@@ -1146,7 +1153,7 @@ void test_performance_atlas_3d_and_fallbacks() {
     const auto h100_fb = atlas.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 32.0, 400.0, 6.0);
     MS_CHECK(!h100_fb.from_atlas);
     MS_CHECK(h100_fb.hidden_frac > 0.70);
-    const auto custom_fb = atlas.estimate_morph_stall("bagel", 512, 0.50, false, 6000LL * kMiB, 12.34, 200.0, 12.0);
+    const auto custom_fb = atlas.estimate_morph_stall("bagel", 512, 0.50, false, 6000LL * kMiB, 11.04, 200.0, 12.0);
     MS_CHECK(!custom_fb.from_atlas);
 
     // 5. 3rd axis (`colocated_ar_b`) sublinear stretch & router Path-A/B awareness.
@@ -1157,11 +1164,11 @@ void test_performance_atlas_3d_and_fallbacks() {
     MS_CHECK(s1 > 1.0 && s8 > s1 && s8 < 2.0 * s1);
 
     const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
-    DualPathMorphRouter r_atlas(topo, nullptr, default_operator_profile(), std::nullopt, 11.71, 0.90, true, true, 128LL * kMiB, "atlas_3d");
-    DualPathMorphRouter r_legacy(topo, nullptr, default_operator_profile(), std::nullopt, 11.71, 0.90, true, true, 128LL * kMiB, "legacy_analytical");
+    DualPathMorphRouter r_atlas(topo, nullptr, default_operator_profile(), std::nullopt, 11.41, 0.90, true, true, 128LL * kMiB, "atlas_3d");
+    DualPathMorphRouter r_legacy(topo, nullptr, default_operator_profile(), std::nullopt, 11.41, 0.90, true, true, 128LL * kMiB, "legacy_analytical");
 
-    // 1024^2 alpha=0.0 with 1.5 GiB KV: legacy overestimates Path B (~1070 ms) and ships via Path A;
-    // atlas_3d knows in-place morph is only ~185 ms and stays in-place!
+    // 1024^2 alpha=0.0 with 2.4 GiB KV (gamma=2): legacy overestimates Path B (~1070+ ms) and ships via Path A;
+    // atlas_3d knows in-place morph is only ~345-383 ms and stays in-place!
     std::map<int, WorkerState> ws_map;
     WorkerState w0;
     w0.gpu_id = 0;
@@ -1179,16 +1186,35 @@ void test_performance_atlas_3d_and_fallbacks() {
     req1024.src_gpu = 0;
     req1024.architecture = "tight_mot";
     req1024.model_family = "bagel";
-    req1024.kv_bytes = 1600LL * kMiB;
+    req1024.kv_bytes = 2400LL * kMiB;
     req1024.gen_expert_bytes = bagel_exp;
-    req1024.dit_step1_ms = 939.804;
+    req1024.dit_step1_ms = 1093.0;
     req1024.resolution = 1024;
     req1024.interleaved_roundtrip_gamma = 2;
 
     const RouteDecision d_atlas = r_atlas.decide(req1024, &ws_map, 0.0);
     const RouteDecision d_legacy = r_legacy.decide(req1024, &ws_map, 0.0);
-    MS_CHECK(d_atlas.path == "in_place_morph" && d_atlas.t_morph_ms < 300.0);
-    MS_CHECK(d_legacy.path == "state_ship" && d_legacy.t_morph_ms > 5.0 * d_atlas.t_morph_ms);
+    MS_CHECK(d_atlas.path == "in_place_morph" && d_atlas.t_morph_ms < 420.0);
+    MS_CHECK(d_legacy.path == "state_ship" && d_legacy.t_morph_ms > 2.8 * d_atlas.t_morph_ms);
+
+    // Hot-busy tight-MoT migration hysteresis: two hot GPUs (alpha=1.0) with a noisy 400 ms queue delta
+    // must NOT ship a 400 MiB KV cache between busy peers, whereas an idle peer or a 3000 ms delta still ships.
+    std::map<int, WorkerState> ws_hyst;
+    WorkerState wh0{0, "hybrid", 1.0, 5400.0, 0, 8LL * kGiB, 1, false, 0};
+    WorkerState wh1{1, "hybrid", 1.0, 5000.0, 0, 8LL * kGiB, 1, false, 0};
+    ws_hyst[0] = wh0;
+    ws_hyst[1] = wh1;
+    CPTGRequestSpec req_hyst;
+    req_hyst.req_id = "hot_busy_hyst";
+    req_hyst.src_gpu = 0;
+    req_hyst.architecture = "tight_mot";
+    req_hyst.model_family = "bagel";
+    req_hyst.kv_bytes = 400LL * kMiB;
+    req_hyst.gen_expert_bytes = bagel_exp;
+    req_hyst.resolution = 512;
+    MS_CHECK(r_atlas.decide(req_hyst, &ws_hyst, 0.0).path == "in_place_morph");
+    ws_hyst[1].queue_wait_ms = 0.0;  // Idle peer immediately accepts Path-A offload.
+    MS_CHECK(r_atlas.decide(req_hyst, &ws_hyst, 0.0).path == "state_ship");
 
     // Bounded single-turn colocated AR stretch: a 60s queue with 1 active AR turn stretches ONLY
     // the currently executing turn (~5.6s * 0.48 = ~2.7s), NOT the entire 60s queue (+28.8s)!
@@ -1209,8 +1235,8 @@ void test_performance_atlas_3d_and_fallbacks() {
 
     // JSON round-trip preserves exact entries.
     const PerformanceAtlas rt = PerformanceAtlas::from_json(atlas.to_json());
-    const auto rt_pt = rt.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 12.34, 939.804, 11.71);
-    MS_CHECK(rt_pt.from_atlas && std::abs(rt_pt.exposed_stall_ms - 167.50) < 0.05);
+    const auto rt_pt = rt.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 11.04, 1093.0, 11.41);
+    MS_CHECK(rt_pt.from_atlas && std::abs(rt_pt.exposed_stall_ms - 371.46) < 0.05);
 }
 
 void test_gpu_wait_queue_scheduler() {

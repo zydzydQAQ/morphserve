@@ -261,6 +261,21 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     report["bind_info"] = bind_info
     report["mem_after_vmm_bind"] = gpu_mem_info_mib(0)
 
+    # Measure exact solo PCIe H2D streaming bandwidth on this GPU directly via VMM full-expert reload
+    # (eliminating stale hardcoded 12.33 GB/s assumptions in overlap attribution).
+    pager.set_residency_alpha(0.0)
+    torch.cuda.synchronize()
+    st_bw0 = vmm.stats_dict()
+    t_bw0 = time.perf_counter()
+    vmm.load_expert_layers_sync(pager.expert_id, 0, pager.num_layers)
+    torch.cuda.synchronize()
+    t_bw_s = max(1e-6, time.perf_counter() - t_bw0)
+    st_bw1 = vmm.stats_dict()
+    bw_streamed_bytes = max(1, int(st_bw1["expert_h2d_bytes_total"]) - int(st_bw0["expert_h2d_bytes_total"]))
+    measured_h2d_gbps = round((bw_streamed_bytes / 1e9) / t_bw_s, 3)
+    report["measured_solo_h2d_gbps"] = measured_h2d_gbps
+    report["measured_solo_full_reload_ms"] = round(t_bw_s * 1000.0, 2)
+
     # Also test AR-only prefill while Generation Expert is 100% evicted (alpha=0.0)!
     pager.set_residency_alpha(0.0)
     ar_prefill_res_before = vmm.expert_resident_count(pager.expert_id)
@@ -341,12 +356,11 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
             }
         )
 
-    # Compute exact overlap efficiency relative to alpha=1.0
+    # Compute exact overlap efficiency relative to alpha=1.0 using live measured solo H2D bandwidth.
     t_alpha1 = alpha_results[0]["gen_total_ms"]
     for item in alpha_results:
         item["morph_stall_vs_alpha1_ms"] = round(item["gen_total_ms"] - t_alpha1, 2)
-        # Theoretical un-overlapped H2D time at measured 12.33 GB/s
-        raw_h2d_ms = (item["streamed_h2d_mib"] * MIB / 1e9) / 12.33 * 1000.0
+        raw_h2d_ms = (item["streamed_h2d_mib"] * MIB / 1e9) / max(measured_h2d_gbps, 0.1) * 1000.0
         item["theoretical_unoverlapped_h2d_ms"] = round(raw_h2d_ms, 2)
         item["hidden_by_overlap_ms"] = round(max(0.0, raw_h2d_ms - max(0.0, item["morph_stall_vs_alpha1_ms"])), 2)
 
@@ -464,7 +478,7 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
     t_hires1 = hires_results[0]["gen_total_ms"]
     for item in hires_results:
         item["morph_stall_vs_alpha1_ms"] = round(item["gen_total_ms"] - t_hires1, 2)
-        raw_h2d_ms = (item["streamed_h2d_mib"] * MIB / 1e9) / 12.33 * 1000.0
+        raw_h2d_ms = (item["streamed_h2d_mib"] * MIB / 1e9) / max(measured_h2d_gbps, 0.1) * 1000.0
         item["theoretical_unoverlapped_h2d_ms"] = round(raw_h2d_ms, 2)
         item["hidden_by_overlap_ms"] = round(max(0.0, raw_h2d_ms - max(0.0, item["morph_stall_vs_alpha1_ms"])), 2)
     report["test1b_1024_overlap_sweep"] = hires_results

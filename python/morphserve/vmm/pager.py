@@ -716,7 +716,12 @@ class LayerExpertPager:
         cur = vmm.expert_resident_count(self.expert_id)
 
         pacer_cm: Any = None
-        if pacer is not None and prefetch_all and cur < self.num_layers:
+        missing_layers = max(0, self.num_layers - cur)
+        # Only serialize across the PCIe half-node pacer for substantial bulk morphs (>= 25% of expert
+        # layers, capped at 8 layers = ~3.5 GiB on BAGEL); minor post-VAE tail reloads (1-6 layers)
+        # overlap cleanly behind the resident prefix without stalling sibling GPUs on the half-node flock.
+        pacer_min_missing = min(8, max(1, self.num_layers // 4))
+        if pacer is not None and prefetch_all and missing_layers >= pacer_min_missing:
             if hasattr(pacer, "acquire_process_slot"):
                 pacer_cm = pacer.acquire_process_slot(int(rank))
             elif hasattr(pacer, "__enter__") and hasattr(pacer, "__exit__"):

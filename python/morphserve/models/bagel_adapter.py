@@ -2541,14 +2541,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         if deferral is None or deferral.is_empty:
             return
         keep_naive = self.naive_offloader is not None
-        early_pacer_acquired = bool(
-            self.pacer is not None
-            and self.pager is not None
-            and self.vmm is not None
-            and self.vmm.expert_resident_count(self.pager.expert_id) < self.pager.num_layers
-        )
-        early_pacer_cm = self.pacer.acquire_process_slot(self.rank) if early_pacer_acquired else nullcontext()
-        with early_pacer_cm, session.atomic_kv_update():
+        # Do NOT hold the cross-process HalfNodeH2DPacer flock across compute-only ViT/Text/VAE deferral;
+        # `generation_mode` acquires the pacer strictly around actual bulk H2D weight DMA and releases it
+        # asynchronously once H2D completes so sibling GPUs on the same PCIe root are never starved.
+        with session.atomic_kv_update():
             session.pending_deferral = None
             if deferral.turn_cmd is not None:
                 self._apply_dit_turn_images_and_prompt(
@@ -2556,7 +2552,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     deferral.turn_cmd,
                     can_run_vae=True,
                     prep_dit=True,
-                    pacer_already_held=early_pacer_acquired,
+                    pacer_already_held=False,
                     timing_out=timing_out,
                 )
             assert session.main_ctx is not None
@@ -2570,7 +2566,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     update_vae=True,
                     update_vit=False,
                     keep_naive_resident=keep_naive,
-                    pacer_already_held=early_pacer_acquired,
+                    pacer_already_held=False,
                     timing_out=timing_out,
                 )
                 if rec_replay:
@@ -2589,7 +2585,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         update_vae=True,
                         update_vit=False,
                         keep_naive_resident=keep_naive,
-                        pacer_already_held=early_pacer_acquired,
+                        pacer_already_held=False,
                         timing_out=timing_out,
                     )
             if deferral.vae_pil and session.last_img_pil is not None:
@@ -2599,7 +2595,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     update_vae=True,
                     update_vit=False,
                     keep_naive_resident=keep_naive,
-                    pacer_already_held=early_pacer_acquired,
+                    pacer_already_held=False,
                     timing_out=timing_out,
                 )
                 if rec_replay:
@@ -2613,7 +2609,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         update_vae=True,
                         update_vit=False,
                         keep_naive_resident=keep_naive,
-                        pacer_already_held=early_pacer_acquired,
+                        pacer_already_held=False,
                         timing_out=timing_out,
                     )
             for pend_img in deferral.vae_paths:
@@ -2624,7 +2620,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     update_vae=True,
                     update_vit=False,
                     keep_naive_resident=keep_naive,
-                    pacer_already_held=early_pacer_acquired,
+                    pacer_already_held=False,
                     timing_out=timing_out,
                 )
                 if rec_replay:
@@ -2638,7 +2634,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         update_vae=True,
                         update_vit=False,
                         keep_naive_resident=keep_naive,
-                        pacer_already_held=early_pacer_acquired,
+                        pacer_already_held=False,
                         timing_out=timing_out,
                     )
 
@@ -2821,6 +2817,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             "resident_alpha": self.resident_alpha(),
                             "kv_free_bytes": self.reported_kv_free_bytes(),
                             "preempted_mid_dit": True,
+                            "batched_width": max(1, int(getattr(task, "max_batch_width", 1))),
                         }
                     )
 

@@ -51,35 +51,35 @@ AtlasColocStretchEntry AtlasColocStretchEntry::from_json(const nlohmann::json& j
 PerformanceAtlas PerformanceAtlas::a100_default() {
     PerformanceAtlas atlas;
     atlas.hardware_tag_ = "A100_40GB_PCIe_Stage1";
-    atlas.ref_solo_h2d_gbps_ = 12.34;
+    atlas.ref_solo_h2d_gbps_ = 11.04;
     atlas.ref_bagel_expert_bytes_ = 12446LL * kMiB;
     atlas.ref_num_layers_ = 28;
 
-    constexpr double kRawFull = 1058.50;
-    constexpr double kMapFull = 11.77;
+    // Live Stage-1 v2 A100 measured solo VMM H2D bandwidth = 11.04 GB/s (12,446.63 MiB -> 1,182.22 ms raw),
+    // full-expert cuMemMap/cuMemSetAccess = 11.41 ms (`module1-report.json` & `vmm-bench.json`).
+    constexpr double kRawFull = 1182.22;
+    constexpr double kMapFull = 11.41;
 
-    // Live Stage-1 v2 A100 sparse anchor points (`tab:eval_microbench`): BAGEL 1024^2 steady.
-    // alpha=0.00 -> 167.50 ms (84.2% hidden); alpha=0.50 -> 48.50 ms (90.8% hidden).
-    // Intermediate alpha=0.25 (55.10 ms) is intentionally held out for out-of-sample (OOS) evaluation.
-    atlas.add_morph_entry({"bagel", 1024, 0.00, false, kRawFull, 167.50, kMapFull});
-    atlas.add_morph_entry({"bagel", 1024, 0.50, false, 0.50 * kRawFull, 48.50, 0.50 * kMapFull});
-    atlas.add_morph_entry({"bagel", 1024, 0.75, false, 0.25 * kRawFull, 0.00, 0.25 * kMapFull});
+    // Live Stage-1 v2 A100 sparse anchor points: BAGEL 1024^2 steady.
+    // alpha=0.00 -> 371.46 ms (68.6% hidden); alpha=0.50 -> 0.00 ms (100% hidden).
+    // Intermediate points alpha in {0.25, 0.625, 0.75} are strictly held out for out-of-sample (OOS) evaluation.
+    atlas.add_morph_entry({"bagel", 1024, 0.00, false, kRawFull, 371.46, kMapFull});
+    atlas.add_morph_entry({"bagel", 1024, 0.50, false, 0.50 * kRawFull, 0.00, 0.50 * kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 1.00, false, 0.00, 0.00, 0.00});
 
-    // Live Stage-1 v2 A100 measurements (`tab:eval_microbench` footnote): BAGEL 1024^2 post-eviction.
-    // alpha=0.75 incurs 280.90 ms wall delta (0% hidden due to VMM remap/eviction contention);
-    // alpha=0.625 (418.60 ms) is held out for OOS evaluation.
+    // Live Stage-1 v2 A100 measurements: BAGEL 1024^2 post-eviction.
+    // alpha=0.75 incurs 280.90 ms wall delta (0% hidden due to VMM remap/eviction contention).
     atlas.add_morph_entry({"bagel", 1024, 0.00, true, kRawFull, kRawFull, kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 0.50, true, 0.50 * kRawFull, 0.50 * kRawFull, 0.50 * kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 0.75, true, 0.25 * kRawFull, 280.90, 0.25 * kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 1.00, true, 0.00, 0.00, 0.00});
 
-    // Live Stage-1 v2 A100 sparse anchor points (`tab:eval_microbench` footnote): BAGEL 512^2 steady.
-    // Hidden fractions: 93.1% (alpha=0.75 -> 18.26 ms), 45.1% (alpha=0.50 -> 290.56 ms), 9.0% (alpha=0.00 -> 963.24 ms).
-    // Intermediate points alpha in {0.625, 0.375, 0.25} are held out for OOS evaluation.
-    atlas.add_morph_entry({"bagel", 512, 0.00, false, kRawFull, kRawFull * (1.0 - 0.090), kMapFull});
-    atlas.add_morph_entry({"bagel", 512, 0.50, false, 0.50 * kRawFull, 0.50 * kRawFull * (1.0 - 0.451), 0.50 * kMapFull});
-    atlas.add_morph_entry({"bagel", 512, 0.75, false, 0.25 * kRawFull, 0.25 * kRawFull * (1.0 - 0.931), 0.25 * kMapFull});
+    // Live Stage-1 v2 A100 sparse anchor points: BAGEL 512^2 steady.
+    // alpha=0.75 -> 116.10 ms, alpha=0.50 -> 459.39 ms, alpha=0.00 -> 1223.18 ms.
+    // Intermediate points alpha in {0.625, 0.375, 0.25} are strictly held out for OOS evaluation.
+    atlas.add_morph_entry({"bagel", 512, 0.00, false, kRawFull, 1223.18, kMapFull});
+    atlas.add_morph_entry({"bagel", 512, 0.50, false, 0.50 * kRawFull, 459.39, 0.50 * kMapFull});
+    atlas.add_morph_entry({"bagel", 512, 0.75, false, 0.25 * kRawFull, 116.10, 0.25 * kMapFull});
     atlas.add_morph_entry({"bagel", 512, 1.00, false, 0.00, 0.00, 0.00});
 
     // Post-eviction 512^2 conservative zero-overlap curve.
@@ -203,17 +203,19 @@ MorphStallEstimate PerformanceAtlas::estimate_pipeline_analytical(
         // Post-eviction VMM remap/TLB serialization exposes full H2D latency.
         return MorphStallEstimate{raw_h2d_ms, raw_h2d_ms, map_ms, 0.0, false};
     }
-    // Exact first-principles L-layer pipelined DMA+compute induction:
+    // First-principles L-layer pipelined DMA+compute induction with H2D-bound contention scaling:
     // Prefix p = alpha*L resident layers give initial compute lead p*c_eff; each streamed layer j
-    // overlaps layer j+1's H2D while computing, yielding exposed stall:
-    //   max(0, h - p*c_eff, m*h - (L - 1)*c_eff).
+    // overlaps layer j+1's H2D with effective overlap efficiency min(1, c_eff / h) so H2D-bound
+    // 512^2 steps (where c_eff << h) do not overestimate DMA/compute concurrency.
     const double L = static_cast<double>(std::max(1, num_layers));
     const double p = alpha * L;
     const double m = (1.0 - alpha) * L;
     const double h = raw_h2d_ms / std::max(1e-6, m);
     const double c_eff = std::max(0.0, overlap_efficiency) * (std::max(0.0, dit_step1_ms) / L);
     const double stall_head = h - p * c_eff;
-    const double stall_tail = m * h - std::max(0.0, L - 1.0) * c_eff;
+    const double stream_ov_eff = (h > 1e-6) ? std::min(1.0, c_eff / h) : 1.0;
+    const double overlap_ms = p * c_eff + std::max(0.0, m - 1.0) * c_eff * stream_ov_eff;
+    const double stall_tail = m * h - overlap_ms;
     const double exposed_stall_ms = std::max({0.0, stall_head, stall_tail});
     const double hidden_frac = (raw_h2d_ms > 1e-9) ? std::clamp(1.0 - exposed_stall_ms / raw_h2d_ms, 0.0, 1.0) : 1.0;
     return MorphStallEstimate{raw_h2d_ms, exposed_stall_ms, map_ms, hidden_frac, false};
@@ -395,7 +397,7 @@ nlohmann::json PerformanceAtlas::to_json() const {
 PerformanceAtlas PerformanceAtlas::from_json(const nlohmann::json& j) {
     PerformanceAtlas atlas;
     atlas.hardware_tag_ = j.value("hardware_tag", "custom");
-    atlas.ref_solo_h2d_gbps_ = j.value("ref_solo_h2d_gbps", 12.34);
+    atlas.ref_solo_h2d_gbps_ = j.value("ref_solo_h2d_gbps", 11.04);
     atlas.ref_bagel_expert_bytes_ = j.value("ref_bagel_expert_bytes", 12446LL * kMiB);
     atlas.ref_num_layers_ = j.value("ref_num_layers", 28);
     if (j.contains("morph_entries") && j["morph_entries"].is_array()) {

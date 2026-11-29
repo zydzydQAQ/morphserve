@@ -124,7 +124,17 @@ RouteDecision decide_unlocked(
         const bool src_has_real_backlog = (src_w.queue_wait_ms > 500.0);
         const double local_threshold_ms =
             (req.src_lock_held && !(peer_idle && src_has_real_backlog)) ? t_morph_zero_wait_ms : t_morph_ms;
-        if (t_ship < local_threshold_ms && t_ship < best_ship_ms) {
+        // Hysteresis for large tight-MoT KV migration between two already-hot busy GPUs:
+        // avoid thrashing NCCL pack/unpack and staging memory for small queue-estimate noise when
+        // neither GPU saves an expert morph (`src_alpha >= 0.99`), while keeping zero hysteresis for
+        // idle peers, cold-expert morph avoidance (`src_alpha < 0.99`), and compact bridge shipping.
+        const bool hot_busy_large_kv =
+            (req.architecture == "tight_mot") &&
+            (src_w.expert_alpha >= 0.99) &&
+            (!peer_idle) &&
+            (req.effective_state_bytes() > 64LL * kMiB);
+        const double migration_hysteresis_ms = hot_busy_large_kv ? 2000.0 : 0.0;
+        if (t_ship + migration_hysteresis_ms < local_threshold_ms && t_ship < best_ship_ms) {
             best_ship_ms = t_ship;
             best_dst = cand_id;
             best_p2p_bw = bw_p2p;
@@ -878,7 +888,11 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_a_ship_ms(
     if (dst_worker.gpu_id == src_worker.gpu_id) {
         return {inf, 0.0};
     }
-    if (static_cast<double>(dst_worker.kv_free_bytes) < state_bytes) {
+    const double busy_dst_headroom_bytes =
+        (req.architecture == "tight_mot" && dst_worker.queue_wait_ms > 1.0 && state_bytes > static_cast<double>(64LL * kMiB))
+            ? static_cast<double>(512LL * kMiB)
+            : 0.0;
+    if (static_cast<double>(dst_worker.kv_free_bytes) < state_bytes + busy_dst_headroom_bytes) {
         return {inf, 0.0};
     }
     const std::string tier = topology_.fabric_tier(src_worker.gpu_id, dst_worker.gpu_id);

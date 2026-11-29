@@ -86,7 +86,7 @@ def _test1_worker(rank: int, world_size: int, master_port: int, payload_bytes: i
         # Warmup CUDA H2D stream cleanly on every rank
         _ = mirror.stream_h2d_chunks(dst_buf[: 128 * MIB])
 
-        # Benchmark 1: Unpaced 4-GPU same-half H2D contention on Half-0 ({0, 1, 2, 3})
+        # Benchmark 1: Unpaced 4-GPU same-half (1-root) H2D contention on Half-0 ({0, 1, 2, 3})
         dist.barrier()
         if rank < 4:
             t_u0 = time.perf_counter()
@@ -95,6 +95,16 @@ def _test1_worker(rank: int, world_size: int, master_port: int, payload_bytes: i
         else:
             unpaced_bw = 0.0
             t_unpaced_ms = 0.0
+        dist.barrier()
+
+        # Benchmark 1b (Same-root control): Unpaced 4-GPU across BOTH half-nodes ({0,1} + {4,5})
+        dist.barrier()
+        unpaced_2root_bw = 0.0
+        t_unpaced_2root_ms = 0.0
+        if rank in (0, 1, 4, 5):
+            t_u2 = time.perf_counter()
+            unpaced_2root_bw = mirror.stream_h2d_chunks(dst_buf)
+            t_unpaced_2root_ms = (time.perf_counter() - t_u2) * 1000.0
         dist.barrier()
 
         # Benchmark 2: HalfNodeH2DPacer across BOTH half-nodes ({0,1} on Half-0 and {4,5} on Half-1)
@@ -114,6 +124,20 @@ def _test1_worker(rank: int, world_size: int, master_port: int, payload_bytes: i
             total_slot_ms = 0.0
         dist.barrier()
 
+        # Benchmark 2b (Same-root control): HalfNodeH2DPacer on 1-root Half-0 ONLY ({0, 1, 2, 3})
+        dist.barrier()
+        paced_1root_bw = 0.0
+        t_paced_1root_ms = 0.0
+        paced_1root_slot_ms = 0.0
+        if rank < 4:
+            t_w1 = time.perf_counter()
+            with pacer.acquire_process_slot(rank):
+                t_d1 = time.perf_counter()
+                paced_1root_bw = mirror.stream_h2d_chunks(dst_buf)
+                t_paced_1root_ms = (time.perf_counter() - t_d1) * 1000.0
+            paced_1root_slot_ms = (time.perf_counter() - t_w1) * 1000.0
+        dist.barrier()
+
         row = {
             "rank": rank,
             "numa_node": numa_node,
@@ -121,9 +145,14 @@ def _test1_worker(rank: int, world_size: int, master_port: int, payload_bytes: i
             "sentinel_match": sentinel_match,
             "unpaced_half0_bw_gbps": round(unpaced_bw, 2),
             "unpaced_half0_ms": round(t_unpaced_ms, 2),
+            "unpaced_2root_bw_gbps": round(unpaced_2root_bw, 2),
+            "unpaced_2root_ms": round(t_unpaced_2root_ms, 2),
             "paced_bw_gbps": round(paced_bw, 2),
             "paced_dma_ms": round(t_paced_ms, 2),
             "paced_wait_plus_dma_ms": round(total_slot_ms, 2),
+            "paced_1root_bw_gbps": round(paced_1root_bw, 2),
+            "paced_1root_dma_ms": round(t_paced_1root_ms, 2),
+            "paced_1root_wait_plus_dma_ms": round(paced_1root_slot_ms, 2),
         }
         gathered = [None] * world_size if rank == 0 else None
         dist.gather_object(row, gathered, dst=0)
@@ -131,14 +160,20 @@ def _test1_worker(rank: int, world_size: int, master_port: int, payload_bytes: i
         if rank == 0:
             half0_bws = [r["unpaced_half0_bw_gbps"] for r in gathered if r["rank"] < 4]
             half0_ms = [r["unpaced_half0_ms"] for r in gathered if r["rank"] < 4]
+            unpaced_2r_bws = [r["unpaced_2root_bw_gbps"] for r in gathered if r["rank"] in (0, 1, 4, 5)]
+            unpaced_2r_ms = [r["unpaced_2root_ms"] for r in gathered if r["rank"] in (0, 1, 4, 5)]
             paced_bws = [r["paced_bw_gbps"] for r in gathered if r["rank"] in (0, 1, 4, 5)]
             paced_wall_ms = max(r["paced_wait_plus_dma_ms"] for r in gathered if r["rank"] in (0, 1, 4, 5))
+            paced_1r_bws = [r["paced_1root_bw_gbps"] for r in gathered if r["rank"] < 4]
+            paced_1r_wall_ms = max(r["paced_1root_wait_plus_dma_ms"] for r in gathered if r["rank"] < 4)
             shmem_delta_gib = max(0.0, (shmem_after_kib - shmem_before_kib) / (1024**2))
             mirror_gib = payload_bytes / GIB
             naive_8gpu_gib = round(8.0 * mirror_gib, 2)
             shared_2socket_gib = round(2.0 * mirror_gib, 2)
             mean_unpaced = sum(half0_bws) / len(half0_bws)
+            mean_unpaced_2r = sum(unpaced_2r_bws) / len(unpaced_2r_bws)
             mean_paced = sum(paced_bws) / len(paced_bws)
+            mean_paced_1r = sum(paced_1r_bws) / len(paced_1r_bws)
             summary = {
                 "world_size": world_size,
                 "payload_per_mirror_gib": round(mirror_gib, 2),
@@ -151,8 +186,15 @@ def _test1_worker(rank: int, world_size: int, master_port: int, payload_bytes: i
                 "unpaced_4gpu_half0_agg_gbps": round(sum(half0_bws), 2),
                 "unpaced_4gpu_half0_per_gpu_gbps": round(mean_unpaced, 2),
                 "unpaced_4gpu_half0_wall_ms": round(max(half0_ms), 2),
+                "unpaced_2root_4gpu_agg_gbps": round(sum(unpaced_2r_bws), 2),
+                "unpaced_2root_4gpu_per_gpu_gbps": round(mean_unpaced_2r, 2),
+                "unpaced_2root_4gpu_wall_ms": round(max(unpaced_2r_ms), 2),
+                "paced_1root_half0_per_gpu_gbps": round(mean_paced_1r, 2),
+                "paced_1root_half0_4req_wall_ms": round(paced_1r_wall_ms, 2),
                 "paced_dual_half_per_gpu_gbps": round(mean_paced, 2),
                 "paced_dual_half_4req_wall_ms": round(paced_wall_ms, 2),
+                "same_root_1root_per_gpu_speedup_x": round(mean_paced_1r / max(mean_unpaced, 1e-6), 2),
+                "same_root_2root_per_gpu_speedup_x": round(mean_paced / max(mean_unpaced_2r, 1e-6), 2),
                 "h2d_per_gpu_speedup_x": round(mean_paced / max(mean_unpaced, 1e-6), 2),
                 "ranks": gathered,
             }

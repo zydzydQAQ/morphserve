@@ -2460,9 +2460,9 @@ char* ms_atlas_estimate_json(const char* req_json) {
         const double alpha = j.value("alpha_g", 0.5);
         const bool post_evict = j.value("is_post_evict", false);
         const int64_t exp_b = j.value("gen_expert_bytes", int64_t{12446LL * morphserve::control::kMiB});
-        const double bw = j.value("bw_h2d_gbps", 12.34);
-        const double step1 = j.value("dit_step1_ms", (res >= 1024) ? 939.804 : 242.735);
-        const double map_full = j.value("map_overhead_ms_full", 11.71);
+        const double bw = j.value("bw_h2d_gbps", 11.04);
+        const double step1 = j.value("dit_step1_ms", (res >= 1024) ? 1093.0 : 281.0);
+        const double map_full = j.value("map_overhead_ms_full", 11.41);
         const double ov_eff = j.value("overlap_efficiency", 0.90);
         const int layers = j.value("num_layers", 28);
         const int coloc_b = j.value("colocated_ar_b", 0);

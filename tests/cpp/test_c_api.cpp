@@ -531,7 +531,7 @@ void test_c_api_gpu_queue_and_atlas() {
     const auto est_legacy = take_json(ms_atlas_estimate_json(
         R"({"cost_model_mode":"legacy_analytical","model_family":"bagel","resolution":1024,"alpha_g":0.0,"is_post_evict":false,"colocated_ar_b":2})"));
     MS_CHECK(est_atlas.at("from_atlas").get<bool>() == true);
-    MS_CHECK(std::fabs(est_atlas.at("exposed_stall_ms").get<double>() - 167.50) < 0.1);
+    MS_CHECK(std::fabs(est_atlas.at("exposed_stall_ms").get<double>() - 371.46) < 0.1);
     MS_CHECK(est_atlas.at("dit_step_stretch_factor").get<double>() > 1.2);
     MS_CHECK(est_legacy.at("exposed_stall_ms").get<double>() > 1000.0);
 }

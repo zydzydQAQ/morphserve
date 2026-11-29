@@ -34,8 +34,11 @@ def run_atlas_prediction_accuracy_table(module1_report_path: str = "") -> dict[s
         (1024, 0.75, True),
     }
     source_tag = "live_module1_report"
+    measured_bw_gbps = 11.04
     if module1_report_path and Path(module1_report_path).is_file():
         m1 = json.loads(Path(module1_report_path).read_text(encoding="utf-8"))
+        if m1.get("measured_solo_h2d_gbps"):
+            measured_bw_gbps = float(m1["measured_solo_h2d_gbps"])
         for key, res in (("test1_alpha_sweep", 512), ("test1b_1024_overlap_sweep", 1024)):
             for pt in m1.get(key) or []:
                 alpha = float(pt.get("alpha", 1.0))
@@ -55,17 +58,20 @@ def run_atlas_prediction_accuracy_table(module1_report_path: str = "") -> dict[s
                 )
     if not benchmarks:
         source_tag = "v2_stage1_fallback"
-        # Unified v2 Stage-1 A100 anchor points + held-out unseen alpha points (no pre-v2 legacy numbers)
+        # Unified v2 Stage-1 A100 anchor points + held-out unseen alpha points (live b0a2b02 measurements)
         benchmarks = [
-            {"label": "1024^2 steady (alpha=0.00)", "res": 1024, "alpha": 0.00, "post_evict": False, "is_oos": False, "actual_ms": 167.50},
-            {"label": "1024^2 steady (alpha=0.25)", "res": 1024, "alpha": 0.25, "post_evict": False, "is_oos": True, "actual_ms": 108.00},
-            {"label": "1024^2 steady (alpha=0.50)", "res": 1024, "alpha": 0.50, "post_evict": False, "is_oos": False, "actual_ms": 48.50},
-            {"label": "1024^2 steady (alpha=0.75)", "res": 1024, "alpha": 0.75, "post_evict": False, "is_oos": True, "actual_ms": 18.00},
+            {"label": "1024^2 steady (alpha=0.00)", "res": 1024, "alpha": 0.00, "post_evict": False, "is_oos": False, "actual_ms": 371.46},
+            {"label": "1024^2 steady (alpha=0.25)", "res": 1024, "alpha": 0.25, "post_evict": False, "is_oos": True, "actual_ms": 99.45},
+            {"label": "1024^2 steady (alpha=0.50)", "res": 1024, "alpha": 0.50, "post_evict": False, "is_oos": False, "actual_ms": 0.00},
+            {"label": "1024^2 steady (alpha=0.625)", "res": 1024, "alpha": 0.625, "post_evict": False, "is_oos": True, "actual_ms": 0.00},
+            {"label": "1024^2 steady (alpha=0.75)", "res": 1024, "alpha": 0.75, "post_evict": False, "is_oos": True, "actual_ms": 0.00},
             {"label": "1024^2 post-evict (alpha=0.75)", "res": 1024, "alpha": 0.75, "post_evict": True, "is_oos": False, "actual_ms": 280.90},
-            {"label": "512^2 steady (alpha=0.75)", "res": 512, "alpha": 0.75, "post_evict": False, "is_oos": False, "actual_ms": 18.26},
-            {"label": "512^2 steady (alpha=0.50)", "res": 512, "alpha": 0.50, "post_evict": False, "is_oos": False, "actual_ms": 290.56},
-            {"label": "512^2 steady (alpha=0.25)", "res": 512, "alpha": 0.25, "post_evict": False, "is_oos": True, "actual_ms": 615.83},
-            {"label": "512^2 steady (alpha=0.00)", "res": 512, "alpha": 0.00, "post_evict": False, "is_oos": False, "actual_ms": 963.24},
+            {"label": "512^2 steady (alpha=0.75)", "res": 512, "alpha": 0.75, "post_evict": False, "is_oos": False, "actual_ms": 116.10},
+            {"label": "512^2 steady (alpha=0.625)", "res": 512, "alpha": 0.625, "post_evict": False, "is_oos": True, "actual_ms": 276.68},
+            {"label": "512^2 steady (alpha=0.50)", "res": 512, "alpha": 0.50, "post_evict": False, "is_oos": False, "actual_ms": 459.39},
+            {"label": "512^2 steady (alpha=0.375)", "res": 512, "alpha": 0.375, "post_evict": False, "is_oos": True, "actual_ms": 646.96},
+            {"label": "512^2 steady (alpha=0.25)", "res": 512, "alpha": 0.25, "post_evict": False, "is_oos": True, "actual_ms": 812.66},
+            {"label": "512^2 steady (alpha=0.00)", "res": 512, "alpha": 0.00, "post_evict": False, "is_oos": False, "actual_ms": 1223.18},
         ]
     rows: list[dict[str, Any]] = []
     mae_by_mode: dict[str, list[float]] = {"legacy_analytical": [], "pipeline_analytical": [], "atlas_3d": []}
@@ -83,6 +89,7 @@ def run_atlas_prediction_accuracy_table(module1_report_path: str = "") -> dict[s
                         "resolution": b["res"],
                         "alpha_g": b["alpha"],
                         "is_post_evict": b["post_evict"],
+                        "bw_h2d_gbps": measured_bw_gbps,
                     }
                 ),
             )

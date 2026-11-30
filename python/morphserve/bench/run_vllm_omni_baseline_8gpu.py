@@ -394,41 +394,45 @@ def _stock_vllm_omni_worker_main(
         _update_text(ctx, prompt)
         eos_id = int(pipeline.new_token_ids["eos_token_id"])
         st = pipeline.bagel.prepare_start_tokens(ctx["kv_lens"], ctx["ropes"], pipeline.new_token_ids)
-        curr_tok = st["packed_start_tokens"].to(device)
-        pos_ids = st["packed_query_position_ids"].to(device)
-        gen_ids: list[int] = []
+        st = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in st.items()}
         stamps: list[float] = []
-        with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            for _ in range(max(1, int(max_toks))):
-                out = pipeline.bagel.language_model.model(
-                    packed_query_sequence=pipeline.bagel.language_model.model.embed_tokens(curr_tok),
-                    query_lens=torch.tensor([1], device=device, dtype=torch.int32),
-                    packed_query_position_ids=pos_ids,
+
+        def _tok_hook(_mod: Any, _inp: Any, _out: Any) -> None:
+            torch.cuda.synchronize(device)
+            stamps.append(time.perf_counter())
+
+        hook_handle = pipeline.bagel.language_model.lm_head.register_forward_hook(_tok_hook)
+        try:
+            with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                tok_ids = pipeline.bagel.generate_text(
                     past_key_values=ctx["past_key_values"],
-                    update_past_key_values=True,
-                    is_causal=True,
-                    mode="und",
+                    max_length=max(1, int(max_toks)),
+                    do_sample=False,
+                    temperature=0.0,
+                    end_token_id=eos_id,
+                    **st,
                 )
-                if hasattr(out, "packed_query_sequence"):
-                    hidden = out.packed_query_sequence
-                    ctx["past_key_values"] = out.past_key_values
-                elif isinstance(out, dict):
-                    hidden = out["packed_query_sequence"]
-                    ctx["past_key_values"] = out["past_key_values"]
-                else:
-                    hidden, ctx["past_key_values"] = out
-                logits = pipeline.bagel.language_model.lm_head(hidden[-1:])
-                nxt = torch.argmax(logits, dim=-1)
-                torch.cuda.synchronize(device)
-                stamps.append(time.perf_counter())
-                tok_int = int(nxt.item())
-                gen_ids.append(tok_int)
-                if tok_int == eos_id:
-                    break
-                curr_tok = nxt.to(dtype=curr_tok.dtype)
-                pos_ids = pos_ids + 1
-        ctx["kv_lens"] = [kl + len(gen_ids) for kl in ctx["kv_lens"]]
-        ctx["ropes"] = [r + len(gen_ids) for r in ctx["ropes"]]
+        finally:
+            hook_handle.remove()
+
+        if torch.is_tensor(tok_ids):
+            gen_ids = [
+                int(x)
+                for x in (tok_ids[:, 0] if tok_ids.ndim >= 2 else tok_ids.reshape(-1)).detach().cpu().tolist()
+            ]
+        else:
+            gen_ids = [int(x) for x in tok_ids]
+
+        k0 = getattr(ctx["past_key_values"], "key_cache", [None])[0]
+        if torch.is_tensor(k0):
+            actual_len = int(k0.shape[0])
+            delta_len = max(0, actual_len - int(ctx["kv_lens"][0]))
+            ctx["kv_lens"] = [actual_len]
+            ctx["ropes"] = [int(ctx["ropes"][0]) + delta_len]
+        else:
+            ctx["kv_lens"] = [kl + len(gen_ids) for kl in ctx["kv_lens"]]
+            ctx["ropes"] = [r + len(gen_ids) for r in ctx["ropes"]]
+
         txt = pipeline.tokenizer.decode(gen_ids) if gen_ids else ""
         ttft_ms = max(0.0, ((stamps[0] if stamps else time.perf_counter()) - enq_s) * 1000.0)
         tpots = [round((stamps[i] - stamps[i - 1]) * 1000.0, 2) for i in range(1, len(stamps))]
@@ -526,42 +530,47 @@ def _stock_vllm_omni_worker_main(
                         dit_clock_start = time.perf_counter()
 
                     # Stock `deepcopy` CFG text/img branches (no CoW, no shared-prefix CFG, no VMM)
-                    cfg_text_ctx = deepcopy(ctx) if int(ctx["kv_lens"][0]) > 0 else None
-                    if plan != "cot_then_dit":
-                        _update_text(ctx, prompt)
-                    cfg_img_ctx = _new_ctx()
-                    _update_text(cfg_img_ctx, prompt)
-                    h = int(turn.get("height", 512))
-                    w = int(turn.get("width", 512))
-                    steps = max(1, int(turn.get("dit_steps", 20)))
-                    seed = int(turn.get("seed", 52))
-                    sampling = OmniDiffusionSamplingParams(
-                        height=h,
-                        width=w,
-                        num_inference_steps=steps,
-                        seed=seed,
-                        extra_args={
-                            "cfg_text_scale": 4.0,
-                            "cfg_img_scale": 1.5,
-                            "cfg_interval": [0.4, 1.0],
-                            "cfg_renorm_type": "global",
-                            "cfg_renorm_min": 0.0,
-                            "timestep_shift": 3.0,
-                        },
-                    )
-                    sampling.past_key_values = ctx["past_key_values"]
-                    sampling.kv_metadata = {"ropes": ctx["ropes"], "image_shape": [h, w]}
-                    if cfg_text_ctx is not None:
-                        sampling.cfg_text_past_key_values = cfg_text_ctx["past_key_values"]
-                        sampling.cfg_text_kv_metadata = {"ropes": cfg_text_ctx["ropes"], "image_shape": [h, w]}
-                    sampling.cfg_img_past_key_values = cfg_img_ctx["past_key_values"]
-                    sampling.cfg_img_kv_metadata = {"ropes": cfg_img_ctx["ropes"], "image_shape": [h, w]}
-                    with torch.inference_mode():
-                        out = pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling)
-                    torch.cuda.synchronize(device)
-                    pil_out = out.output["payload"]["image"]
-                    last_pil_by_sid[sid] = pil_out
-                    del cfg_text_ctx, cfg_img_ctx
+                    cfg_text_ctx = None
+                    cfg_img_ctx = None
+                    try:
+                        cfg_text_ctx = deepcopy(ctx) if int(ctx["kv_lens"][0]) > 0 else None
+                        if plan != "cot_then_dit":
+                            _update_text(ctx, prompt)
+                        cfg_img_ctx = _new_ctx()
+                        _update_text(cfg_img_ctx, prompt)
+                        h = int(turn.get("height", 512))
+                        w = int(turn.get("width", 512))
+                        steps = max(1, int(turn.get("dit_steps", 20)))
+                        seed = int(turn.get("seed", 52))
+                        sampling = OmniDiffusionSamplingParams(
+                            height=h,
+                            width=w,
+                            num_inference_steps=steps,
+                            seed=seed,
+                            extra_args={
+                                "cfg_text_scale": 4.0,
+                                "cfg_img_scale": 1.5,
+                                "cfg_interval": [0.4, 1.0],
+                                "cfg_renorm_type": "global",
+                                "cfg_renorm_min": 0.0,
+                                "timestep_shift": 3.0,
+                            },
+                        )
+                        sampling.past_key_values = ctx["past_key_values"]
+                        sampling.kv_metadata = {"ropes": ctx["ropes"], "image_shape": [h, w]}
+                        if cfg_text_ctx is not None:
+                            sampling.cfg_text_past_key_values = cfg_text_ctx["past_key_values"]
+                            sampling.cfg_text_kv_metadata = {"ropes": cfg_text_ctx["ropes"], "image_shape": [h, w]}
+                        sampling.cfg_img_past_key_values = cfg_img_ctx["past_key_values"]
+                        sampling.cfg_img_kv_metadata = {"ropes": cfg_img_ctx["ropes"], "image_shape": [h, w]}
+                        with torch.inference_mode():
+                            out = pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling)
+                        torch.cuda.synchronize(device)
+                        pil_out = out.output["payload"]["image"]
+                        last_pil_by_sid[sid] = pil_out
+                    finally:
+                        cfg_text_ctx = None
+                        cfg_img_ctx = None
                     t_end = time.perf_counter()
                     ack_payload: dict[str, Any] = {
                         "cmd_id": cmd_id,
@@ -584,11 +593,10 @@ def _stock_vllm_omni_worker_main(
                     ack_q.put(ack_payload)
         except BaseException as exc:
             status = "oom" if _is_oom_exc(exc) else "error"
-            if status == "oom":
-                sessions_kv.pop(sid, None)
-                last_pil_by_sid.pop(sid, None)
-                gc.collect()
-                torch.cuda.empty_cache()
+            sessions_kv.pop(sid, None)
+            last_pil_by_sid.pop(sid, None)
+            gc.collect()
+            torch.cuda.empty_cache()
             ack_q.put(
                 {
                     "cmd_id": cmd_id,

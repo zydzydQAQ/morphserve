@@ -1432,7 +1432,7 @@ void test_symmetric_feasible_wait_and_honest_path_b_accounting() {
             {},
             {},
             4,
-            pol.cptg_architecture,
+            pol.cptg_architecture(),
             feas_q,
             {});
         MS_CHECK(chosen == 0);
@@ -1472,7 +1472,7 @@ void test_symmetric_feasible_wait_and_honest_path_b_accounting() {
             {"arrival_offset_s", 2.0},
         },
     });
-    const auto rep = MorphControlEngine::aggregate_report_json(
+    const auto rep = MorphControlEngine::aggregate_cluster_run_report(
         pol_ms, "honest_morph_unit", 0.5, 10.0, 0.0, outcomes, nlohmann::json::array());
     MS_CHECK(rep.at("path_b_morphs").get<int>() == 2);
     MS_CHECK(rep.at("path_b_weight_morphs").get<int>() == 2);

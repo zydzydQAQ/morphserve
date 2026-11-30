@@ -1,9 +1,9 @@
 {
   "schema": "morphserve.phase1.module1.v1",
-  "timestamp_utc": "2026-11-29T09:37:47Z",
+  "timestamp_utc": "2026-11-29T14:09:20Z",
   "model_dir": "/shared/data/MORPHSERVE/models/BAGEL-7B-MoT",
   "steps": 20,
-  "load_seconds": 43.1,
+  "load_seconds": 43.52,
   "mem_monolithic_loaded": {
     "torch_alloc_mib": 28149.21,
     "torch_reserved_mib": 28276.0,
@@ -200,8 +200,8 @@
   },
   "baseline_reference": {
     "ref_sha256": "cf80eb13768294f38ff492066b1432dd9ffa178ba597d69ed87afeb46f4d0134",
-    "ref_gen_ms": 4889.3,
-    "vae_1024_b2_ref_ms": 501.82,
+    "ref_gen_ms": 4916.78,
+    "vae_1024_b2_ref_ms": 498.55,
     "vae_1024_b2_ref_sha256": "fd681ffae2070c995f2e107d2f4e728ef99528ac7cd42aa7d840f4582b40c668",
     "vae_1024_b2_ref_allocator_diag": {
       "num_alloc_retries_delta": 1,
@@ -243,6 +243,8 @@
     "driver_used_mib": 35846.81,
     "driver_free_mib": 4595.56
   },
+  "measured_solo_h2d_gbps": 8.89,
+  "measured_solo_full_reload_ms": 1468.0,
   "ar_isolation_check": {
     "gen_resident_before_ar_prefill": 0,
     "gen_resident_after_ar_prefill": 0,
@@ -255,14 +257,14 @@
       "resident_layers_after": 28,
       "missing_layers_streamed": 0,
       "streamed_h2d_mib": 0.0,
-      "gen_total_ms": 4893.55,
-      "gen_total_iqr_ms": 10.25,
+      "gen_total_ms": 4941.83,
+      "gen_total_iqr_ms": 19.67,
       "gen_total_trials_ms": [
-        4893.55,
-        4893.42,
-        4913.93
+        4918.38,
+        4941.83,
+        4957.71
       ],
-      "delta_vs_ref_ms": 4.25,
+      "delta_vs_ref_ms": 25.05,
       "bit_exact": true,
       "sha256": "cf80eb13768294f38ff492066b1432dd9ffa178ba597d69ed87afeb46f4d0134",
       "max_pixel_diff": 0,
@@ -281,25 +283,25 @@
       "resident_layers_after": 28,
       "missing_layers_streamed": 7,
       "streamed_h2d_mib": 3111.66,
-      "gen_total_ms": 5009.65,
-      "gen_total_iqr_ms": 7.64,
+      "gen_total_ms": 5046.65,
+      "gen_total_iqr_ms": 5.66,
       "gen_total_trials_ms": [
-        4999.53,
-        5014.81,
-        5009.65
+        5041.23,
+        5052.55,
+        5046.65
       ],
-      "delta_vs_ref_ms": 120.35,
+      "delta_vs_ref_ms": 129.87,
       "bit_exact": true,
       "sha256": "cf80eb13768294f38ff492066b1432dd9ffa178ba597d69ed87afeb46f4d0134",
       "max_pixel_diff": 0,
       "transient_reclaimed": true,
       "transient_peak_mib": 1088.0,
-      "expert_map_delta_ms": 3.011,
+      "expert_map_delta_ms": 3.004,
       "expert_wait_stalls_delta": 0,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 116.1,
-      "theoretical_unoverlapped_h2d_ms": 264.62,
-      "hidden_by_overlap_ms": 148.52
+      "morph_stall_vs_alpha1_ms": 104.82,
+      "theoretical_unoverlapped_h2d_ms": 367.02,
+      "hidden_by_overlap_ms": 262.2
     },
     {
       "alpha": 0.625,
@@ -307,25 +309,25 @@
       "resident_layers_after": 28,
       "missing_layers_streamed": 10,
       "streamed_h2d_mib": 4445.23,
-      "gen_total_ms": 5151.7,
-      "gen_total_iqr_ms": 4.07,
+      "gen_total_ms": 5216.86,
+      "gen_total_iqr_ms": 4.84,
       "gen_total_trials_ms": [
-        5155.33,
-        5151.7,
-        5147.19
+        5211.71,
+        5216.86,
+        5221.38
       ],
-      "delta_vs_ref_ms": 262.4,
+      "delta_vs_ref_ms": 300.08,
       "bit_exact": true,
       "sha256": "cf80eb13768294f38ff492066b1432dd9ffa178ba597d69ed87afeb46f4d0134",
       "max_pixel_diff": 0,
       "transient_reclaimed": true,
       "transient_peak_mib": 1088.0,
-      "expert_map_delta_ms": 4.241,
+      "expert_map_delta_ms": 4.242,
       "expert_wait_stalls_delta": 0,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 258.15,
-      "theoretical_unoverlapped_h2d_ms": 378.03,
-      "hidden_by_overlap_ms": 119.88
+      "morph_stall_vs_alpha1_ms": 275.03,
+      "theoretical_unoverlapped_h2d_ms": 524.32,
+      "hidden_by_overlap_ms": 249.29
     },
     {
       "alpha": 0.5,
@@ -333,25 +335,25 @@
       "resident_layers_after": 28,
       "missing_layers_streamed": 14,
       "streamed_h2d_mib": 6223.33,
-      "gen_total_ms": 5352.94,
-      "gen_total_iqr_ms": 4.36,
+      "gen_total_ms": 5428.85,
+      "gen_total_iqr_ms": 5.2,
       "gen_total_trials_ms": [
-        5352.94,
-        5361.19,
-        5352.48
+        5421.82,
+        5432.22,
+        5428.85
       ],
-      "delta_vs_ref_ms": 463.64,
+      "delta_vs_ref_ms": 512.07,
       "bit_exact": true,
       "sha256": "cf80eb13768294f38ff492066b1432dd9ffa178ba597d69ed87afeb46f4d0134",
       "max_pixel_diff": 0,
       "transient_reclaimed": true,
       "transient_peak_mib": 1088.0,
-      "expert_map_delta_ms": 5.818,
+      "expert_map_delta_ms": 5.805,
       "expert_wait_stalls_delta": 0,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 459.39,
-      "theoretical_unoverlapped_h2d_ms": 529.25,
-      "hidden_by_overlap_ms": 69.86
+      "morph_stall_vs_alpha1_ms": 487.02,
+      "theoretical_unoverlapped_h2d_ms": 734.04,
+      "hidden_by_overlap_ms": 247.02
     },
     {
       "alpha": 0.375,
@@ -359,25 +361,25 @@
       "resident_layers_after": 28,
       "missing_layers_streamed": 18,
       "streamed_h2d_mib": 8001.42,
-      "gen_total_ms": 5564.79,
-      "gen_total_iqr_ms": 4.62,
+      "gen_total_ms": 5645.23,
+      "gen_total_iqr_ms": 1.64,
       "gen_total_trials_ms": [
-        5573.92,
-        5564.79,
-        5564.67
+        5645.23,
+        5648.28,
+        5644.99
       ],
-      "delta_vs_ref_ms": 675.49,
+      "delta_vs_ref_ms": 728.45,
       "bit_exact": true,
       "sha256": "cf80eb13768294f38ff492066b1432dd9ffa178ba597d69ed87afeb46f4d0134",
       "max_pixel_diff": 0,
       "transient_reclaimed": true,
       "transient_peak_mib": 1088.0,
-      "expert_map_delta_ms": 7.306,
+      "expert_map_delta_ms": 7.689,
       "expert_wait_stalls_delta": 0,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 671.24,
-      "theoretical_unoverlapped_h2d_ms": 680.46,
-      "hidden_by_overlap_ms": 9.22
+      "morph_stall_vs_alpha1_ms": 703.4,
+      "theoretical_unoverlapped_h2d_ms": 943.77,
+      "hidden_by_overlap_ms": 240.37
     },
     {
       "alpha": 0.25,
@@ -385,25 +387,25 @@
       "resident_layers_after": 28,
       "missing_layers_streamed": 21,
       "streamed_h2d_mib": 9334.99,
-      "gen_total_ms": 5733.78,
-      "gen_total_iqr_ms": 3.22,
+      "gen_total_ms": 5801.74,
+      "gen_total_iqr_ms": 7.64,
       "gen_total_trials_ms": [
-        5733.78,
-        5730.54,
-        5736.97
+        5801.74,
+        5792.43,
+        5807.72
       ],
-      "delta_vs_ref_ms": 844.48,
+      "delta_vs_ref_ms": 884.96,
       "bit_exact": true,
       "sha256": "cf80eb13768294f38ff492066b1432dd9ffa178ba597d69ed87afeb46f4d0134",
       "max_pixel_diff": 0,
       "transient_reclaimed": true,
       "transient_peak_mib": 1088.0,
-      "expert_map_delta_ms": 8.561,
+      "expert_map_delta_ms": 8.604,
       "expert_wait_stalls_delta": 0,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 840.23,
-      "theoretical_unoverlapped_h2d_ms": 793.87,
-      "hidden_by_overlap_ms": 0.0
+      "morph_stall_vs_alpha1_ms": 859.91,
+      "theoretical_unoverlapped_h2d_ms": 1101.06,
+      "hidden_by_overlap_ms": 241.15
     },
     {
       "alpha": 0.0,
@@ -411,25 +413,25 @@
       "resident_layers_after": 28,
       "missing_layers_streamed": 28,
       "streamed_h2d_mib": 12446.66,
-      "gen_total_ms": 6116.73,
-      "gen_total_iqr_ms": 3.48,
+      "gen_total_ms": 6189.86,
+      "gen_total_iqr_ms": 2.49,
       "gen_total_trials_ms": [
-        6122.75,
-        6115.79,
-        6116.73
+        6190.49,
+        6185.5,
+        6189.86
       ],
-      "delta_vs_ref_ms": 1227.43,
+      "delta_vs_ref_ms": 1273.08,
       "bit_exact": true,
       "sha256": "cf80eb13768294f38ff492066b1432dd9ffa178ba597d69ed87afeb46f4d0134",
       "max_pixel_diff": 0,
       "transient_reclaimed": true,
       "transient_peak_mib": 1088.0,
-      "expert_map_delta_ms": 11.366,
+      "expert_map_delta_ms": 11.338,
       "expert_wait_stalls_delta": 0,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 1223.18,
-      "theoretical_unoverlapped_h2d_ms": 1058.5,
-      "hidden_by_overlap_ms": 0.0
+      "morph_stall_vs_alpha1_ms": 1248.03,
+      "theoretical_unoverlapped_h2d_ms": 1468.08,
+      "hidden_by_overlap_ms": 220.05
     }
   ],
   "test1b_1024_overlap_sweep": [
@@ -437,20 +439,20 @@
       "alpha": 1.0,
       "resident_layers_before": 28,
       "streamed_h2d_mib": 0.0,
-      "gen_total_ms": 9675.34,
-      "gen_total_iqr_ms": 17.91,
+      "gen_total_ms": 9664.54,
+      "gen_total_iqr_ms": 32.56,
       "gen_total_trials_ms": [
-        9703.32,
-        9667.51,
-        9675.34
+        9726.99,
+        9661.86,
+        9664.54
       ],
-      "dit_only_ms": 9475.53,
+      "dit_only_ms": 9469.82,
       "dit_only_trials_ms": [
-        9500.86,
-        9468.09,
-        9475.53
+        9526.99,
+        9463.19,
+        9469.82
       ],
-      "vae_only_ms": 177.81,
+      "vae_only_ms": 176.49,
       "bit_exact_vs_alpha1": true,
       "expert_map_delta_ms": 0.0,
       "expert_wait_calls_delta": 0,
@@ -466,146 +468,146 @@
       "alpha": 0.75,
       "resident_layers_before": 21,
       "streamed_h2d_mib": 3111.66,
-      "gen_total_ms": 9659.22,
-      "gen_total_iqr_ms": 1.05,
+      "gen_total_ms": 9693.17,
+      "gen_total_iqr_ms": 8.92,
       "gen_total_trials_ms": [
-        9659.22,
-        9658.59,
-        9660.69
+        9691.34,
+        9709.18,
+        9693.17
       ],
-      "dit_only_ms": 9460.38,
+      "dit_only_ms": 9492.19,
       "dit_only_trials_ms": [
-        9461.75,
-        9460.38,
-        9460.02
+        9492.19,
+        9508.96,
+        9491.38
       ],
-      "vae_only_ms": 176.62,
+      "vae_only_ms": 178.34,
       "bit_exact_vs_alpha1": true,
-      "expert_map_delta_ms": 2.984,
+      "expert_map_delta_ms": 3.006,
       "expert_wait_calls_delta": 28,
-      "expert_h2d_submit_delta_ms": 0.155,
+      "expert_h2d_submit_delta_ms": 0.139,
       "expert_wait_stalls_delta": 0,
       "transient_reclaimed": true,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": -16.12,
-      "theoretical_unoverlapped_h2d_ms": 264.62,
-      "hidden_by_overlap_ms": 264.62
+      "morph_stall_vs_alpha1_ms": 28.63,
+      "theoretical_unoverlapped_h2d_ms": 367.02,
+      "hidden_by_overlap_ms": 338.39
     },
     {
       "alpha": 0.625,
       "resident_layers_before": 18,
       "streamed_h2d_mib": 4445.23,
-      "gen_total_ms": 9691.79,
-      "gen_total_iqr_ms": 14.18,
+      "gen_total_ms": 9710.71,
+      "gen_total_iqr_ms": 6.99,
       "gen_total_trials_ms": [
-        9668.38,
-        9696.73,
-        9691.79
+        9710.71,
+        9712.84,
+        9698.86
       ],
-      "dit_only_ms": 9493.08,
+      "dit_only_ms": 9509.83,
       "dit_only_trials_ms": [
-        9469.21,
-        9497.01,
-        9493.08
+        9509.83,
+        9511.37,
+        9499.73
       ],
-      "vae_only_ms": 177.35,
+      "vae_only_ms": 178.76,
       "bit_exact_vs_alpha1": true,
-      "expert_map_delta_ms": 4.255,
+      "expert_map_delta_ms": 4.266,
       "expert_wait_calls_delta": 28,
-      "expert_h2d_submit_delta_ms": 0.102,
+      "expert_h2d_submit_delta_ms": 0.146,
       "expert_wait_stalls_delta": 0,
       "transient_reclaimed": true,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 16.45,
-      "theoretical_unoverlapped_h2d_ms": 378.03,
-      "hidden_by_overlap_ms": 361.58
+      "morph_stall_vs_alpha1_ms": 46.17,
+      "theoretical_unoverlapped_h2d_ms": 524.32,
+      "hidden_by_overlap_ms": 478.15
     },
     {
       "alpha": 0.5,
       "resident_layers_before": 14,
       "streamed_h2d_mib": 6223.33,
-      "gen_total_ms": 9656.34,
-      "gen_total_iqr_ms": 6.9,
+      "gen_total_ms": 9709.01,
+      "gen_total_iqr_ms": 8.43,
       "gen_total_trials_ms": [
-        9667.99,
-        9656.34,
-        9654.19
+        9708.62,
+        9709.01,
+        9725.49
       ],
-      "dit_only_ms": 9457.87,
+      "dit_only_ms": 9509.3,
       "dit_only_trials_ms": [
-        9469.73,
-        9457.87,
-        9455.53
+        9508.73,
+        9509.3,
+        9525.81
       ],
-      "vae_only_ms": 176.63,
+      "vae_only_ms": 177.75,
       "bit_exact_vs_alpha1": true,
-      "expert_map_delta_ms": 5.807,
+      "expert_map_delta_ms": 5.846,
       "expert_wait_calls_delta": 28,
-      "expert_h2d_submit_delta_ms": 0.109,
+      "expert_h2d_submit_delta_ms": 0.101,
       "expert_wait_stalls_delta": 0,
       "transient_reclaimed": true,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": -19.0,
-      "theoretical_unoverlapped_h2d_ms": 529.25,
-      "hidden_by_overlap_ms": 529.25
+      "morph_stall_vs_alpha1_ms": 44.47,
+      "theoretical_unoverlapped_h2d_ms": 734.04,
+      "hidden_by_overlap_ms": 689.57
     },
     {
       "alpha": 0.25,
       "resident_layers_before": 7,
       "streamed_h2d_mib": 9334.99,
-      "gen_total_ms": 9689.58,
-      "gen_total_iqr_ms": 12.59,
+      "gen_total_ms": 9722.46,
+      "gen_total_iqr_ms": 12.92,
       "gen_total_trials_ms": [
-        9674.81,
-        9689.58,
-        9699.99
+        9702.32,
+        9728.17,
+        9722.46
       ],
-      "dit_only_ms": 9490.44,
+      "dit_only_ms": 9522.89,
       "dit_only_trials_ms": [
-        9475.37,
-        9490.44,
-        9501.1
+        9502.2,
+        9527.89,
+        9522.89
       ],
-      "vae_only_ms": 177.45,
+      "vae_only_ms": 177.85,
       "bit_exact_vs_alpha1": true,
-      "expert_map_delta_ms": 8.533,
+      "expert_map_delta_ms": 8.622,
       "expert_wait_calls_delta": 28,
-      "expert_h2d_submit_delta_ms": 0.165,
+      "expert_h2d_submit_delta_ms": 0.145,
       "expert_wait_stalls_delta": 0,
       "transient_reclaimed": true,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 14.24,
-      "theoretical_unoverlapped_h2d_ms": 793.87,
-      "hidden_by_overlap_ms": 779.63
+      "morph_stall_vs_alpha1_ms": 57.92,
+      "theoretical_unoverlapped_h2d_ms": 1101.06,
+      "hidden_by_overlap_ms": 1043.14
     },
     {
       "alpha": 0.0,
       "resident_layers_before": 0,
       "streamed_h2d_mib": 12446.66,
-      "gen_total_ms": 10046.8,
-      "gen_total_iqr_ms": 10.32,
+      "gen_total_ms": 10091.67,
+      "gen_total_iqr_ms": 2.02,
       "gen_total_trials_ms": [
-        10060.92,
-        10046.8,
-        10040.28
+        10089.99,
+        10091.67,
+        10094.03
       ],
-      "dit_only_ms": 9848.09,
+      "dit_only_ms": 9891.45,
       "dit_only_trials_ms": [
-        9862.29,
-        9848.09,
-        9841.22
+        9889.27,
+        9891.45,
+        9894.41
       ],
-      "vae_only_ms": 177.05,
+      "vae_only_ms": 178.24,
       "bit_exact_vs_alpha1": true,
-      "expert_map_delta_ms": 11.413,
+      "expert_map_delta_ms": 11.374,
       "expert_wait_calls_delta": 28,
-      "expert_h2d_submit_delta_ms": 0.175,
+      "expert_h2d_submit_delta_ms": 0.192,
       "expert_wait_stalls_delta": 0,
       "transient_reclaimed": true,
       "overflow_creates": 0,
-      "morph_stall_vs_alpha1_ms": 371.46,
-      "theoretical_unoverlapped_h2d_ms": 1058.5,
-      "hidden_by_overlap_ms": 687.04
+      "morph_stall_vs_alpha1_ms": 427.13,
+      "theoretical_unoverlapped_h2d_ms": 1468.08,
+      "hidden_by_overlap_ms": 1040.95
     }
   ],
   "layer_hook_telemetry": {
@@ -630,9 +632,9 @@
     "transient_peak_mib": 12224.0,
     "transient_all_reclaimed": true,
     "overflow_creates": 0,
-    "vae_1024_b2_vmm_ms": 382.51,
-    "vae_1024_b2_ref_ms": 501.82,
-    "vmm_vs_pytorch_vae_speedup_x": 1.312,
+    "vae_1024_b2_vmm_ms": 382.65,
+    "vae_1024_b2_ref_ms": 498.55,
+    "vmm_vs_pytorch_vae_speedup_x": 1.303,
     "allocator_diagnostics": {
       "pytorch_ref": {
         "num_alloc_retries_delta": 1,
@@ -654,14 +656,14 @@
         "active_peak_mib": 22834,
         "inactive_split_peak_mib": 1723
       },
-      "vmm_transient_map_ms": 19.869,
-      "vmm_transient_unmap_ms": 11.421,
+      "vmm_transient_map_ms": 19.442,
+      "vmm_transient_unmap_ms": 10.817,
       "vmm_transient_alloc_calls": 23,
       "explanation": "Stock PyTorch CUDACachingAllocator issues cudaMalloc segment allocations / allocator retries under multi-GiB 1024x1024 b=2 VAE activation spikes, whereas TriPool-VMM Arena-2 maps pre-allocated 64 MiB super-handles in O(1) with zero cudaMalloc retries."
     },
     "vae_1024_b2_bit_exact": true,
     "vae_1024_b2_vmm_sha256": "fd681ffae2070c995f2e107d2f4e728ef99528ac7cd42aa7d840f4582b40c668",
-    "post_eviction_dit_recovery_ms": 5865.98,
+    "post_eviction_dit_recovery_ms": 5939.74,
     "post_eviction_dit_bit_exact": true,
     "final_stats": {
       "min_granularity_bytes": 2097152,
@@ -689,11 +691,11 @@
       "expert_auto_evictions_for_kv": 0,
       "expert_h2d_bytes_total": 23771947008,
       "overflow_creates": 0,
-      "transient_map_us": 21561.128,
-      "transient_unmap_us": 12113.83,
-      "expert_map_us": 22879.737999999998,
-      "expert_unmap_us": 6689.175999999999,
-      "expert_h2d_submit_us": 391.869,
+      "transient_map_us": 21149.43,
+      "transient_unmap_us": 11539.876,
+      "expert_map_us": 21806.258,
+      "expert_unmap_us": 6534.250000000001,
+      "expert_h2d_submit_us": 392.675,
       "fine_to_super_bundles": 4,
       "transient_fine_bundles_current": 0,
       "expert_fine_bundles_current": 0,
@@ -726,7 +728,7 @@
     "batched_append_exact": true,
     "inplace_append_va_invariant": true,
     "swapped_kv_bit_exact": true,
-    "dit_under_kv_swap_and_fine_bundles_ms": 6826.71,
+    "dit_under_kv_swap_and_fine_bundles_ms": 6932.68,
     "dit_bit_exact": true,
     "vae_1024_b2_under_carved_pool_bit_exact": true,
     "overflow_creates": 0,

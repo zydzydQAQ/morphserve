@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "a1b1f0a6b13bba9077a65810ca26206154646bab",
+  "short_commit": "a1b1f0a",
+  "subject": "fix(m4): evaluate 48-item MM-Vet B=1 vs B=4 in 4-item HBM waves to prevent KV OOM",
+  "built_utc": "2026-11-29T14:07:24+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 280,
+  "bytes": 13210725
+}

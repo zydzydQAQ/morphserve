@@ -1408,7 +1408,7 @@ void test_symmetric_feasible_wait_and_honest_path_b_accounting() {
     // GPU 0 has higher raw `queue_wait_ms` (9000ms) due to expired tail work, but LOWER feasible wait (100ms),
     // while GPU 1 has lower raw `queue_wait_ms` (4000ms) consisting entirely of feasible work (4000ms).
     // Both `monolithic_dp` and `prism_tetriserve_coloc` MUST pick GPU 0 when `session_slo_intact=true`.
-    for (const std::string& preset : {"monolithic_dp", "prism_tetriserve_coloc"}) {
+    for (const char* preset : {"monolithic_dp", "prism_tetriserve_coloc"}) {
         const PolicyConfig pol = PolicyConfig::from_preset(preset, 2);
         const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
         DualPathMorphRouter router(topo);
@@ -1417,9 +1417,24 @@ void test_symmetric_feasible_wait_and_honest_path_b_accounting() {
             [&](int r) { return pol.role_of(r); },
             pol.initial_alphas,
             {{0, 16 * kGiB}, {1, 16 * kGiB}});
-        router.update_worker_state(0, 1.0, 16 * kGiB, 9000.0, 3, -1, 100.0);
-        router.update_worker_state(1, 1.0, 16 * kGiB, 4000.0, 2, -1, 4000.0);
-        const int chosen = router.select_initial_gpu(pol, "dit_t2i", true);
+        router.set_worker_state_fields(0, 1.0, 60000.0, 0, 16 * kGiB, 1);
+        router.set_worker_state_fields(1, 1.0, 20000.0, 0, 16 * kGiB, 1);
+        const std::map<int, double> feas_q = {{0, 1000.0}, {1, 15000.0}};
+        const std::map<int, bool> both_busy = {{0, true}, {1, true}};
+        const int chosen = router.select_initial_gpu(
+            2,
+            pol.routing_mode,
+            pol.preemption_mode,
+            pol.static_und_ranks,
+            "dit_t2i",
+            nullptr,
+            both_busy,
+            {},
+            {},
+            4,
+            pol.cptg_architecture,
+            feas_q,
+            {});
         MS_CHECK(chosen == 0);
     }
 

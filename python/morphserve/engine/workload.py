@@ -157,14 +157,39 @@ def hamilton_apportion(
     return counts
 
 
+def _winsorize_trace_deltas(deltas: list[float], p_cap_mult: float = 3.0) -> list[float]:
+    """Cap extreme diurnal macro-outage gaps while preserving real trace micro-burstiness."""
+    clean = [max(0.0, float(d)) for d in deltas]
+    if len(clean) < 20:
+        return clean
+    pos = sorted(d for d in clean if d > 0.0)
+    if len(pos) < 10:
+        return clean
+    p90 = pos[min(len(pos) - 1, int(0.90 * (len(pos) - 1)))]
+    med = pos[len(pos) // 2]
+    cap = max(float(p_cap_mult) * p90, 4.0 * med, 1e-6)
+    return [min(d, cap) for d in clean]
+
+
 def scale_arrivals_to_qps(
     norm_deltas: list[float],
     target_qps: float,
     count: int,
     *,
     target_span_s: float | None = None,
+    phase_spans: tuple[float, ...] | None = None,
+    block_s: float = 30.0,
 ) -> list[float]:
-    """Re-normalize a truncated inter-arrival delta prefix into absolute arrival offsets over `[0.0, target_span]`."""
+    """Map normalized trace inter-arrival deltas into `[0.0, target_span]` with stationary window rates.
+
+    Real production traces (e.g., BurstGPT / GenTD26) contain diurnal lulls where raw prefix
+    normalization clumps 70%+ of arrivals outside the steady measurement window. When operating on
+    non-trivial time windows (`phase_spans` given, or `len(deltas) >= 20`, `eff_span > 40s`, `n > 10`),
+    we partition `[0, eff_span]` into phase-aligned ~30s sub-blocks, apportion arrivals across blocks
+    via Hamilton largest-remainder proportional to block duration, and sample consecutive winsorized
+    trace deltas inside each block. This preserves trace micro-burstiness while keeping
+    `actual_steady_arrival_qps` tightly aligned with `offered_qps`.
+    """
     n = int(count)
     if n <= 0:
         return []
@@ -175,21 +200,152 @@ def scale_arrivals_to_qps(
     if eff_span <= 0.0:
         return [0.0] * n
 
-    deltas = norm_deltas if norm_deltas else [1.0]
-    raw_prefix = [max(0.0, float(deltas[i % len(deltas)])) for i in range(n - 1)]
-    raw_sum = sum(raw_prefix)
-    offsets = [0.0]
-    if raw_sum > 0.0:
-        scale = eff_span / raw_sum
-        acc = 0.0
-        for d in raw_prefix:
-            acc += d * scale
-            offsets.append(round(min(acc, eff_span), 4))
-        offsets[-1] = round(eff_span, 4)
-    else:
-        step = eff_span / float(n - 1)
-        for i in range(1, n):
-            offsets.append(round(i * step, 4))
+    raw_deltas = [max(0.0, float(d)) for d in norm_deltas] if norm_deltas else [1.0]
+    use_stationary_blocks = (phase_spans is not None and eff_span > 0.0 and n >= 4) or (
+        len(raw_deltas) >= 20 and eff_span > 40.0 and n > 10
+    )
+    if not use_stationary_blocks:
+        raw_prefix = [raw_deltas[i % len(raw_deltas)] for i in range(n - 1)]
+        raw_sum = sum(raw_prefix)
+        offsets = [0.0]
+        if raw_sum > 0.0:
+            scale = eff_span / raw_sum
+            acc = 0.0
+            for d in raw_prefix:
+                acc += d * scale
+                offsets.append(round(min(acc, eff_span), 4))
+            offsets[-1] = round(eff_span, 4)
+        else:
+            step = eff_span / float(n - 1)
+            for i in range(1, n):
+                offsets.append(round(i * step, 4))
+        return offsets
+
+    deltas = _winsorize_trace_deltas(raw_deltas)
+    n_deltas = len(deltas)
+    eff_block_s = max(10.0, float(block_s))
+
+    # Build phase-aligned sub-blocks with two-level Hamilton apportionment:
+    # Level 1 apportions `n` across top-level phases (warmup / steady / cooldown) so steady-window
+    # counts stay within ±1 of `n * steady / eff_span`; Level 2 apportions each phase across ~30s blocks.
+    blocks: list[tuple[float, float]] = []
+    block_counts_list: list[int] = []
+    if phase_spans is not None:
+        pos_phases = [float(s) for s in phase_spans if float(s) > 1e-6]
+        phase_sum = sum(pos_phases)
+        if pos_phases and abs(phase_sum - eff_span) <= max(1.0, 0.02 * eff_span):
+            phase_weights = {str(i): d for i, d in enumerate(pos_phases)}
+            phase_counts = hamilton_apportion(n, phase_weights)
+            t_cur = 0.0
+            for p_idx, p_dur in enumerate(pos_phases):
+                p_end = eff_span if (p_idx == len(pos_phases) - 1) else (t_cur + p_dur)
+                actual_p_dur = max(0.0, p_end - t_cur)
+                k_p = int(phase_counts.get(str(p_idx), 0))
+                if actual_p_dur <= 1e-6:
+                    continue
+                n_sub = max(1, int(round(actual_p_dur / eff_block_s)))
+                sub_step = actual_p_dur / float(n_sub)
+                sub_weights = {str(sb): sub_step for sb in range(n_sub)}
+                sub_counts = hamilton_apportion(k_p, sub_weights)
+                for sb in range(n_sub):
+                    b0 = t_cur + sb * sub_step
+                    b1 = p_end if (sb == n_sub - 1) else (t_cur + (sb + 1) * sub_step)
+                    blocks.append((b0, b1))
+                    block_counts_list.append(int(sub_counts.get(str(sb), 0)))
+                t_cur = p_end
+    if not blocks:
+        n_sub = max(1, int(round(eff_span / eff_block_s)))
+        sub_step = eff_span / float(n_sub)
+        sub_weights = {str(sb): sub_step for sb in range(n_sub)}
+        sub_counts = hamilton_apportion(n, sub_weights)
+        for sb in range(n_sub):
+            b0 = sb * sub_step
+            b1 = eff_span if (sb == n_sub - 1) else ((sb + 1) * sub_step)
+            blocks.append((b0, b1))
+            block_counts_list.append(int(sub_counts.get(str(sb), 0)))
+
+    m_blocks = len(blocks)
+    offsets: list[float] = []
+    cursor = 0
+
+    def _next_delta() -> float:
+        nonlocal cursor
+        val = deltas[cursor % n_deltas]
+        cursor += 1
+        return val
+
+    for b_idx, (t0, t1) in enumerate(blocks):
+        k = int(block_counts_list[b_idx])
+        if k <= 0:
+            continue
+        dur = max(0.0, t1 - t0)
+        is_first = b_idx == 0
+        is_last = b_idx == (m_blocks - 1)
+
+        if dur <= 1e-9:
+            offsets.extend([round(min(t0, eff_span), 4)] * k)
+            continue
+
+        if m_blocks == 1:
+            inner = [_next_delta() for _ in range(k - 1)]
+            s_in = sum(inner)
+            offsets.append(0.0)
+            if s_in > 0.0:
+                sc = dur / s_in
+                acc = 0.0
+                for d in inner:
+                    acc += d * sc
+                    offsets.append(round(min(acc, eff_span), 4))
+                offsets[-1] = round(eff_span, 4)
+            else:
+                step = dur / float(k - 1)
+                for i in range(1, k):
+                    offsets.append(round(i * step, 4))
+            continue
+
+        if is_first:
+            if k == 1:
+                offsets.append(0.0)
+            else:
+                inner = [_next_delta() for _ in range(k - 1)]
+                tail_gap = max(0.05, _next_delta())
+                total_w = sum(inner) + tail_gap
+                sc = dur / total_w
+                acc = t0
+                offsets.append(0.0)
+                max_hi = max(t0, t1 - 1e-3)
+                for d in inner:
+                    acc += d * sc
+                    offsets.append(round(min(acc, max_hi), 4))
+        elif is_last:
+            if k == 1:
+                offsets.append(round(eff_span, 4))
+            else:
+                lead_gap = max(0.05, _next_delta())
+                inner = [_next_delta() for _ in range(k - 1)]
+                total_w = lead_gap + sum(inner)
+                sc = dur / total_w
+                min_lo = min(eff_span, t0 + 1e-3)
+                acc = t0 + lead_gap * sc
+                offsets.append(round(max(min_lo, min(acc, eff_span)), 4))
+                for d in inner:
+                    acc += d * sc
+                    offsets.append(round(max(min_lo, min(acc, eff_span)), 4))
+                offsets[-1] = round(eff_span, 4)
+        else:
+            lead_gap = max(0.05, _next_delta())
+            inner = [_next_delta() for _ in range(k - 1)]
+            tail_gap = max(0.05, _next_delta())
+            total_w = lead_gap + sum(inner) + tail_gap
+            sc = dur / total_w
+            min_lo = min(t1, t0 + 1e-3)
+            max_hi = max(min_lo, t1 - 1e-3)
+            acc = t0 + lead_gap * sc
+            offsets.append(round(max(min_lo, min(acc, max_hi)), 4))
+            for d in inner:
+                acc += d * sc
+                offsets.append(round(max(min_lo, min(acc, max_hi)), 4))
+
     return offsets
 
 
@@ -220,6 +376,7 @@ def assign_dual_trace_arrivals(
     target_qps: float,
     *,
     target_span_s: float | None = None,
+    phase_spans: tuple[float, ...] | None = None,
 ) -> list[InterleavedSession]:
     """Assign independently re-normalized BurstGPT (AR) and GenTD26 (DiT) offsets across `[0.0, target_span]`."""
     if not sessions:
@@ -236,8 +393,12 @@ def assign_dual_trace_arrivals(
     ar_qps = max(1e-4, eff_qps * (len(ar_indices) / float(max(1, total))))
     dit_qps = max(1e-4, eff_qps * (len(dit_indices) / float(max(1, total))))
 
-    ar_offs = scale_arrivals_to_qps(burstgpt_deltas, ar_qps, len(ar_indices), target_span_s=eff_span)
-    dit_offs = scale_arrivals_to_qps(gentd26_deltas, dit_qps, len(dit_indices), target_span_s=eff_span)
+    ar_offs = scale_arrivals_to_qps(
+        burstgpt_deltas, ar_qps, len(ar_indices), target_span_s=eff_span, phase_spans=phase_spans
+    )
+    dit_offs = scale_arrivals_to_qps(
+        gentd26_deltas, dit_qps, len(dit_indices), target_span_s=eff_span, phase_spans=phase_spans
+    )
 
     for pos, idx in enumerate(ar_indices):
         sessions[idx].arrival_offset_s = ar_offs[pos]
@@ -255,6 +416,7 @@ def build_time_window_suite(
     *,
     arrival_duration_s: float = 240.0,
     min_sessions: int = 40,
+    min_steady_sessions: int = 0,
     max_sessions: int | None = None,
     warmup_s: float = 60.0,
     steady_s: float | None = None,
@@ -263,6 +425,21 @@ def build_time_window_suite(
     """Build a fixed-duration time-window suite preserving quadrant proportions and exact arrival rate."""
     eff_qps = max(float(target_qps), 1e-4)
     eff_dur = max(0.0, float(arrival_duration_s))
+    eff_warmup = max(0.0, float(warmup_s))
+    if cooldown_s is not None:
+        eff_cooldown = max(0.0, float(cooldown_s))
+    elif steady_s is not None:
+        eff_cooldown = max(0.0, eff_dur - eff_warmup - float(steady_s))
+    else:
+        eff_cooldown = 30.0 if eff_dur > eff_warmup + 30.0 else 0.0
+
+    req_steady = float(steady_s) if steady_s is not None else max(1.0, eff_dur - eff_warmup - eff_cooldown)
+    if int(min_steady_sessions) > 0:
+        min_steady_dur = float(math.ceil(float(min_steady_sessions) / eff_qps))
+        if min_steady_dur > req_steady:
+            req_steady = min_steady_dur
+            eff_dur = max(eff_dur, eff_warmup + req_steady + eff_cooldown)
+
     raw_target_n = max(int(min_sessions), int(round(eff_qps * eff_dur)))
     capped_by_max = False
     target_n = raw_target_n
@@ -277,16 +454,14 @@ def build_time_window_suite(
     else:
         target_span = 0.0
 
-    eff_warmup = max(0.0, float(warmup_s))
-    if cooldown_s is not None:
-        eff_cooldown = max(0.0, float(cooldown_s))
-        eff_steady = float(steady_s) if steady_s is not None else max(1.0, target_span - eff_warmup - eff_cooldown)
-    elif steady_s is not None:
-        eff_steady = float(steady_s)
-        eff_cooldown = max(0.0, eff_dur - eff_warmup - eff_steady)
-    else:
+    if cooldown_s is None and steady_s is None:
         eff_cooldown = 30.0 if target_span > eff_warmup + 30.0 else 0.0
+    if target_span > eff_warmup + eff_cooldown + 1.0:
         eff_steady = max(1.0, target_span - eff_warmup - eff_cooldown)
+        phase_spans: tuple[float, ...] | None = (eff_warmup, eff_steady, eff_cooldown)
+    else:
+        eff_steady = req_steady if steady_s is not None else max(1.0, target_span - eff_warmup - eff_cooldown)
+        phase_spans = None
 
     if not base_suite.sessions or target_n <= 0:
         return WorkloadSuite(
@@ -346,6 +521,7 @@ def build_time_window_suite(
             gentd26_deltas,
             target_qps=eff_qps,
             target_span_s=target_span,
+            phase_spans=phase_spans,
         )
     else:
         step = (target_span / float(len(expanded) - 1)) if len(expanded) > 1 else 0.0

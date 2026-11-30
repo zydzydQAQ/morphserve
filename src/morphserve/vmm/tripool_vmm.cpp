@@ -2399,6 +2399,18 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
             free_super_handles_.pop_back();
             return SuperSlot{h, {}};
         }
+        // For Arena-2 transient scopes under unconstrained overflow headroom (`allow_overflow &&
+        // cur_pool + super <= max_pool_bytes`), grow native 64 MiB super handles before borrowing
+        // 32x fine bundles so 1024px Scoped VAE avoids permanent 32x cuMemMap slowdown.
+        if (for_transient && cfg_.allow_overflow && cfg_.max_pool_bytes > 0) {
+            const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
+            if (cur_pool_b + super_bytes_ <= cfg_.max_pool_bytes) {
+                const uint64_t h = backend_->create_phys_handle(super_bytes_);
+                ++super_pool_total_;
+                ++overflow_creates_;
+                return SuperSlot{h, {}};
+            }
+        }
         // Reuse excess fine pages as zero-syscall fine-to-super bundles (never auto-coalesce inside
         // slot acquisition, eliminating carve<->coalesce driver ioctl thrashing while explicit
         // `coalesce_fine_to_super()` remains available for callers that want super-handle compaction).
@@ -2430,6 +2442,14 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
         // causing `alpha < 1.0`, `post_evict` router penalties, or H2D pacer stalls.
         if (for_transient && free_fine_handles_.size() >= sub_pages_) {
             return pop_fine_bundle_locked();
+        }
+        // Under unconstrained overflow (e.g., 40 GB BAGEL), prefer swapping idle thinking KV
+        // over evicting hot `moe_gen` expert layers when Scoped VAE hits `max_pool_bytes`.
+        if (for_transient && cfg_.allow_overflow &&
+            (free_fine_handles_.size() + total_evictable_thinking_pages_locked() >= sub_pages_)) {
+            if (evict_one_thinking_kv_region_locked(stream, /*exclude_region_id=*/-1)) {
+                continue;
+            }
         }
         if (evict_one_tail_expert_layer_locked(stream, for_kv, exclude_expert_id)) {
             continue;

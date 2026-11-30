@@ -1564,6 +1564,18 @@ class VmmNaiveCache:
             self._fast_k_caps[lidx] = None
             self._fast_v_caps[lidx] = None
         eff_stream = self._resolve_stream_ptr(None)
+        if (
+            eff_stream == 0
+            and self.vmm is not None
+            and not getattr(self.vmm, "is_simulated", False)
+            and _TORCH is not None
+            and _TORCH.cuda.is_available()
+            and _TORCH.cuda.is_initialized()
+        ):
+            try:
+                eff_stream = int(_TORCH.cuda.current_stream(int(getattr(self.vmm, "device", 0))).cuda_stream)
+            except Exception:
+                pass
         self._closed = True
         self._is_pinned_active = False
         self._is_thinking = False

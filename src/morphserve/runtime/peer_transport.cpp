@@ -211,21 +211,42 @@ double NcclPeerAdapter::send_bytes(
         if (!src_ptr) {
             throw std::invalid_argument("NcclPeerAdapter::send_bytes requires non-null src_ptr");
         }
-        std::lock_guard<std::mutex> lock(comm_mu_);
-        if (!comm_ || !primary_ctx_) {
-            throw std::runtime_error("NcclPeerAdapter is closed");
-        }
         auto& drv = CudaDriver::instance();
-        drv.check(drv.cuCtxSetCurrent(reinterpret_cast<CUcontext>(primary_ctx_)), "ncclSend ctx");
-        void* eff_stream = cuda_stream ? cuda_stream : transfer_stream_;
-        if (!eff_stream) {
-            throw std::runtime_error("NcclPeerAdapter has no active CUDA transfer stream");
-        }
-        const int rc = nccl_send_(src_ptr, nbytes, /*ncclInt8=*/0, dst_rank, comm_, eff_stream);
-        if (rc != 0) {
-            throw std::runtime_error("ncclSend failed with ncclResult_t=" + std::to_string(rc));
+        void* ctx_local = nullptr;
+        void* eff_stream = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(comm_mu_);
+            if (closed_ || !comm_ || !primary_ctx_) {
+                throw std::runtime_error("NcclPeerAdapter is closed");
+            }
+            ctx_local = primary_ctx_;
+            drv.check(drv.cuCtxSetCurrent(reinterpret_cast<CUcontext>(ctx_local)), "ncclSend ctx");
+            eff_stream = cuda_stream ? cuda_stream : transfer_stream_;
+            if (!eff_stream) {
+                throw std::runtime_error("NcclPeerAdapter has no active CUDA transfer stream");
+            }
+            const int rc = nccl_send_(src_ptr, nbytes, /*ncclInt8=*/0, dst_rank, comm_, eff_stream);
+            if (rc != 0) {
+                throw std::runtime_error("ncclSend failed with ncclResult_t=" + std::to_string(rc));
+            }
+            if (sync_stream) {
+                ++active_syncs_;
+            }
         }
         if (sync_stream) {
+            struct SyncGuard {
+                NcclPeerAdapter* self;
+                ~SyncGuard() noexcept {
+                    std::lock_guard<std::mutex> lk(self->comm_mu_);
+                    if (self->active_syncs_ > 0) {
+                        --self->active_syncs_;
+                    }
+                    if (self->active_syncs_ == 0) {
+                        self->close_cv_.notify_all();
+                    }
+                }
+            } guard{this};
+            drv.check(drv.cuCtxSetCurrent(reinterpret_cast<CUcontext>(ctx_local)), "ncclSend sync ctx");
             drv.check(drv.cuStreamSynchronize(reinterpret_cast<CUstream>(eff_stream)), "ncclSend sync");
         }
     }
@@ -243,21 +264,42 @@ std::pair<size_t, double> NcclPeerAdapter::recv_bytes(
         if (!dst_ptr) {
             throw std::invalid_argument("NcclPeerAdapter::recv_bytes requires non-null dst_ptr");
         }
-        std::lock_guard<std::mutex> lock(comm_mu_);
-        if (!comm_ || !primary_ctx_) {
-            throw std::runtime_error("NcclPeerAdapter is closed");
-        }
         auto& drv = CudaDriver::instance();
-        drv.check(drv.cuCtxSetCurrent(reinterpret_cast<CUcontext>(primary_ctx_)), "ncclRecv ctx");
-        void* eff_stream = cuda_stream ? cuda_stream : transfer_stream_;
-        if (!eff_stream) {
-            throw std::runtime_error("NcclPeerAdapter has no active CUDA transfer stream");
-        }
-        const int rc = nccl_recv_(dst_ptr, nbytes, /*ncclInt8=*/0, src_rank, comm_, eff_stream);
-        if (rc != 0) {
-            throw std::runtime_error("ncclRecv failed with ncclResult_t=" + std::to_string(rc));
+        void* ctx_local = nullptr;
+        void* eff_stream = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(comm_mu_);
+            if (closed_ || !comm_ || !primary_ctx_) {
+                throw std::runtime_error("NcclPeerAdapter is closed");
+            }
+            ctx_local = primary_ctx_;
+            drv.check(drv.cuCtxSetCurrent(reinterpret_cast<CUcontext>(ctx_local)), "ncclRecv ctx");
+            eff_stream = cuda_stream ? cuda_stream : transfer_stream_;
+            if (!eff_stream) {
+                throw std::runtime_error("NcclPeerAdapter has no active CUDA transfer stream");
+            }
+            const int rc = nccl_recv_(dst_ptr, nbytes, /*ncclInt8=*/0, src_rank, comm_, eff_stream);
+            if (rc != 0) {
+                throw std::runtime_error("ncclRecv failed with ncclResult_t=" + std::to_string(rc));
+            }
+            if (sync_stream) {
+                ++active_syncs_;
+            }
         }
         if (sync_stream) {
+            struct SyncGuard {
+                NcclPeerAdapter* self;
+                ~SyncGuard() noexcept {
+                    std::lock_guard<std::mutex> lk(self->comm_mu_);
+                    if (self->active_syncs_ > 0) {
+                        --self->active_syncs_;
+                    }
+                    if (self->active_syncs_ == 0) {
+                        self->close_cv_.notify_all();
+                    }
+                }
+            } guard{this};
+            drv.check(drv.cuCtxSetCurrent(reinterpret_cast<CUcontext>(ctx_local)), "ncclRecv sync ctx");
             drv.check(drv.cuStreamSynchronize(reinterpret_cast<CUstream>(eff_stream)), "ncclRecv sync");
         }
     }
@@ -266,7 +308,9 @@ std::pair<size_t, double> NcclPeerAdapter::recv_bytes(
 }
 
 void NcclPeerAdapter::close() noexcept {
-    std::lock_guard<std::mutex> lock(comm_mu_);
+    std::unique_lock<std::mutex> lock(comm_mu_);
+    closed_ = true;
+    close_cv_.wait(lock, [&] { return active_syncs_ == 0; });
     try {
         if (comm_ && nccl_comm_destroy_) {
             nccl_comm_destroy_(comm_);

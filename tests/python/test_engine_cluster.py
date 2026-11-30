@@ -1203,7 +1203,9 @@ def test_nccl_dual_oom_preserves_src_ctx_and_falls_back_to_in_place_path_b(tmp_p
         assert rep.error_sessions == 0
         assert rep.oom_retry_count == 1
         assert rep.path_a_ships == 0
-        assert rep.path_b_morphs == 1
+        assert rep.path_b_morphs == 0
+        assert rep.path_b_weight_morphs == 0
+        assert rep.path_b_local_hot == 1
         pack_calls = [p for _, op, p in seen_ops if op == "PACK_CTX"]
         assert pack_calls and pack_calls[0].get("release_after_pack") is False
         if fail_mode == "recv_oom":
@@ -1623,5 +1625,169 @@ def test_causal_roundtrip_gamma_online_adaptation(tmp_path: Path) -> None:
             lib.ms_ctrl_observe_session_end(ctypes.c_void_p(eng._ctrl_handle), f"s_edit_{i}".encode("utf-8"))
         g_hi = float(lib.ms_ctrl_causal_roundtrip_gamma(ctypes.c_void_p(eng._ctrl_handle)))
         assert g_hi > g_low and g_hi > 1.5
+    finally:
+        eng.shutdown()
+
+
+def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
+    """Verify strict separation of real H2D weight morphs (`loaded_layers > 0`) vs. local-hot execution (`0 bytes`),
+    and validate `WorkerBudgetPlanner.compute_bagel_quota_overrides` / `verify_bagel_memory_quota`."""
+    from morphserve.engine.config import WorkerBudgetPlanner
+
+    # 1. Partial initial residency (`alpha=0.25`) -> real H2D weight morph (`path_b_morphs == path_b_weight_morphs == 1`, `local_hot == 0`)
+    pol_cold = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=2,
+        model_family="synthetic",
+        initial_alphas={0: 0.25, 1: 0.25},
+        inter_turn_think_s_range=(0.0, 0.0),
+    )
+    fleet_cold = InProcessWorkerFleet(pol_cold)
+    eng_cold = MorphServeClusterEngine(policy=pol_cold, fleet=fleet_cold, tmp_root=tmp_path / "cold_morph")
+    eng_cold.start()
+    try:
+        suite = WorkloadSuite(
+            name="honest_morph_cold",
+            trace_source="unit",
+            base_qps=1.0,
+            sessions=[
+                InterleavedSession(
+                    session_id="s_cold",
+                    quadrant="interleaved_co_creation",
+                    source_dataset="unit",
+                    arrival_offset_s=0.0,
+                    turns=[
+                        InterleavedTurn(turn_idx=0, modality_plan="ar_only", prompt="plan", max_ar_tokens=2),
+                        InterleavedTurn(
+                            turn_idx=1, modality_plan="dit_edit", prompt="render", height=512, width=512, dit_steps=2
+                        ),
+                    ],
+                )
+            ],
+        )
+        rep_cold = eng_cold.run_suite(suite, target_qps=1.0)
+        assert rep_cold.completed_sessions == 1
+        assert rep_cold.path_b_morphs == 1
+        assert rep_cold.path_b_weight_morphs == 1
+        assert rep_cold.path_b_local_hot == 0
+        dit_rec = [r for r in rep_cold.sessions[0]["turn_records"] if r["modality_plan"] == "dit_edit"][0]
+        assert dit_rec["morphed"] is True
+        assert dit_rec["local_hot"] is False
+        assert dit_rec["loaded_layers"] > 0 and dit_rec["h2d_weight_bytes"] > 0
+    finally:
+        eng_cold.shutdown()
+
+    # 2. Full initial residency (`alpha=1.0`) -> already-hot local execution (`path_b_morphs == 0`, `local_hot == 1`)
+    pol_hot = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=2,
+        model_family="synthetic",
+        initial_alphas={0: 1.0, 1: 1.0},
+        inter_turn_think_s_range=(0.0, 0.0),
+    )
+    fleet_hot = InProcessWorkerFleet(pol_hot)
+    eng_hot = MorphServeClusterEngine(policy=pol_hot, fleet=fleet_hot, tmp_root=tmp_path / "hot_local")
+    eng_hot.start()
+    try:
+        rep_hot = eng_hot.run_suite(suite, target_qps=1.0)
+        assert rep_hot.completed_sessions == 1
+        assert rep_hot.path_b_morphs == 0
+        assert rep_hot.path_b_weight_morphs == 0
+        assert rep_hot.path_b_local_hot == 1
+        dit_rec_hot = [r for r in rep_hot.sessions[0]["turn_records"] if r["modality_plan"] == "dit_edit"][0]
+        assert dit_rec_hot["morphed"] is False
+        assert dit_rec_hot["local_hot"] is True
+        assert dit_rec_hot["loaded_layers"] == 0 and dit_rec_hot["h2d_weight_bytes"] == 0
+    finally:
+        eng_hot.shutdown()
+
+    # 3. `WorkerBudgetPlanner` BAGEL constrained-memory quota contract.
+    ov_ms, bud_ms = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=8, constrained_gib=32.0)
+    assert ov_ms["gpu_memory_quota_mib"] == 32768.0
+    assert ov_ms["allow_vmm_overflow"] is False
+    assert abs((bud_ms["vmm_physical_pool_mib"] + bud_ms["runtime_pytorch_budget_mib"]) - 32768.0) < 1e-3
+    pol_q = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, **ov_ms)
+    ver = WorkerBudgetPlanner.verify_bagel_memory_quota(
+        {
+            "peak_pytorch_reserved_mib": 16500.0,
+            "vmm_physical_pool_mib": bud_ms["vmm_physical_pool_mib"],
+            "peak_reserved_mib": 16500.0 + bud_ms["vmm_physical_pool_mib"],
+        },
+        pol_q,
+        constrained_gib=32.0,
+    )
+    assert ver["passed"] is True
+
+
+def test_nccl_stream_needs_recompute_serializes_on_main_thread(tmp_path: Path) -> None:
+    """Verify `PIN_STREAM_CTX` returning `needs_recompute` releases `dst_gpu`, acquires `src_gpu`,
+    runs `ENSURE_CTX_RESIDENT` on `src_gpu`'s main thread, re-acquires `dst_gpu`, and completes cleanly."""
+    pol = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=2,
+        model_family="synthetic",
+        inter_turn_think_s_range=(0.0, 0.0),
+    )
+    eng = MorphServeClusterEngine(
+        pol,
+        tmp_root=tmp_path / "needs_recomp_stream",
+        fleet=InProcessWorkerFleet(pol),
+    )
+    eng._force_chunked_stream_for_test = True  # type: ignore[attr-defined]
+    eng.start()
+    trace: list[tuple[int, str, bool, bool]] = []
+    injected = {"recomp_needed": True}
+    orig_rpc = eng._rpc
+
+    async def _intercept_rpc(rank: int, payload: dict[str, Any]) -> dict[str, Any]:
+        op = str(payload.get("op", ""))
+        src_locked = bool(eng._gpu_locks[0].locked())
+        dst_locked = bool(eng._gpu_locks[1].locked())
+        trace.append((rank, op, src_locked, dst_locked))
+        if op == "PIN_STREAM_CTX" and injected["recomp_needed"]:
+            injected["recomp_needed"] = False
+            return {"status": "needs_recompute", "ctx_id": payload.get("ctx_id")}
+        if op == "ENSURE_CTX_RESIDENT":
+            return {"status": "ok", "kv_bytes": 1024}
+        return await orig_rpc(rank, payload)
+
+    eng._rpc = _intercept_rpc  # type: ignore[method-assign]
+
+    async def _run() -> dict[str, Any]:
+        eng._ensure_async_primitives()
+        await orig_rpc(
+            0,
+            {
+                "op": "EXEC_AR",
+                "ctx_id": "ctx_recomp_src",
+                "prompt": "seed",
+                "image_paths": [],
+                "use_prev_image": False,
+                "max_ar_tokens": 2,
+                "prepare_for_dit": False,
+            },
+        )
+        async with eng._nccl_transfer_guard(
+            0,
+            1,
+            "ctx_recomp_src",
+            "ctx_recomp_dst",
+            include_cfg_dup=False,
+            est_state_bytes=128 * 1024 * 1024,
+        ) as ship:
+            return dict(ship)
+
+    try:
+        out = asyncio.run(_run())
+        assert out.get("status") == "ok"
+        ops = [(r, op) for r, op, _, _ in trace]
+        pin_indices = [i for i, (_, op) in enumerate(ops) if op == "PIN_STREAM_CTX"]
+        ensure_indices = [i for i, (_, op) in enumerate(ops) if op == "ENSURE_CTX_RESIDENT"]
+        assert len(pin_indices) == 2
+        assert len(ensure_indices) == 1
+        assert pin_indices[0] < ensure_indices[0] < pin_indices[1]
+        # Verify lock discipline during ENSURE_CTX_RESIDENT: src_gpu=0 locked, dst_gpu=1 released (no AB-BA deadlock).
+        rk, _, src_lk, dst_lk = trace[ensure_indices[0]]
+        assert rk == 0 and src_lk is True and dst_lk is False
     finally:
         eng.shutdown()

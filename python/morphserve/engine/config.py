@@ -34,7 +34,10 @@ STATIC_SPLIT_POLICIES = (
     "static_6und_2gen",
 )
 
-VARIANT_POLICIES = ("morphserve_kv_recompute",)
+VARIANT_POLICIES = (
+    "morphserve_kv_recompute",
+    "static_nccl_fission_kvswap",
+)
 
 
 def _serialize_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
@@ -457,6 +460,67 @@ class WorkerBudgetPlanner:
             float(constrained_gib),
         )
 
+    @staticmethod
+    def compute_bagel_quota_overrides(
+        policy_name: str,
+        num_gpus: int,
+        *,
+        constrained_gib: float = 32.0,
+    ) -> tuple[dict[str, Any], dict[str, float]]:
+        """Compute honest per-GPU quota overrides for constrained-memory BAGEL experiments."""
+        quota_mib = round(float(constrained_gib) * 1024.0, 2)
+        overrides: dict[str, Any] = {
+            "model_family": "bagel",
+            "gpu_memory_quota_mib": quota_mib,
+        }
+        if policy_name in ("morphserve", "morphserve_kv_recompute"):
+            super_mib = 14336
+            fine_mib = 512 if quota_mib <= 33792.0 else 1024
+            vmm_mib = float(super_mib + fine_mib)
+            overrides["super_pool_mib"] = super_mib
+            overrides["fine_kv_pool_mib"] = fine_mib
+            overrides["allow_vmm_overflow"] = False
+            budget = {
+                "quota_limit_mib": quota_mib,
+                "vmm_physical_pool_mib": vmm_mib,
+                "runtime_pytorch_budget_mib": round(max(0.0, quota_mib - vmm_mib), 2),
+                "runtime_combined_budget_mib": quota_mib,
+            }
+            return overrides, budget
+        if policy_name == "prism_tetriserve_coloc":
+            fine_mib = 256
+            overrides["super_pool_mib"] = 0
+            overrides["fine_kv_pool_mib"] = fine_mib
+            overrides["allow_vmm_overflow"] = False
+            budget = {
+                "quota_limit_mib": quota_mib,
+                "vmm_physical_pool_mib": float(fine_mib),
+                "runtime_pytorch_budget_mib": round(max(0.0, quota_mib - float(fine_mib)), 2),
+                "runtime_combined_budget_mib": quota_mib,
+            }
+            return overrides, budget
+        budget = {
+            "quota_limit_mib": quota_mib,
+            "vmm_physical_pool_mib": 0.0,
+            "runtime_pytorch_budget_mib": quota_mib,
+            "runtime_combined_budget_mib": quota_mib,
+        }
+        return overrides, budget
+
+    @staticmethod
+    def verify_bagel_memory_quota(
+        run_result: Mapping[str, Any],
+        policy: EnginePolicyConfig,
+        *,
+        constrained_gib: float = 32.0,
+    ) -> dict[str, Any]:
+        """Audit observed `PyTorch peak_reserved_mib + TriPool-VMM physical_pool_mib <= quota_limit_mib` for BAGEL."""
+        return WorkerBudgetPlanner.verify_internvlu_memory_quota(
+            run_result=run_result,
+            policy=policy,
+            constrained_gib=float(constrained_gib),
+        )
+
 
 __all__ = [
     "EnginePolicyConfig",
@@ -464,6 +528,7 @@ __all__ = [
     "RunWindowOptions",
     "STATIC_SPLIT_POLICIES",
     "VALID_POLICIES",
+    "VARIANT_POLICIES",
     "WorkerBudgetPlanner",
     "build_ablation_configs",
     "build_static_split_configs",

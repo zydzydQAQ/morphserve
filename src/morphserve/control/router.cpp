@@ -557,7 +557,7 @@ int DualPathMorphRouter::select_initial_gpu(
     };
     auto eff_queue_ms = [&](int g) -> double {
         const double raw_q = w_map.at(g).queue_wait_ms;
-        if (routing_mode == "dual_path" && !feasible_queue_wait_ms.empty()) {
+        if (!feasible_queue_wait_ms.empty()) {
             auto fit = feasible_queue_wait_ms.find(g);
             if (fit != feasible_queue_wait_ms.end()) {
                 return std::max(0.0, fit->second) + 0.02 * std::max(0.0, raw_q);
@@ -982,7 +982,7 @@ std::pair<RouteDecision, std::string> DualPathMorphRouter::plan_and_reserve_tran
 
     const std::map<int, WorkerState>* eval_ptr = &w_map;
     std::map<int, WorkerState> eval_map;
-    if (routing_mode == "dual_path" && !feasible_queue_wait_ms.empty()) {
+    if (!feasible_queue_wait_ms.empty()) {
         eval_map = w_map;
         for (auto& [gid, ws] : eval_map) {
             auto fit = feasible_queue_wait_ms.find(gid);

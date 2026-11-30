@@ -154,7 +154,7 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_prism.gpu_queue_mode == "memory_slack");
     MS_CHECK(std::abs(p_prism.gpu_queue_max_aging_ms - 45000.0) < 1e-9);
     MS_CHECK(p_prism.gpu_queue_max_bypasses == 5);
-    MS_CHECK(p_prism.super_pool_mib == 0 && p_prism.fine_kv_pool_mib == 64);
+    MS_CHECK(p_prism.super_pool_mib == 0 && p_prism.fine_kv_pool_mib == 256);
     MS_CHECK(p_shm.use_idle_kv_swap == false);
     MS_CHECK(p_shm.gpu_queue_mode == "memory_slack");
     MS_CHECK(p_naive.use_idle_kv_swap == false);
@@ -191,15 +191,31 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_prism_ivlu_b.preemption_mode == "step_preemptive");
     MS_CHECK(p_prism_ivlu_b.gpu_queue_mode == "memory_slack");
 
-    // Live KV recompute variant preset (`morphserve_kv_recompute`) is accepted without changing `kValidPolicies` size (7).
+    // Live KV recompute & static-fission+KVSwap variant presets are accepted without changing `kValidPolicies` size (7).
     MS_CHECK(kValidPolicies.size() == 7);
     MS_CHECK(is_valid_policy_name("morphserve_kv_recompute"));
+    MS_CHECK(is_valid_policy_name("static_nccl_fission_kvswap"));
     const PolicyConfig p_recomp = PolicyConfig::from_preset("morphserve_kv_recompute", 8);
     MS_CHECK(p_recomp.policy_name == "morphserve_kv_recompute");
     MS_CHECK(p_recomp.routing_mode == "dual_path");
     MS_CHECK(p_recomp.use_idle_kv_swap == true);
     MS_CHECK(p_recomp.kv_eviction_mode == "recompute");
     MS_CHECK(p_recomp.max_ar_batch_size == 8);
+
+    const PolicyConfig p_fiss_swap = PolicyConfig::from_preset("static_nccl_fission_kvswap", 8);
+    MS_CHECK(p_fiss_swap.policy_name == "static_nccl_fission_kvswap");
+    MS_CHECK(p_fiss_swap.routing_mode == "static_nccl_fission");
+    MS_CHECK(p_fiss_swap.use_idle_kv_swap == true);
+    MS_CHECK(p_fiss_swap.static_und_ranks == (std::vector<int>{0, 1, 4, 5}));
+    MS_CHECK(p_fiss_swap.static_gen_ranks == (std::vector<int>{2, 3, 6, 7}));
+
+    // Explicit BAGEL GPU memory quota disables VMM overflow cleanly for both MorphServe and Prism.
+    const PolicyConfig p_bagel_q = PolicyConfig::from_preset(
+        "morphserve", 8, {{"model_family", "bagel"}, {"gpu_memory_quota_mib", 32768.0}});
+    const PolicyConfig p_prism_bagel_q = PolicyConfig::from_preset(
+        "prism_tetriserve_coloc", 8, {{"model_family", "bagel"}, {"gpu_memory_quota_mib", 32768.0}});
+    MS_CHECK(p_bagel_q.allow_vmm_overflow == false);
+    MS_CHECK(p_prism_bagel_q.allow_vmm_overflow == false);
 
     // Full override coverage + JSON round-trip.
     const PolicyConfig custom = PolicyConfig::from_preset(
@@ -1385,6 +1401,69 @@ void test_gpu_wait_queue_scheduler() {
     MS_CHECK(w_legacy.session_slo_intact == true);
 }
 
+void test_symmetric_feasible_wait_and_honest_path_b_accounting() {
+    using namespace morphserve::control;
+
+    // 1. Symmetric `feasible_queue_wait_ms` visibility across ALL baselines (not gated to `dual_path`):
+    // GPU 0 has higher raw `queue_wait_ms` (9000ms) due to expired tail work, but LOWER feasible wait (100ms),
+    // while GPU 1 has lower raw `queue_wait_ms` (4000ms) consisting entirely of feasible work (4000ms).
+    // Both `monolithic_dp` and `prism_tetriserve_coloc` MUST pick GPU 0 when `session_slo_intact=true`.
+    for (const std::string& preset : {"monolithic_dp", "prism_tetriserve_coloc"}) {
+        const PolicyConfig pol = PolicyConfig::from_preset(preset, 2);
+        const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
+        DualPathMorphRouter router(topo);
+        router.init_workers(
+            2,
+            [&](int r) { return pol.role_of(r); },
+            pol.initial_alphas,
+            {{0, 16 * kGiB}, {1, 16 * kGiB}});
+        router.update_worker_state(0, 1.0, 16 * kGiB, 9000.0, 3, -1, 100.0);
+        router.update_worker_state(1, 1.0, 16 * kGiB, 4000.0, 2, -1, 4000.0);
+        const int chosen = router.select_initial_gpu(pol, "dit_t2i", true);
+        MS_CHECK(chosen == 0);
+    }
+
+    // 2. Honest `path_b_morphs` vs `path_b_weight_morphs` vs `path_b_local_hot` aggregation in report JSON.
+    const PolicyConfig pol_ms = PolicyConfig::from_preset("morphserve", 2);
+    const nlohmann::json outcomes = nlohmann::json::array({
+        {
+            {"session_id", "s_weight"},
+            {"quadrant", "interleaved_co_creation"},
+            {"status", "ok"},
+            {"e2e_ms", 12000.0},
+            {"active_jct_ms", 12000.0},
+            {"ar_slo_met", true},
+            {"dit_slo_met", true},
+            {"joint_slo_met", true},
+            {"path_a_ships", 0},
+            {"path_b_morphs", 2},
+            {"path_b_weight_morphs", 2},
+            {"path_b_local_hot", 1},
+            {"arrival_offset_s", 1.0},
+        },
+        {
+            {"session_id", "s_hot"},
+            {"quadrant", "interleaved_co_creation"},
+            {"status", "ok"},
+            {"e2e_ms", 10000.0},
+            {"active_jct_ms", 10000.0},
+            {"ar_slo_met", true},
+            {"dit_slo_met", true},
+            {"joint_slo_met", true},
+            {"path_a_ships", 0},
+            {"path_b_morphs", 0},
+            {"path_b_weight_morphs", 0},
+            {"path_b_local_hot", 3},
+            {"arrival_offset_s", 2.0},
+        },
+    });
+    const auto rep = MorphControlEngine::aggregate_report_json(
+        pol_ms, "honest_morph_unit", 0.5, 10.0, 0.0, outcomes, nlohmann::json::array());
+    MS_CHECK(rep.at("path_b_morphs").get<int>() == 2);
+    MS_CHECK(rep.at("path_b_weight_morphs").get<int>() == 2);
+    MS_CHECK(rep.at("path_b_local_hot").get<int>() == 4);
+}
+
 }  // namespace
 
 int main() {
@@ -1396,6 +1475,7 @@ int main() {
     test_morph_control_engine_transitions_slos_and_aggregation();
     test_performance_atlas_3d_and_fallbacks();
     test_gpu_wait_queue_scheduler();
+    test_symmetric_feasible_wait_and_honest_path_b_accounting();
 
     if (g_failures > 0) {
         std::cerr << "[FAILED] test_control_engine (" << g_failures << " checks failed)\n";

@@ -449,6 +449,7 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
     std::vector<int> sess_retries(n_sess, 0);
     std::vector<int> sess_ships(n_sess, 0);
     std::vector<int> sess_morphs(n_sess, 0);
+    std::vector<int> sess_local_hot(n_sess, 0);
     std::vector<int> sess_xnode_ships(n_sess, 0);
     std::vector<int> sess_preemptions(n_sess, 0);
     std::vector<std::vector<double>> sess_ar_ttfts(n_sess);
@@ -1337,7 +1338,11 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
                     const double morph_ovh = std::max(0.0, pacer_wait_ms + gt_est.map_ms + gt_est.exposed_stall_ms);
                     pre_denoise_gpu_ms += morph_ovh;
                     if (policy.routing_mode == "dual_path") {
-                        ++sess_morphs[usid];
+                        if (missing > 1e-6) {
+                            ++sess_morphs[usid];
+                        } else {
+                            ++sess_local_hot[usid];
+                        }
                     }
                 }
             }
@@ -1973,6 +1978,8 @@ nlohmann::json ClusterSimulator::simulate_cluster_point(
             {"joint_slo_met", slo_j.at("joint_slo_met")},
             {"path_a_ships", sess_ships[s]},
             {"path_b_morphs", sess_morphs[s]},
+            {"path_b_weight_morphs", sess_morphs[s]},
+            {"path_b_local_hot", sess_local_hot[s]},
             {"cross_node_ships", sess_xnode_ships[s]},
             {"preempted_ar_turns", sess_preemptions[s]},
             {"total_yields", 0},

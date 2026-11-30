@@ -670,7 +670,14 @@ SessionOutcomeInput SessionOutcomeInput::from_json(const nlohmann::json& j) {
     o.vae_ms = first_number_opt(j, {"vae_ms", "vae_decode_ms"});
     o.preempt_yield_ms = first_number_opt(j, {"preempt_yield_ms", "yield_ms"});
     o.path_a_ships = j.value("path_a_ships", 0);
-    o.path_b_morphs = j.value("path_b_morphs", 0);
+    if (j.contains("path_b_weight_morphs") && j["path_b_weight_morphs"].is_number()) {
+        o.path_b_weight_morphs = j["path_b_weight_morphs"].get<int>();
+        o.path_b_morphs = o.path_b_weight_morphs;
+    } else {
+        o.path_b_morphs = j.value("path_b_morphs", 0);
+        o.path_b_weight_morphs = o.path_b_morphs;
+    }
+    o.path_b_local_hot = j.value("path_b_local_hot", 0);
     o.preempted_ar_turns = j.value("preempted_ar_turns", 0);
     o.total_yields = j.value("total_yields", 0);
     o.oom_retries = j.value("oom_retries", 0);
@@ -1230,6 +1237,8 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
     size_t total_turn_joint_ok = 0;
     int path_a_ships = 0;
     int path_b_morphs = 0;
+    int path_b_weight_morphs = 0;
+    int path_b_local_hot = 0;
     int preempted_ar = 0;
     int total_yields = 0;
     int oom_retries = 0;
@@ -1290,6 +1299,8 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         int alpha_cnt = 0;
         int path_a_ships = 0;
         int path_b_morphs = 0;
+        int path_b_weight_morphs = 0;
+        int path_b_local_hot = 0;
         int yields = 0;
         std::map<std::string, int> phase_counts;
         std::vector<double> ttfts;
@@ -1401,6 +1412,8 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
 
         path_a_ships += o.path_a_ships;
         path_b_morphs += o.path_b_morphs;
+        path_b_weight_morphs += o.path_b_weight_morphs;
+        path_b_local_hot += o.path_b_local_hot;
         preempted_ar += o.preempted_ar_turns;
         total_yields += o.total_yields;
         oom_retries += o.oom_retries;
@@ -1498,6 +1511,8 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         }
         ba.path_a_ships += o.path_a_ships;
         ba.path_b_morphs += o.path_b_morphs;
+        ba.path_b_weight_morphs += o.path_b_weight_morphs;
+        ba.path_b_local_hot += o.path_b_local_hot;
         ba.yields += o.total_yields;
         if (!o.phase_label.empty()) {
             ++ba.phase_counts[o.phase_label];
@@ -1670,6 +1685,8 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
             {"mean_alpha", mean_alpha_j},
             {"path_a_ships", ba.path_a_ships},
             {"path_b_morphs", ba.path_b_morphs},
+            {"path_b_weight_morphs", ba.path_b_weight_morphs},
+            {"path_b_local_hot", ba.path_b_local_hot},
             {"yields", ba.yields},
             {"ar_ttft_p95_ms", percentile_rounded(ba.ttfts, 95.0)},
             {"dit_p95_ms", percentile_rounded(ba.dits, 95.0)},
@@ -1880,6 +1897,8 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         {"vmm_expert_evictions_for_transient", evict_tr},
         {"path_a_ships", path_a_ships},
         {"path_b_morphs", path_b_morphs},
+        {"path_b_weight_morphs", path_b_weight_morphs},
+        {"path_b_local_hot", path_b_local_hot},
         {"preempted_ar_count", preempted_ar},
         {"total_yields", total_yields},
         {"worker_oom_count", worker_ooms},

@@ -1240,3 +1240,119 @@ def test_vanilla_vllm_omni_baseline_8gpu_dry_run_and_mock(tmp_path: Path) -> Non
         assert len(cs["dit_turns_ms"]) == 1 and cs["dit_turns_ms"][0] > 0.0
         assert cs["turn_records"][0]["ar_ttft_ms"] is not None
         assert cs["turn_records"][0]["dit_ms"] is not None
+
+
+def test_workload_stationarity_and_vllm_omni_dynamic_image_res(tmp_path: Path) -> None:
+    """Verify stationary phase-aligned arrivals resist 200x diurnal trace outages (W4.1) and
+    `run_vllm_omni_baseline` dynamically inspects actual disk & loopback image resolution (W2)."""
+    from PIL import Image
+    from morphserve.bench.interleaved_bench import InterleavedSession, InterleavedTurn, WorkloadSuite
+    from morphserve.bench.run_vllm_omni_baseline_8gpu import run_vllm_omni_baseline
+    from morphserve.engine.workload import build_time_window_suite
+
+    # 1. Heavy-tailed trace with extreme 200x diurnal outage gaps (like BurstGPT/GenTD26 prefixes).
+    diurnal_deltas = [0.05] * 40 + [200.0] + [0.08] * 35 + [180.0] + [0.12] * 40 + [150.0] + [0.15] * 40
+    mean_d = sum(diurnal_deltas) / float(len(diurnal_deltas))
+    norm_diurnal = [d / mean_d for d in diurnal_deltas]
+
+    base_sessions = [
+        InterleavedSession(
+            session_id=f"q_{i}",
+            quadrant=(
+                "interleaved_co_creation"
+                if i % 4 == 0
+                else ("multiturn_edit" if i % 4 == 1 else ("multi_image_vqa" if i % 4 == 2 else "visual_cot_highres"))
+            ),
+            source_dataset="unit",
+            turns=[
+                InterleavedTurn(
+                    turn_idx=0,
+                    modality_plan="dit_edit" if i % 4 == 1 else "ar_only",
+                    prompt="p",
+                )
+            ],
+        )
+        for i in range(20)
+    ]
+    base_suite = WorkloadSuite(name="diurnal_test", trace_source="burstgpt+gentd26", base_qps=0.5, sessions=base_sessions)
+
+    for qps in (0.10, 0.20, 0.40, 0.80, 1.10):
+        tw = build_time_window_suite(
+            base_suite,
+            target_qps=qps,
+            burstgpt_deltas=norm_diurnal,
+            gentd26_deltas=norm_diurnal,
+            arrival_duration_s=240.0,
+            min_sessions=40,
+            min_steady_sessions=80,
+            warmup_s=60.0,
+            steady_s=150.0,
+            cooldown_s=30.0,
+        )
+        ws = float(tw.warmup_s)
+        we = ws + float(tw.steady_s)
+        n_steady = sum(1 for s in tw.sessions if ws - 1e-6 <= float(s.arrival_offset_s) <= we + 1e-6)
+        actual_steady_qps = n_steady / max(1e-6, float(tw.steady_s))
+        assert n_steady >= 79, f"qps={qps}: expected ~>=80 steady sessions, got {n_steady}"
+        assert abs(actual_steady_qps - qps) / qps <= 0.05, (
+            f"qps={qps}: actual_steady_arrival_qps={actual_steady_qps:.4f} drifted >5%"
+        )
+
+    # 2. Dynamic `ar_img_res` inspection (both 1024px disk image and 1024px DiT loopback).
+    img_rel = "images/hi_1024.png"
+    img_abs = tmp_path / img_rel
+    img_abs.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (1024, 768), color=(10, 20, 30)).save(img_abs)
+
+    hi_suite = WorkloadSuite(
+        name="unit_vllm_omni_hires",
+        trace_source="synthetic",
+        base_qps=0.5,
+        sessions=[
+            InterleavedSession(
+                session_id="hi_loop",
+                quadrant="interleaved_co_creation",
+                source_dataset="unit",
+                arrival_offset_s=0.0,
+                turns=[
+                    InterleavedTurn(
+                        turn_idx=0,
+                        modality_plan="ar_only",
+                        prompt="Analyze 1024px input.",
+                        image_paths=[img_rel],
+                        max_ar_tokens=8,
+                    ),
+                    InterleavedTurn(
+                        turn_idx=1,
+                        modality_plan="dit_edit",
+                        prompt="Edit at 1024px.",
+                        height=1024,
+                        width=1024,
+                        dit_steps=10,
+                    ),
+                    InterleavedTurn(
+                        turn_idx=2,
+                        modality_plan="ar_only",
+                        prompt="Inspect 1024px generated output.",
+                        use_prev_image=True,
+                        max_ar_tokens=8,
+                    ),
+                ],
+            )
+        ],
+    )
+    hi_suite_p = tmp_path / "hi_suite.json"
+    hi_suite.save_json(hi_suite_p)
+    hi_rep = run_vllm_omni_baseline(
+        suite_path=hi_suite_p,
+        model_dir=tmp_path,
+        bench_root=tmp_path,
+        num_gpus=2,
+        offered_qps=0.5,
+        backend="mock",
+    )
+    assert hi_rep["completed_sessions"] == 1
+    s0 = hi_rep["sessions"][0]
+    assert s0["ar_turn_image_res"] == [1024, 1024]
+    assert s0["turn_records"][0]["image_res"] == 1024
+    assert s0["turn_records"][2]["image_res"] == 1024

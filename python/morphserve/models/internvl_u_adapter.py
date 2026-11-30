@@ -1183,12 +1183,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         sched_obj = getattr(self.pipe.image_pipeline, "scheduler", None)
         orig_sched_step = getattr(sched_obj, "step", None)
         preempt_mode = str(getattr(self.policy, "preemption_mode", "non_preemptive"))
-        can_vmm_copage_preempt = bool(
-            self.pager is not None and self.vlm_pager is not None and self.vmm is not None
-        )
         enable_step_preempt = (
-            ((not self._quota_constrained) or can_vmm_copage_preempt)
-            and preempt_mode != "non_preemptive"
+            preempt_mode != "non_preemptive"
             and poll_preempt_cmds is not None
             and emit_preempt_ack is not None
             and callable(orig_sched_step)
@@ -1445,6 +1441,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 self.naive_offloader.drop_from_gpu()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        loaded_layers = 0
+        h2d_weight_bytes = 0
         if vmm_st0 is not None and self.vmm is not None:
             vmm_st1 = self.vmm.stats_dict()
             d_map_us = max(0.0, float(vmm_st1.get("expert_map_us", 0.0)) - float(vmm_st0.get("expert_map_us", 0.0)))
@@ -1457,6 +1455,19 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 float(vmm_st1.get("expert_wait_us", 0.0)) - float(vmm_st0.get("expert_wait_us", 0.0)),
             )
             h2d_weight_ms += (d_map_us + d_sub_us + d_wait_us) / 1000.0
+            loaded_layers += max(
+                0,
+                int(vmm_st1.get("expert_prefetch_layers_completed", 0))
+                - int(vmm_st0.get("expert_prefetch_layers_completed", 0)),
+            )
+            h2d_weight_bytes += max(
+                0,
+                int(vmm_st1.get("expert_h2d_bytes_total", 0))
+                - int(vmm_st0.get("expert_h2d_bytes_total", 0)),
+            )
+        elif self.naive_offloader is not None and h2d_weight_ms > 0.0:
+            loaded_layers = int(self.num_expert_layers)
+            h2d_weight_bytes = int(getattr(self.naive_offloader, "total_bytes", 0))
 
         release_after_dit = bool(cmd.get("release_after_dit", False))
         if (not release_after_dit) or save_tmp_path:
@@ -1492,6 +1503,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             "ctx_id": ctx_id,
             "elapsed_ms": round(elapsed_ms, 2),
             "h2d_weight_ms": round(h2d_weight_ms, 2),
+            "loaded_layers": int(loaded_layers),
+            "h2d_weight_bytes": int(h2d_weight_bytes),
             "vae_ms": round(vae_ms, 2),
             "preempt_yield_ms": round(preempt_yield_ms, 2),
             "kv_bytes": int(entry.get("bridge_bytes", 0)),

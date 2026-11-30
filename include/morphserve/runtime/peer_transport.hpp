@@ -87,6 +87,9 @@ private:
     void* primary_ctx_ = nullptr;
     void* transfer_stream_ = nullptr;
     std::mutex comm_mu_;
+    std::condition_variable close_cv_;
+    bool closed_ = false;
+    int active_syncs_ = 0;
 
     int (*nccl_comm_destroy_)(void*) = nullptr;
     int (*nccl_send_)(const void*, size_t, int, int, void*, void*) = nullptr;

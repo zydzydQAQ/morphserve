@@ -421,6 +421,9 @@ PolicyConfig PolicyConfig::from_preset(
         ((has_mem_frac && overrides["gpu_memory_fraction"].get<double>() <= 0.5) ||
          (has_quota_mib && overrides["gpu_memory_quota_mib"].get<double>() > 0.0 &&
           overrides["gpu_memory_quota_mib"].get<double>() <= 20480.0));
+    const bool is_bagel_capped = (fam == "bagel") &&
+        ((has_quota_mib && overrides["gpu_memory_quota_mib"].get<double>() > 0.0) ||
+         (has_mem_frac && overrides["gpu_memory_fraction"].get<double>() < 0.999));
 
     if (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute") {
         for (int g = 0; g < num_gpus; ++g) {
@@ -448,7 +451,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.fine_kv_pool_mib = (fam == "internvl_u") ? (is_ivlu_capped ? 64 : 128) : 256;
         cfg.transient_va_gib = 16;
         cfg.kv_va_gib = (fam == "internvl_u") ? 8 : 16;
-        cfg.allow_vmm_overflow = !is_ivlu_capped;
+        cfg.allow_vmm_overflow = !(is_ivlu_capped || is_bagel_capped);
     } else if (policy_name == "monolithic_dp" || policy_name == "monolithic_kv_swap") {
         cfg.routing_mode = "sticky_least_loaded";
         cfg.use_tripool_vmm = false;
@@ -495,10 +498,14 @@ PolicyConfig PolicyConfig::from_preset(
             cfg.initial_alphas[g] = ((g % 2) == 0) ? 0.0 : 1.0;
         }
     } else if (policy_name == "static_nccl_fission" ||
+               policy_name == "static_nccl_fission_kvswap" ||
                policy_name == "static_2und_6gen" ||
                policy_name == "static_4und_4gen" ||
                policy_name == "static_6und_2gen") {
         configure_static_fission_ranks(cfg, policy_name, num_gpus);
+        if (policy_name == "static_nccl_fission_kvswap") {
+            cfg.use_idle_kv_swap = true;
+        }
     } else if (policy_name == "prism_tetriserve_coloc") {
         cfg.routing_mode = "sticky_least_loaded";
         cfg.use_tripool_vmm = true;
@@ -520,9 +527,9 @@ PolicyConfig PolicyConfig::from_preset(
             cfg.initial_alphas[g] = 1.0;
         }
         cfg.super_pool_mib = 0;
-        cfg.fine_kv_pool_mib = 64;
+        cfg.fine_kv_pool_mib = 256;
         cfg.kv_va_gib = 16;
-        cfg.allow_vmm_overflow = true;
+        cfg.allow_vmm_overflow = !is_bagel_capped;
     } else {
         cfg.routing_mode = "sticky_least_loaded";
         cfg.use_tripool_vmm = false;

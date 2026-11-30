@@ -100,6 +100,29 @@ def _rescale_suite_for_qps(suite: WorkloadSuite, target_qps: float) -> WorkloadS
     return cloned
 
 
+def _probe_image_max_edge(
+    rel_path: str,
+    bench_root: Path,
+    cache: dict[str, int],
+    fallback: int = 512,
+) -> int:
+    """Inspect actual image max dimension (matching `MorphServeClusterEngine._probe_image_max_edge`)."""
+    if rel_path in cache:
+        return cache[rel_path]
+    p = bench_root / rel_path if not os.path.isabs(rel_path) else Path(rel_path)
+    res = int(fallback)
+    try:
+        from PIL import Image
+
+        with Image.open(p) as im:
+            w, h = im.size
+            res = max(int(w), int(h), 1)
+    except Exception:
+        res = int(fallback)
+    cache[rel_path] = res
+    return res
+
+
 def _build_aligned_suite(
     raw_suite: WorkloadSuite,
     *,
@@ -110,8 +133,9 @@ def _build_aligned_suite(
     steady_s: float = DEFAULT_STEADY_S,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     min_sessions: int = DEFAULT_MIN_SESSIONS,
+    min_steady_sessions: int = 0,
 ) -> WorkloadSuite:
-    """Build the exact same 240s time-windowed Interleaved-Bench v2 suite as `run_phase2_bagel_main`."""
+    """Build the exact same time-windowed Interleaved-Bench v2 suite as `run_phase2_bagel_main`."""
     try:
         src_dir = resolve_sources_dir(bench_root)
         burst_csv = src_dir / "burstgpt_1_sample.csv"
@@ -126,6 +150,7 @@ def _build_aligned_suite(
                 gentd_deltas,
                 arrival_duration_s=float(arrival_duration_s),
                 min_sessions=int(min_sessions),
+                min_steady_sessions=int(min_steady_sessions),
                 warmup_s=float(warmup_s),
                 steady_s=float(steady_s),
                 cooldown_s=float(cooldown_s),
@@ -388,6 +413,26 @@ def _stock_vllm_omni_worker_main(
                 ctx["past_key_values"] = pipeline.bagel.forward_cache_update_vit(ctx["past_key_values"], **vti)
             ctx["kv_lens"], ctx["ropes"] = nlv, nrv
 
+    def _snapshot_ctx(ctx: dict[str, Any]) -> tuple[list[int], list[int], list[int]]:
+        pkv = ctx["past_key_values"]
+        kc = getattr(pkv, "key_cache", [])
+        layer_lens = [int(t.shape[0]) if torch.is_tensor(t) else 0 for t in kc]
+        return list(ctx["kv_lens"]), list(ctx["ropes"]), layer_lens
+
+    def _restore_ctx_snapshot(ctx: dict[str, Any], snap: tuple[list[int], list[int], list[int]]) -> None:
+        kv_lens_s, ropes_s, layer_lens = snap
+        ctx["kv_lens"] = list(kv_lens_s)
+        ctx["ropes"] = list(ropes_s)
+        pkv = ctx["past_key_values"]
+        kc = getattr(pkv, "key_cache", None)
+        vc = getattr(pkv, "value_cache", None)
+        if isinstance(kc, list) and isinstance(vc, list):
+            for li, prev_len in enumerate(layer_lens):
+                if li < len(kc) and torch.is_tensor(kc[li]) and int(kc[li].shape[0]) > prev_len:
+                    kc[li] = kc[li][:prev_len].contiguous() if prev_len > 0 else None
+                if li < len(vc) and torch.is_tensor(vc[li]) and int(vc[li].shape[0]) > prev_len:
+                    vc[li] = vc[li][:prev_len].contiguous() if prev_len > 0 else None
+
     def _run_ar_decode(
         ctx: dict[str, Any], prompt: str, max_toks: int, enq_s: float
     ) -> tuple[str, int, float, list[float]]:
@@ -395,13 +440,16 @@ def _stock_vllm_omni_worker_main(
         eos_id = int(pipeline.new_token_ids["eos_token_id"])
         st = pipeline.bagel.prepare_start_tokens(ctx["kv_lens"], ctx["ropes"], pipeline.new_token_ids)
         st = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in st.items()}
-        stamps: list[float] = []
+        stream = torch.cuda.current_stream(device)
+        tok_events: list[Any] = []
 
         def _tok_hook(_mod: Any, _inp: Any, _out: Any) -> None:
-            torch.cuda.synchronize(device)
-            stamps.append(time.perf_counter())
+            ev = torch.cuda.Event(enable_timing=True)
+            ev.record(stream)
+            tok_events.append(ev)
 
         hook_handle = pipeline.bagel.language_model.lm_head.register_forward_hook(_tok_hook)
+        ev_after_gen = torch.cuda.Event(enable_timing=True)
         try:
             with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 tok_ids = pipeline.bagel.generate_text(
@@ -412,8 +460,12 @@ def _stock_vllm_omni_worker_main(
                     end_token_id=eos_id,
                     **st,
                 )
+            ev_after_gen.record(stream)
         finally:
             hook_handle.remove()
+
+        stream.synchronize()
+        t_all_done = time.perf_counter()
 
         if torch.is_tensor(tok_ids):
             gen_ids = [
@@ -434,8 +486,17 @@ def _stock_vllm_omni_worker_main(
             ctx["ropes"] = [r + len(gen_ids) for r in ctx["ropes"]]
 
         txt = pipeline.tokenizer.decode(gen_ids) if gen_ids else ""
-        ttft_ms = max(0.0, ((stamps[0] if stamps else time.perf_counter()) - enq_s) * 1000.0)
-        tpots = [round((stamps[i] - stamps[i - 1]) * 1000.0, 2) for i in range(1, len(stamps))]
+        total_until_done_ms = max(0.0, (t_all_done - enq_s) * 1000.0)
+        if tok_events:
+            gpu_after_tok0_ms = max(0.0, float(tok_events[0].elapsed_time(ev_after_gen)))
+            ttft_ms = max(0.0, total_until_done_ms - gpu_after_tok0_ms)
+            tpots = [
+                round(max(0.0, float(tok_events[i - 1].elapsed_time(tok_events[i]))), 2)
+                for i in range(1, len(tok_events))
+            ]
+        else:
+            ttft_ms = total_until_done_ms
+            tpots = []
         return txt, len(gen_ids), round(ttft_ms, 2), tpots
 
     # Lightweight warmup
@@ -459,6 +520,9 @@ def _stock_vllm_omni_worker_main(
         }
     )
 
+    worker_oom_events = 0
+    max_worker_oom_retries = 2
+
     while True:
         cmd = cmd_q.get()
         if cmd is None or cmd.get("op") == "SHUTDOWN":
@@ -470,19 +534,34 @@ def _stock_vllm_omni_worker_main(
         if op == "RELEASE":
             sessions_kv.pop(sid, None)
             last_pil_by_sid.pop(sid, None)
-            ack_q.put({"cmd_id": cmd_id, "rank": rank, "status": "ok", "peak_reserved_mib": round(_update_peak(), 2)})
+            ack_q.put(
+                {
+                    "cmd_id": cmd_id,
+                    "rank": rank,
+                    "status": "ok",
+                    "peak_reserved_mib": round(_update_peak(), 2),
+                    "worker_oom_events": worker_oom_events,
+                }
+            )
             continue
 
-        try:
-            if op == "RUN_TURN":
-                turn = cmd["turn"]
-                plan = str(turn.get("modality_plan", "ar_only"))
-                prompt = str(turn.get("prompt", ""))
-                use_prev = bool(turn.get("use_prev_image", False))
-                img_paths = list(turn.get("image_paths") or [])
-                enq_s = float(cmd.get("enqueue_s", time.perf_counter()))
-                t_start = time.perf_counter()
+        if op != "RUN_TURN":
+            continue
 
+        turn = cmd["turn"]
+        plan = str(turn.get("modality_plan", "ar_only"))
+        prompt = str(turn.get("prompt", ""))
+        use_prev = bool(cmd.get("use_prev_image", turn.get("use_prev_image", False)))
+        img_paths = list(cmd.get("image_paths", turn.get("image_paths") or []))
+        # Preserve original scheduled enqueue timestamp across in-worker OOM retries (never pause clocks).
+        enq_s = float(cmd.get("enqueue_s", time.perf_counter()))
+        t_start = time.perf_counter()
+
+        had_existing_ctx = sid in sessions_kv
+        ctx_snap = _snapshot_ctx(sessions_kv[sid]) if had_existing_ctx else None
+
+        for worker_attempt in range(max_worker_oom_retries + 1):
+            try:
                 # Stock `vllm_omni` BagelPipeline + stock `NaiveCache` + CPU PIL loopback (zero MorphServe hooks).
                 ctx = sessions_kv.setdefault(sid, _new_ctx())
                 for rel_p in img_paths:
@@ -515,6 +594,8 @@ def _stock_vllm_omni_worker_main(
                             "tpots_ms": tpots,
                             "wall_ms": round((time.perf_counter() - t_start) * 1000.0, 2),
                             "peak_reserved_mib": round(_update_peak(), 2),
+                            "worker_oom_retries": worker_attempt,
+                            "worker_oom_events": worker_oom_events,
                         }
                     )
                 else:
@@ -580,6 +661,8 @@ def _stock_vllm_omni_worker_main(
                         "dit_ms": round((t_end - dit_clock_start) * 1000.0, 2),
                         "wall_ms": round((t_end - t_start) * 1000.0, 2),
                         "peak_reserved_mib": round(_update_peak(), 2),
+                        "worker_oom_retries": worker_attempt,
+                        "worker_oom_events": worker_oom_events,
                     }
                     if plan == "cot_then_dit":
                         ack_payload.update(
@@ -591,21 +674,38 @@ def _stock_vllm_omni_worker_main(
                             }
                         )
                     ack_q.put(ack_payload)
-        except BaseException as exc:
-            status = "oom" if _is_oom_exc(exc) else "error"
-            sessions_kv.pop(sid, None)
-            last_pil_by_sid.pop(sid, None)
-            gc.collect()
-            torch.cuda.empty_cache()
-            ack_q.put(
-                {
-                    "cmd_id": cmd_id,
-                    "rank": rank,
-                    "status": status,
-                    "error": f"{type(exc).__name__}: {exc}"[:300],
-                    "peak_reserved_mib": round(_update_peak(), 2),
-                }
-            )
+                break
+            except BaseException as exc:
+                is_oom = _is_oom_exc(exc)
+                if is_oom:
+                    worker_oom_events += 1
+                    if worker_attempt < max_worker_oom_retries:
+                        # Roll back partial KV mutations from this failed attempt, flush cache, and retry
+                        # symmetrically (up to 2 in-worker cleanup retries, matching MorphServe workers).
+                        if had_existing_ctx and ctx_snap is not None and sid in sessions_kv:
+                            _restore_ctx_snapshot(sessions_kv[sid], ctx_snap)
+                        else:
+                            sessions_kv.pop(sid, None)
+                        gc.collect()
+                        torch.cuda.empty_cache()
+                        continue
+                status = "oom" if is_oom else "error"
+                sessions_kv.pop(sid, None)
+                last_pil_by_sid.pop(sid, None)
+                gc.collect()
+                torch.cuda.empty_cache()
+                ack_q.put(
+                    {
+                        "cmd_id": cmd_id,
+                        "rank": rank,
+                        "status": status,
+                        "error": f"{type(exc).__name__}: {exc}"[:300],
+                        "peak_reserved_mib": round(_update_peak(), 2),
+                        "worker_oom_retries": worker_attempt,
+                        "worker_oom_events": worker_oom_events,
+                    }
+                )
+                break
 
 
 def _build_canonical_outcome(
@@ -627,6 +727,7 @@ def _build_canonical_outcome(
     dit_turn_heights: list[int],
     dit_turn_steps: list[int],
     turn_records: list[dict[str, Any]],
+    oom_retries: int = 0,
     error: str = "",
 ) -> dict[str, Any]:
     slo_eval = call_json(
@@ -662,6 +763,7 @@ def _build_canonical_outcome(
         ar_slo_met=bool(slo_eval["ar_slo_met"]) if ok else False,
         dit_slo_met=bool(slo_eval["dit_slo_met"]) if ok else False,
         joint_slo_met=bool(slo_eval["joint_slo_met"]) if ok else False,
+        oom_retries=int(oom_retries),
         error=error,
         arrival_offset_s=float(sess.arrival_offset_s),
         phase_label=str(getattr(sess, "phase_label", "") or ""),
@@ -683,11 +785,42 @@ def _build_canonical_outcome(
     return asdict(out)
 
 
+def _compute_turn_image_metadata(
+    sess_turns: list[Any],
+    turn_idx: int,
+    *,
+    last_generated_res: int,
+    bench_root: Path,
+    img_res_cache: dict[str, int],
+) -> tuple[bool, list[str], bool, int, int]:
+    """Compute `(use_prev_image, eff_img_paths, has_img, num_imgs, image_res)` matching `cluster_engine.py`."""
+    turn = sess_turns[turn_idx]
+    plan = str(turn.modality_plan)
+    is_edit_followup = (plan == "dit_edit") and (turn_idx > 0)
+    has_prior_dit = any(str(t.modality_plan) != "ar_only" for t in sess_turns[:turn_idx])
+    turn_use_prev = (turn_idx > 0) and (bool(turn.use_prev_image) or (plan == "dit_edit" and has_prior_dit))
+    eff_prep_paths = [] if (is_edit_followup and turn_use_prev) else list(turn.image_paths)
+    eff_turn_paths = list(turn.image_paths) if plan in ("ar_only", "cot_then_dit") else eff_prep_paths
+    n_imgs = len(eff_turn_paths) + (1 if turn_use_prev else 0)
+    has_img = n_imgs > 0
+    img_res = 0
+    if has_img:
+        fallback_res = max(int(turn.height), int(turn.width), 512)
+        cands: list[int] = []
+        if turn_use_prev:
+            cands.append(last_generated_res if last_generated_res > 0 else fallback_res)
+        for rp in eff_turn_paths:
+            cands.append(_probe_image_max_edge(rp, bench_root, img_res_cache, fallback=fallback_res))
+        img_res = max(cands) if cands else fallback_res
+    return turn_use_prev, eff_prep_paths, has_img, n_imgs, img_res
+
+
 def _run_mock_suite(
     suite: WorkloadSuite,
     *,
     lib: Any,
     policy_json: bytes,
+    bench_root: Path,
     num_gpus: int,
     think_range: tuple[float, float],
     think_dist: str,
@@ -697,6 +830,7 @@ def _run_mock_suite(
     """Deterministic CPU-only mock stock vLLM-Omni DP runner for unit tests and dry validation."""
     gpu_busy_until_ms = [0.0 for _ in range(num_gpus)]
     outcomes: list[dict[str, Any]] = []
+    img_res_cache: dict[str, int] = {}
 
     for sess in sorted(suite.sessions, key=lambda s: float(s.arrival_offset_s)):
         rank = min(range(num_gpus), key=lambda g: (gpu_busy_until_ms[g], g))
@@ -713,6 +847,7 @@ def _run_mock_suite(
         turn_records: list[dict[str, Any]] = []
         think_ms = 0.0
         sess_start_ms = cur_ms
+        last_generated_res = 0
 
         for ti, turn in enumerate(sess.turns):
             if ti > 0:
@@ -732,8 +867,13 @@ def _run_mock_suite(
                 cur_ms += tk_ms
             start_exec_ms = max(cur_ms, gpu_busy_until_ms[rank])
             queue_ms = start_exec_ms - cur_ms
-            has_img = bool(turn.image_paths or turn.use_prev_image)
-            n_imgs = len(turn.image_paths) + (1 if turn.use_prev_image else 0)
+            _, _, has_img, n_imgs, img_res = _compute_turn_image_metadata(
+                sess.turns,
+                ti,
+                last_generated_res=last_generated_res,
+                bench_root=bench_root,
+                img_res_cache=img_res_cache,
+            )
             if turn.modality_plan == "ar_only":
                 n_tok = max(1, int(turn.max_ar_tokens))
                 step_ms = 51.0
@@ -746,7 +886,7 @@ def _run_mock_suite(
                 ar_turn_tpots.append(t_tpots)
                 ar_has_img.append(has_img)
                 ar_num_imgs.append(n_imgs)
-                ar_img_res.append(512 if has_img else 0)
+                ar_img_res.append(img_res)
                 turn_records.append(
                     {
                         "turn_idx": ti,
@@ -760,7 +900,7 @@ def _run_mock_suite(
                         "height": 0,
                         "has_image": has_img,
                         "num_images": n_imgs,
-                        "image_res": 512 if has_img else 0,
+                        "image_res": img_res,
                         "queue_ms": round(queue_ms, 2),
                     }
                 )
@@ -776,7 +916,7 @@ def _run_mock_suite(
                 ar_turn_tpots.append(t_tpots)
                 ar_has_img.append(has_img)
                 ar_num_imgs.append(n_imgs)
-                ar_img_res.append(512 if has_img else 0)
+                ar_img_res.append(img_res)
 
                 h = int(turn.height)
                 st_n = int(turn.dit_steps)
@@ -786,6 +926,7 @@ def _run_mock_suite(
                 dit_turns.append(dit_ms)
                 dit_heights.append(h)
                 dit_steps.append(st_n)
+                last_generated_res = max(h, int(turn.width))
                 turn_records.append(
                     {
                         "turn_idx": ti,
@@ -800,7 +941,7 @@ def _run_mock_suite(
                         "dit_steps": st_n,
                         "has_image": has_img,
                         "num_images": n_imgs,
-                        "image_res": h if has_img else 0,
+                        "image_res": img_res,
                         "queue_ms": round(queue_ms, 2),
                     }
                 )
@@ -812,6 +953,7 @@ def _run_mock_suite(
                 dit_turns.append(dit_ms)
                 dit_heights.append(h)
                 dit_steps.append(st_n)
+                last_generated_res = max(h, int(turn.width))
                 turn_records.append(
                     {
                         "turn_idx": ti,
@@ -825,7 +967,7 @@ def _run_mock_suite(
                         "dit_steps": st_n,
                         "has_image": has_img,
                         "num_images": n_imgs,
-                        "image_res": h if has_img else 0,
+                        "image_res": img_res,
                         "queue_ms": round(queue_ms, 2),
                     }
                 )
@@ -875,6 +1017,7 @@ def run_vllm_omni_baseline(
     steady_s: float = DEFAULT_STEADY_S,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     min_sessions: int = DEFAULT_MIN_SESSIONS,
+    min_steady_sessions: int = 0,
     seed: int = 2026,
     dry_run: bool = False,
 ) -> dict[str, Any]:
@@ -890,6 +1033,7 @@ def run_vllm_omni_baseline(
         steady_s=steady_s,
         cooldown_s=cooldown_s,
         min_sessions=min_sessions,
+        min_steady_sessions=min_steady_sessions,
     )
     eff_steady_s = effective_steady_window_s(scaled_suite)
     policy = EnginePolicyConfig.from_preset(
@@ -942,17 +1086,22 @@ def run_vllm_omni_baseline(
     policy_dict["gpu_queue_mode"] = "fcfs"
     policy_json = encode_json(policy_dict)
 
+    peak_by_rank = [0.0 for _ in range(num_gpus)]
+    oom_events_by_rank = [0 for _ in range(num_gpus)]
+
     if eff_backend == "mock":
         outcomes, wall_s, peak_mib = _run_mock_suite(
             scaled_suite,
             lib=lib,
             policy_json=policy_json,
+            bench_root=bench_root,
             num_gpus=num_gpus,
             think_range=think_range,
             think_dist=think_dist,
             think_median_s=think_median_s,
             think_sigma=think_sigma,
         )
+        peak_by_rank = [float(peak_mib) for _ in range(num_gpus)]
     else:
         ctx_mp = mp.get_context("spawn")
         cmd_qs = [ctx_mp.Queue() for _ in range(num_gpus)]
@@ -975,7 +1124,11 @@ def run_vllm_omni_baseline(
                 for q_c in cmd_qs:
                     q_c.put(None)
                 raise RuntimeError(f"vanilla vLLM-Omni worker {msg.get('rank')} failed init: {msg.get('error')}")
-            peak_mib = max(peak_mib, float(msg.get("peak_reserved_mib", 0.0)))
+            rk = int(msg.get("rank", 0))
+            pk = float(msg.get("peak_reserved_mib", 0.0))
+            peak_mib = max(peak_mib, pk)
+            if 0 <= rk < num_gpus:
+                peak_by_rank[rk] = max(peak_by_rank[rk], pk)
 
         pending_waiters: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
         waiter_lock = threading.Lock()
@@ -988,7 +1141,13 @@ def run_vllm_omni_baseline(
                     ack = ack_q.get(timeout=0.05)
                 except queue.Empty:
                     continue
-                peak_mib = max(peak_mib, float(ack.get("peak_reserved_mib", 0.0)))
+                rk = int(ack.get("rank", 0))
+                pk = float(ack.get("peak_reserved_mib", 0.0))
+                peak_mib = max(peak_mib, pk)
+                if 0 <= rk < num_gpus:
+                    peak_by_rank[rk] = max(peak_by_rank[rk], pk)
+                    if "worker_oom_events" in ack:
+                        oom_events_by_rank[rk] = max(oom_events_by_rank[rk], int(ack["worker_oom_events"]))
                 cid = str(ack.get("cmd_id", ""))
                 with waiter_lock:
                     entry = pending_waiters.pop(cid, None)
@@ -1002,6 +1161,8 @@ def run_vllm_omni_baseline(
 
         inflight_by_rank = [0 for _ in range(num_gpus)]
         rank_lock = threading.Lock()
+        img_res_cache: dict[str, int] = {}
+        img_cache_lock = threading.Lock()
         cmd_seq = 0
         run_t0 = time.perf_counter()
 
@@ -1017,15 +1178,27 @@ def run_vllm_omni_baseline(
             ev.wait()
             return box
 
+        def _pick_least_loaded_rank(exclude_rank: int | None = None) -> int:
+            with rank_lock:
+                cands = [g for g in range(num_gpus) if g != exclude_rank] if (exclude_rank is not None and num_gpus > 1) else list(range(num_gpus))
+                chosen = min(cands, key=lambda g: (inflight_by_rank[g], g))
+                inflight_by_rank[chosen] += 1
+                return chosen
+
         def _run_one_session(sess: InterleavedSession) -> dict[str, Any]:
-            delay = float(sess.arrival_offset_s) - (time.perf_counter() - run_t0)
+            # True scheduled arrival clock (zero coordinated omission).
+            scheduled_t0 = run_t0 + float(sess.arrival_offset_s)
+            delay = scheduled_t0 - time.perf_counter()
             if delay > 0.0:
                 time.sleep(delay)
-            with rank_lock:
-                rank = min(range(num_gpus), key=lambda g: (inflight_by_rank[g], g))
-                inflight_by_rank[rank] += 1
 
-            sess_t0 = time.perf_counter()
+            rank = _pick_least_loaded_rank()
+            ctx_sid = sess.session_id
+            oom_retries = 0
+            max_coord_oom_retries = 1
+            last_generated_res = 0
+            prev_turn_end_s = scheduled_t0
+
             ar_ttfts: list[float] = []
             ar_tpots: list[float] = []
             ar_turn_tpots: list[list[float]] = []
@@ -1041,7 +1214,9 @@ def run_vllm_omni_baseline(
             err_txt = ""
             try:
                 for ti, turn in enumerate(sess.turns):
-                    if ti > 0:
+                    if ti == 0:
+                        turn_enqueue_s = scheduled_t0
+                    else:
                         tk_s = _sample_think_s(
                             sess.session_id,
                             ti,
@@ -1051,25 +1226,64 @@ def run_vllm_omni_baseline(
                             think_median_s,
                             think_sigma,
                         )
+                        turn_enqueue_s = prev_turn_end_s + max(0.0, tk_s)
                         if tk_s > 0.0:
-                            time.sleep(tk_s)
+                            sleep_d = turn_enqueue_s - time.perf_counter()
+                            if sleep_d > 0.0:
+                                time.sleep(sleep_d)
                             think_ms += tk_s * 1000.0
-                    ack = _send_and_wait(
-                        rank,
-                        {
-                            "op": "RUN_TURN",
-                            "session_id": sess.session_id,
-                            "enqueue_s": time.perf_counter(),
-                            "turn": asdict(turn),
-                        },
-                    )
-                    has_img = bool(turn.image_paths or turn.use_prev_image)
-                    n_imgs = len(turn.image_paths) + (1 if turn.use_prev_image else 0)
+
+                    with img_cache_lock:
+                        turn_use_prev, eff_prep_paths, has_img, n_imgs, img_res = _compute_turn_image_metadata(
+                            sess.turns,
+                            ti,
+                            last_generated_res=last_generated_res,
+                            bench_root=bench_root,
+                            img_res_cache=img_res_cache,
+                        )
+
+                    while True:
+                        ack = _send_and_wait(
+                            rank,
+                            {
+                                "op": "RUN_TURN",
+                                "session_id": ctx_sid,
+                                "enqueue_s": turn_enqueue_s,
+                                "use_prev_image": turn_use_prev,
+                                "image_paths": eff_prep_paths,
+                                "turn": asdict(turn),
+                            },
+                        )
+                        if (
+                            ack.get("status") == "oom"
+                            and ti == 0
+                            and oom_retries < max_coord_oom_retries
+                        ):
+                            # Symmetric Turn-0 coordinator OOM retry without resetting arrival clocks.
+                            _send_and_wait(rank, {"op": "RELEASE", "session_id": ctx_sid})
+                            failed_rank = rank
+                            with rank_lock:
+                                inflight_by_rank[failed_rank] = max(0, inflight_by_rank[failed_rank] - 1)
+                            time.sleep(0.05)
+                            rank = _pick_least_loaded_rank(exclude_rank=failed_rank)
+                            oom_retries += 1
+                            ctx_sid = f"{sess.session_id}__r{oom_retries}"
+                            continue
+                        break
+
+                    prev_turn_end_s = time.perf_counter()
                     if ack.get("status") != "ok":
                         status = str(ack.get("status", "error"))
                         err_txt = str(ack.get("error", ""))
                         turn_records.append(
-                            {"turn_idx": ti, "modality_plan": turn.modality_plan, "status": status}
+                            {
+                                "turn_idx": ti,
+                                "modality_plan": turn.modality_plan,
+                                "status": status,
+                                "has_image": has_img,
+                                "num_images": n_imgs,
+                                "image_res": img_res,
+                            }
                         )
                         break
                     if turn.modality_plan == "ar_only":
@@ -1080,7 +1294,7 @@ def run_vllm_omni_baseline(
                         ar_turn_tpots.append(tpots_v)
                         ar_has_img.append(has_img)
                         ar_num_imgs.append(n_imgs)
-                        ar_img_res.append(512 if has_img else 0)
+                        ar_img_res.append(img_res)
                         turn_records.append(
                             {
                                 "turn_idx": ti,
@@ -1096,7 +1310,7 @@ def run_vllm_omni_baseline(
                                 "height": 0,
                                 "has_image": has_img,
                                 "num_images": n_imgs,
-                                "image_res": 512 if has_img else 0,
+                                "image_res": img_res,
                             }
                         )
                     elif turn.modality_plan == "cot_then_dit":
@@ -1107,7 +1321,7 @@ def run_vllm_omni_baseline(
                         ar_turn_tpots.append(tpots_v)
                         ar_has_img.append(has_img)
                         ar_num_imgs.append(n_imgs)
-                        ar_img_res.append(512 if has_img else 0)
+                        ar_img_res.append(img_res)
 
                         dit_v = float(ack.get("dit_ms", 0.0))
                         h = int(turn.height)
@@ -1115,6 +1329,7 @@ def run_vllm_omni_baseline(
                         dit_turns.append(dit_v)
                         dit_heights.append(h)
                         dit_steps.append(st_n)
+                        last_generated_res = max(h, int(turn.width))
                         turn_records.append(
                             {
                                 "turn_idx": ti,
@@ -1131,7 +1346,7 @@ def run_vllm_omni_baseline(
                                 "dit_steps": st_n,
                                 "has_image": has_img,
                                 "num_images": n_imgs,
-                                "image_res": h if has_img else 0,
+                                "image_res": img_res,
                             }
                         )
                     else:
@@ -1141,6 +1356,7 @@ def run_vllm_omni_baseline(
                         dit_turns.append(dit_v)
                         dit_heights.append(h)
                         dit_steps.append(st_n)
+                        last_generated_res = max(h, int(turn.width))
                         turn_records.append(
                             {
                                 "turn_idx": ti,
@@ -1152,11 +1368,11 @@ def run_vllm_omni_baseline(
                                 "dit_steps": st_n,
                                 "has_image": has_img,
                                 "num_images": n_imgs,
-                                "image_res": h if has_img else 0,
+                                "image_res": img_res,
                             }
                         )
             finally:
-                _send_and_wait(rank, {"op": "RELEASE", "session_id": sess.session_id})
+                _send_and_wait(rank, {"op": "RELEASE", "session_id": ctx_sid})
                 with rank_lock:
                     inflight_by_rank[rank] = max(0, inflight_by_rank[rank] - 1)
 
@@ -1166,9 +1382,9 @@ def run_vllm_omni_baseline(
                 policy_json,
                 sess,
                 status=status,
-                e2e_ms=(sess_t1 - sess_t0) * 1000.0,
+                e2e_ms=max(0.0, (sess_t1 - scheduled_t0) * 1000.0),
                 think_time_ms=think_ms,
-                completed_offset_s=sess_t1 - run_t0,
+                completed_offset_s=max(0.0, sess_t1 - run_t0),
                 ar_ttfts_ms=ar_ttfts,
                 ar_tpots_ms=ar_tpots,
                 ar_turn_tpots_ms=ar_turn_tpots,
@@ -1179,11 +1395,14 @@ def run_vllm_omni_baseline(
                 dit_turn_heights=dit_heights,
                 dit_turn_steps=dit_steps,
                 turn_records=turn_records,
+                oom_retries=oom_retries,
                 error=err_txt,
             )
 
         try:
-            with ThreadPoolExecutor(max_workers=max(num_gpus * 4, 16)) as pool:
+            # Unbounded concurrent session dispatch (one worker per session) eliminates coordinated omission.
+            max_workers = max(len(scaled_suite.sessions), num_gpus * 4, 16)
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
                 futs = [pool.submit(_run_one_session, s) for s in scaled_suite.sessions]
                 outcomes = [f.result() for f in futs]
             wall_s = max(0.001, time.perf_counter() - run_t0)
@@ -1200,10 +1419,12 @@ def run_vllm_omni_baseline(
     worker_stats = [
         {
             "rank": r,
-            "peak_reserved_mib": float(peak_mib),
-            "peak_pytorch_reserved_mib": float(peak_mib),
+            "peak_reserved_mib": float(peak_by_rank[r]),
+            "peak_pytorch_reserved_mib": float(peak_by_rank[r]),
             "vmm_physical_pool_mib": 0.0,
-            "oom_count": sum(1 for o in outcomes if o.get("status") == "oom") if r == 0 else 0,
+            "oom_count": int(oom_events_by_rank[r])
+            if eff_backend != "mock"
+            else (sum(1 for o in outcomes if o.get("status") == "oom") if r == 0 else 0),
         }
         for r in range(num_gpus)
     ]
@@ -1255,6 +1476,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--steady-s", type=float, default=DEFAULT_STEADY_S)
     ap.add_argument("--cooldown-s", type=float, default=DEFAULT_COOLDOWN_S)
     ap.add_argument("--min-sessions", type=int, default=DEFAULT_MIN_SESSIONS)
+    ap.add_argument("--min-steady-sessions", type=int, default=0)
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -1276,6 +1498,7 @@ def main(argv: list[str] | None = None) -> int:
         steady_s=args.steady_s,
         cooldown_s=args.cooldown_s,
         min_sessions=args.min_sessions,
+        min_steady_sessions=args.min_steady_sessions,
         seed=args.seed,
         dry_run=args.dry_run,
     )

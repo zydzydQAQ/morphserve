@@ -1125,9 +1125,25 @@ class SyntheticCPTGAdapter(CPTGModelAdapter):
                                     }
                                 )
 
+            loaded_layers = 0
+            h2d_weight_bytes = 0
             if self._pager is not None and self._vmm is not None:
+                vmm_st0 = self._vmm.stats_dict()
                 with self._pager.generation_mode(prefetch_all=True):
                     _run_denoising()
+                vmm_st1 = self._vmm.stats_dict()
+                loaded_layers = max(
+                    0,
+                    int(vmm_st1.get("expert_prefetch_layers_completed", 0))
+                    - int(vmm_st0.get("expert_prefetch_layers_completed", 0)),
+                )
+                h2d_weight_bytes = max(
+                    0,
+                    int(vmm_st1.get("expert_h2d_bytes_total", 0))
+                    - int(vmm_st0.get("expert_h2d_bytes_total", 0)),
+                )
+                if loaded_layers > 0 and h2d_weight_bytes == 0:
+                    h2d_weight_bytes = loaded_layers * int(self._pager.layer_stride_bytes)
                 spike_mib = (
                     (1_800 if height >= 1024 else 512)
                     if self.architecture == "bridge_mllm_dit"
@@ -1153,6 +1169,8 @@ class SyntheticCPTGAdapter(CPTGModelAdapter):
                 "ctx_id": ctx_id,
                 "elapsed_ms": round(elapsed_ms, 2),
                 "h2d_weight_ms": 0.0,
+                "loaded_layers": int(loaded_layers),
+                "h2d_weight_bytes": int(h2d_weight_bytes),
                 "vae_ms": 0.0,
                 "preempt_yield_ms": 0.0,
                 "kv_bytes": entry.logical_bytes,

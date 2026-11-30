@@ -522,7 +522,20 @@ class WorkerRuntime:
                     return self._emit_ack(
                         {"cmd_id": cmd_id, "rank": self.rank, "status": "unsupported", "error": "stream_send_unsupported"}
                     )
-                meta, views = prep_fn(cid, include_cfg_dup=bool(cmd.get("include_cfg_dup", False)))
+                try:
+                    meta, views = prep_fn(cid, include_cfg_dup=bool(cmd.get("include_cfg_dup", False)))
+                except RuntimeError as exc:
+                    if type(exc).__name__ == "_NeedsMainThreadRecomputeError":
+                        return self._emit_ack(
+                            {
+                                "cmd_id": cmd_id,
+                                "rank": self.rank,
+                                "status": "needs_recompute",
+                                "ctx_id": cid,
+                                **self._telemetry_snapshot(),
+                            }
+                        )
+                    raise
                 total_bytes = int(meta["total_bytes"])
                 if total_bytes > 0 and views and getattr(views[0], "is_cuda", False):
                     import torch
@@ -831,6 +844,23 @@ class WorkerRuntime:
                         "rank": self.rank,
                         **dit_res,
                         **self._telemetry_snapshot(resident_alpha=dit_res.get("resident_alpha")),
+                    }
+                )
+
+            if op == "ENSURE_CTX_RESIDENT":
+                cid = str(cmd["ctx_id"])
+                kv_b = 0
+                ens_fn = getattr(self.adapter, "ensure_ctx_resident", None)
+                if callable(ens_fn):
+                    kv_b = int(ens_fn(cid))
+                return self._emit_ack(
+                    {
+                        "cmd_id": cmd_id,
+                        "rank": self.rank,
+                        "status": "ok",
+                        "ctx_id": cid,
+                        "kv_bytes": kv_b,
+                        **self._telemetry_snapshot(),
                     }
                 )
 

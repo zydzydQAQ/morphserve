@@ -38,6 +38,7 @@ from morphserve.engine.config import (
     MAIN_QPS_POLICIES,
     RunWindowOptions,
     VALID_POLICIES,
+    WorkerBudgetPlanner,
     build_ablation_configs,
 )
 from morphserve.engine.workload import build_time_window_suite, hamilton_apportion
@@ -52,8 +53,8 @@ DEFAULT_STEADY_S = 150.0
 DEFAULT_COOLDOWN_S = 30.0
 DEFAULT_MIN_SESSIONS = 40
 
-DEFAULT_SUITE_A_QPS = (0.10, 0.15, 0.25, 0.30, 0.40, 0.50, 0.80, 1.10)
-DEFAULT_LOWQPS_POINTS = (0.05, 0.10, 0.15, 0.25, 0.40, 0.80)
+DEFAULT_SUITE_A_QPS = (0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.80, 1.10)
+DEFAULT_LOWQPS_POINTS = (0.05, 0.10, 0.15, 0.20, 0.25, 0.40, 0.80)
 DEFAULT_THINK_TIME_POLICIES = (*MAIN_QPS_POLICIES, "morphserve_kv_recompute")
 DEFAULT_THINK_TIMES_S = (0.0, 5.0, 15.0, 30.0)
 DEFAULT_PHASE_SHIFT_POLICIES = (*MAIN_QPS_POLICIES, "static_2und_6gen", "static_6und_2gen")
@@ -178,6 +179,25 @@ def _v2_time_window_policy_overrides(
     }
 
 
+def _policy_with_optional_bagel_quota(
+    preset: str,
+    *,
+    num_gpus: int,
+    base_ov: dict[str, Any],
+    gpu_memory_quota_mib: float | None = None,
+) -> tuple[EnginePolicyConfig, dict[str, float] | None]:
+    ov = dict(base_ov)
+    budget: dict[str, float] | None = None
+    if gpu_memory_quota_mib is not None and float(gpu_memory_quota_mib) > 0.0:
+        q_ov, budget = WorkerBudgetPlanner.compute_bagel_quota_overrides(
+            preset,
+            num_gpus=num_gpus,
+            constrained_gib=float(gpu_memory_quota_mib) / 1024.0,
+        )
+        ov.update(q_ov)
+    return EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus, **ov), budget
+
+
 def _load_or_build_phase_shift_suite(
     bench_root: Path,
     burst_deltas: list[float],
@@ -215,6 +235,7 @@ def run_suite_a_qps_and_ablations(
     num_gpus: int = 8,
     max_sessions: int | None = None,
     min_sessions: int = DEFAULT_MIN_SESSIONS,
+    min_steady_sessions: int = 0,
     arrival_duration_s: float = DEFAULT_ARRIVAL_DURATION_S,
     warmup_s: float = DEFAULT_WARMUP_S,
     steady_s: float = DEFAULT_STEADY_S,
@@ -222,6 +243,8 @@ def run_suite_a_qps_and_ablations(
     qps_points: tuple[float, ...] = DEFAULT_SUITE_A_QPS,
     ablation_qps: float = 1.10,
     policies: tuple[str, ...] = MAIN_QPS_POLICIES,
+    gpu_memory_quota_mib: float | None = None,
+    skip_ablations: bool = False,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -243,6 +266,7 @@ def run_suite_a_qps_and_ablations(
             gentd_deltas,
             arrival_duration_s=arrival_duration_s,
             min_sessions=min_sessions,
+            min_steady_sessions=min_steady_sessions,
             max_sessions=max_sessions,
             warmup_s=warmup_s,
             steady_s=steady_s,
@@ -255,6 +279,7 @@ def run_suite_a_qps_and_ablations(
         gentd_deltas,
         arrival_duration_s=arrival_duration_s,
         min_sessions=min_sessions,
+        min_steady_sessions=min_steady_sessions,
         max_sessions=max_sessions,
         warmup_s=warmup_s,
         steady_s=steady_s,
@@ -272,7 +297,12 @@ def run_suite_a_qps_and_ablations(
     qps_sweep_results: list[dict[str, Any]] = []
 
     for preset in policies:
-        policy = EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus, **v2_ov)
+        policy, q_budget = _policy_with_optional_bagel_quota(
+            preset,
+            num_gpus=num_gpus,
+            base_ov=v2_ov,
+            gpu_memory_quota_mib=gpu_memory_quota_mib,
+        )
         specs = [
             SuiteRunSpec(
                 suite=suites_by_qps[float(qps)],
@@ -287,15 +317,29 @@ def run_suite_a_qps_and_ablations(
             for qps in qps_points
         ]
 
-        def _log_qps(spec: SuiteRunSpec, rep: Any, compact: dict[str, Any], _preset: str = preset) -> None:
+        def _log_qps(
+            spec: SuiteRunSpec,
+            rep: Any,
+            compact: dict[str, Any],
+            _preset: str = preset,
+            _pol: EnginePolicyConfig = policy,
+            _q_budget: dict[str, float] | None = q_budget,
+        ) -> None:
+            if gpu_memory_quota_mib is not None and float(gpu_memory_quota_mib) > 0.0:
+                compact["quota_budget"] = _q_budget
+                compact["quota_verification"] = WorkerBudgetPlanner.verify_bagel_memory_quota(
+                    compact, _pol, constrained_gib=float(gpu_memory_quota_mib) / 1024.0
+                )
             errs = compact.get("error_samples") or ()
             print(
                 f"[M2.3-QPS-v2] policy={_preset} n={len(spec.suite.sessions)} qps={spec.target_qps} "
+                f"actual_qps={rep.actual_steady_arrival_qps:.3f} "
                 f"turn_slo={rep.steady_turn_slo_attainment_pct}% "
                 f"turn_gp={rep.steady_turn_slo_goodput_rps:.3f} "
                 f"sess_slo={rep.joint_slo_attainment_pct}% steady_surv={rep.steady_state_survival_pct}% "
                 f"active_jct_p95={rep.active_jct_p95_ms}ms "
                 f"ar_tpot_p95={rep.ar_tpot_p95_ms}ms dit_p95={rep.dit_turn_p95_ms}ms "
+                f"morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} "
                 f"swaps={rep.kv_host_swap_outs} "
                 f"steady_oom={rep.steady_oom_sessions} "
                 f"oom={rep.oom_sessions} err={rep.error_sessions}"
@@ -315,60 +359,82 @@ def run_suite_a_qps_and_ablations(
         )
 
     ablation_results: list[dict[str, Any]] = []
-    ab_ov = _v2_time_window_policy_overrides(
-        warmup_s=float(ablation_suite.warmup_s),
-        steady_s=effective_steady_window_s(ablation_suite),
-        cooldown_s=float(ablation_suite.cooldown_s),
-    )
-    ab_run_opts = RunWindowOptions(
-        steady_window_mode="time",
-        warmup_window_s=float(ablation_suite.warmup_s),
-        steady_window_s=effective_steady_window_s(ablation_suite),
-        cooldown_s=float(ablation_suite.cooldown_s),
-    )
-    ablation_specs: list[tuple[str, EnginePolicyConfig]] = list(
-        build_ablation_configs(num_gpus=num_gpus, **ab_ov)
-    )
-    seen_ab_names = {name for name, _ in ablation_specs}
-    for ref_preset in SINGLE_POINT_REFERENCE_POLICIES:
-        if ref_preset not in seen_ab_names:
-            ablation_specs.append(
-                (ref_preset, EnginePolicyConfig.from_preset(ref_preset, num_gpus=num_gpus, **ab_ov))
-            )
-
-    for ab_name, ab_cfg in ablation_specs:
-        def _log_ab(spec: SuiteRunSpec, rep: Any, compact: dict[str, Any], _ab_name: str = ab_name) -> None:
-            errs = compact.get("error_samples") or ()
-            print(
-                f"[M2.3-ABLATION-v2] {_ab_name} n={len(spec.suite.sessions)} qps={ablation_qps} "
-                f"eff_tput={rep.joint_slo_goodput_rps:.3f} "
-                f"steady_slo={rep.joint_slo_attainment_pct}% steady_surv={rep.steady_state_survival_pct}% "
-                f"active_jct_p95={rep.active_jct_p95_ms}ms "
-                f"ar_ttft_p99={rep.ar_ttft_p99_ms}ms peak_nvml={rep.peak_nvml_used_mib}MiB "
-                f"yields={rep.total_yields} swaps={rep.kv_host_swap_outs} "
-                f"steady_oom={rep.steady_oom_sessions} err={rep.error_sessions}"
-                + (f" sample_err={errs[0]!r}" if errs else ""),
-                flush=True,
-            )
-
-        ablation_results.extend(
-            runner.run_policy_sweep(
-                ab_cfg,
-                [
-                    SuiteRunSpec(
-                        suite=ablation_suite,
-                        target_qps=float(ablation_qps),
-                        run_options=ab_run_opts,
-                        extra_fields={"ablation_name": ab_name},
-                    )
-                ],
-                tmp_tag=f"ms_m23ab_{ab_name}",
-                max_error_samples=5,
-                include_cdf_outcomes=False,
-                attach_init_shmem=True,
-                on_result=_log_ab,
-            )
+    if not skip_ablations:
+        ab_ov = _v2_time_window_policy_overrides(
+            warmup_s=float(ablation_suite.warmup_s),
+            steady_s=effective_steady_window_s(ablation_suite),
+            cooldown_s=float(ablation_suite.cooldown_s),
         )
+        ab_run_opts = RunWindowOptions(
+            steady_window_mode="time",
+            warmup_window_s=float(ablation_suite.warmup_s),
+            steady_window_s=effective_steady_window_s(ablation_suite),
+            cooldown_s=float(ablation_suite.cooldown_s),
+        )
+        ablation_specs: list[tuple[str, EnginePolicyConfig]] = list(
+            build_ablation_configs(num_gpus=num_gpus, **ab_ov)
+        )
+        seen_ab_names = {name for name, _ in ablation_specs}
+        for ref_preset in SINGLE_POINT_REFERENCE_POLICIES:
+            if ref_preset not in seen_ab_names:
+                ablation_specs.append(
+                    (ref_preset, EnginePolicyConfig.from_preset(ref_preset, num_gpus=num_gpus, **ab_ov))
+                )
+        if gpu_memory_quota_mib is not None and float(gpu_memory_quota_mib) > 0.0:
+            quota_ab_specs: list[tuple[str, EnginePolicyConfig]] = []
+            for ab_name, ab_cfg in ablation_specs:
+                q_ov, _ = WorkerBudgetPlanner.compute_bagel_quota_overrides(
+                    ab_cfg.policy_name,
+                    num_gpus=num_gpus,
+                    constrained_gib=float(gpu_memory_quota_mib) / 1024.0,
+                )
+                quota_ab_specs.append((ab_name, ab_cfg.with_overrides(**q_ov)))
+            ablation_specs = quota_ab_specs
+
+        for ab_name, ab_cfg in ablation_specs:
+            def _log_ab(
+                spec: SuiteRunSpec,
+                rep: Any,
+                compact: dict[str, Any],
+                _ab_name: str = ab_name,
+                _ab_cfg: EnginePolicyConfig = ab_cfg,
+            ) -> None:
+                if gpu_memory_quota_mib is not None and float(gpu_memory_quota_mib) > 0.0:
+                    compact["quota_verification"] = WorkerBudgetPlanner.verify_bagel_memory_quota(
+                        compact, _ab_cfg, constrained_gib=float(gpu_memory_quota_mib) / 1024.0
+                    )
+                errs = compact.get("error_samples") or ()
+                print(
+                    f"[M2.3-ABLATION-v2] {_ab_name} n={len(spec.suite.sessions)} qps={ablation_qps} "
+                    f"eff_tput={rep.joint_slo_goodput_rps:.3f} "
+                    f"steady_slo={rep.joint_slo_attainment_pct}% steady_surv={rep.steady_state_survival_pct}% "
+                    f"active_jct_p95={rep.active_jct_p95_ms}ms "
+                    f"ar_ttft_p99={rep.ar_ttft_p99_ms}ms peak_nvml={rep.peak_nvml_used_mib}MiB "
+                    f"morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} "
+                    f"yields={rep.total_yields} swaps={rep.kv_host_swap_outs} "
+                    f"steady_oom={rep.steady_oom_sessions} err={rep.error_sessions}"
+                    + (f" sample_err={errs[0]!r}" if errs else ""),
+                    flush=True,
+                )
+
+            ablation_results.extend(
+                runner.run_policy_sweep(
+                    ab_cfg,
+                    [
+                        SuiteRunSpec(
+                            suite=ablation_suite,
+                            target_qps=float(ablation_qps),
+                            run_options=ab_run_opts,
+                            extra_fields={"ablation_name": ab_name},
+                        )
+                    ],
+                    tmp_tag=f"ms_m23ab_{ab_name}",
+                    max_error_samples=5,
+                    include_cdf_outcomes=False,
+                    attach_init_shmem=True,
+                    on_result=_log_ab,
+                )
+            )
 
     all_off_ref = next(
         (
@@ -389,7 +455,9 @@ def run_suite_a_qps_and_ablations(
         "steady_s": float(steady_s),
         "cooldown_s": float(cooldown_s),
         "min_sessions": int(min_sessions),
+        "min_steady_sessions": int(min_steady_sessions),
         "max_sessions_cap": max_sessions,
+        "gpu_memory_quota_mib": None if gpu_memory_quota_mib is None else float(gpu_memory_quota_mib),
         "sessions_by_qps": {str(q): len(suites_by_qps[float(q)].sessions) for q in qps_points},
         "ablation_sessions_per_point": len(ablation_suite.sessions),
         "ablation_design": "leave_one_out_vs_full_morphserve",
@@ -425,8 +493,10 @@ def run_suite_a_lowqps_and_cdf(
     steady_s: float = DEFAULT_STEADY_S,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     min_sessions: int = DEFAULT_MIN_SESSIONS,
+    min_steady_sessions: int = 0,
     max_sessions: int | None = None,
     policies: tuple[str, ...] = MAIN_QPS_POLICIES,
+    gpu_memory_quota_mib: float | None = None,
     merge_suite_a_report: Path | None = None,
     *,
     engine_factory: Callable[..., Any] | None = None,
@@ -450,6 +520,7 @@ def run_suite_a_lowqps_and_cdf(
             gentd_deltas,
             arrival_duration_s=arrival_duration_s,
             min_sessions=eff_min,
+            min_steady_sessions=min_steady_sessions,
             max_sessions=max_sessions,
             warmup_s=warmup_s,
             steady_s=steady_s,
@@ -466,7 +537,12 @@ def run_suite_a_lowqps_and_cdf(
     )
     qps_sweep_results: list[dict[str, Any]] = []
     for preset in policies:
-        policy = EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus, **v2_ov)
+        policy, q_budget = _policy_with_optional_bagel_quota(
+            preset,
+            num_gpus=num_gpus,
+            base_ov=v2_ov,
+            gpu_memory_quota_mib=gpu_memory_quota_mib,
+        )
         specs = [
             SuiteRunSpec(
                 suite=suites_by_qps[float(qps)],
@@ -481,15 +557,29 @@ def run_suite_a_lowqps_and_cdf(
             for qps in qps_points
         ]
 
-        def _log_low(spec: SuiteRunSpec, rep: Any, compact: dict[str, Any], _preset: str = preset) -> None:
+        def _log_low(
+            spec: SuiteRunSpec,
+            rep: Any,
+            compact: dict[str, Any],
+            _preset: str = preset,
+            _pol: EnginePolicyConfig = policy,
+            _q_budget: dict[str, float] | None = q_budget,
+        ) -> None:
+            if gpu_memory_quota_mib is not None and float(gpu_memory_quota_mib) > 0.0:
+                compact["quota_budget"] = _q_budget
+                compact["quota_verification"] = WorkerBudgetPlanner.verify_bagel_memory_quota(
+                    compact, _pol, constrained_gib=float(gpu_memory_quota_mib) / 1024.0
+                )
             errs = compact.get("error_samples") or ()
             print(
                 f"[M2.3-LOWQPS-v2] policy={_preset} n={len(spec.suite.sessions)} qps={spec.target_qps} "
+                f"actual_qps={rep.actual_steady_arrival_qps:.3f} "
                 f"steady_slo={rep.joint_slo_attainment_pct}% steady_surv={rep.steady_state_survival_pct}% "
                 f"nvml_peak={rep.peak_nvml_used_mib}MiB "
                 f"active_jct_p95={rep.active_jct_p95_ms}ms "
                 f"all_active_jct_p95={rep.all_session_active_jct_p95_ms} "
                 f"all_dit_p95={rep.all_session_dit_p95_ms} "
+                f"morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} "
                 f"steady_oom={rep.steady_oom_sessions} "
                 f"oom={rep.oom_sessions} err={rep.error_sessions}"
                 + (f" sample_err={errs[0]!r}" if errs else ""),
@@ -551,8 +641,10 @@ def run_think_time_sweep(
     steady_s: float = DEFAULT_STEADY_S,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     min_sessions: int = DEFAULT_MIN_SESSIONS,
+    min_steady_sessions: int = 0,
     max_sessions: int | None = None,
     policies: tuple[str, ...] = DEFAULT_THINK_TIME_POLICIES,
+    gpu_memory_quota_mib: float | None = None,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -572,6 +664,7 @@ def run_think_time_sweep(
         gentd_deltas,
         arrival_duration_s=arrival_duration_s,
         min_sessions=min_sessions,
+        min_steady_sessions=min_steady_sessions,
         max_sessions=max_sessions,
         warmup_s=warmup_s,
         steady_s=steady_s,
@@ -599,7 +692,12 @@ def run_think_time_sweep(
             think_median_s=0.0,
             think_sigma=0.0,
         )
-        policy = EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus, **init_ov)
+        policy, _ = _policy_with_optional_bagel_quota(
+            preset,
+            num_gpus=num_gpus,
+            base_ov=init_ov,
+            gpu_memory_quota_mib=gpu_memory_quota_mib,
+        )
         specs = [
             SuiteRunSpec(
                 suite=window_suite,
@@ -705,6 +803,8 @@ def run_suite_b_skews_and_parity(
     steady_s: float = DEFAULT_STEADY_S,
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     min_sessions: int = DEFAULT_MIN_SESSIONS,
+    min_steady_sessions: int = 0,
+    gpu_memory_quota_mib: float | None = None,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -740,7 +840,12 @@ def run_suite_b_skews_and_parity(
 
     phase_shift_results: list[dict[str, Any]] = []
     for preset in phase_shift_policies:
-        policy = EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus, **phase_ov)
+        policy, _ = _policy_with_optional_bagel_quota(
+            preset,
+            num_gpus=num_gpus,
+            base_ov=phase_ov,
+            gpu_memory_quota_mib=gpu_memory_quota_mib,
+        )
 
         def _on_phase(spec: SuiteRunSpec, rep: Any, compact: dict[str, Any], _preset: str = preset) -> None:
             compact["per_phase"] = compute_phase_breakdown(rep.sessions, suite_sessions=spec.suite.sessions)
@@ -751,7 +856,7 @@ def run_suite_b_skews_and_parity(
                 f"eff_tput={rep.joint_slo_goodput_rps:.3f} "
                 f"steady_slo={rep.joint_slo_attainment_pct}% steady_surv={rep.steady_state_survival_pct}% "
                 f"active_jct_p95={rep.active_jct_p95_ms}ms "
-                f"ship={rep.path_a_ships} morph={rep.path_b_morphs} "
+                f"ship={rep.path_a_ships} morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} "
                 f"steady_oom={rep.steady_oom_sessions} err={rep.error_sessions}"
                 + (f" sample_err={errs[0]!r}" if errs else ""),
                 flush=True,
@@ -787,6 +892,7 @@ def run_suite_b_skews_and_parity(
                     gentd_deltas,
                     arrival_duration_s=arrival_duration_s,
                     min_sessions=min_sessions,
+                    min_steady_sessions=min_steady_sessions,
                     max_sessions=skew_sessions if skew_sessions > 0 else None,
                     warmup_s=warmup_s,
                     steady_s=steady_s,
@@ -797,7 +903,12 @@ def run_suite_b_skews_and_parity(
         ]
         sk_ov = _v2_time_window_policy_overrides(warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s)
         for preset in policies:
-            policy = EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus, **sk_ov)
+            policy, _ = _policy_with_optional_bagel_quota(
+                preset,
+                num_gpus=num_gpus,
+                base_ov=sk_ov,
+                gpu_memory_quota_mib=gpu_memory_quota_mib,
+            )
             sk_specs = [
                 SuiteRunSpec(
                     suite=sk_suite,
@@ -1056,10 +1167,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steady-s", type=float, default=DEFAULT_STEADY_S)
     parser.add_argument("--cooldown-s", type=float, default=DEFAULT_COOLDOWN_S)
     parser.add_argument("--min-sessions", type=int, default=DEFAULT_MIN_SESSIONS)
+    parser.add_argument("--min-steady-sessions", type=int, default=0)
     parser.add_argument("--max-sessions", type=int, default=None)
     parser.add_argument("--qps-points", type=str, default=None)
     parser.add_argument("--ablation-qps", type=float, default=1.10)
     parser.add_argument("--policies", type=str, default=None)
+    parser.add_argument("--gpu-memory-quota-mib", type=float, default=None)
+    parser.add_argument("--skip-ablations", action="store_true")
     parser.add_argument("--think-qps", type=float, default=None)
     parser.add_argument("--think-times", type=str, default="0.0,5.0,15.0,30.0")
     parser.add_argument("--phase-shift-qps", type=float, default=None)
@@ -1085,6 +1199,7 @@ def main(argv: list[str] | None = None) -> int:
             num_gpus=args.num_gpus,
             max_sessions=args.max_sessions,
             min_sessions=args.min_sessions,
+            min_steady_sessions=args.min_steady_sessions,
             arrival_duration_s=args.arrival_duration_s,
             warmup_s=args.warmup_s,
             steady_s=args.steady_s,
@@ -1092,6 +1207,8 @@ def main(argv: list[str] | None = None) -> int:
             qps_points=parsed_qps or DEFAULT_SUITE_A_QPS,
             ablation_qps=args.ablation_qps,
             policies=parsed_policies or MAIN_QPS_POLICIES,
+            gpu_memory_quota_mib=args.gpu_memory_quota_mib,
+            skip_ablations=args.skip_ablations,
         )
     elif args.mode == "suite_a_lowqps":
         rep = run_suite_a_lowqps_and_cdf(
@@ -1105,8 +1222,10 @@ def main(argv: list[str] | None = None) -> int:
             steady_s=args.steady_s,
             cooldown_s=args.cooldown_s,
             min_sessions=args.min_sessions,
+            min_steady_sessions=args.min_steady_sessions,
             max_sessions=args.max_sessions,
             policies=parsed_policies or MAIN_QPS_POLICIES,
+            gpu_memory_quota_mib=args.gpu_memory_quota_mib,
             merge_suite_a_report=args.merge_suite_a_report,
         )
     elif args.mode == "think_time_sweep":
@@ -1126,8 +1245,10 @@ def main(argv: list[str] | None = None) -> int:
             steady_s=args.steady_s,
             cooldown_s=args.cooldown_s,
             min_sessions=args.min_sessions,
+            min_steady_sessions=args.min_steady_sessions,
             max_sessions=args.max_sessions,
             policies=parsed_policies or DEFAULT_THINK_TIME_POLICIES,
+            gpu_memory_quota_mib=args.gpu_memory_quota_mib,
         )
     else:
         eff_skew = (
@@ -1157,6 +1278,8 @@ def main(argv: list[str] | None = None) -> int:
             steady_s=args.steady_s,
             cooldown_s=args.cooldown_s,
             min_sessions=args.min_sessions,
+            min_steady_sessions=args.min_steady_sessions,
+            gpu_memory_quota_mib=args.gpu_memory_quota_mib,
         )
     return 0 if rep.get("status") == "ok" else 2
 

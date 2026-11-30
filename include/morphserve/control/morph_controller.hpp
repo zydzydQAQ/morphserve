@@ -97,6 +97,8 @@ struct SessionOutcomeInput {
     std::optional<double> preempt_yield_ms;
     int path_a_ships = 0;
     int path_b_morphs = 0;
+    int path_b_weight_morphs = 0;
+    int path_b_local_hot = 0;
     int preempted_ar_turns = 0;
     int total_yields = 0;
     int oom_retries = 0;

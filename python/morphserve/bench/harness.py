@@ -186,6 +186,10 @@ def compute_phase_breakdown(
             "dit_turn_p95_ms": _pct(dits, 95),
             "path_a_ships": sum(int(r.get("path_a_ships", 0)) for r in rows),
             "path_b_morphs": sum(int(r.get("path_b_morphs", 0)) for r in rows),
+            "path_b_weight_morphs": sum(
+                int(r.get("path_b_weight_morphs", r.get("path_b_morphs", 0))) for r in rows
+            ),
+            "path_b_local_hot": sum(int(r.get("path_b_local_hot", 0)) for r in rows),
             "total_yields": sum(int(r.get("total_yields", 0)) for r in rows),
         }
     return breakdown

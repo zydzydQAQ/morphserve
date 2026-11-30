@@ -29,8 +29,9 @@ inline constexpr std::array<const char*, 3> kStaticSplitPolicies = {
     "static_6und_2gen",
 };
 
-inline constexpr std::array<const char*, 1> kVariantPolicies = {
+inline constexpr std::array<const char*, 2> kVariantPolicies = {
     "morphserve_kv_recompute",
+    "static_nccl_fission_kvswap",
 };
 
 bool is_valid_policy_name(const std::string& policy_name) noexcept;

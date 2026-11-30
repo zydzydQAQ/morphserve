@@ -84,7 +84,8 @@ def run_smoke_validation(
             print(
                 f"[SMOKE] policy={preset} status={rep.status} completed={rep.completed_sessions}/{rep.total_sessions} "
                 f"goodput={rep.joint_slo_goodput_rps:.3f} ar_tpot_p95={rep.ar_tpot_p95_ms}ms "
-                f"ship={rep.path_a_ships} morph={rep.path_b_morphs} shmem={rep.host_shmem_delta_gib}GiB",
+                f"ship={rep.path_a_ships} morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} "
+                f"shmem={rep.host_shmem_delta_gib}GiB",
                 flush=True,
             )
 
@@ -94,7 +95,11 @@ def run_smoke_validation(
     if ms is not None:
         fission = by_policy.get("static_nccl_fission")
         nccl_ship_ok = True if fission is None else (fission["path_a_ships"] > 0)
-        dual_path_ok = True if num_gpus < 2 else ((ms["path_a_ships"] + ms["path_b_morphs"]) > 0)
+        dual_path_ok = (
+            True
+            if num_gpus < 2
+            else ((ms["path_a_ships"] + ms["path_b_morphs"] + ms.get("path_b_local_hot", 0)) > 0)
+        )
         all_pass = (
             ms["status"] == "ok"
             and ms["completed_sessions"] == ms["total_sessions"]

@@ -110,6 +110,8 @@ class SessionOutcome:
     joint_slo_met: bool = True
     path_a_ships: int = 0
     path_b_morphs: int = 0
+    path_b_weight_morphs: int = 0
+    path_b_local_hot: int = 0
     cross_node_ships: int = 0
     cross_node_ship_bytes_list: list[int] = field(default_factory=list)
     ship_bytes_list: list[int] = field(default_factory=list)
@@ -186,6 +188,8 @@ class ClusterRunReport:
     total_yields: int
     worker_oom_count: int
     oom_retry_count: int
+    path_b_weight_morphs: int = 0
+    path_b_local_hot: int = 0
     steady_joint_slo_goodput_rps: float = 0.0
     steady_joint_slo_attainment_pct: float = 0.0
     full_trace_goodput_rps: float = 0.0
@@ -853,10 +857,9 @@ class MorphServeClusterEngine:
         *,
         session_slo_intact: bool = True,
     ) -> dict[int, float]:
-        """Per-GPU Bucket-0 SLO-feasible queue wait for M2 Dual-Path routing under `memory_slack`."""
+        """Per-GPU Bucket-0 SLO-feasible queue wait exposed symmetrically to ALL policies under `memory_slack`."""
         if (
-            eff_policy.routing_mode != "dual_path"
-            or eff_policy.gpu_queue_mode == "fcfs"
+            eff_policy.gpu_queue_mode == "fcfs"
             or (not session_slo_intact)
             or len(self._gpu_locks) != eff_policy.num_gpus
         ):
@@ -1211,18 +1214,58 @@ class MorphServeClusterEngine:
 
                 # 2. Pin `src_gpu` context strictly for the active streaming window via `xfer_cmd_q`
                 #    (never blocks or waits on `src_gpu`'s main compute loop; provably deadlock-free).
-                t_pack0 = time.perf_counter()
-                pin_res = await self._rpc(
-                    src_gpu,
-                    {
-                        "op": "PIN_STREAM_CTX",
-                        "ctx_id": ctx_id,
-                        "include_cfg_dup": include_cfg_dup,
-                        "chunk_bytes": chunk_b,
-                    },
-                )
-                pack_ms = max(0.0, (time.perf_counter() - t_pack0) * 1000.0)
-                if pin_res.get("status") == "unsupported" or pin_res.get("error") == "stream_send_unsupported":
+                #    If `src_gpu` dropped `ctx_id` for recompute (or swapped to a non-VMM host bundle)
+                #    while waiting on `dst_gpu`, release `dst_gpu` lock FIRST (avoiding AB-BA deadlock),
+                #    restore `ctx_id` safely serialized on `src_gpu`'s `main_cmd_q`, and re-acquire `dst_gpu`.
+                pin_res: dict[str, Any] = {}
+                pack_ms = 0.0
+                for _recomp_try in range(3):
+                    t_pack0 = time.perf_counter()
+                    pin_res = await self._rpc(
+                        src_gpu,
+                        {
+                            "op": "PIN_STREAM_CTX",
+                            "ctx_id": ctx_id,
+                            "include_cfg_dup": include_cfg_dup,
+                            "chunk_bytes": chunk_b,
+                        },
+                    )
+                    pack_ms += max(0.0, (time.perf_counter() - t_pack0) * 1000.0)
+                    if pin_res.get("status") != "needs_recompute":
+                        break
+                    # Release `dst_gpu` lock BEFORE acquiring `src_gpu` lock so two peers never deadlock.
+                    if holding_dst_lock:
+                        holding_dst_lock = False
+                        self._gpu_locks[dst_gpu].release()
+                    t_sq_r = time.perf_counter()
+                    await self._acquire_exclusive_gpu(
+                        src_gpu,
+                        est_mem_bytes=0,
+                        est_exec_ms=default_operator_profile().prep_overhead_ms,
+                        slo_deadline_ms=dst_slo_deadline_ms,
+                        op_priority=0,
+                        session_slo_intact=dst_session_slo_intact,
+                    )
+                    src_queue_ms += max(0.0, (time.perf_counter() - t_sq_r) * 1000.0)
+                    try:
+                        ens_res = await self._rpc(src_gpu, {"op": "ENSURE_CTX_RESIDENT", "ctx_id": ctx_id})
+                    finally:
+                        self._gpu_locks[src_gpu].release()
+                    if ens_res.get("status") != "ok":
+                        pin_res = ens_res
+                        break
+                    t_dq_r = time.perf_counter()
+                    await self._acquire_exclusive_gpu(
+                        dst_gpu,
+                        est_mem_bytes=dst_est_mem_bytes,
+                        est_exec_ms=dst_est_exec_ms,
+                        slo_deadline_ms=dst_slo_deadline_ms,
+                        op_priority=dst_op_priority,
+                        session_slo_intact=dst_session_slo_intact,
+                    )
+                    t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq_r) * 1000.0)
+                    holding_dst_lock = True
+                if pin_res.get("status") in ("unsupported", "needs_recompute") or pin_res.get("error") == "stream_send_unsupported":
                     fallback_to_pack = True
                 elif pin_res.get("status") != "ok":
                     yield dict(
@@ -1842,6 +1885,8 @@ class MorphServeClusterEngine:
         turn_records: list[dict[str, Any]] = []
         path_a_ships = 0
         path_b_morphs = 0
+        path_b_weight_morphs = 0
+        path_b_local_hot = 0
         cross_node_ships = 0
         cross_node_ship_bytes_list: list[int] = []
         ship_bytes_list: list[int] = []
@@ -1913,6 +1958,8 @@ class MorphServeClusterEngine:
                 joint_slo_met=eff_joint if status == "ok" else False,
                 path_a_ships=path_a_ships,
                 path_b_morphs=path_b_morphs,
+                path_b_weight_morphs=path_b_weight_morphs,
+                path_b_local_hot=path_b_local_hot,
                 cross_node_ships=cross_node_ships,
                 cross_node_ship_bytes_list=cross_node_ship_bytes_list,
                 ship_bytes_list=ship_bytes_list,
@@ -2153,6 +2200,10 @@ class MorphServeClusterEngine:
                     turn_ar_tpots: list[float] = []
                     turn_shipped = False
                     turn_morphed = False
+                    turn_local_hot = False
+                    turn_is_dual_local = False
+                    turn_loaded_layers = 0
+                    turn_h2d_bytes = 0
                     turn_q_ms = 0.0
                     turn_h2d_ms = 0.0
                     turn_kv_xfer_ms = 0.0
@@ -2483,8 +2534,7 @@ class MorphServeClusterEngine:
                                 dit_ctx_id = ctx_id
                                 ephemeral_gen_ctx = False
                                 needs_return_ship = False
-                                path_b_morphs += 1
-                                turn_morphed = True
+                                turn_is_dual_local = True
                                 t_dq_fb = time.perf_counter()
                                 await self._acquire_exclusive_gpu(
                                     dst_gpu,
@@ -2557,8 +2607,7 @@ class MorphServeClusterEngine:
                                     turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", 0.0))
                                     turn_q_ms += float(ship.get("queue_ms", 0.0))
                             elif eff_policy.routing_mode == "dual_path":
-                                path_b_morphs += 1
-                                turn_morphed = True
+                                turn_is_dual_local = True
 
                             if dit_res.get("status") != "oom":
                                 reuse_held_lock = holding_src_lock and (held_src_gpu == dst_gpu)
@@ -2733,6 +2782,16 @@ class MorphServeClusterEngine:
 
                     turn_q_ms += float(dit_res.get("queue_ms", 0.0))
                     turn_h2d_ms += float(dit_res.get("h2d_weight_ms", 0.0))
+                    turn_loaded_layers = max(0, int(dit_res.get("loaded_layers", 0)))
+                    turn_h2d_bytes = max(0, int(dit_res.get("h2d_weight_bytes", 0)))
+                    if turn_is_dual_local:
+                        if turn_loaded_layers > 0 or turn_h2d_bytes > 0:
+                            path_b_weight_morphs += 1
+                            path_b_morphs += 1
+                            turn_morphed = True
+                        else:
+                            path_b_local_hot += 1
+                            turn_local_hot = True
                     turn_kv_xfer_ms += float(dit_res.get("kv_transfer_ms", 0.0))
                     turn_vae_ms += float(dit_res.get("vae_ms", 0.0))
                     turn_yield_ms += float(dit_res.get("preempt_yield_ms", 0.0))
@@ -2768,6 +2827,9 @@ class MorphServeClusterEngine:
                             "kv_bytes": int(kv_bytes),
                             "shipped": turn_shipped,
                             "morphed": turn_morphed,
+                            "local_hot": turn_local_hot,
+                            "loaded_layers": int(turn_loaded_layers),
+                            "h2d_weight_bytes": int(turn_h2d_bytes),
                             "has_image": bool(turn_has_image),
                             "num_images": int(turn_num_images),
                             "image_res": int(turn_image_res),

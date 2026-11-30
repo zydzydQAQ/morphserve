@@ -15,7 +15,7 @@ BENCH_DIR="${MORPHSERVE_BENCH_DIR:-${DATA}/benchmarks/interleaved-bench-v1}"
 SUITE_PATH="${BENCH_DIR}/suites/${MORPHSERVE_SUITE:-main_mix_v2_80.json}"
 NUM_GPUS="${MORPHSERVE_NUM_GPUS:-8}"
 BACKEND="${VLLM_OMNI_BACKEND:-vllm_omni_pipeline}"
-QPS_LIST="${MORPHSERVE_QPS_LIST:-0.05 0.10 0.15 0.25 0.40 0.60 0.80}"
+QPS_LIST="${MORPHSERVE_QPS_LIST:-0.05 0.10 0.15 0.25 0.30 0.40 0.50 0.80 1.10}"
 
 if [ ! -f "${BAGEL_DIR}/MODEL_MANIFEST.json" ]; then
   echo "error: verified BAGEL-7B-MoT not found at ${BAGEL_DIR}" >&2

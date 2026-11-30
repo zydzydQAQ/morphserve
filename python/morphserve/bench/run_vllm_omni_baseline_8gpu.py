@@ -400,14 +400,23 @@ def _stock_vllm_omni_worker_main(
         stamps: list[float] = []
         with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
             for _ in range(max(1, int(max_toks))):
-                hidden, ctx["past_key_values"] = pipeline.bagel.language_model.model(
+                out = pipeline.bagel.language_model.model(
                     packed_query_sequence=pipeline.bagel.language_model.model.embed_tokens(curr_tok),
                     query_lens=torch.tensor([1], device=device, dtype=torch.int32),
                     packed_query_position_ids=pos_ids,
                     past_key_values=ctx["past_key_values"],
+                    update_past_key_values=True,
                     is_causal=True,
                     mode="und",
                 )
+                if hasattr(out, "packed_query_sequence"):
+                    hidden = out.packed_query_sequence
+                    ctx["past_key_values"] = out.past_key_values
+                elif isinstance(out, dict):
+                    hidden = out["packed_query_sequence"]
+                    ctx["past_key_values"] = out["past_key_values"]
+                else:
+                    hidden, ctx["past_key_values"] = out
                 logits = pipeline.bagel.language_model.lm_head(hidden[-1:])
                 nxt = torch.argmax(logits, dim=-1)
                 torch.cuda.synchronize(device)

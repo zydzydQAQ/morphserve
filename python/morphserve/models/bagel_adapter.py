@@ -1674,7 +1674,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         if self.vmm is None or not (torch.cuda.is_available() and getattr(self.device, "type", "cuda") == "cuda"):
             return 0
         needed = int(needed_driver_bytes)
-        min_raw_drv = 512 * MIB
+        min_raw_drv = 512 * MIB if self._quota_constrained else 1024 * MIB
         free_drv, _ = torch.cuda.mem_get_info(self.device)
         unused_pt = max(
             0,
@@ -2027,7 +2027,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 #    5.5 GiB + NCCL for PyTorch unscoped 1024px FLUX VAE, and give `kv_vmm_only` symmetric
                 #    warm fine KV retention (up to 1024 MiB) instead of 64 MiB starvation.
                 use_scoped = bool(self.pager is not None and self.policy.use_scoped_vae)
-                pt_reserve_mib = 2560 if use_scoped else 5632
+                pt_reserve_mib = 4608 if use_scoped else 6656
                 headroom_b = (nccl_reserve_mib + pt_reserve_mib) * MIB
                 safe_pool_mib = max(
                     eff_super_mib + 256,

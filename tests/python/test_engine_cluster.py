@@ -1716,7 +1716,7 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
         pol_q,
         constrained_gib=32.0,
     )
-    assert ver["passed"] is True
+    assert ver["within_quota"] is True
 
 
 def test_nccl_stream_needs_recompute_serializes_on_main_thread(tmp_path: Path) -> None:

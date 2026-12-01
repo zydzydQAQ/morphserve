@@ -2027,16 +2027,21 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 #  - Give `kv_vmm_only` (`prism_tetriserve_coloc`) symmetric warm fine KV retention (up to 1024 MiB)
                 #    instead of 64 MiB starvation.
                 use_scoped = bool(self.pager is not None and self.policy.use_scoped_vae)
-                pt_reserve_mib = 6144 if use_scoped else 6656
+                pt_reserve_mib = 3584 if use_scoped else 6656
                 headroom_b = (nccl_reserve_mib + pt_reserve_mib) * MIB
+                unused_pt_b = max(
+                    0,
+                    int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)),
+                )
+                avail_drv_b = int(free_drv) + unused_pt_b
                 safe_pool_mib = max(
                     eff_super_mib + 256,
-                    int(max(0, int(free_drv) - headroom_b) // MIB),
+                    int(max(0, avail_drv_b - headroom_b) // MIB),
                 )
                 target_fine_mib = max(eff_fine_mib, 512) if (self.pager is not None) else max(eff_fine_mib, 1024)
                 eff_fine_mib = min(target_fine_mib, max(256, safe_pool_mib - eff_super_mib))
                 init_pool_mib = eff_super_mib + eff_fine_mib
-                max_pool_b = max(init_pool_mib * MIB, int(free_drv) - headroom_b)
+                max_pool_b = max(init_pool_mib * MIB, avail_drv_b - headroom_b)
                 self._memory_plan = {
                     "quota_constrained": False,
                     "super_pool_mib": int(eff_super_mib),

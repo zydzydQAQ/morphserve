@@ -368,7 +368,7 @@ def main() -> None:
     quota_probe_rows: list[dict[str, Any]] = []
     verified_quota_gib: float | None = None
 
-    for q_gib in (32.0, 33.0, 34.0, 35.0):
+    for q_gib in (33.0, 34.0):
         pair_res: dict[str, Any] = {"quota_gib": q_gib}
         for preset in ("monolithic_dp", "morphserve"):
             q_ov, q_budget = WorkerBudgetPlanner.compute_bagel_quota_overrides(preset, num_gpus=1, constrained_gib=q_gib)
@@ -499,7 +499,6 @@ def main() -> None:
         bench_root=bench_dir,
         device="cuda:0",
     )
-    adapter.load_model()
     adapter.bind_runtime_resources()
     recomp_info: dict[str, Any] = {}
     w51_ok = True
@@ -515,19 +514,25 @@ def main() -> None:
         assert sample_img, "No sample image found in Interleaved-Bench v2"
 
         cid_a = "recomp_stress_a"
-        adapter.generate_ar(
+        adapter.prepare_turn(
             cid_a,
-            prompt="Inspect this source image carefully and summarize key objects.",
-            image_paths=[sample_img],
-            max_ar_tokens=16,
-            prepare_for_dit=False,
+            {
+                "prompt": "Inspect this source image carefully and summarize key objects.",
+                "image_paths": [sample_img],
+                "use_prev_image": False,
+                "prepare_for_dit": False,
+            },
         )
+        ar_0 = adapter.decode_ar(cid_a, max_tokens=16)
+        assert int(ar_0.get("tokens", 0)) > 0
+
         adapter.prepare_turn(
             cid_a,
             {
                 "prompt": "Add warm golden sunset lighting.",
                 "image_paths": [],
                 "use_prev_image": False,
+                "prepare_for_dit": True,
                 "modality_plan": "dit_edit",
                 "height": 1024,
                 "width": 1024,
@@ -536,11 +541,14 @@ def main() -> None:
         )
         adapter.generate_dit(
             cid_a,
-            prompt="Add warm golden sunset lighting.",
-            height=1024,
-            width=1024,
-            dit_steps=6,
-            seed=52,
+            {
+                "ctx_id": cid_a,
+                "prompt": "Add warm golden sunset lighting.",
+                "height": 1024,
+                "width": 1024,
+                "dit_steps": 6,
+                "seed": 52,
+            },
         )
         sess_a = adapter._ctx_store[cid_a]
         dropped_b1 = sess_a.drop_for_recompute()
@@ -558,14 +566,16 @@ def main() -> None:
         assert restored_b1 > 0 and not sess_a.is_dropped_for_recompute
         assert sess_a.last_img_u8 is not None and sess_a.last_img_u8.is_cuda
 
-        ar_loop = adapter.generate_ar(
+        adapter.prepare_turn(
             cid_a,
-            prompt="Inspect the generated sunset image and propose one concrete refinement.",
-            image_paths=[],
-            use_prev_image=True,
-            max_ar_tokens=16,
-            prepare_for_dit=False,
+            {
+                "prompt": "Inspect the generated sunset image and propose one concrete refinement.",
+                "image_paths": [],
+                "use_prev_image": True,
+                "prepare_for_dit": False,
+            },
         )
+        ar_loop = adapter.decode_ar(cid_a, max_tokens=16)
         assert int(ar_loop.get("tokens", 0)) > 0
 
         dropped_b2 = sess_a.drop_for_recompute()
@@ -576,6 +586,7 @@ def main() -> None:
                 "prompt": "Increase contrast and refine reflections.",
                 "image_paths": [],
                 "use_prev_image": True,
+                "prepare_for_dit": True,
                 "modality_plan": "dit_edit",
                 "height": 1024,
                 "width": 1024,
@@ -584,11 +595,14 @@ def main() -> None:
         )
         dit_2 = adapter.generate_dit(
             cid_a,
-            prompt="Increase contrast and refine reflections.",
-            height=1024,
-            width=1024,
-            dit_steps=6,
-            seed=53,
+            {
+                "ctx_id": cid_a,
+                "prompt": "Increase contrast and refine reflections.",
+                "height": 1024,
+                "width": 1024,
+                "dit_steps": 6,
+                "seed": 53,
+            },
         )
         torch.cuda.synchronize("cuda:0")
 

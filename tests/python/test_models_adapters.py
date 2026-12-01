@@ -1906,7 +1906,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             pass
 
     def _run_plan(policy_name: str, *, with_pager: bool, free_mib: int, quota_mib: float | None = None) -> dict[str, Any]:
-        ov: dict[str, Any] = {}
+        ov: dict[str, Any] = {"preemption_mode": "non_preemptive"}
         if quota_mib is not None:
             ov["gpu_memory_quota_mib"] = float(quota_mib)
         pol = EnginePolicyConfig.from_preset(policy_name, num_gpus=8, **ov)
@@ -1918,8 +1918,13 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
         ad.interceptor = _FakeInterceptor()
         ad.vmm = None
         ad._should_scope_vae_fn = None
+        ad._max_pytorch_reserved_mib = 0.0
+        ad._max_reserved_mib = 0.0
         ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
         ad._update_hwm = lambda: None  # type: ignore[method-assign]
+        ad.resident_alpha = lambda: 1.0  # type: ignore[method-assign]
+        ad._vmm_physical_pool_mib = lambda: float(ad._vmm_initial_pool_mib)  # type: ignore[method-assign]
+        ad.reported_kv_free_bytes = lambda: 0  # type: ignore[method-assign]
 
         orig_vmm = bagel_mod.TriPoolVMM
         orig_avail = torch.cuda.is_available

@@ -584,30 +584,102 @@ class VmmNaiveCache:
             return min(half_b, max(0, int(region_mapped_b)))
         return max(0, int(region_mapped_b))
 
+    def _collect_resident_rids_and_valid_bytes(self) -> tuple[list[int], list[int]]:
+        """Return deduplicated `(rids, valid_bytes)` for all currently resident (non-swapped) VMM regions."""
+        rids: list[int] = []
+        vbytes: list[int] = []
+        if self._closed or self.vmm is None or getattr(self.vmm, "_closed", False):
+            return rids, vbytes
+        is_swapped_fn = getattr(self.vmm, "kv_region_is_swapped", None)
+        seen_rids: set[int] = set()
+        for rid in self._region_ids.values():
+            if rid in seen_rids:
+                continue
+            seen_rids.add(rid)
+            if callable(is_swapped_fn) and is_swapped_fn(rid):
+                continue
+            rids.append(int(rid))
+            vbytes.append(self._valid_bytes_for_rid(rid))
+        return rids, vbytes
+
+    def _rollback_failed_swap_in_vmm_state(
+        self,
+        *,
+        prev_pinned: bool,
+        prev_thinking: bool,
+        prev_c_evictable: bool,
+    ) -> None:
+        """Restore Python & C++ VMM pin/thinking/evictable state after a failed `mark_active` or `swap_in_async`."""
+        self._is_pinned_active = prev_pinned
+        self._is_thinking = prev_thinking
+        self._c_evictable = prev_c_evictable
+        if self._closed or self.vmm is None or getattr(self.vmm, "_closed", False):
+            return
+        # Flush queued rollback swap-outs FIRST so partially restored fine pages return immediately
+        # to `free_fine_handles_` and `kv_region_is_swapped(rid)` reflects the final region state.
+        flush_fn = getattr(self.vmm, "flush_kv_swaps", None)
+        if callable(flush_fn):
+            try:
+                flush_fn()
+            except Exception:
+                pass
+        if self._session_id > 0:
+            if prev_thinking and hasattr(self.vmm, "kv_session_mark_thinking"):
+                try:
+                    rids, vbytes = self._collect_resident_rids_and_valid_bytes()
+                    self._c_evictable = bool(rids)
+                    self.vmm.kv_session_mark_thinking(
+                        self._session_id,
+                        rids,
+                        vbytes,
+                        trigger_watermark=False,
+                        stream_ptr=0,
+                    )
+                except Exception:
+                    pass
+            elif not prev_pinned and hasattr(self.vmm, "kv_session_set_pinned"):
+                try:
+                    self.vmm.kv_session_set_pinned(self._session_id, False)
+                except Exception:
+                    pass
+
     def mark_active(self, stream_ptr: int | None = None) -> None:
         """Pin this session's KV on GPU during an active AR/DiT turn and swap in if parked."""
         self.flush_fast_ar_if_dirty()
+        prev_pinned = self._is_pinned_active
+        prev_thinking = self._is_thinking
+        prev_c_evictable = self._c_evictable
         self._is_pinned_active = True
         self._is_thinking = False
         self._touch_access()
-        self._ensure_cow_parent_resident_if_any()
-        if self._closed or self.vmm is None:
-            return
-        eff_s = self._resolve_stream_ptr(stream_ptr)
-        if self._session_id > 0 and hasattr(self.vmm, "kv_session_mark_active"):
-            was_swapped = self.is_swapped
-            self.vmm.kv_session_mark_active(self._session_id, stream_ptr=eff_s)
-            self._c_evictable = False
-            if was_swapped:
-                for key, rid in list(self._region_ids.items()):
-                    region_mapped = int(self.vmm.kv_region_mapped_bytes(rid))
-                    slot_mapped = self._effective_slot_mapped_bytes(key, region_mapped)
-                    self._mapped_bytes[key] = slot_mapped
-                    self._refresh_layer_view_from_capacity(key, rid, slot_mapped)
-                self._swapped_flag = False
-            return
-        if self.is_swapped:
-            self.ensure_resident(stream_ptr=stream_ptr)
+        try:
+            self._ensure_cow_parent_resident_if_any()
+            if self._closed or self.vmm is None:
+                return
+            eff_s = self._resolve_stream_ptr(stream_ptr)
+            if self._session_id > 0 and hasattr(self.vmm, "kv_session_mark_active"):
+                was_swapped = self.is_swapped
+                self.vmm.kv_session_mark_active(self._session_id, stream_ptr=eff_s)
+                self._c_evictable = False
+                if was_swapped:
+                    for key, rid in list(self._region_ids.items()):
+                        region_mapped = int(self.vmm.kv_region_mapped_bytes(rid))
+                        slot_mapped = self._effective_slot_mapped_bytes(key, region_mapped)
+                        self._mapped_bytes[key] = slot_mapped
+                        self._refresh_layer_view_from_capacity(key, rid, slot_mapped)
+                    self._swapped_flag = False
+                return
+            if self.is_swapped:
+                self.ensure_resident(stream_ptr=stream_ptr)
+        except BaseException:
+            # Roll back partial active/pinned/evictable state cleanly so a failed swap-in never leaves
+            # the session stuck pinned, leaks partially restored fine pages, or strips `evictable`.
+            self._rollback_failed_swap_in_vmm_state(
+                prev_pinned=prev_pinned,
+                prev_thinking=prev_thinking,
+                prev_c_evictable=prev_c_evictable,
+            )
+            raise
 
     def mark_thinking(self, trigger_watermark_check: bool = True, stream_ptr: int | None = None) -> int:
         """Mark session as inactive (inter-turn user think time) and optionally run high-watermark eviction."""
@@ -619,16 +691,7 @@ class VmmNaiveCache:
             return 0
         eff_s = self._resolve_stream_ptr(stream_ptr)
         if self._session_id > 0 and hasattr(self.vmm, "kv_session_mark_thinking"):
-            rids: list[int] = []
-            vbytes: list[int] = []
-            seen_rids: set[int] = set()
-            for rid in self._region_ids.values():
-                if rid in seen_rids:
-                    continue
-                seen_rids.add(rid)
-                if not self.vmm.kv_region_is_swapped(rid):
-                    rids.append(int(rid))
-                    vbytes.append(self._valid_bytes_for_rid(rid))
+            rids, vbytes = self._collect_resident_rids_and_valid_bytes()
             if rids:
                 self._c_evictable = True
             return int(
@@ -696,7 +759,10 @@ class VmmNaiveCache:
         if self._closed or self.vmm is None or getattr(self.vmm, "_closed", False) or not self.is_swapped:
             return 0
         was_pinned = self._is_pinned_active
+        was_thinking = self._is_thinking
+        was_c_evictable = self._c_evictable
         eff_stream = self._resolve_stream_ptr(stream_ptr)
+        failed = False
         try:
             swapped_rids = {rid for rid in self._region_ids.values() if self.vmm.kv_region_is_swapped(rid)}
             restored_bytes = 0
@@ -732,8 +798,17 @@ class VmmNaiveCache:
             self._is_thinking = False
             self._touch_access()
             return restored_bytes
+        except BaseException:
+            failed = True
+            self._rollback_failed_swap_in_vmm_state(
+                prev_pinned=was_pinned,
+                prev_thinking=was_thinking,
+                prev_c_evictable=was_c_evictable,
+            )
+            raise
         finally:
-            self._sync_vmm_pinned(was_pinned)
+            if not failed:
+                self._sync_vmm_pinned(was_pinned)
 
     def ensure_resident(self, stream_ptr: int | None = None) -> bool:
         """Ensure all K/V regions are mapped on GPU (no-op if already resident)."""

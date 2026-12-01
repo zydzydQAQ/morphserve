@@ -817,3 +817,156 @@ def test_cfg_interval_branch_split_prevents_nocfg_ema_pollution_and_tracks_batch
     sched._run_ar_microbatch([ta])
     assert ta.max_batch_width == 2
     assert sched.ar_batch_width_step_counts.get(1) == 1
+
+
+def test_preemption_session_should_defer_admit_oom_defers_to_rejected_cmds_with_bound() -> None:
+    """Verify `PreemptionSession(..., should_defer_admit_oom=...)` defers un-admitted VMM OOM
+    commands cleanly to `rejected_cmds` without aborting them or sibling commands, and aborts once
+    the deferral bound is reached."""
+    from morphserve._core import VmmOutOfMemoryError
+
+    pipe = _make_pure_python_stub_pipeline(num_layers=8)
+    sched = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk")
+
+    inbox = [
+        {"cmd_id": "ar_defer", "ctx_id": "c1", "max_ar_tokens": 1},
+        {"cmd_id": "ar_capped", "ctx_id": "c2", "max_ar_tokens": 1, "_preempt_oom_defer_count": 2},
+        {"cmd_id": "ar_ok", "ctx_id": "c3", "max_ar_tokens": 1},
+    ]
+    aborted: list[str] = []
+    completed: list[str] = []
+
+    def _poll() -> list[dict[str, Any]]:
+        out = list(inbox)
+        inbox.clear()
+        return out
+
+    def _admit(cmd: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, str]:
+        if cmd["cmd_id"] in ("ar_defer", "ar_capped"):
+            raise VmmOutOfMemoryError("TriPool physical pool reached max_pool_bytes cap for KV page")
+        t = ArDecodeTask(
+            req_id=str(cmd["cmd_id"]),
+            kv_cache=None,
+            curr_tokens=None,
+            pos_ids=None,
+            max_tokens=1,
+            end_token_id=None,
+            tpot_slo_ms=100.0,
+            arrival_time_s=now_s,
+            last_step_time_s=now_s,
+        )
+        t.finished = True
+        return t, str(cmd["cmd_id"])
+
+    def _should_defer(cmd: dict[str, Any], exc: BaseException) -> bool:
+        cnt = int(cmd.get("_preempt_oom_defer_count", 0))
+        if isinstance(exc, VmmOutOfMemoryError) and cnt < 2:
+            cmd["_preempt_oom_defer_count"] = cnt + 1
+            return True
+        return False
+
+    with PreemptionSession(
+        sched,
+        poll_cmds=_poll,
+        admit_cmd=_admit,
+        on_complete=lambda _t, h: completed.append(h),
+        on_abort_cmd=lambda cmd, _exc: aborted.append(str(cmd["cmd_id"])),
+        on_oom_reclaim=lambda _tasks: 0,
+        should_defer_admit_oom=_should_defer,
+    ) as ps:
+        sched.admit_due_arrivals(sched.begin_session_clock())
+        assert [c["cmd_id"] for c in ps.rejected_cmds] == ["ar_defer"]
+        assert ps.rejected_cmds[0]["_preempt_oom_defer_count"] == 1
+        assert aborted == ["ar_capped"]
+        ps.drain(stop_polling_after=True)
+    assert completed == ["ar_ok"]
+
+
+def test_preemption_session_strict_drain_gates_deferred_and_worker_separates_serial_late_cmds() -> None:
+    """Verify:
+    (1) `PreemptionSession(..., can_poll_cmds=..., enforce_admit_gate_on_drain=True)` never polls
+        brand-new heavy AR commands during `drain()` and enforces `can_admit_cmd` on queued
+        `_deferred_cmds` (routing infeasible ones to `rejected_cmds` without aborting or looping), and
+    (2) `WorkerRuntime._drain_late_preempt_cmds()` runs deferred serial multimodal commands one-by-one
+        while still batching pure-text AR commands together."""
+    import queue as _q
+    from morphserve.engine.worker_runtime import WorkerRuntime
+
+    pipe = _make_pure_python_stub_pipeline(num_layers=8)
+    sched = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk")
+
+    late_inbox = [{"cmd_id": "ar_late_not_polled", "ctx_id": "c_late", "image_paths": ["x.png"]}]
+    admitted: list[str] = []
+    aborted: list[str] = []
+
+    def _poll() -> list[dict[str, Any]]:
+        out = list(late_inbox)
+        late_inbox.clear()
+        return out
+
+    def _admit(cmd: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, str]:
+        admitted.append(str(cmd["cmd_id"]))
+        t = ArDecodeTask(
+            req_id=str(cmd["cmd_id"]),
+            kv_cache=None,
+            curr_tokens=None,
+            pos_ids=None,
+            max_tokens=1,
+            end_token_id=None,
+            tpot_slo_ms=100.0,
+            arrival_time_s=now_s,
+            last_step_time_s=now_s,
+        )
+        t.finished = True
+        return t, str(cmd["cmd_id"])
+
+    with PreemptionSession(
+        sched,
+        poll_cmds=_poll,
+        admit_cmd=_admit,
+        can_poll_cmds=lambda: True,
+        can_admit_cmd=lambda cmd: not bool(cmd.get("image_paths")),
+        enforce_admit_gate_on_drain=True,
+        on_abort_cmd=lambda cmd, _exc: aborted.append(str(cmd["cmd_id"])),
+    ) as ps:
+        ps._deferred_cmds.append({"cmd_id": "ar_deferred_heavy", "ctx_id": "c_def", "image_paths": ["y.png"]})
+        ps._deferred_cmds.append({"cmd_id": "ar_deferred_light", "ctx_id": "c_lit"})
+        ps.drain(stop_polling_after=True)
+        assert [c["cmd_id"] for c in ps.rejected_cmds] == ["ar_deferred_heavy"]
+    assert admitted == ["ar_deferred_light"]
+    assert aborted == []
+    assert [c["cmd_id"] for c in late_inbox] == ["ar_late_not_polled"]
+
+    # Verify `WorkerRuntime._drain_late_preempt_cmds()` separates serial multimodal ARs from text batches.
+    executed_batches: list[list[str]] = []
+
+    class _StubAdapter:
+        def decode_ar_batch(self, cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            executed_batches.append([str(c["cmd_id"]) for c in cmds])
+            return [{"tokens": 1, "ttft_ms": 5.0} for _ in cmds]
+
+        def resident_alpha(self) -> float:
+            return 1.0
+
+        def reported_kv_free_bytes(self) -> int:
+            return 0
+
+    wr = WorkerRuntime.__new__(WorkerRuntime)
+    wr.rank = 0
+    wr.adapter = _StubAdapter()
+    wr.ar_preempt_q = _q.Queue()
+    wr.oom_count = 0
+    acks: list[dict[str, Any]] = []
+    wr._emit_ack = lambda msg: (acks.append(msg) or msg)  # type: ignore[method-assign]
+    wr._telemetry_snapshot = lambda **_kw: {}  # type: ignore[method-assign]
+
+    wr.ar_preempt_q.put({"cmd_id": "t1", "ctx_id": "c1", "prompt": "a"})
+    wr.ar_preempt_q.put({"cmd_id": "t2", "ctx_id": "c2", "prompt": "b"})
+    wr.ar_preempt_q.put({"cmd_id": "img1", "ctx_id": "c3", "prompt": "c", "image_paths": ["a.png"]})
+    wr.ar_preempt_q.put({"cmd_id": "img2", "ctx_id": "c4", "prompt": "d", "use_prev_image": True})
+    wr.ar_preempt_q.put({"cmd_id": "t3", "ctx_id": "c5", "prompt": "e"})
+
+    assert wr._drain_late_preempt_cmds() is True
+    assert executed_batches == [["t1", "t2"], ["img1"], ["img2"], ["t3"]]
+    assert [a["cmd_id"] for a in acks] == ["t1", "t2", "img1", "img2", "t3"]
+    assert all(a["status"] == "ok" and a["preempted_mid_dit"] is False for a in acks)

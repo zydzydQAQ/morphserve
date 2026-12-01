@@ -381,21 +381,23 @@ def build_static_split_configs(num_gpus: int = 8, **overrides: Any) -> list[tupl
 def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:
     """Empirically grounded non-PyTorch CUDA/cuBLAS/cuDNN/NCCL + pinned-DMA/VMM reserve for BAGEL quotas.
 
-    Exact decomposition of live 8xA100 `ms-r1-4ae3377-quota34g-8g` hardware NVML peaks:
+    Exact decomposition of live A100 hardware NVML peaks:
       - 7-worker GPU-0 stray context bloat (eliminated by `CUDA_VISIBLE_DEVICES` isolation): `3,476.9 MiB`.
+      - 1-GPU CUDA/cuBLAS/cuDNN + TriPool-VMM (`15ba57e` 33-34 GiB live probe): `1,066.4 MiB` (`1,040.4 MiB` non-VMM).
       - Non-GPU-0 base CUDA/cuBLAS/cuDNN context (`monolithic_dp`, no NCCL/swap): `1,114.4 MiB`.
       - Non-GPU-0 CUDA + NCCL (`static_nccl_fission`, no swap): `1,232.4 MiB` (`+118 MiB` NCCL).
       - Non-GPU-0 CUDA + host-pinned KV swap (`monolithic_kv_swap` at `q=0.80`): `1,352.4 MiB`.
       - Non-GPU-0 CUDA + NCCL + TriPool-VMM + pinned memfd/KV swap (`morphserve` at `q=0.80`): `1,404.4 MiB`.
-    Deducting `1,408 MiB` (non-VMM) / `1,536 MiB` (VMM) on 2..8 GPUs (`1,152 / 1,280 MiB` on 1 GPU,
+    Deducting `1,408 MiB` (non-VMM) / `1,472 MiB` (VMM) on 2..8 GPUs (`1,152 / 1,216 MiB` on 1 GPU,
     `+32 MiB/GPU` above 8 GPUs) keeps hardware NVML strictly `<= quota_limit_mib` on every GPU across
-    ALL policies (`morphserve` at 34 GiB: `19,456 + 13,824 + 1,404 = 34,684 <= 34,816 MiB` with
-    `1,280 MiB` fine KV; `monolithic_kv_swap`: `33,408 + 1,352 = 34,760 <= 34,816 MiB`).
+    ALL policies (`morphserve` at 34 GiB: `19,392 + 13,952 + 1,404.4 = 34,748.4 <= 34,816 MiB` on 8-GPU
+    and `19,648 + 13,952 + 1,066.4 = 34,666.4 <= 34,816 MiB` on 1-GPU with `1,408 MiB` fine KV;
+    `monolithic_kv_swap`: `33,408 + 1,352 = 34,760 <= 34,816 MiB`).
     """
     n = max(1, int(num_gpus))
     if n < 2:
-        return 1280.0 if use_tripool_vmm else 1152.0
-    base = 1536.0 if use_tripool_vmm else 1408.0
+        return 1216.0 if use_tripool_vmm else 1152.0
+    base = 1472.0 if use_tripool_vmm else 1408.0
     return float(base + 32.0 * max(0, n - 8))
 
 
@@ -496,17 +498,18 @@ class WorkerBudgetPlanner:
         }
         if policy_name in ("morphserve", "morphserve_kv_recompute"):
             # Exact BAGEL `moe_gen` mirror footprint: 28 layers x 448 MiB = 12,544 MiB (12.25 GiB).
-            # Under 33-34 GiB quotas (`allow_overflow=False`), a single multi-turn 1024px session +
-            # `cfg_img_ctx` reaches ~504-952 MiB KV while all 196/196 super handles are pinned inside
-            # `generation_mode`, whereas live PyTorch reserved peaks at ~18,668 MiB:
-            #   - >=34 GiB (34,816 MiB): `fine_kv_pool_mib = 1,280` (`vmm = 13,824`, `pt_cap = 19,456`
-            #     on 8-GPU / `19,712` on 1-GPU -> +1,044 MiB above live 1-GPU PyTorch peak).
-            #   - >=33 GiB (33,792 MiB): `fine_kv_pool_mib = 1,024` (`vmm = 13,568`, `pt_cap = 18,944`
-            #     on 1-GPU / `18,688` on 8-GPU).
+            # Under 33-34 GiB quotas (`allow_overflow=False`), a single 3x1024px `multiturn_edit`
+            # session reaches ~23,985 tokens = 12 pages x 56 regions x 2 MiB = 1,344 MiB (`21 x 64 MiB`)
+            # while all 196/196 super handles are pinned inside `generation_mode`, whereas live PyTorch
+            # reserved peaks at ~19,284 MiB:
+            #   - >=34 GiB (34,816 MiB): `fine_kv_pool_mib = 1,408` (`vmm = 13,952 >= 12,544 + 1,344`,
+            #     `+64 MiB` super-handle margin; `pt_cap = 19,648` on 1-GPU / `19,392` on 8-GPU).
+            #   - >=33 GiB (33,792 MiB): `fine_kv_pool_mib = 1,024` (`vmm = 13,568`, `pt_cap = 19,008`
+            #     on 1-GPU / `18,752` on 8-GPU).
             #   - <33 GiB (e.g., 32 GiB): `fine_kv_pool_mib = 512` (`vmm = 13,056`).
             super_mib = 12544
             if quota_mib >= 34816.0:
-                fine_mib = 1280
+                fine_mib = 1408
             elif quota_mib >= 33792.0:
                 fine_mib = 1024
             else:

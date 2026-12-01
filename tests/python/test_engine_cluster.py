@@ -1708,7 +1708,7 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
     assert ov_ms["super_pool_mib"] == 12544
     assert ov_ms["fine_kv_pool_mib"] == 512
     assert ov_ms["allow_vmm_overflow"] is False
-    assert bud_ms["cuda_nccl_reserve_mib"] == 1536.0
+    assert bud_ms["cuda_nccl_reserve_mib"] == 1472.0
     assert (
         abs(
             (bud_ms["vmm_physical_pool_mib"] + bud_ms["runtime_pytorch_budget_mib"] + bud_ms["cuda_nccl_reserve_mib"])
@@ -1718,10 +1718,10 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
     )
 
     for q_gib, ngpus, exp_fine, exp_res, exp_pt in (
-        (33.0, 1, 1024, 1280.0, 18944.0),
-        (33.0, 8, 1024, 1536.0, 18688.0),
-        (34.0, 1, 1280, 1280.0, 19712.0),
-        (34.0, 8, 1280, 1536.0, 19456.0),
+        (33.0, 1, 1024, 1216.0, 19008.0),
+        (33.0, 8, 1024, 1472.0, 18752.0),
+        (34.0, 1, 1408, 1216.0, 19648.0),
+        (34.0, 8, 1408, 1472.0, 19392.0),
     ):
         ov_q, bud_q = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=ngpus, constrained_gib=q_gib)
         assert ov_q["super_pool_mib"] == 12544

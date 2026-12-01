@@ -846,6 +846,8 @@ class PreemptionSession:
         is_heavy_cmd: Callable[[dict[str, Any]], bool] | None = None,
         can_poll_cmds: Callable[[], bool] | None = None,
         can_admit_cmd: Callable[[dict[str, Any]], bool] | None = None,
+        enforce_admit_gate_on_drain: bool = False,
+        should_defer_admit_oom: Callable[[dict[str, Any], BaseException], bool] | None = None,
         drain_context_factory: Callable[[], Any] | None = None,
         init_layer_ms: float | None = None,
         preserve_layer_calibration: bool = False,
@@ -862,6 +864,8 @@ class PreemptionSession:
         self._is_heavy_cmd = is_heavy_cmd or (lambda cmd: bool(cmd.get("image_paths") or cmd.get("use_prev_image")))
         self._can_poll_cmds = can_poll_cmds
         self._can_admit_cmd = can_admit_cmd
+        self._enforce_admit_gate_on_drain = bool(enforce_admit_gate_on_drain)
+        self._should_defer_admit_oom = should_defer_admit_oom
         self._drain_context_factory = drain_context_factory
         self._init_layer_ms = init_layer_ms
         self._preserve_layer_calibration = bool(preserve_layer_calibration)
@@ -940,9 +944,13 @@ class PreemptionSession:
         tasks: list[ArDecodeTask] = []
         admitted_while_active = 0
         for idx, ar_msg in enumerate(incoming):
-            if (not self._draining) and self._can_admit_cmd is not None and (not self._can_admit_cmd(ar_msg)):
+            if (
+                (not self._draining or self._enforce_admit_gate_on_drain)
+                and self._can_admit_cmd is not None
+                and (not self._can_admit_cmd(ar_msg))
+            ):
                 # Leave command un-acked so WorkerRuntime re-queues it immediately after EXEC_DIT ACKs,
-                # preserving the enclosing intact DiT turn's SLO without dropping or stalling the AR turn.
+                # preserving the enclosing DiT turn's SLO / strict VMM headroom without aborting the AR turn.
                 self._deferred_since_s.pop(id(ar_msg), None)
                 self.rejected_cmds.append(ar_msg)
                 continue
@@ -985,6 +993,17 @@ class PreemptionSession:
                         except BaseException as retry_exc:
                             exc = retry_exc
                 if not recovered:
+                    if (
+                        self._should_defer_admit_oom is not None
+                        and _is_oom_err(exc)
+                        and self._should_defer_admit_oom(ar_msg, exc)
+                    ):
+                        # Defense-in-depth: defer un-admitted AR command (0 tokens emitted) to
+                        # `rejected_cmds` so `WorkerRuntime` re-queues it right after `EXEC_DIT`
+                        # unpins `moe_gen` and the enclosing DiT KV instead of killing the session.
+                        self._deferred_since_s.pop(id(ar_msg), None)
+                        self.rejected_cmds.append(ar_msg)
+                        continue
                     # Isolate admission failure strictly to this single AR command so the enclosing
                     # DiT turn and all sibling polled commands (`incoming[idx+1:]`) are never orphaned.
                     self._emit_cmd_abort(ar_msg, exc)

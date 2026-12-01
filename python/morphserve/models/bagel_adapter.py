@@ -25,6 +25,7 @@ from morphserve.vmm import (
     NumaMemfdMirror,
     TriPoolVMM,
     VmmNaiveCache,
+    VmmOutOfMemoryError,
 )
 from morphserve.worker import (
     ArDecodeTask,
@@ -1562,8 +1563,20 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
     def _pin_ctx_id(self, cid: str) -> None:
         with self._ctx_lock:
-            self._active_ctx_pins[cid] = self._active_ctx_pins.get(cid, 0) + 1
-            self._sync_ctx_vmm_activity(cid, active=True)
+            prev = self._active_ctx_pins.get(cid, 0)
+            self._active_ctx_pins[cid] = prev + 1
+            try:
+                self._sync_ctx_vmm_activity(cid, active=True)
+            except BaseException:
+                if prev <= 0:
+                    self._active_ctx_pins.pop(cid, None)
+                    try:
+                        self._sync_ctx_vmm_activity(cid, active=False)
+                    except Exception:
+                        pass
+                else:
+                    self._active_ctx_pins[cid] = prev
+                raise
 
     def _unpin_ctx_id(self, cid: str) -> None:
         with self._ctx_lock:
@@ -1705,6 +1718,154 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             return bool(val)
         return bool(self.pager is not None or getattr(self.policy, "kv_vmm_only", False))
 
+    def _is_strict_vmm_quota_mode(self) -> bool:
+        """True when TriPool-VMM operates under a hard physical cap (`allow_overflow=False` / quota)."""
+        if self.vmm is None:
+            return False
+        if not bool(getattr(self.policy, "allow_vmm_overflow", True)):
+            return True
+        if bool(getattr(self, "_quota_constrained", False)):
+            return True
+        if not bool(getattr(self.vmm, "allow_overflow", True)):
+            return True
+        return False
+
+    def _estimate_preempt_ar_vmm_demand_bytes(self, ar_msg: dict[str, Any]) -> int:
+        """Conservative VMM Arena-1 byte demand for admitting an incoming AR command mid-DiT.
+
+        Includes:
+          1. Page-aligned swapped-out / recompute-dropped KV bytes if `ar_msg['ctx_id']` is on host
+             (using exact per-region swapped page alignment for `VmmNaiveCache` when available).
+          2. Image ViT / deferred VAE KV increment (`>= 672 MiB` for any image-bearing AR command,
+             scaling by `336 MiB/image` for multi-image VQA, plus `pending_vae_only_paths` when
+             `prepare_for_dit=True`).
+          3. `112 MiB` (56 regions x 2 MiB) prefill + decode page growth headroom.
+        """
+        ar_cid = str(ar_msg.get("ctx_id", ""))
+        with self._ctx_lock:
+            ar_sess = self._ctx_store.get(ar_cid)
+
+        restore_b = 0
+        if ar_sess is not None and (ar_sess.is_swapped or ar_sess.is_dropped_for_recompute):
+            exact_vmm_restore_b: int | None = None
+            pkv = ar_sess.main_pkv
+            if (
+                ar_sess.is_swapped
+                and pkv is not None
+                and self.vmm is not None
+                and hasattr(pkv, "_region_ids")
+                and isinstance(getattr(pkv, "_region_ids", None), dict)
+                and bool(getattr(pkv, "_region_ids"))
+                and callable(getattr(self.vmm, "kv_region_is_swapped", None))
+                and callable(getattr(self.vmm, "kv_region_swapped_bytes", None))
+            ):
+                vmm_st = self.vmm.stats_dict() if callable(getattr(self.vmm, "stats_dict", None)) else {}
+                min_gran = max(1, int(vmm_st.get("min_granularity_bytes", 2 * MIB)))
+                seen_rids: set[int] = set()
+                tot_exact = 0
+                for rid in pkv._region_ids.values():
+                    if rid in seen_rids:
+                        continue
+                    seen_rids.add(rid)
+                    if self.vmm.kv_region_is_swapped(rid):
+                        sb = max(0, int(self.vmm.kv_region_swapped_bytes(rid)))
+                        tot_exact += max(min_gran, ((sb + min_gran - 1) // min_gran) * min_gran)
+                if tot_exact > 0:
+                    exact_vmm_restore_b = tot_exact
+            if exact_vmm_restore_b is not None:
+                restore_b = exact_vmm_restore_b
+            else:
+                raw_b = max(0, int(ar_sess.logical_bytes()))
+                if raw_b > 0:
+                    if raw_b <= 56 * MIB:
+                        restore_b = 56 * MIB
+                    else:
+                        restore_b = ((raw_b + 112 * MIB - 1) // (112 * MIB)) * (112 * MIB)
+
+        raw_imgs = ar_msg.get("image_paths")
+        if isinstance(raw_imgs, str):
+            n_explicit_imgs = 1 if raw_imgs else 0
+        else:
+            n_explicit_imgs = len(raw_imgs or ())
+        n_pending_vae = (
+            len(ar_sess.pending_vae_only_paths)
+            if (ar_sess is not None and bool(ar_msg.get("prepare_for_dit", False)))
+            else 0
+        )
+        n_imgs = n_explicit_imgs + (1 if ar_msg.get("use_prev_image") else 0) + n_pending_vae
+        img_b = max(672 * MIB, n_imgs * 336 * MIB) if n_imgs > 0 else 0
+
+        page_headroom_b = 112 * MIB
+        return restore_b + img_b + page_headroom_b
+
+    def _available_mid_dit_vmm_bytes(self, *, enclosing_ctx_id: str, ar_ctx_id: str) -> int:
+        """Return currently free VMM KV bytes + reclaimable unpinned thinking-KV bytes mid-DiT.
+
+        Strictly excludes pinned `moe_gen` expert handles (including missing handles reserved for
+        in-flight prefetch), the pinned enclosing DiT session, active in-flight preempted AR sessions,
+        and `ar_ctx_id` itself.
+        """
+        if self.vmm is None:
+            return 0
+        vmm_st = self.vmm.stats_dict()
+        if "kv_dit_headroom_bytes" in vmm_st:
+            free_vmm_b = max(0, int(vmm_st["kv_dit_headroom_bytes"]))
+        elif "fine_pool_free_pages" in vmm_st:
+            min_gran = max(1, int(vmm_st.get("min_granularity_bytes", 2 * MIB)))
+            super_b = max(1, int(vmm_st.get("super_handle_bytes", int(self.policy.super_handle_mib) * MIB)))
+            fine_free_b = max(0, int(vmm_st.get("fine_pool_free_pages", 0))) * min_gran
+            super_free_h = max(0, int(vmm_st.get("super_pool_free_handles", 0)))
+            missing_exp_h = 0
+            if self.pager is not None and "expert_mapped_handles_current" in vmm_st:
+                num_exp_layers = int(getattr(self.pager, "num_layers", 0) or 0)
+                stride_b = int(getattr(self.pager, "layer_stride_bytes", 0) or 0)
+                if num_exp_layers > 0 and stride_b > 0:
+                    full_exp_h = num_exp_layers * ((stride_b + super_b - 1) // super_b)
+                    missing_exp_h = max(0, full_exp_h - int(vmm_st["expert_mapped_handles_current"]))
+            free_vmm_b = fine_free_b + max(0, super_free_h - missing_exp_h) * super_b
+        else:
+            free_vmm_b = max(0, int(vmm_st.get("pool_free_bytes", 0)))
+
+        reclaimable_b = 0
+        auto_swap = self._auto_idle_kv_swap_enabled()
+        if auto_swap or (not self._kv_recompute_enabled()):
+            with self._ctx_lock:
+                excluded = {enclosing_ctx_id, ar_ctx_id} | {
+                    cid for cid, cnt in self._active_ctx_pins.items() if cnt > 0
+                }
+                for cid, sess in self._ctx_store.items():
+                    if cid in excluded or cid.startswith("__warm_"):
+                        continue
+                    if not sess.has_live_main_kv():
+                        continue
+                    pkv = sess.main_pkv
+                    if pkv is None or not (
+                        isinstance(pkv, VmmNaiveCache) or bool(getattr(pkv, "uses_vmm_backing", False))
+                    ):
+                        continue
+                    if bool(getattr(pkv, "is_pinned_active", False)):
+                        continue
+                    if (not auto_swap) and (not bool(getattr(pkv, "is_thinking", False))):
+                        continue
+                    mapped_val = getattr(pkv, "mapped_bytes", None)
+                    if callable(mapped_val):
+                        sess_b = int(mapped_val())
+                    elif isinstance(mapped_val, (int, float)):
+                        sess_b = int(mapped_val)
+                    else:
+                        sess_b = int(sess.logical_bytes())
+                    reclaimable_b += max(0, sess_b)
+        return free_vmm_b + reclaimable_b
+
+    def _has_mid_dit_vmm_headroom_for_ar(self, ar_msg: dict[str, Any], *, enclosing_ctx_id: str) -> bool:
+        """Check whether strict-quota TriPool-VMM can safely admit `ar_msg` while `moe_gen` + `enclosing_ctx_id` are pinned."""
+        if not self._is_strict_vmm_quota_mode():
+            return True
+        ar_cid = str(ar_msg.get("ctx_id", ""))
+        demand_b = self._estimate_preempt_ar_vmm_demand_bytes(ar_msg)
+        avail_b = self._available_mid_dit_vmm_bytes(enclosing_ctx_id=enclosing_ctx_id, ar_ctx_id=ar_cid)
+        return avail_b >= demand_b
+
     def _release_naive_hold(self, ctx_id: str | None = None, *, force: bool = False) -> None:
         if ctx_id is not None:
             self._naive_offload_held_ctx_ids.discard(ctx_id)
@@ -1835,6 +1996,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         reserve_tokens: int,
         *,
         exclude_ctx_ids: Iterable[str] = (),
+        raise_on_vmm_oom: bool = False,
     ) -> None:
         """Enable fast pre-reserved AR decode mode with OOM reclaim + clean demand-paged fallback."""
         if not callable(getattr(pkv, "set_fast_ar_mode", None)):
@@ -1850,6 +2012,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             except BaseException as exc2:
                 if is_oom_exception(exc2):
                     pkv.set_fast_ar_mode(False)
+                    if raise_on_vmm_oom and isinstance(exc2, VmmOutOfMemoryError):
+                        raise
                 else:
                     raise
 
@@ -2964,7 +3128,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     if partial is not None:
                         partial.close()
                 if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,), exc=exc):
-                    return self._prepare_turn_inner(ctx_id, cmd)
+                    try:
+                        return self._prepare_turn_inner(ctx_id, cmd)
+                    except BaseException:
+                        if not had_entry:
+                            partial = self._ctx_store.pop(ctx_id, None)
+                            if partial is not None:
+                                partial.close()
+                        raise
                 raise
 
     def decode_ar(self, ctx_id: str, max_tokens: int) -> dict[str, Any]:
@@ -3383,11 +3554,47 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     loaded_layers += int(self.num_expert_layers)
                     h2d_weight_bytes += int(getattr(self.naive_offloader, "total_bytes", 0))
 
+            strict_vmm_quota = self._is_strict_vmm_quota_mode()
+
             def _admit_preempt_cmd(ar_msg: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, tuple[str, str, BagelSessionContext]]:
                 ar_cid = str(ar_msg["ctx_id"])
-                self._pin_ctx_id(ar_cid)
+                with self._ctx_lock:
+                    existing_ar = self._ctx_store.get(ar_cid)
+                    had_entry_before = existing_ar is not None
+                    was_dropped_for_recompute = bool(existing_ar.is_dropped_for_recompute) if existing_ar is not None else False
+                    pre_seq_len = 0
+                    pre_kv_lens: list[int] | None = None
+                    pre_ropes: list[int] | None = None
+                    if existing_ar is not None:
+                        if existing_ar.main_ctx is not None:
+                            pre_seq_len = existing_ar.main_seq_len()
+                            pre_kv_lens = list(existing_ar.main_ctx["kv_lens"])
+                            pre_ropes = list(existing_ar.main_ctx["ropes"])
+                        elif existing_ar._swapped_host_bundle is not None:
+                            m_branch = (existing_ar._swapped_host_bundle.get("branches") or {}).get("main_ctx")
+                            if m_branch is not None and isinstance(m_branch[0], dict):
+                                m_meta = m_branch[0]
+                                pre_kv_lens = list(m_meta.get("kv_lens") or [0])
+                                pre_ropes = list(m_meta.get("ropes") or [0])
+                                for lspec in m_meta.get("layers") or ():
+                                    if lspec is not None and lspec[0]:
+                                        pre_seq_len = int(lspec[0][0])
+                                        break
+                    pre_replay_len = len(existing_ar.replay_events) if existing_ar is not None else 0
+                    pre_pending_vae = list(existing_ar.pending_vae_only_paths) if existing_ar is not None else []
+                    pre_split_idx = int(existing_ar._last_dit_cfg_split_idx) if existing_ar is not None else -1
+                    pre_dit_prompt = existing_ar._last_dit_prompt if existing_ar is not None else None
+                    pre_had_cfg = bool(
+                        existing_ar is not None
+                        and (existing_ar.cfg_text_ctx is not None or existing_ar.cfg_img_ctx is not None)
+                    )
+                pinned = False
+                prepared_ok = False
                 try:
+                    self._pin_ctx_id(ar_cid)
+                    pinned = True
                     self.prepare_turn(ar_cid, ar_msg)
+                    prepared_ok = True
                     ar_session = self._ctx_store[ar_cid]
                     assert ar_session.main_ctx is not None
                     ar_ctx = ar_session.main_ctx
@@ -3395,6 +3602,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         ar_ctx["kv_lens"], ar_ctx["ropes"], self.pipeline.new_token_ids
                     )
                     start_tok_gpu = st["packed_start_tokens"].to(self.device)
+                    pos_ids_gpu = st["packed_query_position_ids"].to(self.device)
                     start_tok_int = int(st["packed_start_tokens"].reshape(-1)[0].item())
                     max_ar_toks = max(1, int(ar_msg.get("max_ar_tokens", 32)))
                     pkv_ar = ar_ctx["past_key_values"]
@@ -3402,13 +3610,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         pkv_ar,
                         reserve_tokens=max_ar_toks + 4,
                         exclude_ctx_ids=(ctx_id, ar_cid),
+                        raise_on_vmm_oom=strict_vmm_quota,
                     )
                     arr_s = self.normalized_enqueue_time_s(ar_msg, default_s=now_s)
                     task = ArDecodeTask(
                         req_id=str(ar_msg["cmd_id"]),
                         kv_cache=pkv_ar,
                         curr_tokens=start_tok_gpu,
-                        pos_ids=st["packed_query_position_ids"].to(self.device),
+                        pos_ids=pos_ids_gpu,
                         max_tokens=max_ar_toks,
                         end_token_id=self.pipeline.new_token_ids["eos_token_id"],
                         tpot_slo_ms=float(ar_msg.get("tpot_slo_ms", self.policy.ar_tpot_slo_ms)),
@@ -3418,7 +3627,35 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     task.last_step_time_s = task.arrival_time_s
                     return task, (str(ar_msg["cmd_id"]), ar_cid, ar_session)
                 except BaseException:
-                    self._unpin_ctx_id(ar_cid)
+                    if prepared_ok:
+                        if not had_entry_before:
+                            with self._ctx_lock:
+                                partial_ar = self._ctx_store.pop(ar_cid, None)
+                            if partial_ar is not None:
+                                partial_ar.close()
+                        else:
+                            cur_ar = self._ctx_store.get(ar_cid)
+                            if cur_ar is not None:
+                                cur_pkv = cur_ar.main_pkv
+                                if cur_pkv is not None and callable(getattr(cur_pkv, "invalidate_fast_ar", None)):
+                                    try:
+                                        cur_pkv.invalidate_fast_ar()
+                                    except Exception:
+                                        pass
+                                if bool(ar_msg.get("prepare_for_dit", False)) and not pre_had_cfg:
+                                    cur_ar.drop_cfg_branches()
+                                del cur_ar.replay_events[pre_replay_len:]
+                                cur_ar.pending_vae_only_paths = pre_pending_vae
+                                cur_ar._last_dit_cfg_split_idx = pre_split_idx
+                                cur_ar._last_dit_prompt = pre_dit_prompt
+                                if pre_kv_lens is not None and pre_ropes is not None and cur_ar.main_ctx is not None:
+                                    cur_ar.rollback_main_kv(pre_seq_len)
+                                    cur_ar.main_ctx["kv_lens"] = pre_kv_lens
+                                    cur_ar.main_ctx["ropes"] = pre_ropes
+                                elif was_dropped_for_recompute and cur_ar.main_ctx is not None:
+                                    cur_ar.drop_for_recompute(device=self.device)
+                    if pinned:
+                        self._unpin_ctx_id(ar_cid)
                     raise
 
             def _complete_preempt_task(task: ArDecodeTask, handle: tuple[str, str, BagelSessionContext]) -> None:
@@ -3561,6 +3798,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 return _remaining_dit_slack_ms() >= 900.0
 
             def _can_admit_preempt_cmd(ar_msg: dict[str, Any]) -> bool:
+                # Under strict VMM quota (`allow_vmm_overflow=False`), defer incoming AR commands
+                # whose KV restore + image ViT + decode page demand exceeds free VMM fine-pool +
+                # reclaimable unpinned thinking-KV bytes so they run post-DiT once `moe_gen` and
+                # `ctx_id` unpin, instead of throwing `VmmOutOfMemoryError` mid-DiT.
+                if strict_vmm_quota and not self._has_mid_dit_vmm_headroom_for_ar(
+                    ar_msg, enclosing_ctx_id=ctx_id
+                ):
+                    return False
                 if not dit_slo_intact:
                     return True
                 rem_slack = _remaining_dit_slack_ms()
@@ -3581,6 +3826,50 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 safety_margin_ms = 800.0 if ar_intact else 2000.0
                 return rem_slack >= (est_marginal_ms + safety_margin_ms)
 
+            def _should_defer_preempt_admit_oom(ar_msg: dict[str, Any], exc: BaseException) -> bool:
+                if bool(ar_msg.get("_oom_failed_outside_dit", False)):
+                    return False
+                max_deferrals = 2
+                defer_cnt = int(ar_msg.get("_preempt_oom_defer_count", 0))
+                if defer_cnt >= max_deferrals:
+                    return False
+                is_vmm_oom = isinstance(exc, VmmOutOfMemoryError)
+                if (not is_vmm_oom) and (not strict_vmm_quota):
+                    return False
+                ar_msg["_preempt_oom_defer_count"] = defer_cnt + 1
+                ar_cid = str(ar_msg.get("ctx_id", ""))
+                if (
+                    strict_vmm_quota
+                    and self._auto_idle_kv_swap_enabled()
+                    and ar_cid
+                    and ar_cid != ctx_id
+                ):
+                    with self._ctx_lock:
+                        ar_sess_cur = self._ctx_store.get(ar_cid)
+                        ar_unpinned = self._active_ctx_pins.get(ar_cid, 0) <= 0
+                    if ar_sess_cur is not None and ar_unpinned and ar_sess_cur.has_live_main_kv():
+                        try:
+                            if self._kv_recompute_enabled():
+                                ar_sess_cur.drop_for_recompute(device=self.device)
+                            elif isinstance(ar_sess_cur.main_pkv, VmmNaiveCache):
+                                ar_sess_cur.swap_out(
+                                    vmm=self.vmm,
+                                    use_cow=self.policy.use_module3_cow_loopback,
+                                )
+                        except Exception:
+                            pass
+                if self.vmm is not None:
+                    flush_fn = getattr(self.vmm, "flush_kv_swaps", None)
+                    if callable(flush_fn):
+                        try:
+                            flush_fn()
+                        except Exception:
+                            pass
+                if is_cuda:
+                    self._update_hwm()
+                    torch.cuda.empty_cache()
+                return True
+
             def _make_preempt_session() -> PreemptionSession:
                 return PreemptionSession(
                     self.sched,
@@ -3592,8 +3881,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     on_abort_cmd=_abort_preempt_cmd,
                     on_oom_reclaim=_reclaim_for_preempt if self._auto_idle_kv_swap_enabled() else None,
                     is_heavy_cmd=_is_heavy_preempt_cmd,
-                    can_poll_cmds=_can_poll_preempt_cmds if dit_slo_intact else None,
-                    can_admit_cmd=_can_admit_preempt_cmd if dit_slo_intact else None,
+                    can_poll_cmds=_can_poll_preempt_cmds if (dit_slo_intact or strict_vmm_quota) else None,
+                    can_admit_cmd=_can_admit_preempt_cmd if (dit_slo_intact or strict_vmm_quota) else None,
+                    enforce_admit_gate_on_drain=strict_vmm_quota,
+                    should_defer_admit_oom=_should_defer_preempt_admit_oom,
                     drain_context_factory=lambda: torch.autocast(
                         device_type=dev_type, enabled=is_cuda, dtype=torch.bfloat16
                     ),

@@ -1782,7 +1782,7 @@ def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swap
     )
     assert ov_p["fine_kv_pool_mib"] == 1024
     assert ov_p["allow_vmm_overflow"] is False
-    assert bud_p["cuda_nccl_reserve_mib"] == 1536.0
+    assert bud_p["cuda_nccl_reserve_mib"] == 1472.0
     assert bud_p["runtime_total_nvml_budget_mib"] == 34816.0
     assert (
         abs(
@@ -2051,28 +2051,37 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     assert plan_prism["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_prism["prefer_kv_swap_over_expert_evict"] is False
 
-    # 3. Explicit 34 GiB BAGEL MorphServe quota (8-GPU): exact 12,544 MiB super + 1,280 MiB fine + 1,536 MiB reserve.
+    # 3. Explicit 34 GiB BAGEL MorphServe quota (8-GPU & 1-GPU): exact 12,544 MiB super + 1,408 MiB fine
+    #    (`vmm = 13,952 MiB >= 12,544 + 1,344` for 3x1024px multiturn_edit) + 1,472 / 1,216 MiB VMM reserve.
     plan_q34, vmm_q34, ad_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=34.0, num_gpus=8)
     assert plan_q34["quota_constrained"] is True
     assert plan_q34["allow_overflow"] is False
     assert plan_q34["super_pool_mib"] == 12544
-    assert plan_q34["fine_kv_pool_mib"] == 1280
-    assert plan_q34["vmm_physical_pool_mib"] == 13824
-    assert plan_q34["cuda_nccl_reserve_mib"] == 1536.0
-    assert plan_q34["pytorch_cap_mib"] == pytest.approx(34816.0 - 13824.0 - 1536.0, abs=0.1)
+    assert plan_q34["fine_kv_pool_mib"] == 1408
+    assert plan_q34["vmm_physical_pool_mib"] == 13952
+    assert plan_q34["cuda_nccl_reserve_mib"] == 1472.0
+    assert plan_q34["pytorch_cap_mib"] == pytest.approx(19392.0, abs=0.1)
     assert plan_q34["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q34["prefer_kv_swap_over_expert_evict"] is False
     assert ad_q34._should_scope_vae_fn(True) is True
     assert ad_q34._should_scope_vae_fn(False) is True
 
-    # 3b. Explicit 33 GiB BAGEL MorphServe quota (1-GPU): 12,544 super + 1,024 fine + 1,280 reserve -> 18,944 PT cap.
+    plan_q34_1g, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, quota_gib=34.0, num_gpus=1)
+    assert plan_q34_1g["quota_constrained"] is True
+    assert plan_q34_1g["super_pool_mib"] == 12544
+    assert plan_q34_1g["fine_kv_pool_mib"] == 1408
+    assert plan_q34_1g["vmm_physical_pool_mib"] == 13952
+    assert plan_q34_1g["cuda_nccl_reserve_mib"] == 1216.0
+    assert plan_q34_1g["pytorch_cap_mib"] == pytest.approx(19648.0, abs=0.1)
+
+    # 3b. Explicit 33 GiB BAGEL MorphServe quota (1-GPU): 12,544 super + 1,024 fine + 1,216 reserve -> 19,008 PT cap.
     plan_q33_1g, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, quota_gib=33.0, num_gpus=1)
     assert plan_q33_1g["quota_constrained"] is True
     assert plan_q33_1g["super_pool_mib"] == 12544
     assert plan_q33_1g["fine_kv_pool_mib"] == 1024
     assert plan_q33_1g["vmm_physical_pool_mib"] == 13568
-    assert plan_q33_1g["cuda_nccl_reserve_mib"] == 1280.0
-    assert plan_q33_1g["pytorch_cap_mib"] == pytest.approx(33792.0 - 13568.0 - 1280.0, abs=0.1)
+    assert plan_q33_1g["cuda_nccl_reserve_mib"] == 1216.0
+    assert plan_q33_1g["pytorch_cap_mib"] == pytest.approx(19008.0, abs=0.1)
 
     # 4. Explicit 34 GiB non-VMM baseline (`monolithic_dp`): symmetric 1,408 MiB CUDA/NCCL reserve.
     plan_mono34, vmm_mono34, _ = _run_plan("monolithic_dp", with_pager=False, free_mib=11800, quota_gib=34.0)
@@ -3162,3 +3171,539 @@ def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
         adapter.device = torch.device("cpu")
         adapter.vmm = None
         adapter.close()
+
+
+def test_bagel_mid_dit_preemption_strict_vmm_headroom_gate_and_oom_deferral() -> None:
+    """Verify strict-quota (`allow_vmm_overflow=False`) mid-DiT preemption:
+    (1) `_has_mid_dit_vmm_headroom_for_ar` rejects heavy/swapped/image ARs when free VMM +
+        reclaimable unpinned thinking KV < demand (never counting pinned `moe_gen` or pinned DiT KV),
+    (2) `generate_dit` wires the VMM gate even when `dit_slo_intact=False` so infeasible AR commands
+        are cleanly deferred (0 OOM ACKs) instead of failing mid-DiT, and
+    (3) defense-in-depth `_admit_preempt_cmd` rolls back partial `mark_active` pins & KV mutations
+        and defers cleanly on `VmmOutOfMemoryError` up to the bounded deferral cap."""
+    from contextlib import nullcontext
+    import threading
+    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter, BagelSessionContext, MIB, _FallbackNaiveCache
+    from morphserve.vmm import VmmOutOfMemoryError
+    from morphserve.worker import PreemptionSession, UnifiedPreemptiveScheduler
+
+    torch = pytest.importorskip("torch")
+
+    class _MockVmmCache:
+        uses_vmm_backing = True
+
+        def __init__(
+            self,
+            *,
+            mapped_b: int = 0,
+            swapped_b: int = 0,
+            swapped: bool = False,
+            seq_len: int = 16,
+            fail_mark_active: bool = False,
+        ) -> None:
+            self._mapped_b = int(mapped_b)
+            self._swapped_b = int(swapped_b)
+            self._swapped = bool(swapped)
+            self._seq_len = int(seq_len)
+            self.fail_mark_active = bool(fail_mark_active)
+            self.is_thinking = True
+            self.is_pinned_active = False
+            self.mark_active_calls = 0
+            self.mark_thinking_calls = 0
+            self.num_layers = 2
+            self.key_cache = {0: torch.zeros((seq_len, 1, 2)), 1: torch.zeros((seq_len, 1, 2))}
+            self.value_cache = {0: torch.zeros((seq_len, 1, 2)), 1: torch.zeros((seq_len, 1, 2))}
+
+        @property
+        def is_swapped(self) -> bool:
+            return self._swapped
+
+        @property
+        def swapped_bytes(self) -> int:
+            return self._swapped_b if self._swapped else 0
+
+        @property
+        def mapped_bytes(self) -> int:
+            return 0 if self._swapped else self._mapped_b
+
+        def set_fast_ar_mode(self, enabled: bool, *, reserve_tokens: int = 128) -> None:
+            if enabled and getattr(self, "fail_fast_ar_vmm_oom", False):
+                raise VmmOutOfMemoryError("TriPool cap during fast-AR pre-reserve")
+
+        def peek_seq_len(self, layer_idx: int = 0) -> int:
+            return self._seq_len
+
+        def mark_active(self) -> None:
+            self.mark_active_calls += 1
+            if self.fail_mark_active:
+                raise VmmOutOfMemoryError("ms_vmm_kv_session_mark_active(2) failed (rc=-1): TriPool cap")
+            self.is_pinned_active = True
+            self.is_thinking = False
+
+        def mark_thinking(self, *, trigger_watermark_check: bool = False) -> None:
+            self.mark_thinking_calls += 1
+            self.is_pinned_active = False
+            self.is_thinking = True
+
+    class _MockStrictVmm:
+        allow_overflow = False
+
+        def __init__(self, dit_headroom_b: int) -> None:
+            self.dit_headroom_b = int(dit_headroom_b)
+            self.flushed = 0
+
+        def stats_dict(self) -> dict[str, int]:
+            return {
+                "kv_dit_headroom_bytes": self.dit_headroom_b,
+                "pool_free_bytes": self.dit_headroom_b,
+                "expert_unpinned_bytes": 0,
+            }
+
+        def flush_kv_swaps(self) -> None:
+            self.flushed += 1
+
+    # --- Part A: Strict-quota VMM headroom gate math & pin exclusion ---
+    pol_strict = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=1,
+        allow_vmm_overflow=False,
+        gpu_memory_quota_mib=34816.0,
+        use_idle_kv_swap=True,
+    )
+    ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad.policy = pol_strict
+    ad.rank = 0
+    ad.device = torch.device("cpu")
+    ad.vmm = _MockStrictVmm(dit_headroom_b=288 * MIB)  # 1,408 fine - 1,120 pinned bagelquota_0 = 288 MiB
+    ad.pager = None
+    ad._quota_constrained = True
+    ad._ctx_lock = threading.RLock()
+    ad._active_ctx_pins = {"dit_0": 1}
+    ad._ctx_store = {
+        "dit_0": BagelSessionContext(
+            {"kv_lens": [19055], "ropes": [19055], "past_key_values": _MockVmmCache(mapped_b=1120 * MIB, seq_len=16)}
+        ),
+        "ar_swapped": BagelSessionContext(
+            {
+                "kv_lens": [12000],
+                "ropes": [12000],
+                "past_key_values": _MockVmmCache(swapped_b=640 * MIB, swapped=True, seq_len=16),
+            }
+        ),
+        "ar_light": BagelSessionContext(
+            {"kv_lens": [200], "ropes": [200], "past_key_values": _MockVmmCache(mapped_b=56 * MIB, seq_len=16)}
+        ),
+    }
+
+    # Swapped 640 MiB -> page-aligned 672 MiB + 112 MiB headroom = 784 MiB > 288 MiB -> MUST reject!
+    assert ad._estimate_preempt_ar_vmm_demand_bytes({"ctx_id": "ar_swapped", "prompt": "hi"}) == 784 * MIB
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "ar_swapped", "prompt": "hi"}, enclosing_ctx_id="dit_0") is False
+    # Image AR (1 image -> 672 + 112 = 784 MiB; 3 images -> 1,008 + 112 = 1,120 MiB) -> MUST reject!
+    assert ad._estimate_preempt_ar_vmm_demand_bytes({"ctx_id": "new_img", "image_paths": ["a.png"]}) == 784 * MIB
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "new_img", "image_paths": ["a.png"]}, enclosing_ctx_id="dit_0") is False
+    assert ad._estimate_preempt_ar_vmm_demand_bytes({"ctx_id": "multi_img", "image_paths": ["a", "b", "c"]}) == 1120 * MIB
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "multi_img", "image_paths": ["a", "b", "c"]}, enclosing_ctx_id="dit_0") is False
+    # Light resident text AR (112 MiB <= 288 MiB) -> MUST admit!
+    assert ad._estimate_preempt_ar_vmm_demand_bytes({"ctx_id": "ar_light", "prompt": "hi"}) == 112 * MIB
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "ar_light", "prompt": "hi"}, enclosing_ctx_id="dit_0") is True
+    # Pinned `dit_0` (1,120 MiB) and self `ar_light` MUST NOT be counted as reclaimable -> exact 288 MiB.
+    assert ad._available_mid_dit_vmm_bytes(enclosing_ctx_id="dit_0", ar_ctx_id="ar_light") == 288 * MIB
+    # For a distinct incoming AR (`new_img`), unpinned resident `ar_light` (56 MiB) IS reclaimable -> 344 MiB (< 784 MiB).
+    assert ad._available_mid_dit_vmm_bytes(enclosing_ctx_id="dit_0", ar_ctx_id="new_img") == (288 + 56) * MIB
+
+    # Adding an unpinned thinking VMM session (560 MiB via `@property mapped_bytes`) increases reclaimable headroom to 288 + 56 + 560 = 904 MiB -> fits 784 MiB!
+    ad._ctx_store["idle_think"] = BagelSessionContext(
+        {"kv_lens": [10000], "ropes": [10000], "past_key_values": _MockVmmCache(mapped_b=560 * MIB, seq_len=16)}
+    )
+    assert ad._available_mid_dit_vmm_bytes(enclosing_ctx_id="dit_0", ar_ctx_id="new_img") == (288 + 56 + 560) * MIB
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "new_img", "image_paths": ["a.png"]}, enclosing_ctx_id="dit_0") is True
+    # Pinning `idle_think` removes it from reclaimable headroom immediately -> drops back to 288 + 56 = 344 MiB < 784 MiB!
+    ad._active_ctx_pins["idle_think"] = 1
+    assert ad._available_mid_dit_vmm_bytes(enclosing_ctx_id="dit_0", ar_ctx_id="new_img") == (288 + 56) * MIB
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "new_img", "image_paths": ["a.png"]}, enclosing_ctx_id="dit_0") is False
+    ad._active_ctx_pins.pop("idle_think", None)
+    ad._ctx_store.pop("idle_think", None)
+
+    # Real `VmmNaiveCache` `@property mapped_bytes` (112 MiB physical pages despite tiny 10-token logical_bytes)
+    # and exact per-region swapped demand (56 non-shared regions with 512 KiB each -> 112 MiB restore, NOT 56 MiB),
+    # plus `prepare_for_dit=True` with `pending_vae_only_paths` -> >= 784 MiB!
+    from morphserve.vmm import VmmNaiveCache
+
+    class _PropAndRegionVmm:
+        allow_overflow = False
+
+        def kv_session_create(self) -> int:
+            return 19
+
+        def kv_session_destroy(self, sid: int) -> None:
+            pass
+
+        def kv_session_touch(self, sid: int) -> None:
+            pass
+
+        def kv_region_is_swapped(self, rid: int) -> bool:
+            return rid >= 100
+
+        def kv_region_mapped_bytes(self, rid: int) -> int:
+            return 0 if rid >= 100 else (2 * MIB)
+
+        def kv_region_swapped_bytes(self, rid: int) -> int:
+            return (512 * 1024) if rid >= 100 else 0
+
+        def stats_dict(self) -> dict[str, int]:
+            return {"kv_dit_headroom_bytes": 288 * MIB, "min_granularity_bytes": 2 * MIB}
+
+    prop_vmm = _PropAndRegionVmm()
+    real_idle = VmmNaiveCache(num_layers=28, vmm=prop_vmm)
+    real_swapped_56 = VmmNaiveCache(num_layers=28, vmm=prop_vmm)
+    for lidx in range(28):
+        real_idle._region_ids[("k", lidx)] = lidx
+        real_idle._region_ids[("v", lidx)] = 28 + lidx
+        real_idle._lengths[("k", lidx)] = 10
+        real_idle._lengths[("v", lidx)] = 10
+        real_swapped_56._region_ids[("k", lidx)] = 100 + lidx
+        real_swapped_56._region_ids[("v", lidx)] = 128 + lidx
+    real_idle._is_thinking = True
+    real_swapped_56._swapped_flag = True
+    prev_vmm = ad.vmm
+    ad.vmm = prop_vmm
+    ad._ctx_store["real_idle_vmm"] = BagelSessionContext({"kv_lens": [10], "ropes": [10], "past_key_values": real_idle})
+    ad._ctx_store["real_swapped_56"] = BagelSessionContext(
+        {"kv_lens": [512], "ropes": [512], "past_key_values": real_swapped_56},
+        pending_vae_only_paths=["prev_src.png"],
+    )
+    assert real_idle.mapped_bytes == 112 * MIB
+    assert ad._available_mid_dit_vmm_bytes(enclosing_ctx_id="dit_0", ar_ctx_id="new_img") == (288 + 56 + 112) * MIB
+    assert ad._estimate_preempt_ar_vmm_demand_bytes({"ctx_id": "real_swapped_56", "prompt": "hi"}) == (112 + 112) * MIB
+    assert (
+        ad._estimate_preempt_ar_vmm_demand_bytes({"ctx_id": "real_swapped_56", "prompt": "edit", "prepare_for_dit": True})
+        == (112 + 672 + 112) * MIB
+    )
+    ad._ctx_store.pop("real_idle_vmm", None)
+    ad._ctx_store.pop("real_swapped_56", None)
+    real_idle.close()
+    real_swapped_56.close()
+    ad.vmm = prev_vmm
+
+    # When `dit_0` reaches 1,344 MiB (only 64 MiB left), even light text AR (112 MiB) MUST defer!
+    ad.vmm.dit_headroom_b = 64 * MIB
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "ar_light", "prompt": "hi"}, enclosing_ctx_id="dit_0") is False
+
+    # Unconstrained 40 GB (`allow_vmm_overflow=True`, `_quota_constrained=False`): gate passes freely.
+    ad.policy = EnginePolicyConfig.from_preset("morphserve", num_gpus=1, allow_vmm_overflow=True)
+    ad._quota_constrained = False
+    ad.vmm.allow_overflow = True
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "new_img", "image_paths": ["a.png"]}, enclosing_ctx_id="dit_0") is True
+
+    # --- Part B: `_pin_ctx_id` & real `VmmNaiveCache.mark_active`/`swap_in_async` atomic rollback on VmmOutOfMemoryError ---
+    fail_cache = _MockVmmCache(swapped_b=672 * MIB, swapped=True, fail_mark_active=True)
+    ad._ctx_store["ar_fail_pin"] = BagelSessionContext({"kv_lens": [100], "ropes": [100], "past_key_values": fail_cache})
+    with pytest.raises(VmmOutOfMemoryError):
+        ad._pin_ctx_id("ar_fail_pin")
+    assert ad._active_ctx_pins.get("ar_fail_pin", 0) == 0
+    assert fail_cache.is_pinned_active is False
+    assert fail_cache.mark_thinking_calls == 1
+
+    vmm_rb_events: list[tuple[str, Any]] = []
+
+    class _FailActiveRealVmm:
+        def __init__(self) -> None:
+            self.swapped = {0: False, 1: True}  # region 0 resident, region 1 swapped
+            self.evictable = {0: True, 1: False}
+
+        def kv_session_create(self) -> int:
+            return 7
+
+        def kv_session_touch(self, sid: int) -> None:
+            pass
+
+        def kv_region_is_swapped(self, rid: int) -> bool:
+            return bool(self.swapped.get(rid, True))
+
+        def kv_session_mark_active(self, sid: int, stream_ptr: int = 0) -> None:
+            # Mirrors C++ `TriPoolVMM::kv_session_mark_active`: clears `reg.evictable` on all regions before OOM!
+            for r in self.evictable:
+                self.evictable[r] = False
+            vmm_rb_events.append(("mark_active", sid))
+            raise VmmOutOfMemoryError("TriPool cap on mark_active")
+
+        def kv_session_mark_thinking(self, sid: int, rids: list[int], vbytes: list[int], *, trigger_watermark: bool = True, stream_ptr: int = 0) -> int:
+            vmm_rb_events.append(("mark_thinking", (sid, list(rids), list(vbytes), trigger_watermark)))
+            for r in rids:
+                self.evictable[r] = True
+            return 0
+
+        def flush_kv_swaps(self) -> None:
+            vmm_rb_events.append(("flush", True))
+
+        def kv_session_destroy(self, sid: int) -> None:
+            pass
+
+    rb_vmm = _FailActiveRealVmm()
+    real_pkv = VmmNaiveCache(num_layers=1, vmm=rb_vmm)
+    real_pkv._region_ids = {("k", 0): 0, ("v", 0): 1}
+    real_pkv._lengths = {("k", 0): 128, ("v", 0): 128}
+    real_pkv._row_bytes = {("k", 0): 1024, ("v", 0): 1024}
+    real_pkv._is_thinking = True
+    real_pkv._is_pinned_active = False
+    real_pkv._c_evictable = True
+    real_pkv._swapped_flag = True
+    with pytest.raises(VmmOutOfMemoryError):
+        real_pkv.mark_active()
+    assert real_pkv.is_pinned_active is False
+    assert real_pkv.is_thinking is True
+    assert real_pkv._c_evictable is True
+    assert real_pkv._swapped_flag is True
+    assert rb_vmm.evictable[0] is True  # Resident region 0 MUST stay evictable!
+    # `flush` MUST happen BEFORE `mark_thinking` so rolled-back regions finish unmapping first!
+    assert vmm_rb_events == [
+        ("mark_active", 7),
+        ("flush", True),
+        ("mark_thinking", (7, [0], [128 * 1024], False)),
+    ]
+    # Verify `swap_in_async()` uses the same atomic rollback on `VmmOutOfMemoryError`.
+    vmm_rb_events.clear()
+    with pytest.raises(VmmOutOfMemoryError):
+        real_pkv.swap_in_async()
+    assert real_pkv.is_pinned_active is False
+    assert real_pkv.is_thinking is True
+    assert rb_vmm.evictable[0] is True
+    assert vmm_rb_events == [
+        ("mark_active", 7),
+        ("flush", True),
+        ("mark_thinking", (7, [0], [128 * 1024], False)),
+    ]
+    real_pkv.close()
+
+    # --- Part C: End-to-end `generate_dit` preemption gate + defense-in-depth VmmOutOfMemoryError deferral ---
+    class _FakeGenBagel:
+        def __init__(self, on_gen: Any) -> None:
+            self._on_gen = on_gen
+            self.language_model = type(
+                "_LM",
+                (),
+                {"model": type("_M", (), {"layers": [object(), object()]})(), "lm_head": None},
+            )()
+
+        def forward_cache_update_text(self, pkv, **kw):
+            if kw.get("fail_vmm_oom"):
+                pkv.key_cache[0] = torch.cat([pkv.key_cache[0], torch.ones((4, 1, 2))], dim=0)
+                raise VmmOutOfMemoryError("ms_vmm_kv_region_ensure: TriPool cap during prefill")
+            return pkv
+
+        def prepare_prompts(self, curr_kvlens, curr_rope, prompts, tokenizer, new_token_ids):
+            return {
+                "packed_text_ids": torch.tensor([1, 2]),
+                "fail_vmm_oom": any("TRIGGER_PREP_OOM" in p for p in prompts),
+            }, [curr_kvlens[0] + 2], [curr_rope[0] + 2]
+
+        def prepare_start_tokens(self, kv_lens, ropes, new_token_ids):
+            return {
+                "packed_start_tokens": torch.tensor([7], dtype=torch.long),
+                "packed_query_position_ids": torch.tensor([kv_lens[0]], dtype=torch.long),
+            }
+
+        def generate_image(self, **_kw):
+            self._on_gen()
+            return (torch.zeros((1, 1, 4, 4)),)
+
+    class _FakeGenPipe:
+        def __init__(self, on_gen: Any) -> None:
+            self.bagel = _FakeGenBagel(on_gen)
+            self.vae = None
+            self.scheduler = None
+            self.scheduler_kwargs: dict[str, Any] = {}
+            self.new_token_ids = {"eos_token_id": 99}
+            self.tokenizer = type("_Tok", (), {"decode": lambda self, ids: "ok"})()
+
+        def _forward_single(self, _req, sampling, prepare_only=True):
+            gp = type(
+                "_GP",
+                (),
+                {
+                    "num_timesteps": 1,
+                    "timestep_shift": 3.0,
+                    "cfg_text_scale": 1.0,
+                    "cfg_img_scale": 1.0,
+                    "cfg_interval": [0.4, 1.0],
+                    "cfg_renorm_min": 0.0,
+                    "cfg_renorm_type": "global",
+                },
+            )()
+            return {
+                "gen_params": gp,
+                "image_shape": (512, 512),
+                "gen_context": {"past_key_values": sampling.past_key_values},
+                "cfg_text_context": {"past_key_values": None},
+                "cfg_img_context": {"past_key_values": None},
+                "generation_input": {},
+                "cfg_text_packed_position_ids": None,
+                "cfg_img_packed_position_ids": None,
+            }
+
+        def _decode_image_from_latent(self, *_a, **_kw):
+            return None
+
+    class _FakeInterceptor:
+        def generation_session(self, **_kw):
+            return nullcontext()
+
+    captured_sessions: list[PreemptionSession] = []
+    pol_e2e = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=1,
+        allow_vmm_overflow=False,
+        gpu_memory_quota_mib=34816.0,
+        use_idle_kv_swap=True,
+        use_module3_cow_loopback=False,
+        preemption_mode="layer_chunk",
+    )
+    ad_e2e = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad_e2e.policy = pol_e2e
+    ad_e2e.rank = 0
+    ad_e2e.role = "hybrid"
+    ad_e2e.device = torch.device("cpu")
+    ad_e2e.num_expert_layers = 2
+    ad_e2e._naive_cache_cls = _FallbackNaiveCache
+    ad_e2e.vmm = _MockStrictVmm(dit_headroom_b=256 * MIB)
+    ad_e2e.pager = None
+    ad_e2e.pacer = None
+    ad_e2e.naive_offloader = None
+    ad_e2e._naive_offload_held_ctx_ids = set()
+    ad_e2e._quota_constrained = True
+    ad_e2e._ctx_lock = threading.RLock()
+    ad_e2e._active_ctx_pins = {}
+    ad_e2e._ctx_last_used_s = {}
+    ad_e2e._pending_h2d_weight_ms = {}
+    ad_e2e._pending_vae_encode_ms = {}
+    ad_e2e._pending_loaded_layers = {}
+    ad_e2e._pending_h2d_weight_bytes = {}
+    ad_e2e._calibrated_layer_ms_by_hw = {}
+    ad_e2e._calibrated_ar_step_ms = 20.0
+    ad_e2e._max_pytorch_reserved_mib = 0.0
+    ad_e2e._max_reserved_mib = 0.0
+    ad_e2e.interceptor = _FakeInterceptor()
+    ad_e2e._update_hwm = lambda: None  # type: ignore[method-assign]
+    ad_e2e.resident_alpha = lambda: 1.0  # type: ignore[method-assign]
+    ad_e2e.reported_kv_free_bytes = lambda: 256 * MIB  # type: ignore[method-assign]
+    ad_e2e.available_kv_bytes = lambda **kw: 256 * MIB  # type: ignore[method-assign]
+    ad_e2e.evict_idle_kv_to_host = lambda *a, **kw: 0  # type: ignore[method-assign]
+    ad_e2e._ensure_cuda_driver_headroom_for_dit = lambda *a, **kw: 0  # type: ignore[method-assign]
+
+    fast_ar_oom_pkv = _MockVmmCache(mapped_b=56 * MIB, seq_len=8)
+    fast_ar_oom_pkv.fail_fast_ar_vmm_oom = True  # type: ignore[attr-defined]
+    ad_e2e._ctx_store = {
+        "dit_0": BagelSessionContext({"kv_lens": [16], "ropes": [16], "past_key_values": _MockVmmCache(mapped_b=1120 * MIB)}),
+        "ar_oom_once": BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": _MockVmmCache(mapped_b=56 * MIB, fail_mark_active=True)}
+        ),
+        "ar_oom_exhausted": BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": _MockVmmCache(mapped_b=56 * MIB, fail_mark_active=True)}
+        ),
+        "ar_prep_oom": BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": _MockVmmCache(mapped_b=56 * MIB, seq_len=8)}
+        ),
+        "ar_fast_ar_oom": BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": fast_ar_oom_pkv}
+        ),
+        "ar_light_ok": BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": _MockVmmCache(mapped_b=56 * MIB, seq_len=8)}
+        ),
+    }
+
+    def _on_gen_step() -> None:
+        assert ad_e2e.sched is not None
+        ad_e2e.sched.admit_due_arrivals(ad_e2e.sched.begin_session_clock())
+        if ad_e2e.sched.external_arrival_poll is not None:
+            owner = getattr(ad_e2e.sched.external_arrival_poll, "__self__", None)
+            if isinstance(owner, PreemptionSession):
+                captured_sessions.append(owner)
+
+    ad_e2e.pipeline = _FakeGenPipe(_on_gen_step)
+
+    def _step_exec(task: Any) -> None:
+        task.generated_token_ids.append(99)
+        task.finished = True
+
+    ad_e2e.sched = UnifiedPreemptiveScheduler(ad_e2e.pipeline, mode="layer_chunk", step_executor=_step_exec)
+
+    # Queue AR commands mid-DiT (with `dit_slo_intact=False`!):
+    #  1. `cmd_img_gate`: image AR (784 MiB > 256 MiB) -> rejected proactively by `_can_admit_preempt_cmd`!
+    #  2. `cmd_oom_defer`: resident AR (112 MiB <= 256 MiB) whose `mark_active` throws `VmmOutOfMemoryError` ->
+    #     defense-in-depth rolls back pins and defers to `rejected_cmds` with `_preempt_oom_defer_count=1` (0 OOM ACKs)!
+    #  3. `cmd_prep_oom`: `prepare_turn` throws `VmmOutOfMemoryError` -> `atomic_kv_update` rolls back & defers!
+    #  4. `cmd_fast_ar_oom`: `prepare_turn(..., prepare_for_dit=True)` succeeds creating CFG branches, then
+    #     `_try_enable_fast_ar(..., raise_on_vmm_oom=True)` throws `VmmOutOfMemoryError` -> rolls back KV & drops CFG branches & defers!
+    #  5. `cmd_oom_outside` & `cmd_oom_capped`: infinite-loop guards abort with `status="oom"`.
+    #  6. `cmd_late_not_polled`: stays in second poll batch and MUST NOT be polled during `drain()` under strict quota!
+    cmd_img_gate = {"cmd_id": "cmd_img_gate", "ctx_id": "new_img", "prompt": "describe", "image_paths": ["x.png"]}
+    cmd_oom_defer = {"cmd_id": "cmd_oom_defer", "ctx_id": "ar_oom_once", "prompt": "hi", "max_ar_tokens": 1}
+    cmd_prep_oom = {"cmd_id": "cmd_prep_oom", "ctx_id": "ar_prep_oom", "prompt": "TRIGGER_PREP_OOM", "max_ar_tokens": 1}
+    cmd_fast_ar_oom = {
+        "cmd_id": "cmd_fast_ar_oom",
+        "ctx_id": "ar_fast_ar_oom",
+        "prompt": "cot",
+        "prepare_for_dit": True,
+        "max_ar_tokens": 4,
+    }
+    cmd_light_ok = {"cmd_id": "cmd_light_ok", "ctx_id": "ar_light_ok", "prompt": "hello", "max_ar_tokens": 1}
+    cmd_oom_outside = {
+        "cmd_id": "cmd_oom_outside",
+        "ctx_id": "ar_oom_once",
+        "prompt": "hi",
+        "max_ar_tokens": 1,
+        "_oom_failed_outside_dit": True,
+    }
+    cmd_oom_capped = {
+        "cmd_id": "cmd_oom_capped",
+        "ctx_id": "ar_oom_exhausted",
+        "prompt": "hi",
+        "max_ar_tokens": 1,
+        "_preempt_oom_defer_count": 2,
+    }
+    cmd_late_not_polled = {"cmd_id": "cmd_late_not_polled", "ctx_id": "new_late", "prompt": "late", "image_paths": ["z.png"]}
+    polled_batches = [
+        [cmd_img_gate, cmd_oom_defer, cmd_prep_oom, cmd_fast_ar_oom, cmd_light_ok, cmd_oom_outside, cmd_oom_capped],
+        [cmd_late_not_polled],
+    ]
+    acks: list[dict[str, Any]] = []
+
+    dit_out = ad_e2e.generate_dit(
+        "dit_0",
+        {"ctx_id": "dit_0", "prompt": "draw", "height": 512, "width": 512, "dit_steps": 1, "seed": 7, "dit_slo_intact": False},
+        poll_preempt_cmds=lambda: polled_batches.pop(0) if polled_batches else [],
+        emit_preempt_ack=acks.append,
+    )
+    assert dit_out["status"] == "ok"
+    assert len(captured_sessions) == 1
+    assert [c["cmd_id"] for c in captured_sessions[0].rejected_cmds] == [
+        "cmd_img_gate",
+        "cmd_oom_defer",
+        "cmd_prep_oom",
+        "cmd_fast_ar_oom",
+    ]
+    assert cmd_oom_defer["_preempt_oom_defer_count"] == 1
+    assert cmd_prep_oom["_preempt_oom_defer_count"] == 1
+    assert cmd_fast_ar_oom["_preempt_oom_defer_count"] == 1
+    # Verify `cmd_late_not_polled` was NOT polled during `drain()` under strict VMM quota!
+    assert len(polled_batches) == 1 and polled_batches[0][0]["cmd_id"] == "cmd_late_not_polled"
+    # Verify `atomic_kv_update` rolled back `ar_prep_oom` cleanly to its original 8 tokens!
+    assert int(ad_e2e._ctx_store["ar_prep_oom"].main_ctx["past_key_values"].key_cache[0].shape[0]) == 8
+    assert ad_e2e._ctx_store["ar_prep_oom"].main_ctx["kv_lens"] == [8]
+    # Verify `_admit_preempt_cmd` rolled back `ar_fast_ar_oom` KV AND dropped its temporary CFG branches!
+    assert ad_e2e._ctx_store["ar_fast_ar_oom"].main_ctx["kv_lens"] == [8]
+    assert ad_e2e._ctx_store["ar_fast_ar_oom"].cfg_text_ctx is None
+    assert ad_e2e._ctx_store["ar_fast_ar_oom"].cfg_img_ctx is None
+    # Check ACKs: light text AR succeeded mid-DiT; only outside-failed and capped commands aborted; deferred cmds emitted 0 OOM ACKs!
+    ack_by_id = {a["cmd_id"]: a["status"] for a in acks}
+    assert ack_by_id == {
+        "cmd_light_ok": "ok",
+        "cmd_oom_outside": "oom",
+        "cmd_oom_capped": "oom",
+    }
+    assert ad_e2e._active_ctx_pins.get("ar_oom_once", 0) == 0
+    assert ad_e2e._active_ctx_pins.get("ar_prep_oom", 0) == 0
+    assert ad_e2e._active_ctx_pins.get("ar_fast_ar_oom", 0) == 0
+    assert ad_e2e._active_ctx_pins.get("ar_light_ok", 0) == 0
+    assert ad_e2e._active_ctx_pins.get("ar_oom_exhausted", 0) == 0

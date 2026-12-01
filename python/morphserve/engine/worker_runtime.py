@@ -264,6 +264,7 @@ class WorkerRuntime:
                 return emitted
             cmd = ar_cmds[0]
             if is_oom_exception(exc):
+                cmd["_oom_failed_outside_dit"] = True
                 self.oom_count += 1
                 gc.collect()
                 _clear_cuda_cache_if_present()
@@ -296,7 +297,20 @@ class WorkerRuntime:
         late = self._poll_preempt_cmds()
         if not late:
             return False
-        self._execute_ar_cmds_and_ack(late, preempted_flag=False)
+        # Preserve `_is_serial_ar_cmd` separation for deferred multimodal/CoT AR turns so multiple
+        # heavy deferred AR commands (e.g., image VQA + co-creation) are never simultaneously pinned
+        # in one `decode_ar_batch` call post-DiT, while still batching pure-text AR commands together.
+        text_batch: list[dict[str, Any]] = []
+        for cmd in late:
+            if self._is_serial_ar_cmd(cmd):
+                if text_batch:
+                    self._execute_ar_cmds_and_ack(text_batch, preempted_flag=False)
+                    text_batch.clear()
+                self._execute_ar_cmds_and_ack([cmd], preempted_flag=False)
+            else:
+                text_batch.append(cmd)
+        if text_batch:
+            self._execute_ar_cmds_and_ack(text_batch, preempted_flag=False)
         return True
 
     def _send_shm(

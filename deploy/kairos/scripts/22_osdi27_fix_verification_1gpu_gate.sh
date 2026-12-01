@@ -337,7 +337,12 @@ def main() -> None:
     run_dir = Path(sys.argv[5])
     local_tmp = Path(sys.argv[6])
 
-    from morphserve.bench.harness import effective_steady_window_s, load_main_mix_suite, resolve_sources_dir
+    from morphserve.bench.harness import (
+        compact_report_dict,
+        effective_steady_window_s,
+        load_main_mix_suite,
+        resolve_sources_dir,
+    )
     from morphserve.bench.interleaved_bench import (
         InterleavedSession,
         InterleavedTurn,
@@ -602,6 +607,12 @@ def main() -> None:
                         pol,
                         constrained_gib=q_gib,
                     )
+                    compact_q = compact_report_dict(
+                        rep,
+                        max_error_samples=8,
+                        include_failed_sessions=True,
+                    )
+                    failed_sessions = list(compact_q.get("failed_sessions") or ())
                     total_loaded_layers = sum(
                         int(tr.get("loaded_layers", 0))
                         for s in rep.sessions
@@ -616,6 +627,8 @@ def main() -> None:
                         "completed": int(rep.completed_sessions),
                         "oom": int(rep.oom_sessions),
                         "err": int(rep.error_sessions),
+                        "worker_oom": int(rep.worker_oom_count),
+                        "kv_swap_outs": int(rep.kv_host_swap_outs),
                         "peak_pt_mib": round(float(rep.peak_pytorch_reserved_mib), 1),
                         "vmm_pool_mib": round(float(rep.vmm_physical_pool_mib), 1),
                         "combined_mib": round(float(rep.peak_pytorch_reserved_mib + rep.vmm_physical_pool_mib), 1),
@@ -629,12 +642,15 @@ def main() -> None:
                         "h2d_weight_mib": round(total_h2d_bytes / float(1024**2), 1),
                         "dit_p50_ms": float(rep.dit_turn_p50_ms),
                         "budget": q_budget,
+                        "failed_sessions": failed_sessions,
                     }
                 except BaseException as exc:
                     info = {
                         "completed": 0,
                         "oom": 4,
                         "err": 1,
+                        "worker_oom": 0,
+                        "kv_swap_outs": 0,
                         "start_failed": f"{type(exc).__name__}: {exc}"[:240],
                         "peak_pt_mib": 0.0,
                         "vmm_pool_mib": 0.0,
@@ -646,6 +662,7 @@ def main() -> None:
                         "h2d_weight_mib": 0.0,
                         "dit_p50_ms": 0.0,
                         "budget": q_budget,
+                        "failed_sessions": [],
                     }
                 finally:
                     try:
@@ -654,13 +671,19 @@ def main() -> None:
                         pass
                 pair_res[preset] = info
                 print(
-                    f"  [QUOTA {q_gib:.0f}GiB] {preset}: ok={info['completed']}/4 oom={info['oom']} err={info['err']} "
+                    f"  [QUOTA {q_gib:.0f}GiB] {preset}: ok={info['completed']}/4 oom={info['oom']} w_oom={info['worker_oom']} err={info['err']} "
                     f"pt={info['peak_pt_mib']}MiB + vmm={info['vmm_pool_mib']}MiB = {info['combined_mib']}MiB "
                     f"nvml={info['peak_nvml_mib']}MiB (quota_ok={info['quota_passed']} nvml_ok={info['nvml_within_quota']}) "
-                    f"loaded_layers={info['loaded_layers']} h2d={info['h2d_weight_mib']}MiB"
+                    f"loaded_layers={info['loaded_layers']} h2d={info['h2d_weight_mib']}MiB swaps={info['kv_swap_outs']}"
                     + (f" start_err={info['start_failed']!r}" if "start_failed" in info else ""),
                     flush=True,
                 )
+                for fs in info.get("failed_sessions") or ():
+                    print(
+                        f"    [QUOTA {q_gib:.0f}GiB FAIL] {preset} sid={fs.get('session_id')} "
+                        f"q={fs.get('quadrant')} status={fs.get('status')} err={fs.get('error')!r}",
+                        flush=True,
+                    )
             quota_probe_rows.append(pair_res)
             m_mono = pair_res["monolithic_dp"]
             m_ms = pair_res["morphserve"]

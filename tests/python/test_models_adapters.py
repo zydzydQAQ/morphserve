@@ -1921,14 +1921,15 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
         with_pager: bool,
         free_mib: int,
         quota_gib: float | None = None,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        num_gpus: int = 8,
+    ) -> tuple[dict[str, Any], dict[str, Any], Any]:
         ov: dict[str, Any] = {"preemption_mode": "non_preemptive"}
         if quota_gib is not None:
             q_ov, _ = WorkerBudgetPlanner.compute_bagel_quota_overrides(
-                policy_name, num_gpus=8, constrained_gib=quota_gib
+                policy_name, num_gpus=num_gpus, constrained_gib=quota_gib
             )
             ov.update(q_ov)
-        pol = EnginePolicyConfig.from_preset(policy_name, num_gpus=8, **ov)
+        pol = EnginePolicyConfig.from_preset(policy_name, num_gpus=num_gpus, **ov)
         ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
         ad.policy = pol
         ad.rank = 0
@@ -1964,7 +1965,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = lambda f, d=None: None  # type: ignore[assignment]
             ad.bind_runtime_resources()
-            return dict(ad._memory_plan), (dict(captured[-1]) if captured else {})
+            return dict(ad._memory_plan), (dict(captured[-1]) if captured else {}), ad
         finally:
             bagel_mod.TriPoolVMM = orig_vmm  # type: ignore[assignment]
             torch.cuda.is_available = orig_avail  # type: ignore[assignment]
@@ -1974,16 +1975,18 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = orig_set_frac  # type: ignore[assignment]
 
-    # 1. Unconstrained 40 GB MorphServe: exact 12,544 MiB super + 5,888 MiB warm fine + 5,888 MiB PT/NCCL reserve
-    #    (zero unallocated overflow gap on 40 GB -> zero 2 MiB `cuMemCreate` overflow / super-carve thrashing).
-    plan_ms, vmm_ms = _run_plan("morphserve", with_pager=True, free_mib=24320)
+    # 1. Unconstrained 40 GB MorphServe (8-GPU): exact 12,544 MiB super + 4,096 MiB warm fine (4,032 MiB at
+    #    live free=24,256 MiB) + 7,680 MiB PT/NCCL reserve (6,912 PT + 768 NCCL, leaving ~6.7 GiB live
+    #    `free_drv + unused_pt` strictly > 5,632 MiB decode gate & 6,509 MiB unscoped peak; zero unallocated
+    #    overflow gap on 40 GB -> zero 2 MiB `cuMemCreate` overflow / super-carve thrashing).
+    plan_ms, vmm_ms, ad_ms = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
     assert plan_ms["quota_constrained"] is False
     assert plan_ms["super_pool_mib"] == 12544
-    assert plan_ms["fine_kv_pool_mib"] == 5888
-    assert plan_ms["vmm_physical_pool_mib"] == 18432
-    assert plan_ms["pt_reserve_mib"] == 5120
+    assert plan_ms["fine_kv_pool_mib"] == 4096
+    assert plan_ms["vmm_physical_pool_mib"] == 16640
+    assert plan_ms["pt_reserve_mib"] == 6912
     assert plan_ms["nccl_reserve_mib"] == 768
-    assert plan_ms["max_pool_mib"] == pytest.approx(18432.0, abs=1.0)
+    assert plan_ms["max_pool_mib"] == pytest.approx(16640.0, abs=1.0)
     assert plan_ms["allow_overflow"] is True
     assert plan_ms["kv_swap_high_watermark"] == 0.92
     assert plan_ms["kv_swap_low_watermark"] == 0.80
@@ -1991,29 +1994,88 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     assert plan_ms["prefer_kv_swap_over_expert_evict"] is True
     assert vmm_ms["prefer_kv_swap_over_expert_evict"] is True
 
+    plan_ms_live8, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=8)
+    assert plan_ms_live8["fine_kv_pool_mib"] == 4032
+    assert plan_ms_live8["vmm_physical_pool_mib"] == 16576
+    assert plan_ms_live8["pt_reserve_mib"] == 6912
+    assert plan_ms_live8["nccl_reserve_mib"] == 768
+    assert plan_ms_live8["max_pool_mib"] == pytest.approx(16576.0, abs=1.0)
+
+    # 1b. Unconstrained 40 GB MorphServe (1-GPU live free=24,256 MiB): 12,544 super + 4,544 fine = 17,088 MiB,
+    #     leaving ~6.5 GiB live `free_drv + unused_pt` > 5,632 MiB `_should_scope_vae` decode gate!
+    plan_ms1, _, ad_ms1 = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=1)
+    assert plan_ms1["super_pool_mib"] == 12544
+    assert plan_ms1["fine_kv_pool_mib"] == 4544
+    assert plan_ms1["vmm_physical_pool_mib"] == 17088
+    assert plan_ms1["pt_reserve_mib"] == 7168
+    assert plan_ms1["nccl_reserve_mib"] == 0
+    assert plan_ms1["max_pool_mib"] == pytest.approx(17088.0, abs=1.0)
+
+    # 1c. Verify `_should_scope_vae` threshold invariants (5,632 MiB decode / 3,072 MiB encode; always True in quota).
+    assert callable(ad_ms._should_scope_vae_fn)
+    orig_mem_info = torch.cuda.mem_get_info
+    orig_alloc = torch.cuda.memory_allocated
+    orig_res = torch.cuda.memory_reserved
+    try:
+        torch.cuda.memory_allocated = lambda dev=None: 15750 * MIB  # type: ignore[assignment]
+        torch.cuda.memory_reserved = lambda dev=None: 19750 * MIB  # type: ignore[assignment]  # 4,000 MiB unused_pt
+        # 2,536 free_drv + 4,000 unused_pt = 6,536 MiB >= 5,632 MiB -> unscoped (False)
+        torch.cuda.mem_get_info = lambda dev=None: (2536 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms._should_scope_vae_fn(True) is False
+        assert ad_ms._should_scope_vae_fn(False) is False
+        # Exact boundary: 1,632 + 4,000 = 5,632 MiB -> unscoped; 1,631 + 4,000 = 5,631 MiB -> scoped!
+        torch.cuda.mem_get_info = lambda dev=None: (1632 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms._should_scope_vae_fn(True) is False
+        torch.cuda.mem_get_info = lambda dev=None: (1631 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms._should_scope_vae_fn(True) is True
+        assert ad_ms._should_scope_vae_fn(False) is False
+        # Encode boundary: 3,071 MiB -> scoped!
+        torch.cuda.memory_reserved = lambda dev=None: 15750 * MIB  # type: ignore[assignment]  # 0 unused_pt
+        torch.cuda.mem_get_info = lambda dev=None: (3072 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms._should_scope_vae_fn(False) is False
+        torch.cuda.mem_get_info = lambda dev=None: (3071 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms._should_scope_vae_fn(False) is True
+        assert ad_ms1._should_scope_vae_fn(True) is True
+    finally:
+        torch.cuda.mem_get_info = orig_mem_info  # type: ignore[assignment]
+        torch.cuda.memory_allocated = orig_alloc  # type: ignore[assignment]
+        torch.cuda.memory_reserved = orig_res  # type: ignore[assignment]
+
     # 2. Unconstrained 40 GB Prism+TetriServe (`kv_vmm_only`): symmetric 4,096 MiB warm fine floor.
-    plan_prism, vmm_prism = _run_plan("prism_tetriserve_coloc", with_pager=False, free_mib=11800)
+    plan_prism, vmm_prism, _ = _run_plan("prism_tetriserve_coloc", with_pager=False, free_mib=11800)
     assert plan_prism["quota_constrained"] is False
     assert plan_prism["super_pool_mib"] == 0
     assert plan_prism["fine_kv_pool_mib"] == 4096
+    assert plan_prism["pt_reserve_mib"] == 6656
     assert plan_prism["allow_overflow"] is True
     assert plan_prism["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_prism["prefer_kv_swap_over_expert_evict"] is False
 
-    # 3. Explicit 34 GiB BAGEL MorphServe quota: exact 12,544 MiB super + 512 MiB fine + 1,536 MiB CUDA/NCCL reserve.
-    plan_q34, vmm_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=34.0)
+    # 3. Explicit 34 GiB BAGEL MorphServe quota (8-GPU): exact 12,544 MiB super + 1,280 MiB fine + 1,536 MiB reserve.
+    plan_q34, vmm_q34, ad_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=34.0, num_gpus=8)
     assert plan_q34["quota_constrained"] is True
     assert plan_q34["allow_overflow"] is False
     assert plan_q34["super_pool_mib"] == 12544
-    assert plan_q34["fine_kv_pool_mib"] == 512
-    assert plan_q34["vmm_physical_pool_mib"] == 13056
+    assert plan_q34["fine_kv_pool_mib"] == 1280
+    assert plan_q34["vmm_physical_pool_mib"] == 13824
     assert plan_q34["cuda_nccl_reserve_mib"] == 1536.0
-    assert plan_q34["pytorch_cap_mib"] == pytest.approx(34816.0 - 13056.0 - 1536.0, abs=0.1)
+    assert plan_q34["pytorch_cap_mib"] == pytest.approx(34816.0 - 13824.0 - 1536.0, abs=0.1)
     assert plan_q34["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q34["prefer_kv_swap_over_expert_evict"] is False
+    assert ad_q34._should_scope_vae_fn(True) is True
+    assert ad_q34._should_scope_vae_fn(False) is True
+
+    # 3b. Explicit 33 GiB BAGEL MorphServe quota (1-GPU): 12,544 super + 1,024 fine + 1,280 reserve -> 18,944 PT cap.
+    plan_q33_1g, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, quota_gib=33.0, num_gpus=1)
+    assert plan_q33_1g["quota_constrained"] is True
+    assert plan_q33_1g["super_pool_mib"] == 12544
+    assert plan_q33_1g["fine_kv_pool_mib"] == 1024
+    assert plan_q33_1g["vmm_physical_pool_mib"] == 13568
+    assert plan_q33_1g["cuda_nccl_reserve_mib"] == 1280.0
+    assert plan_q33_1g["pytorch_cap_mib"] == pytest.approx(33792.0 - 13568.0 - 1280.0, abs=0.1)
 
     # 4. Explicit 34 GiB non-VMM baseline (`monolithic_dp`): symmetric 1,408 MiB CUDA/NCCL reserve.
-    plan_mono34, vmm_mono34 = _run_plan("monolithic_dp", with_pager=False, free_mib=11800, quota_gib=34.0)
+    plan_mono34, vmm_mono34, _ = _run_plan("monolithic_dp", with_pager=False, free_mib=11800, quota_gib=34.0)
     assert plan_mono34["quota_constrained"] is True
     assert plan_mono34["vmm_physical_pool_mib"] == 0
     assert plan_mono34["cuda_nccl_reserve_mib"] == 1408.0
@@ -2841,3 +2903,262 @@ def test_bagel_update_image_ctx_cuda_headroom_inside_generation_mode(
         ("forward_vae", 1),
         ("gen_exit", True),
     ]
+
+
+def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `generate_dit` wraps `_apply_pending_deferral` in bounded OOM reclaim+retry,
+    preserves pre-forked CFG branches on VAE-only deferral rollback, and requests the true
+    `6,144 MiB` (`96 x 64 MiB`) Arena-2 decode target when 1024px Scoped VAE is entered."""
+    from contextlib import nullcontext
+    torch = pytest.importorskip("torch")
+    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter, MIB
+    from morphserve.vmm.tripool import VmmOutOfMemoryError
+
+    img_path = tmp_path / "src.png"
+    Image.new("RGB", (32, 32), color=(80, 140, 200)).save(img_path)
+
+    pipe, cache_cls = _build_bagel_stub(torch)
+    pol = EnginePolicyConfig.from_preset(
+        "monolithic_dp",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=True,
+        use_module3_cow_loopback=False,
+        use_idle_kv_swap=True,
+        preemption_mode="non_preemptive",
+    )
+    adapter = BagelCPTGAdapter(
+        rank=0,
+        policy=pol,
+        bench_root=tmp_path,
+        pipeline=pipe,
+        naive_cache_cls=cache_cls,
+        device=torch.device("cpu"),
+    )
+    try:
+        adapter.bind_runtime_resources()
+
+        # Case 1: `deferral.turn_cmd` hits VMM OOM on attempt 0 and CUDA OOM on attempt 1,
+        # rolls back atomically, calls `_reclaim_for_oom`, and succeeds on attempt 2!
+        adapter.prepare_turn("s_def", {"prompt": "base turn", "prepare_for_dit": False})
+        sess = adapter._ctx_store["s_def"]
+        orig_len = sess.main_seq_len()
+        sess.ensure_deferral().turn_cmd = {
+            "use_prev_image": False,
+            "prev_image_path": None,
+            "image_paths": [str(img_path)],
+            "prompt": "edit sunset",
+        }
+        orig_update_img = adapter._update_image_ctx
+        attempts = {"n": 0}
+        reclaims: list[tuple[tuple[str, ...], str]] = []
+
+        def _flaky_img(ctx: dict[str, Any], img_or_u8: Any, *args: Any, **kwargs: Any) -> None:
+            attempts["n"] += 1
+            orig_update_img(ctx, img_or_u8, *args, **kwargs)
+            if attempts["n"] == 1:
+                raise VmmOutOfMemoryError("fine kv pool full on attempt 1")
+            if attempts["n"] == 2:
+                raise RuntimeError("CUDA out of memory on attempt 2")
+
+        def _rec_reclaim(exclude_ctx_ids: Any = (), *, exc: BaseException | None = None) -> bool:
+            reclaims.append((tuple(exclude_ctx_ids), type(exc).__name__ if exc is not None else ""))
+            return True
+
+        adapter._update_image_ctx = _flaky_img  # type: ignore[method-assign]
+        adapter._reclaim_for_oom = _rec_reclaim  # type: ignore[method-assign]
+        try:
+            res = adapter.generate_dit(
+                "s_def",
+                {"ctx_id": "s_def", "prompt": "edit sunset", "height": 512, "width": 512, "dit_steps": 1, "seed": 7},
+            )
+            assert res["status"] == "ok"
+            assert attempts["n"] == 3
+            assert reclaims == [(("s_def",), "VmmOutOfMemoryError"), (("s_def",), "RuntimeError")]
+            assert not sess.has_pending_deferral
+            # Atomic rollback on attempts 1 & 2 means main KV only grew ONCE (not 3x!).
+            assert sess.main_seq_len() > orig_len
+            expected_once_len = sess.main_seq_len()
+        finally:
+            adapter._update_image_ctx = orig_update_img  # type: ignore[method-assign]
+
+        # Case 2: VAE-only deferral (`deferral.turn_cmd is None`, e.g. `static_nccl_fission`)
+        # with pre-existing `cfg_text_ctx` & `cfg_img_ctx`: OOM rollback preserves CFG branches!
+        adapter.prepare_turn("s_fis", {"prompt": "first turn", "prepare_for_dit": True})
+        sess_f = adapter._ctx_store["s_fis"]
+        assert sess_f.cfg_text_ctx is not None or sess_f.cfg_img_ctx is not None
+        # Add a second turn so `cfg_text_ctx` is also non-None
+        adapter.prepare_turn("s_fis", {"prompt": "second turn", "prepare_for_dit": True})
+        assert sess_f.cfg_text_ctx is not None and sess_f.cfg_img_ctx is not None
+        pre_main_len = sess_f.main_seq_len()
+        pre_cfg_text_len = int(sess_f.cfg_text_ctx["kv_lens"][0])
+        sess_f.ensure_deferral().vae_paths.append(str(img_path))
+
+        fis_attempts = {"n": 0}
+        fis_reclaims = {"n": 0}
+
+        def _flaky_fis_img(ctx: dict[str, Any], img_or_u8: Any, *args: Any, **kwargs: Any) -> None:
+            fis_attempts["n"] += 1
+            orig_update_img(ctx, img_or_u8, *args, **kwargs)
+            if fis_attempts["n"] == 2:
+                # Fail on `cfg_text_ctx` AFTER `main_ctx` succeeded -> BOTH must roll back without dropping CFG!
+                raise VmmOutOfMemoryError("cfg_text_ctx deferred VAE OOM")
+
+        adapter._update_image_ctx = _flaky_fis_img  # type: ignore[method-assign]
+        adapter._reclaim_for_oom = lambda **kw: (fis_reclaims.__setitem__("n", fis_reclaims["n"] + 1) or True)  # type: ignore[method-assign]
+        try:
+            res_f = adapter.generate_dit(
+                "s_fis",
+                {"ctx_id": "s_fis", "prompt": "second turn", "height": 512, "width": 512, "dit_steps": 1, "seed": 8},
+            )
+            assert res_f["status"] == "ok"
+            assert fis_reclaims["n"] == 1
+            # 2 calls on failed attempt 0 (main_ctx + cfg_text_ctx) + 2 calls on succeeded attempt 1 = 4 calls.
+            assert fis_attempts["n"] == 4
+            assert sess_f.main_seq_len() > pre_main_len
+            assert pre_cfg_text_len > 0
+            assert not sess_f.has_pending_deferral
+        finally:
+            adapter._update_image_ctx = orig_update_img  # type: ignore[method-assign]
+
+        # Case 3: Retry exhaustion raises OOM and preserves `session.pending_deferral` + releases naive hold.
+        sess_ex = adapter._ctx_store["s_def"]
+        sess_ex.ensure_deferral().turn_cmd = {
+            "use_prev_image": False,
+            "prev_image_path": None,
+            "image_paths": [str(img_path)],
+            "prompt": "still oom",
+        }
+        ex_attempts = {"n": 0}
+        released_holds: list[str] = []
+
+        def _always_oom(*args: Any, **kwargs: Any) -> None:
+            ex_attempts["n"] += 1
+            raise VmmOutOfMemoryError("persistent deferral OOM")
+
+        adapter._update_image_ctx = _always_oom  # type: ignore[method-assign]
+        adapter._reclaim_for_oom = lambda **kw: True  # type: ignore[method-assign]
+        adapter._release_naive_hold = lambda cid=None, **kw: released_holds.append(str(cid))  # type: ignore[method-assign]
+        try:
+            with pytest.raises(VmmOutOfMemoryError, match="persistent deferral OOM"):
+                adapter.generate_dit(
+                    "s_def",
+                    {"ctx_id": "s_def", "prompt": "still oom", "height": 512, "width": 512, "dit_steps": 1, "seed": 9},
+                )
+            assert ex_attempts["n"] == 3  # 1 initial + 2 retries
+            assert sess_ex.has_pending_deferral
+            assert sess_ex.main_seq_len() == expected_once_len
+            assert "s_def" in released_holds
+        finally:
+            adapter._update_image_ctx = orig_update_img  # type: ignore[method-assign]
+
+        # Case 4: 1024px `generate_dit` Phase 2 requests `6,144 MiB` (`96 x 64 MiB`) decode headroom!
+        headroom_reqs: list[tuple[int, bool]] = []
+        adapter.vmm = type("_DummyVmm", (), {"stats_dict": lambda self: {}})()
+        adapter._ensure_scoped_vae_vmm_headroom = lambda need_b, *, is_decode, exclude_ctx_ids=(): (  # type: ignore[method-assign]
+            headroom_reqs.append((int(need_b), bool(is_decode))) or 0
+        )
+        adapter._ensure_cuda_driver_headroom_for_dit = lambda *a, **kw: 0  # type: ignore[method-assign]
+        adapter._release_vmm_overflow_to_driver = lambda *a, **kw: 0  # type: ignore[method-assign]
+        adapter._update_hwm = lambda: None  # type: ignore[method-assign]
+        adapter.available_kv_bytes = lambda **kw: 1 << 40  # type: ignore[method-assign]
+        adapter.device = torch.device("cuda:0")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (6536 * MIB, 40442 * MIB))
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: 15750 * MIB)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: 15750 * MIB)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda dev=None: 15750 * MIB)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+        monkeypatch.setattr(
+            torch.cuda,
+            "current_stream",
+            lambda dev=None: type("_S", (), {"synchronize": lambda self: None})(),
+        )
+        monkeypatch.setattr(
+            torch.cuda,
+            "Event",
+            lambda enable_timing=True: type(
+                "_Ev", (), {"record": lambda self, s=None: None, "elapsed_time": lambda self, o: 1.0}
+            )(),
+        )
+        monkeypatch.setattr(torch, "autocast", lambda **_kw: nullcontext())
+        sess_ex.pending_deferral = None
+        res_1024 = adapter.generate_dit(
+            "s_def",
+            {"ctx_id": "s_def", "prompt": "1024 decode", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 10},
+        )
+        assert res_1024["status"] == "ok"
+        assert (6144 * MIB, True) in headroom_reqs
+
+        # Case 5: `_reclaim_for_oom` returns True when `vmm.flush_kv_swaps()` reaps queued async swaps
+        # (quota mode `allow_overflow=False`, `evict_idle_kv_to_host` returns 0 because idle sessions were
+        # already SWAP_OUT_QUEUED, and `unused_pt` was already emptied).
+        class _QueuedSwapVmm:
+            def __init__(self) -> None:
+                self.free_b = 0
+                self.flushed = 0
+
+            def stats_dict(self) -> dict[str, int]:
+                return {"pool_free_bytes": self.free_b}
+
+            def flush_kv_swaps(self) -> None:
+                self.flushed += 1
+                self.free_b = 336 * MIB
+
+            def release_free_overflow_bytes(self, target: int = 0) -> int:
+                return 0
+
+        ad_vmm = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+        ad_vmm.device = torch.device("cpu")
+        ad_vmm.policy = type("_P", (), {"use_idle_kv_swap": True, "allow_vmm_overflow": False})()
+        ad_vmm.vmm = _QueuedSwapVmm()
+        ad_vmm.pager = None
+        ad_vmm._quota_constrained = True
+        ad_vmm._update_hwm = lambda: None  # type: ignore[method-assign]
+        ad_vmm.evict_idle_kv_to_host = lambda *a, **kw: 0  # type: ignore[method-assign]
+        assert ad_vmm._reclaim_for_oom(exclude_ctx_ids=("s0",), exc=VmmOutOfMemoryError("fine kv full")) is True
+        assert ad_vmm.vmm.flushed == 1
+
+        # Case 6: `atomic_kv_update` rollback releases oversized failed `torch.cat` storage on non-VMM
+        # `NaiveCache` AND preserves CoW storage pointer identity on `cfg_text_ctx` when `preserve_existing_cfg=True`.
+        from morphserve.models.bagel_adapter import BagelSessionContext, _FallbackNaiveCache
+
+        n_lyrs = 4
+        m_pkv = _FallbackNaiveCache(n_lyrs)
+        for li in range(n_lyrs):
+            m_pkv.key_cache[li] = torch.ones((6, 2, 4), dtype=torch.float32) * (li + 1)
+            m_pkv.value_cache[li] = torch.ones((6, 2, 4), dtype=torch.float32) * (li + 10)
+        sess_cow = BagelSessionContext({"kv_lens": [6], "ropes": [6], "past_key_values": m_pkv})
+        sess_cow.fork_cfg_text(lambda n: _FallbackNaiveCache(n), use_cow=True)
+        orig_ct_k0 = sess_cow.cfg_text_ctx["past_key_values"].key_cache[0]
+        orig_ct_ptr = orig_ct_k0.untyped_storage().data_ptr()
+        orig_ct_nbytes = orig_ct_k0.untyped_storage().nbytes()
+
+        with pytest.raises(VmmOutOfMemoryError):
+            with sess_cow.atomic_kv_update(preserve_existing_cfg=True):
+                ct_pkv = sess_cow.cfg_text_ctx["past_key_values"]
+                ct_pkv.key_cache[0] = torch.cat([ct_pkv.key_cache[0], torch.zeros((100, 2, 4))], dim=0)
+                ct_pkv.value_cache[0] = torch.cat([ct_pkv.value_cache[0], torch.zeros((100, 2, 4))], dim=0)
+                raise VmmOutOfMemoryError("cfg_text OOM layer 1")
+        rolled_ct_k0 = sess_cow.cfg_text_ctx["past_key_values"].key_cache[0]
+        assert tuple(rolled_ct_k0.shape) == (6, 2, 4)
+        assert rolled_ct_k0.untyped_storage().data_ptr() == orig_ct_ptr
+        assert rolled_ct_k0.untyped_storage().nbytes() == orig_ct_nbytes
+
+        orig_m_nbytes = sess_cow.main_ctx["past_key_values"].key_cache[0].untyped_storage().nbytes()
+        with pytest.raises(RuntimeError):
+            with sess_cow.atomic_kv_update():
+                m_pkv.key_cache[0] = torch.cat([m_pkv.key_cache[0], torch.zeros((100, 2, 4))], dim=0)
+                raise RuntimeError("CUDA out of memory layer 1")
+        rolled_m_k0 = sess_cow.main_ctx["past_key_values"].key_cache[0]
+        assert tuple(rolled_m_k0.shape) == (6, 2, 4)
+        assert rolled_m_k0.untyped_storage().nbytes() == orig_m_nbytes
+    finally:
+        adapter.device = torch.device("cpu")
+        adapter.vmm = None
+        adapter.close()

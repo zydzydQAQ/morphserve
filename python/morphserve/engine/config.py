@@ -389,8 +389,8 @@ def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False
       - Non-GPU-0 CUDA + NCCL + TriPool-VMM + pinned memfd/KV swap (`morphserve` at `q=0.80`): `1,404.4 MiB`.
     Deducting `1,408 MiB` (non-VMM) / `1,536 MiB` (VMM) on 2..8 GPUs (`1,152 / 1,280 MiB` on 1 GPU,
     `+32 MiB/GPU` above 8 GPUs) keeps hardware NVML strictly `<= quota_limit_mib` on every GPU across
-    ALL policies (`morphserve`: `20,224 + 13,056 + 1,404 = 34,684 <= 34,816 MiB`, `+256 MiB` over
-    `4ae3377`'s `19,968 MiB` PyTorch cap; `monolithic_kv_swap`: `33,408 + 1,352 = 34,760 <= 34,816 MiB`).
+    ALL policies (`morphserve` at 34 GiB: `19,456 + 13,824 + 1,404 = 34,684 <= 34,816 MiB` with
+    `1,280 MiB` fine KV; `monolithic_kv_swap`: `33,408 + 1,352 = 34,760 <= 34,816 MiB`).
     """
     n = max(1, int(num_gpus))
     if n < 2:
@@ -496,8 +496,21 @@ class WorkerBudgetPlanner:
         }
         if policy_name in ("morphserve", "morphserve_kv_recompute"):
             # Exact BAGEL `moe_gen` mirror footprint: 28 layers x 448 MiB = 12,544 MiB (12.25 GiB).
+            # Under 33-34 GiB quotas (`allow_overflow=False`), a single multi-turn 1024px session +
+            # `cfg_img_ctx` reaches ~504-952 MiB KV while all 196/196 super handles are pinned inside
+            # `generation_mode`, whereas live PyTorch reserved peaks at ~18,668 MiB:
+            #   - >=34 GiB (34,816 MiB): `fine_kv_pool_mib = 1,280` (`vmm = 13,824`, `pt_cap = 19,456`
+            #     on 8-GPU / `19,712` on 1-GPU -> +1,044 MiB above live 1-GPU PyTorch peak).
+            #   - >=33 GiB (33,792 MiB): `fine_kv_pool_mib = 1,024` (`vmm = 13,568`, `pt_cap = 18,944`
+            #     on 1-GPU / `18,688` on 8-GPU).
+            #   - <33 GiB (e.g., 32 GiB): `fine_kv_pool_mib = 512` (`vmm = 13,056`).
             super_mib = 12544
-            fine_mib = 512 if quota_mib <= 35840.0 else 1024
+            if quota_mib >= 34816.0:
+                fine_mib = 1280
+            elif quota_mib >= 33792.0:
+                fine_mib = 1024
+            else:
+                fine_mib = 512
             vmm_mib = float(super_mib + fine_mib)
             reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=True)
             pt_budget_mib = round(max(0.0, quota_mib - vmm_mib - reserve_mib), 2)

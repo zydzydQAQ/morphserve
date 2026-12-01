@@ -228,9 +228,20 @@ def _truncate_bagel_cache(pkv: Any, target_seq_len: int) -> None:
             pkv.value_cache[lidx] = None
         else:
             if k is not None and int(k.shape[0]) > target:
-                pkv.key_cache[lidx] = k[:target]
+                k_sl = k[:target]
+                # Clone the shortened slice on non-VMM `NaiveCache` so the oversized failed `torch.cat`
+                # storage is immediately dereferenced and reclaimable before OOM retry (falling back to
+                # a zero-alloc view if cloning itself hits OOM).
+                try:
+                    pkv.key_cache[lidx] = k_sl.clone() if hasattr(k_sl, "clone") else k_sl
+                except BaseException:
+                    pkv.key_cache[lidx] = k_sl
             if v is not None and int(v.shape[0]) > target:
-                pkv.value_cache[lidx] = v[:target]
+                v_sl = v[:target]
+                try:
+                    pkv.value_cache[lidx] = v_sl.clone() if hasattr(v_sl, "clone") else v_sl
+                except BaseException:
+                    pkv.value_cache[lidx] = v_sl
 
 
 def _close_ctx_vmm_if_any(ctx: dict[str, Any] | None) -> None:
@@ -522,11 +533,29 @@ class BagelSessionContext:
             _truncate_bagel_cache(self.main_ctx.get("past_key_values"), target_seq_len)
 
     @contextmanager
-    def atomic_kv_update(self):
+    def atomic_kv_update(self, *, preserve_existing_cfg: bool = False):
         """Snapshot main KV lengths, CFG branches, and deferral state; roll back atomically on any exception."""
         orig_seq_len = self.main_seq_len()
         orig_kv_lens = list(self.main_ctx["kv_lens"]) if self.main_ctx is not None else [0]
         orig_ropes = list(self.main_ctx["ropes"]) if self.main_ctx is not None else [0]
+        orig_cfg_text_ctx = self.cfg_text_ctx if preserve_existing_cfg else None
+        orig_cfg_img_ctx = self.cfg_img_ctx if preserve_existing_cfg else None
+        orig_cfg_text_prefix_len = self.cfg_text_prefix_len if preserve_existing_cfg else 0
+        orig_cfg_text_pkv = (
+            orig_cfg_text_ctx.get("past_key_values") if orig_cfg_text_ctx is not None else None
+        )
+        orig_cfg_text_len = _cache_seq_len(orig_cfg_text_pkv, 0) if orig_cfg_text_pkv is not None else 0
+        orig_cfg_text_was_cow = bool(
+            orig_cfg_text_pkv is not None
+            and orig_cfg_text_len > 0
+            and int(getattr(orig_cfg_text_pkv, "_cow_shared_prefix_len", 0) or 0) == orig_cfg_text_len
+        )
+        orig_cfg_text_kv_lens = (
+            list(orig_cfg_text_ctx["kv_lens"]) if orig_cfg_text_ctx is not None else []
+        )
+        orig_cfg_text_ropes = (
+            list(orig_cfg_text_ctx["ropes"]) if orig_cfg_text_ctx is not None else []
+        )
         orig_deferral = self.pending_deferral.copy() if self.pending_deferral is not None else None
         orig_pending_vae_only = list(self.pending_vae_only_paths)
         orig_replay_len = len(self.replay_events)
@@ -535,11 +564,41 @@ class BagelSessionContext:
         try:
             yield self
         except BaseException:
-            self.drop_cfg_branches()
             if self.main_ctx is not None:
                 _truncate_bagel_cache(self.main_ctx.get("past_key_values"), orig_seq_len)
                 self.main_ctx["kv_lens"] = orig_kv_lens
                 self.main_ctx["ropes"] = orig_ropes
+            if preserve_existing_cfg:
+                self.cfg_text_ctx = orig_cfg_text_ctx
+                self.cfg_img_ctx = orig_cfg_img_ctx
+                self.cfg_text_prefix_len = orig_cfg_text_prefix_len
+                if orig_cfg_text_ctx is not None:
+                    rebound_cow = False
+                    if (
+                        orig_cfg_text_was_cow
+                        and self.main_pkv is not None
+                        and orig_cfg_text_pkv is not None
+                        and orig_cfg_text_len <= orig_seq_len
+                    ):
+                        # Rebind directly to rolled-back `main_ctx[:orig_cfg_text_len]` (0 B allocation,
+                        # immediately drops oversized `torch.cat` buffers, and preserves CoW identity).
+                        k_c0, _ = _peek_layer_kv(orig_cfg_text_pkv, 0)
+                        if k_c0 is not None and int(k_c0.shape[0]) > orig_cfg_text_len:
+                            orig_cfg_text_pkv.key_cache[0] = k_c0[:orig_cfg_text_len]
+                        rebound_cow = (
+                            rebind_cow_prefix(
+                                self.main_pkv,
+                                orig_cfg_text_pkv,
+                                prefix_len=orig_cfg_text_len,
+                            )
+                            == orig_cfg_text_len
+                        )
+                    if not rebound_cow:
+                        _truncate_bagel_cache(orig_cfg_text_pkv, orig_cfg_text_len)
+                    orig_cfg_text_ctx["kv_lens"] = orig_cfg_text_kv_lens
+                    orig_cfg_text_ctx["ropes"] = orig_cfg_text_ropes
+            else:
+                self.drop_cfg_branches()
             self.pending_deferral = orig_deferral
             self.pending_vae_only_paths = orig_pending_vae_only
             del self.replay_events[orig_replay_len:]
@@ -1742,6 +1801,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         pt_res_before = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
         pt_alloc_before = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
         pt_unused_before = max(0, pt_res_before - pt_alloc_before)
+        vmm_free_before = int(self.vmm.stats_dict().get("pool_free_bytes", 0)) if self.vmm is not None else 0
         self._clear_exc_traceback(exc)
         freed = 0
         if self._auto_idle_kv_swap_enabled():
@@ -1752,6 +1812,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             if callable(flush_fn):
                 flush_fn()
             vmm_trimmed = int(self._release_vmm_overflow_to_driver(0))
+        vmm_free_after = int(self.vmm.stats_dict().get("pool_free_bytes", 0)) if self.vmm is not None else 0
         if is_cuda:
             gc.collect()
             torch.cuda.empty_cache()
@@ -1761,6 +1822,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         return bool(
             freed > 0
             or vmm_trimmed > 0
+            or (vmm_free_after - vmm_free_before) >= 2 * MIB
             or (free_after - free_before) >= 32 * MIB
             or (pt_res_before - pt_res_after) >= 32 * MIB
             or (pt_alloc_before - pt_alloc_after) >= 32 * MIB
@@ -2197,7 +2259,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     rem_for_fine = max(
                         256.0, quota_mib - base_pt_mib - min_pt_act_mib - float(eff_super_mib) - cuda_reserve_mib
                     )
-                    fine_cap = max(256, min(1024, eff_fine_mib)) if eff_fine_mib > 0 else 512
+                    fine_cap = max(256, min(2048, eff_fine_mib)) if eff_fine_mib > 0 else 512
                     eff_fine_mib = min(fine_cap, max(256, (int(rem_for_fine) // 64) * 64))
                     init_pool_mib = eff_super_mib + eff_fine_mib
                     pt_cap_mib = max(256.0, quota_mib - float(init_pool_mib) - cuda_reserve_mib)
@@ -2242,14 +2304,19 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 )
                 # Demand-driven 40 GB VMM sizing with hysteresis & watermarked retention (isolated from quota mode):
                 #  1. Align `eff_super_mib` to exact `moe_gen` mirror footprint (28 x 448 = 12,544 MiB on BAGEL).
-                #  2. Reserve 5.0 GiB PyTorch activations (6.5 GiB without Scoped VAE) + 768 MiB NCCL (8-GPU,
-                #     +64 MiB/GPU > 8) outside `max_pool_b` (~5.4 GiB pure dynamic PyTorch after NCCL init,
-                #     above BAGEL's ~4.8 GiB Scoped-VAE peak) so PyTorch and VMM never tug-of-war over HBM.
+                #  2. Reserve `7,168 MiB` (1-GPU, `nccl_reserve=0`) / `6,912 MiB` (multi-GPU where `nccl_reserve=768`
+                #     already exceeds empirical `+336 MiB` 8-GPU NCCL growth over 1-GPU by `+432 MiB`) for paged
+                #     `morphserve` (6.5 GiB for `kv_vmm_only` / `prism_tetriserve_coloc`) outside `max_pool_b`.
+                #     Live A100 telemetry shows post-bind CUDA/cuBLAS/cuDNN/NCCL runtime growth consumes ~548 MiB
+                #     (1-GPU) / ~884 MiB (8-GPU), leaving ~6,536 MiB (1-GPU) / ~6,712 MiB (8-GPU) `free_drv + unused_pt`
+                #     before `vae.decode` — strictly ABOVE both `_should_scope_vae`'s `5,632 MiB` decode gate and
+                #     unscoped 1024px `b=1` FLUX `vae.decode` demand (~6,509 MiB worst-case reserved), avoiding
+                #     Arena-2 `MemPool` (`~6,112 MiB` `b=1` peak) swaps & transient expert evictions!
                 #  3. For paged `morphserve`, pre-warm `eff_fine_mib` to the full 64 MiB-aligned safe VMM
-                #     headroom (capped at 8,192 MiB for 80 GB GPUs; ~5,824-5,888 MiB on 40 GB A100) and align
-                #     `max_pool_b` to `init_pool_mib` when within cap so 40 GB runs incur ZERO 2 MiB
-                #     `cuMemCreate` overflow storms and ZERO overflow-super carve churn; keep `kv_vmm_only`
-                #     (`prism_tetriserve_coloc`) at its 4,096 MiB warm floor.
+                #     headroom (capped at 8,192 MiB for 80 GB GPUs; ~4,544 MiB on 1-GPU / ~4,032-4,096 MiB on
+                #     8-GPU 40 GB A100) and align `max_pool_b` to `init_pool_mib` when within cap so 40 GB runs
+                #     incur ZERO 2 MiB `cuMemCreate` overflow storms and VMM never encroaches on PyTorch's
+                #     unscoped `vae.decode` headroom; keep `kv_vmm_only` at its 4,096 MiB warm floor.
                 #  4. Use consistent AR/DiT watermarks (0.92 high / 0.80 low / 2.0 s min idle) and
                 #     `prefer_kv_swap_over_expert_evict=True` so idle thinking KV swaps cleanly before ever
                 #     evicting hot resident `moe_gen` expert layers on 40 GB GPUs.
@@ -2263,8 +2330,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     if mirror_mib > 0:
                         aligned_mirror_mib = ((mirror_mib + handle_mib - 1) // handle_mib) * handle_mib
                         eff_super_mib = min(eff_super_mib, aligned_mirror_mib)
-                use_scoped = bool(self.pager is not None and self.policy.use_scoped_vae)
-                pt_reserve_mib = 5120 if use_scoped else 6656
+                pt_reserve_mib = (6912 if nccl_reserve_mib > 0 else 7168) if (self.pager is not None) else 6656
                 headroom_b = (nccl_reserve_mib + pt_reserve_mib) * MIB
                 unused_pt_b = max(
                     0,
@@ -2345,10 +2411,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             int(torch.cuda.memory_reserved(self.device))
                             - int(torch.cuda.memory_allocated(self.device)),
                         )
-                        # Unscoped 1024px FLUX VAE decode reserves ~6,509 MiB in PyTorch; gate at
-                        # 6.5 GiB decode / 3.0 GiB encode so 1024px decode stays inside TriPoolVMM
-                        # Arena-2 (3,648 MiB peak, instant scope_end reclaim) without bloating PyTorch.
-                        need_b = (6656 * MIB) if is_decode else (3072 * MIB)
+                        # Keep normal 1024px `b=1` FLUX `vae.decode` unscoped in PyTorch on unconstrained
+                        # 40 GB GPUs (`pt_reserve_mib = 7,168 / 6,912 MiB` leaves ~6.5-6.7 GiB `free_d + unused_p`,
+                        # strictly above this `5,632 MiB` decode gate -> 0 swaps & 0 expert evictions).
+                        # Enter TriPool-VMM Arena-2 under explicit memory quotas (`_quota_constrained`),
+                        # genuine low-headroom pressure (< 5.5 GiB decode / < 3.0 GiB encode), or on
+                        # PyTorch OOM fallback (e.g., `b >= 2` spikes in `LayerExpertPager._wrap_vae_callable`).
+                        need_b = (5632 * MIB) if is_decode else (3072 * MIB)
                         return (int(free_d) + unused_p) < need_b
 
                     self._should_scope_vae_fn = _should_scope_vae
@@ -3060,7 +3129,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         # Do NOT hold the cross-process HalfNodeH2DPacer flock across compute-only ViT/Text/VAE deferral;
         # `generation_mode` acquires the pacer strictly around actual bulk H2D weight DMA and releases it
         # asynchronously once H2D completes so sibling GPUs on the same PCIe root are never starved.
-        with session.atomic_kv_update():
+        with session.atomic_kv_update(preserve_existing_cfg=(deferral.turn_cmd is None)):
             session.pending_deferral = None
             if deferral.turn_cmd is not None:
                 self._apply_dit_turn_images_and_prompt(
@@ -3199,7 +3268,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             else:
                 est_dit_vae_bytes = int(5120 * MIB) if (height >= 1024 or width >= 1024) else int(3072 * MIB)
             if self.pager is not None and self.vmm is not None:
-                extra_dit_kv = (256 * MIB) if has_pending else (64 * MIB)
+                extra_dit_kv = (
+                    (512 * MIB if (height >= 1024 or width >= 1024) else 256 * MIB)
+                    if has_pending
+                    else (64 * MIB)
+                )
                 # `for_dit=True` already reserves full DiT expert bytes in TriPoolVMM's accounting;
                 # only reclaim idle KV when net DiT KV headroom is actually below `extra_dit_kv`.
                 if self.available_kv_bytes(for_dit=True) < extra_dit_kv:
@@ -3246,12 +3319,34 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             torch.cuda.empty_cache()
 
             if has_pending:
-                defer_timing: dict[str, float] = {"h2d_weight_ms": 0.0, "vae_ms": 0.0}
-                self._apply_pending_deferral(session, timing_out=defer_timing)
-                h2d_weight_ms += defer_timing["h2d_weight_ms"]
-                vae_ms += defer_timing["vae_ms"]
-                loaded_layers += int(defer_timing.get("loaded_layers", 0))
-                h2d_weight_bytes += int(defer_timing.get("h2d_weight_bytes", 0))
+                # Apply deferred `[VAE, ViT, Prompt]` or VAE-only updates with bounded OOM reclaim + retry
+                # (mirroring `prepare_turn` & Phase 1/2) so transient VMM/PyTorch OOMs during deferred
+                # image injection cleanly evict idle KV / defragment and retry instead of aborting.
+                if bool(getattr(self, "_quota_constrained", False)) and is_cuda:
+                    unused_pt = max(
+                        0,
+                        int(torch.cuda.memory_reserved(self.device))
+                        - int(torch.cuda.memory_allocated(self.device)),
+                    )
+                    if unused_pt >= 256 * MIB:
+                        self._update_hwm()
+                        torch.cuda.empty_cache()
+                max_defer_oom_retries = 2
+                for defer_attempt in range(max_defer_oom_retries + 1):
+                    defer_timing: dict[str, float] = {"h2d_weight_ms": 0.0, "vae_ms": 0.0}
+                    try:
+                        self._apply_pending_deferral(session, timing_out=defer_timing)
+                        h2d_weight_ms += defer_timing["h2d_weight_ms"]
+                        vae_ms += defer_timing["vae_ms"]
+                        loaded_layers += int(defer_timing.get("loaded_layers", 0))
+                        h2d_weight_bytes += int(defer_timing.get("h2d_weight_bytes", 0))
+                        break
+                    except BaseException as exc:
+                        if defer_attempt < max_defer_oom_retries and is_oom_exception(exc):
+                            if self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,), exc=exc):
+                                continue
+                        self._release_naive_hold(ctx_id)
+                        raise
 
             assert session.main_ctx is not None
             main_ctx = session.main_ctx
@@ -3598,6 +3693,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 pt_res_before = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
                                 pt_alloc_before = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
                                 pt_unused_before = max(0, pt_res_before - pt_alloc_before)
+                                vmm_free_before = (
+                                    int(self.vmm.stats_dict().get("pool_free_bytes", 0)) if self.vmm is not None else 0
+                                )
                                 self._clear_exc_traceback(exc)
                                 freed = 0
                                 if use_idle_kv_swap:
@@ -3617,6 +3715,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                     vmm_trimmed = self._release_vmm_overflow_to_driver(
                                         2048 * MIB if dit_attempt == 0 else 0
                                     )
+                                vmm_free_after = (
+                                    int(self.vmm.stats_dict().get("pool_free_bytes", 0)) if self.vmm is not None else 0
+                                )
                                 if is_cuda:
                                     gc.collect()
                                     torch.cuda.empty_cache()
@@ -3626,6 +3727,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 if (
                                     freed > 0
                                     or vmm_trimmed > 0
+                                    or (vmm_free_after - vmm_free_before) >= 2 * MIB
                                     or (free_after - free_before) >= 32 * MIB
                                     or (pt_res_before - pt_res_after) >= 32 * MIB
                                     or (pt_alloc_before - pt_alloc_after) >= 32 * MIB
@@ -3638,12 +3740,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     session.drop_cfg_branches()
                     if self.vmm is not None and is_cuda and (int(img_shape[0]) >= 1024 or int(img_shape[1]) >= 1024):
                         if self.policy.use_scoped_vae:
-                            # On unconstrained 40 GB BAGEL, proactively swap only the exact
-                            # 64 MiB-aligned idle-KV deficit when Arena-2 lacks 3,840 MiB
-                            # (60 x 64 MiB = 3,648 MiB measured 1024px FLUX VAE decode peak +
-                            # 192 MiB bundling margin) so 1024px Scoped VAE never evicts hot `moe_gen`.
+                            # When Arena-2 Scoped VAE decode is actually entered on unconstrained GPUs
+                            # (`_should_scope_vae(is_decode=True)` is True; quota mode short-circuits inside
+                            # `_ensure_scoped_vae_vmm_headroom` and relies on O(1) transient expert drop-clean),
+                            # proactively swap the exact 64 MiB-aligned idle-KV deficit against the true `b=1`
+                            # 1024px FLUX VAE Arena-2 `MemPool` demand (`~6,112 MiB` = half of measured `b=2`
+                            # `12,224 MiB` / `191 x 64 MiB` -> `96 x 64 MiB = 6,144 MiB`).
                             self._ensure_scoped_vae_vmm_headroom(
-                                3840 * MIB,
+                                6144 * MIB,
                                 is_decode=True,
                                 exclude_ctx_ids=(ctx_id,),
                             )
@@ -3709,6 +3813,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 pt_res_before = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
                                 pt_alloc_before = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
                                 pt_unused_before = max(0, pt_res_before - pt_alloc_before)
+                                vmm_free_before = (
+                                    int(self.vmm.stats_dict().get("pool_free_bytes", 0)) if self.vmm is not None else 0
+                                )
                                 self._clear_exc_traceback(exc)
                                 freed = (
                                     self.evict_idle_kv_to_host(1 << 50, exclude_ctx_ids=(ctx_id,), for_dit=False)
@@ -3721,6 +3828,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                     if callable(flush_fn):
                                         flush_fn()
                                     vmm_trimmed = self._release_vmm_overflow_to_driver()
+                                vmm_free_after = (
+                                    int(self.vmm.stats_dict().get("pool_free_bytes", 0)) if self.vmm is not None else 0
+                                )
                                 if is_cuda:
                                     gc.collect()
                                     torch.cuda.empty_cache()
@@ -3730,6 +3840,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 if (
                                     freed > 0
                                     or vmm_trimmed > 0
+                                    or (vmm_free_after - vmm_free_before) >= 2 * MIB
                                     or (free_after - free_before) >= 32 * MIB
                                     or (pt_res_before - pt_res_after) >= 32 * MIB
                                     or (pt_alloc_before - pt_alloc_after) >= 32 * MIB

@@ -1531,6 +1531,38 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         }
 
     def reset_for_new_suite(self) -> float:
+        for cid in [k for k in list(self._ctx_store.keys()) if not k.startswith("__warm_")]:
+            self.release_context(cid)
+        if self.vmm is not None:
+            flush_fn = getattr(self.vmm, "flush_kv_swaps", None)
+            if callable(flush_fn):
+                flush_fn()
+            sync_h2d_fn = getattr(self.vmm, "sync_expert_h2d", None)
+            if callable(sync_h2d_fn):
+                for pgr in (self.pager, self.vlm_pager):
+                    eid = int(getattr(pgr, "expert_id", -1)) if pgr is not None else -1
+                    if eid >= 0:
+                        sync_h2d_fn(eid)
+            vmm_st = self.vmm.stats_dict() if callable(getattr(self.vmm, "stats_dict", None)) else {}
+            if int(vmm_st.get("expert_fine_bundles_current", 0)) > 0:
+                if self.pager is not None:
+                    self.pager.set_residency_alpha(0.0)
+                if self.vlm_pager is not None:
+                    self.vlm_pager.set_residency_alpha(0.0)
+            try:
+                import torch
+
+                if torch.cuda.is_available() and getattr(self.device, "type", "cuda") == "cuda":
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            if bool(getattr(self.vmm, "allow_overflow", False)):
+                rel_ovf = getattr(self.vmm, "release_free_overflow_bytes", None)
+                if callable(rel_ovf):
+                    rel_ovf(1 << 40)
+            coal_fn = getattr(self.vmm, "coalesce_fine_to_super", None)
+            if callable(coal_fn):
+                coal_fn(0)
         if self.vmm is not None and self.vlm_pager is not None:
             init_dec = float(getattr(self, "_initial_bound_alpha", 0.0))
             init_vlm = float(getattr(self, "_initial_vlm_alpha", 1.0))
@@ -1542,9 +1574,18 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 self.pager.set_residency_alpha(init_dec)
             if init_vlm > 0.0:
                 self.vlm_pager.set_residency_alpha(init_vlm)
+            coal_fn = getattr(self.vmm, "coalesce_fine_to_super", None)
+            if callable(coal_fn):
+                coal_fn(0)
             self.reset_peak_memory_stats()
             return self.resident_alpha()
-        return super().reset_for_new_suite()
+        alpha_now = super().reset_for_new_suite()
+        if self.vmm is not None:
+            coal_fn = getattr(self.vmm, "coalesce_fine_to_super", None)
+            if callable(coal_fn):
+                coal_fn(0)
+            self.reset_peak_memory_stats()
+        return alpha_now
 
     def release_context(self, ctx_id: str) -> None:
         import torch

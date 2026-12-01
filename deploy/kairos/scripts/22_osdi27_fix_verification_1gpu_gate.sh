@@ -424,7 +424,12 @@ def main() -> None:
         if not w41_ok:
             _fail("w41_trace_stationarity", "actual_steady_qps drifted >10% or n_steady < 79")
 
-    def _pick_bagel_smoke_suite(name: str, n_sessions: int = 6, force_1024: bool = False) -> WorkloadSuite:
+    def _pick_bagel_smoke_suite(
+        name: str,
+        n_sessions: int = 6,
+        force_1024: bool = False,
+        max_turns: int | None = 3,
+    ) -> WorkloadSuite:
         by_q: dict[str, list[InterleavedSession]] = {}
         for s in raw_main.sessions:
             by_q.setdefault(s.quadrant, []).append(s)
@@ -446,7 +451,8 @@ def main() -> None:
             s_clone = copy.deepcopy(pool[pos % len(pool)])
             s_clone.session_id = f"{name}_{idx_s}_{s_clone.session_id}"
             s_clone.arrival_offset_s = float(idx_s) * 0.5
-            s_clone.turns = s_clone.turns[:3]
+            if max_turns is not None:
+                s_clone.turns = s_clone.turns[: int(max_turns)]
             if force_1024:
                 for t in s_clone.turns:
                     if t.modality_plan != "ar_only":
@@ -560,15 +566,15 @@ def main() -> None:
             _fail("w11_w3_bagel_40gb", f"40GB BAGEL check failed: {bagel_40g_results}")
 
     # ----------------------------------------------------------------------------
-    # Check 3 (W1.1): BAGEL constrained-memory quota threshold probe (33..34 GiB)
+    # Check 3 (W1.1): BAGEL constrained-memory quota verification (full 4-turn @ 35.0 GiB)
     # ----------------------------------------------------------------------------
     if "3" in enabled_checks:
-        print("\n== [Check 3 / W1.1] BAGEL constrained-memory quota threshold probe", flush=True)
-        quota_suite = _pick_bagel_smoke_suite("bagelquota", n_sessions=4, force_1024=True)
+        print("\n== [Check 3 / W1.1] BAGEL constrained-memory quota probe (full 4-turn @ 35.0 GiB)", flush=True)
+        quota_suite = _pick_bagel_smoke_suite("bagelquota", n_sessions=4, force_1024=True, max_turns=None)
         quota_probe_rows: list[dict[str, Any]] = []
         verified_quota_gib: float | None = None
 
-        for q_gib in (33.0, 34.0):
+        for q_gib in (35.0,):
             pair_res: dict[str, Any] = {"quota_gib": q_gib}
             for preset in ("monolithic_dp", "morphserve"):
                 q_ov, q_budget = WorkerBudgetPlanner.compute_bagel_quota_overrides(preset, num_gpus=1, constrained_gib=q_gib)
@@ -706,7 +712,7 @@ def main() -> None:
             "rows": quota_probe_rows,
         }
         if verified_quota_gib is None:
-            _fail("w11_bagel_quota_probe", "No quota in {33,34} GiB satisfied monolithic_dp OOM + morphserve 0 OOM + loaded_layers > 0")
+            _fail("w11_bagel_quota_probe", "35.0 GiB full 4-turn quota failed monolithic_dp OOM + morphserve 4/4 0 OOM + nvml<=35840 + loaded_layers>0")
 
     # ----------------------------------------------------------------------------
     # Check 4 (W5.1): Live morphserve_kv_recompute stress (text + PIL + loopback + VMM reuse + xfer guard)

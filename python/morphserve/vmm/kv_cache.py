@@ -1124,13 +1124,42 @@ class VmmNaiveCache:
         self._ensure_cow_parent_resident_if_any()
         if self.is_swapped and target > 0:
             self.ensure_resident()
-        for lidx in range(self.num_layers):
-            if target == 0:
-                self._release_slot("k", lidx)
-                self._release_slot("v", lidx)
+        if target == 0:
+            eff_stream = self._resolve_stream_ptr(None)
+            if (
+                eff_stream == 0
+                and self.vmm is not None
+                and not getattr(self.vmm, "is_simulated", False)
+                and _TORCH is not None
+                and _TORCH.cuda.is_available()
+                and _TORCH.cuda.is_initialized()
+            ):
+                try:
+                    eff_stream = int(_TORCH.cuda.current_stream(int(getattr(self.vmm, "device", 0))).cuda_stream)
+                except Exception:
+                    pass
+            for lidx in range(self.num_layers):
                 dict.__setitem__(self.key_cache, lidx, None)
                 dict.__setitem__(self.value_cache, lidx, None)
-                continue
+            self._capacity_views.clear()
+            rids = list(set(self._region_ids.values()))
+            self._region_ids.clear()
+            self._region_caps.clear()
+            self._mapped_bytes.clear()
+            self._lengths.clear()
+            self._row_bytes.clear()
+            self._shared_layers.clear()
+            self._swapped_flag = False
+            self._c_evictable = False
+            if rids and self.vmm is not None and not self._closed and not getattr(self.vmm, "_closed", False):
+                batch_fn = getattr(self.vmm, "kv_regions_free_batch", None)
+                if callable(batch_fn):
+                    batch_fn(rids, stream_ptr=eff_stream)
+                else:
+                    for rid in rids:
+                        self.vmm.kv_region_free(rid, stream_ptr=eff_stream)
+            return
+        for lidx in range(self.num_layers):
             for kind, mp in (("k", self.key_cache), ("v", self.value_cache)):
                 cur = dict.get(mp, lidx)
                 if cur is not None and int(cur.shape[0]) > target:
@@ -1731,7 +1760,7 @@ class VmmNaiveCache:
             self._swapped_flag = False
             self._c_evictable = False
 
-    def close(self) -> None:
+    def close(self, *, stream_ptr: int | None = None) -> None:
         if self._closed:
             return
         self._fast_ar_dirty = False
@@ -1739,9 +1768,10 @@ class VmmNaiveCache:
         for lidx in range(self._num_layers):
             self._fast_k_caps[lidx] = None
             self._fast_v_caps[lidx] = None
-        eff_stream = self._resolve_stream_ptr(None)
+        eff_stream = self._resolve_stream_ptr(stream_ptr)
         if (
-            eff_stream == 0
+            stream_ptr is None
+            and eff_stream == 0
             and self.vmm is not None
             and not getattr(self.vmm, "is_simulated", False)
             and _TORCH is not None
@@ -1762,11 +1792,24 @@ class VmmNaiveCache:
             dict.__setitem__(self.value_cache, lidx, None)
         self._capacity_views.clear()
         if self.vmm is not None and not getattr(self.vmm, "_closed", False):
-            for rid in list(set(self._region_ids.values())):
-                try:
-                    self.vmm.kv_region_free(rid, stream_ptr=eff_stream)
-                except Exception:
-                    pass
+            rids = list(set(self._region_ids.values()))
+            if rids:
+                batch_fn = getattr(self.vmm, "kv_regions_free_batch", None)
+                if callable(batch_fn):
+                    try:
+                        batch_fn(rids, stream_ptr=eff_stream)
+                    except Exception:
+                        for rid in rids:
+                            try:
+                                self.vmm.kv_region_free(rid, stream_ptr=eff_stream)
+                            except Exception:
+                                pass
+                else:
+                    for rid in rids:
+                        try:
+                            self.vmm.kv_region_free(rid, stream_ptr=eff_stream)
+                        except Exception:
+                            pass
             if self._session_id > 0 and hasattr(self.vmm, "kv_session_destroy"):
                 try:
                     self.vmm.kv_session_destroy(self._session_id)

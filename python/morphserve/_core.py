@@ -202,6 +202,9 @@ def _bind_all_symbols(L: ctypes.CDLL) -> None:
     L.ms_vmm_device.restype = ctypes.c_int
     L.ms_vmm_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(UnifiedVmmStatsC)]
     L.ms_vmm_get_stats.restype = None
+    if hasattr(L, "ms_vmm_reset_suite_stats"):
+        L.ms_vmm_reset_suite_stats.argtypes = [ctypes.c_void_p]
+        L.ms_vmm_reset_suite_stats.restype = None
     L.ms_vmm_kv_free_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
     L.ms_vmm_kv_free_bytes.restype = ctypes.c_uint64
     L.ms_vmm_sync_kv_free_bytes.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
@@ -290,6 +293,14 @@ def _bind_all_symbols(L: ctypes.CDLL) -> None:
     L.ms_vmm_kv_region_mapped_bytes.restype = ctypes.c_size_t
     L.ms_vmm_kv_region_free.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p]
     L.ms_vmm_kv_region_free.restype = ctypes.c_int
+    if hasattr(L, "ms_vmm_kv_regions_free_batch"):
+        L.ms_vmm_kv_regions_free_batch.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int32),
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+        ]
+        L.ms_vmm_kv_regions_free_batch.restype = ctypes.c_int
     L.ms_vmm_kv_region_set_evictable.argtypes = [
         ctypes.c_void_p,
         ctypes.c_int32,

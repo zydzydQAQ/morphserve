@@ -345,6 +345,15 @@ void ms_vmm_get_stats(ms_vmm_t* h, UnifiedVmmStatsC* out) {
     MS_CAPI_CATCH_VOID()
 }
 
+void ms_vmm_reset_suite_stats(ms_vmm_t* h) {
+    clear_err();
+    if (!h || !h->ptr) return;
+    try {
+        h->ptr->reset_suite_stats();
+    }
+    MS_CAPI_CATCH_VOID()
+}
+
 uint64_t ms_vmm_kv_free_bytes(ms_vmm_t* h, int for_dit, uint64_t extra_driver_free_bytes) {
     if (!h || !h->ptr) return 0;
     try {
@@ -612,6 +621,18 @@ int ms_vmm_kv_region_free(ms_vmm_t* h, int32_t region_id, void* stream) {
     }
     try {
         return h->ptr->kv_region_free(region_id, stream);
+    }
+    MS_CAPI_CATCH_RETURN(-1)
+}
+
+int ms_vmm_kv_regions_free_batch(ms_vmm_t* h, const int32_t* region_ids, size_t count, void* stream) {
+    clear_err();
+    if (!h || !h->ptr) {
+        set_err_code_msg(MS_ERR_INVALID_ARG, "ms_vmm_kv_regions_free_batch: null handle");
+        return -1;
+    }
+    try {
+        return h->ptr->kv_regions_free_batch(region_ids, count, stream);
     }
     MS_CAPI_CATCH_RETURN(-1)
 }

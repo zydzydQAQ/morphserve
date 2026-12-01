@@ -384,20 +384,18 @@ def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False
     Exact decomposition of live A100 hardware NVML peaks:
       - 7-worker GPU-0 stray context bloat (eliminated by `CUDA_VISIBLE_DEVICES` isolation): `3,476.9 MiB`.
       - 1-GPU CUDA/cuBLAS/cuDNN + TriPool-VMM (`15ba57e` 33-34 GiB live probe): `1,066.4 MiB` (`1,040.4 MiB` non-VMM).
-      - Non-GPU-0 base CUDA/cuBLAS/cuDNN context (`monolithic_dp`, no NCCL/swap): `1,114.4 MiB`.
-      - Non-GPU-0 CUDA + NCCL (`static_nccl_fission`, no swap): `1,232.4 MiB` (`+118 MiB` NCCL).
-      - Non-GPU-0 CUDA + host-pinned KV swap (`monolithic_kv_swap` at `q=0.80`): `1,352.4 MiB`.
-      - Non-GPU-0 CUDA + NCCL + TriPool-VMM + pinned memfd/KV swap (`morphserve` at `q=0.80`): `1,404.4 MiB`.
-    Deducting `1,408 MiB` (non-VMM) / `1,472 MiB` (VMM) on 2..8 GPUs (`1,152 / 1,216 MiB` on 1 GPU,
-    `+32 MiB/GPU` above 8 GPUs) keeps hardware NVML strictly `<= quota_limit_mib` on every GPU across
-    ALL policies (`morphserve` at 34 GiB: `19,392 + 13,952 + 1,404.4 = 34,748.4 <= 34,816 MiB` on 8-GPU
-    and `19,648 + 13,952 + 1,066.4 = 34,666.4 <= 34,816 MiB` on 1-GPU with `1,408 MiB` fine KV;
-    `monolithic_kv_swap`: `33,408 + 1,352 = 34,760 <= 34,816 MiB`).
+      - Live 8-GPU isolated CUDA+NCCL non-VMM overhead (`fd1f8e5` `gate-quota34g-iso`): `1,158.4 MiB`.
+      - Live 8-GPU isolated CUDA+NCCL+TriPool-VMM overhead (`fd1f8e5` `gate-quota34g-iso`): `1,270.4 MiB`.
+    Deducting `1,344 MiB` (non-VMM: `+185.6 MiB` margin) / `1,408 MiB` (VMM: `+137.6 MiB` margin) on
+    2..8 GPUs (`1,152 / 1,216 MiB` on 1 GPU, `+32 MiB/GPU` above 8 GPUs) keeps hardware NVML strictly
+    `<= quota_limit_mib` on every GPU across ALL policies (`morphserve` at 35.0 GiB:
+    `20,096 + 14,336 + 1,270.4 = 35,702.4 <= 35,840 MiB` on 8-GPU and
+    `20,288 + 14,336 + 1,066.4 = 35,690.4 <= 35,840 MiB` on 1-GPU with `1,792 MiB` fine KV).
     """
     n = max(1, int(num_gpus))
     if n < 2:
         return 1216.0 if use_tripool_vmm else 1152.0
-    base = 1472.0 if use_tripool_vmm else 1408.0
+    base = 1408.0 if use_tripool_vmm else 1344.0
     return float(base + 32.0 * max(0, n - 8))
 
 
@@ -498,17 +496,21 @@ class WorkerBudgetPlanner:
         }
         if policy_name in ("morphserve", "morphserve_kv_recompute"):
             # Exact BAGEL `moe_gen` mirror footprint: 28 layers x 448 MiB = 12,544 MiB (12.25 GiB).
-            # Under 33-34 GiB quotas (`allow_overflow=False`), a single 3x1024px `multiturn_edit`
-            # session reaches ~23,985 tokens = 12 pages x 56 regions x 2 MiB = 1,344 MiB (`21 x 64 MiB`)
-            # while all 196/196 super handles are pinned inside `generation_mode`, whereas live PyTorch
-            # reserved peaks at ~19,284 MiB:
-            #   - >=34 GiB (34,816 MiB): `fine_kv_pool_mib = 1,408` (`vmm = 13,952 >= 12,544 + 1,344`,
-            #     `+64 MiB` super-handle margin; `pt_cap = 19,648` on 1-GPU / `19,392` on 8-GPU).
-            #   - >=33 GiB (33,792 MiB): `fine_kv_pool_mib = 1,024` (`vmm = 13,568`, `pt_cap = 19,008`
-            #     on 1-GPU / `18,752` on 8-GPU).
+            # Live 8xA100 physics floor for full 4-turn 1024px `multiturn_edit` (`fd1f8e5` `gate-quota34g-iso`):
+            #   - 4-turn single-session KV (`28.67 MiB/region x 56`) = `1,568 MiB`
+            #   - Base + dynamic PyTorch spikes (`q=0.80`) = `~19,800-20,000 MiB`
+            #   - Live 8-GPU isolated CUDA+NCCL+VMM driver overhead = `1,270.4 MiB` (`1,408 MiB` reserve)
+            #   - >=35 GiB (35,840 MiB): `fine_kv_pool_mib = 1,792` (`28 x 64 MiB`, `+224 MiB` above 4-turn KV;
+            #     `vmm = 14,336 MiB`, `pt_cap = 20,096` on 8-GPU / `20,288` on 1-GPU).
+            #   - >=34 GiB (34,816 MiB): `fine_kv_pool_mib = 1,408` (`vmm = 13,952`, `pt_cap = 19,456` on 8-GPU /
+            #     `19,648` on 1-GPU).
+            #   - >=33 GiB (33,792 MiB): `fine_kv_pool_mib = 1,024` (`vmm = 13,568`, `pt_cap = 18,816` on 8-GPU /
+            #     `19,008` on 1-GPU).
             #   - <33 GiB (e.g., 32 GiB): `fine_kv_pool_mib = 512` (`vmm = 13,056`).
             super_mib = 12544
-            if quota_mib >= 34816.0:
+            if quota_mib >= 35840.0:
+                fine_mib = 1792
+            elif quota_mib >= 34816.0:
                 fine_mib = 1408
             elif quota_mib >= 33792.0:
                 fine_mib = 1024

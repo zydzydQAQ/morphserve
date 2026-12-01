@@ -326,6 +326,7 @@ class TriPoolVMM:
         self._pt_quota_fraction: float | None = None
         self._pre_scope_hwm_cb: Callable[[], None] | None = None
         self._last_scope_default_peak_bytes: int = 0
+        self._suite_stats_baseline: dict[str, int | float] = {}
         self._scope_depth: int = 0
         self._raw_transient_frames: list[list[tuple[int, int]]] = []
         self._mu = threading.RLock()
@@ -446,10 +447,59 @@ class TriPoolVMM:
             return None, 0
         return (ctypes.c_uint64 * n)(*(int(x) for x in ids)), n
 
-    def stats(self) -> UnifiedVmmStats:
+    _CUMULATIVE_STAT_KEYS: tuple[str, ...] = (
+        "super_to_fine_carves",
+        "fine_to_super_bundles",
+        "transient_alloc_calls",
+        "transient_free_calls",
+        "transient_scope_flushes",
+        "transient_map_us",
+        "transient_unmap_us",
+        "expert_prefetch_layers_completed",
+        "expert_wait_calls",
+        "expert_wait_stalls",
+        "expert_manual_evictions",
+        "expert_auto_evictions_for_transient",
+        "expert_auto_evictions_for_kv",
+        "expert_h2d_bytes_total",
+        "expert_map_us",
+        "expert_unmap_us",
+        "expert_h2d_submit_us",
+        "overflow_creates",
+        "kv_swap_outs_total",
+        "kv_swap_ins_total",
+        "kv_swap_d2h_bytes_total",
+        "kv_swap_h2d_bytes_total",
+    )
+
+    def _raw_stats(self) -> UnifiedVmmStats:
         st = UnifiedVmmStats()
         if self._handle and not self._closed:
             self.lib.ms_vmm_get_stats(ctypes.c_void_p(self._handle), ctypes.byref(st))
+        return st
+
+    def reset_suite_stats(self) -> None:
+        """Reset cumulative VMM counters and peak gauges at suite boundaries so multi-QPS sweeps stay isolated."""
+        if self._closed or not self._handle:
+            self._suite_stats_baseline = {}
+            return
+        if hasattr(self.lib, "ms_vmm_reset_suite_stats"):
+            self.lib.ms_vmm_reset_suite_stats(ctypes.c_void_p(self._handle))
+            self._suite_stats_baseline = {}
+            return
+        raw = self._raw_stats()
+        self._suite_stats_baseline = {k: getattr(raw, k) for k in self._CUMULATIVE_STAT_KEYS}
+
+    def stats(self) -> UnifiedVmmStats:
+        st = self._raw_stats()
+        baseline = getattr(self, "_suite_stats_baseline", None)
+        if baseline:
+            for k, base_v in baseline.items():
+                cur_v = getattr(st, k)
+                if isinstance(base_v, float):
+                    setattr(st, k, max(0.0, float(cur_v) - float(base_v)))
+                else:
+                    setattr(st, k, max(0, int(cur_v) - int(base_v)))
         return st
 
     def stats_dict(self) -> dict[str, Any]:
@@ -765,6 +815,27 @@ class TriPoolVMM:
         if rc != 0:
             raise_last_error(self.lib, f"ms_vmm_kv_region_free({region_id}) failed (rc={rc})")
 
+    def kv_regions_free_batch(self, region_ids: Sequence[int], stream_ptr: int = 0) -> None:
+        """Free multiple KV regions with a single stream synchronization outside the VMM mutex."""
+        if self._closed or not self._handle or not region_ids:
+            return
+        ids = [int(r) for r in region_ids]
+        if hasattr(self.lib, "ms_vmm_kv_regions_free_batch"):
+            arr = (ctypes.c_int32 * len(ids))(*ids)
+            rc = int(
+                self.lib.ms_vmm_kv_regions_free_batch(
+                    ctypes.c_void_p(self._handle),
+                    arr,
+                    ctypes.c_size_t(len(ids)),
+                    ctypes.c_void_p(int(stream_ptr)),
+                )
+            )
+            if rc != 0:
+                raise_last_error(self.lib, f"ms_vmm_kv_regions_free_batch(n={len(ids)}) failed (rc={rc})")
+            return
+        for rid in ids:
+            self.kv_region_free(rid, stream_ptr=stream_ptr)
+
     # --- Arena 2: Scoped Transient Scratchpad (VAE / DiT Spikes) ---
     @property
     def scope_depth(self) -> int:
@@ -855,9 +926,11 @@ class TriPoolVMM:
         PyTorch's `CUDACachingAllocator` counts `MemPool(CUDAPluggableAllocator)` allocations against
         `set_per_process_memory_fraction` and `max_memory_reserved()` even though those allocations are
         physically backed by TriPoolVMM's already-counted pool (`allow_overflow=False`). Temporarily
-        lifting the fraction strictly while `use_mem_pool(pool)` is active (and restoring it before
-        cloning outputs into the default pool) avoids double-counting while keeping true physical HBM
-        (`native PyTorch + TriPoolVMM` and hardware NVML) strictly within quota.
+        lifting the fraction across `use_mem_pool(pool)` AND `cloner(pooled_out)` — and restoring it
+        strictly AFTER `pooled_out = None; del pool; gc.collect()` frees private MemPool segments —
+        prevents PyTorch from double-counting up to ~2.78 GiB of Arena-2 MemPool against the default
+        PyTorch quota during `cloner()` while keeping true physical HBM (`native PyTorch + TriPoolVMM`
+        and hardware NVML) strictly within quota.
         """
         self._pt_quota_fraction = None if pt_quota_fraction is None else float(pt_quota_fraction)
         self._pre_scope_hwm_cb = pre_scope_hwm_cb
@@ -907,21 +980,21 @@ class TriPoolVMM:
         pooled_out = None
         lifted_frac = False
         mempool_peak_cleared = False
+        cloner_ok = False
         try:
             if self._pt_quota_fraction is not None and self._scope_depth == 1:
                 _TORCH.cuda.set_per_process_memory_fraction(1.0, self.device)
                 lifted_frac = True
-            try:
-                with _TORCH.cuda.use_mem_pool(pool):
-                    pooled_out = fn(*args, **kwargs)
-            finally:
-                if lifted_frac and self._pt_quota_fraction is not None:
-                    _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
-                    lifted_frac = False
+            with _TORCH.cuda.use_mem_pool(pool):
+                pooled_out = fn(*args, **kwargs)
             # Clear ONLY the Arena-2 `MemPool(CUDAPluggableAllocator)` peak double-count accrued inside
             # `fn()` strictly BEFORE `cloner(pooled_out)` allocates on the default PyTorch allocator so
             # pre-scope peaks (already snapshotted above) and any default-pool spike during `cloner()`
             # are BOTH preserved faithfully and never wiped in `finally`.
+            # Keep `memory_fraction` relaxed (1.0) across `cloner(pooled_out)` until `pooled_out` and
+            # `pool` are released in `finally`: PyTorch counts live private `MemPool` segments (up to
+            # ~2.78 GiB physically inside TriPool-VMM) against `set_per_process_memory_fraction`, which
+            # would otherwise trigger spurious 2 MiB OOMs during `cloner()` while >8 GiB HBM is free!
             if self._pre_scope_hwm_cb is not None and self._scope_depth == 1 and self._torch_cuda_ready():
                 _TORCH.cuda.reset_peak_memory_stats(self.device)
                 mempool_peak_cleared = True
@@ -930,6 +1003,7 @@ class TriPoolVMM:
             except BaseException:
                 _TORCH.cuda.empty_cache()
                 safe_out = cloner(pooled_out)
+            cloner_ok = True
         except BaseException as exc:
             pooled_out = None
             try:
@@ -946,6 +1020,7 @@ class TriPoolVMM:
             popped = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
             has_res_api = (
                 mempool_peak_cleared
+                and cloner_ok
                 and self._pre_scope_hwm_cb is not None
                 and self._scope_depth == 0
                 and self._torch_cuda_ready()
@@ -959,11 +1034,12 @@ class TriPoolVMM:
                 res_before_drop_b = int(_TORCH.cuda.memory_reserved(self.device))
             pooled_out = None
             del pool
+            gc.collect()
             if lifted_frac and self._pt_quota_fraction is not None:
                 _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
                 lifted_frac = False
             if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():
-                if not mempool_peak_cleared:
+                if not (mempool_peak_cleared and cloner_ok):
                     _TORCH.cuda.reset_peak_memory_stats(self.device)
                 elif peak_after_clone_b is not None and res_before_drop_b is not None:
                     res_after_drop_b = int(_TORCH.cuda.memory_reserved(self.device))

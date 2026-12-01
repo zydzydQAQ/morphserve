@@ -1782,7 +1782,7 @@ def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swap
     )
     assert ov_p["fine_kv_pool_mib"] == 1024
     assert ov_p["allow_vmm_overflow"] is False
-    assert bud_p["cuda_nccl_reserve_mib"] == 1472.0
+    assert bud_p["cuda_nccl_reserve_mib"] == 1408.0
     assert bud_p["runtime_total_nvml_budget_mib"] == 34816.0
     assert (
         abs(
@@ -1793,13 +1793,31 @@ def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swap
     )
 
 
-def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
-    """Verify W1.1 `TriPoolVMM.run_in_transient_scope` restores PyTorch memory fraction strictly BEFORE
-    `clone_fn` allocates outputs into the default PyTorch allocator."""
+def test_tripool_transient_scope_keeps_quota_relaxed_until_mempool_freed() -> None:
+    """Verify `TriPoolVMM.run_in_transient_scope` keeps `memory_fraction` relaxed (1.0) across
+    `clone_fn(pooled_out)` and drops `pooled_out` + `pool` (`gc.collect()`) strictly BEFORE restoring
+    `pt_quota_fraction`, preventing PyTorch from double-counting 2.78 GiB of private `MemPool` against
+    the default PyTorch quota and throwing a spurious 2 MiB OOM while HBM is free."""
     from contextlib import contextmanager
     import morphserve.vmm.tripool as tripool_mod
 
-    events: list[tuple[str, Any]] = []
+    MIB_B = 1024 * 1024
+    TOTAL_DEV_B = 40442 * MIB_B
+    PT_CAP_FRAC = 19392.0 / 40442.0  # ~18.94 GiB cap matching live 34G failure
+    MEMPOOL_LIVE_B = 2847 * MIB_B  # 2.78 GiB private MemPool live inside TriPool-VMM
+    DEFAULT_BASE_B = 18500 * MIB_B  # 18.07 GiB native PyTorch base (< 18.94 GiB cap, but +2.78 GiB > cap!)
+
+    state = {
+        "events": [],
+        "frac": PT_CAP_FRAC,
+        "default_b": DEFAULT_BASE_B,
+        "pool_live_b": 0,
+    }
+
+    class _StrictMemPool:
+        def __del__(self) -> None:
+            state["pool_live_b"] = 0
+            state["events"].append(("pool_del", 0))
 
     class _FakeCuda:
         @staticmethod
@@ -1808,28 +1826,29 @@ def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
 
         @staticmethod
         def set_per_process_memory_fraction(frac: float, dev: int) -> None:
-            events.append(("set_frac", float(frac)))
+            state["frac"] = float(frac)
+            state["events"].append(("set_frac", float(frac), int(state["pool_live_b"])))
 
         @staticmethod
         def MemPool(_alloc: Any) -> object:
-            return object()
+            return _StrictMemPool()
 
         @staticmethod
         @contextmanager
         def use_mem_pool(_pool: Any):
-            events.append(("enter_pool", True))
+            state["events"].append(("enter_pool", True))
             try:
                 yield
             finally:
-                events.append(("exit_pool", True))
+                state["events"].append(("exit_pool", True))
 
         @staticmethod
         def empty_cache() -> None:
-            events.append(("empty_cache", True))
+            state["events"].append(("empty_cache", True))
 
         @staticmethod
         def reset_peak_memory_stats(_dev: int) -> None:
-            events.append(("reset_peak", True))
+            state["events"].append(("reset_peak", True))
 
     class _FakeTorch:
         cuda = _FakeCuda
@@ -1853,7 +1872,7 @@ def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
     vmm._handle = 1
     vmm.device = 0
     vmm._pluggable = _FakePluggable()
-    vmm._pt_quota_fraction = 0.49
+    vmm._pt_quota_fraction = PT_CAP_FRAC
     vmm._pre_scope_hwm_cb = None
     vmm._scope_depth = 0
     vmm._raw_transient_frames = []
@@ -1862,21 +1881,54 @@ def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
     vmm._release_raw_transient_frame = lambda popped, sp: None  # type: ignore[method-assign]
     vmm._torch_cuda_ready = lambda: False  # type: ignore[method-assign]
 
+    def _fn_with_278g_mempool() -> str:
+        state["pool_live_b"] = MEMPOOL_LIVE_B
+        state["events"].append(("fn", True))
+        return "pooled_278g"
+
+    def _cloner_2mib_alloc(x: str) -> str:
+        # Simulate PyTorch's allocator checking `(default_b + pool_live_b + 2 MiB) <= frac * total_dev`!
+        allowed_b = int(state["frac"] * TOTAL_DEV_B)
+        req_total = state["default_b"] + state["pool_live_b"] + 2 * MIB_B
+        if req_total > allowed_b:
+            raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 MiB with 2.78 GiB in private MemPool")
+        state["events"].append(("clone", float(state["frac"]), int(state["pool_live_b"])))
+        return f"cloned:{x}"
+
     orig_torch = tripool_mod._TORCH
     tripool_mod._TORCH = _FakeTorch
     try:
-        out = vmm.run_in_transient_scope(
-            lambda: (events.append(("fn", True)) or "ok"),
-            clone_fn=lambda x: (events.append(("clone", True)) or x),
-        )
-        assert out == "ok"
+        out = vmm.run_in_transient_scope(_fn_with_278g_mempool, clone_fn=_cloner_2mib_alloc)
+        assert out == "cloned:pooled_278g"
     finally:
         tripool_mod._TORCH = orig_torch
 
-    idx_exit = events.index(("exit_pool", True))
-    idx_restore = events.index(("set_frac", 0.49))
-    idx_clone = events.index(("clone", True))
-    assert idx_exit < idx_restore < idx_clone, f"expected fraction restored before clone_fn, got {events}"
+    # 1. `cloner()` ran with `frac == 1.0` while `2.78 GiB` private MemPool was live (no fake OOM!).
+    assert ("clone", 1.0, MEMPOOL_LIVE_B) in state["events"]
+    # 2. `pool` was deleted (`pool_live_b == 0`) strictly BEFORE `set_per_process_memory_fraction(PT_CAP_FRAC)`.
+    idx_exit = state["events"].index(("exit_pool", True))
+    idx_clone = state["events"].index(("clone", 1.0, MEMPOOL_LIVE_B))
+    idx_pool_del = state["events"].index(("pool_del", 0))
+    idx_restore = state["events"].index(("set_frac", PT_CAP_FRAC, 0))
+    assert idx_exit < idx_clone < idx_pool_del < idx_restore, f"bad ordering: {state['events']}"
+    assert state["frac"] == pytest.approx(PT_CAP_FRAC)
+
+    # 3. Exception inside `cloner()` still deletes `pool` BEFORE restoring `pt_quota_fraction`.
+    state["events"].clear()
+    state["pool_live_b"] = 0
+    tripool_mod._TORCH = _FakeTorch
+    try:
+        with pytest.raises(ValueError, match="cloner boom"):
+            vmm.run_in_transient_scope(
+                _fn_with_278g_mempool,
+                clone_fn=lambda _x: (_ for _ in ()).throw(ValueError("cloner boom")),
+            )
+    finally:
+        tripool_mod._TORCH = orig_torch
+    assert ("pool_del", 0) in state["events"]
+    assert ("set_frac", PT_CAP_FRAC, 0) in state["events"]
+    assert state["events"].index(("pool_del", 0)) < state["events"].index(("set_frac", PT_CAP_FRAC, 0))
+    assert state["frac"] == pytest.approx(PT_CAP_FRAC)
 
 
 def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
@@ -1975,31 +2027,30 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = orig_set_frac  # type: ignore[assignment]
 
-    # 1. Unconstrained 40 GB MorphServe (8-GPU): exact 12,544 MiB super + 4,096 MiB warm fine (4,032 MiB at
-    #    live free=24,256 MiB) + 7,680 MiB PT/NCCL reserve (6,912 PT + 768 NCCL, leaving ~6.7 GiB live
-    #    `free_drv + unused_pt` strictly > 5,632 MiB decode gate & 6,509 MiB unscoped peak; zero unallocated
-    #    overflow gap on 40 GB -> zero 2 MiB `cuMemCreate` overflow / super-carve thrashing).
+    # 1. Unconstrained 40 GB MorphServe (8-GPU): exact 12,544 MiB super + 4,352 MiB warm fine (4,288 MiB at
+    #    live free=24,256 MiB) + 7,424 MiB PT/NCCL reserve (6,656 PT + 768 NCCL, matching live +204 MiB 8-GPU
+    #    NCCL overhead + 64 MiB xfer staging over 1-GPU's 7,168 MiB; zero overflow gap & 0.98/0.92 watermarks).
     plan_ms, vmm_ms, ad_ms = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
     assert plan_ms["quota_constrained"] is False
     assert plan_ms["super_pool_mib"] == 12544
-    assert plan_ms["fine_kv_pool_mib"] == 4096
-    assert plan_ms["vmm_physical_pool_mib"] == 16640
-    assert plan_ms["pt_reserve_mib"] == 6912
+    assert plan_ms["fine_kv_pool_mib"] == 4352
+    assert plan_ms["vmm_physical_pool_mib"] == 16896
+    assert plan_ms["pt_reserve_mib"] == 6656
     assert plan_ms["nccl_reserve_mib"] == 768
-    assert plan_ms["max_pool_mib"] == pytest.approx(16640.0, abs=1.0)
+    assert plan_ms["max_pool_mib"] == pytest.approx(16896.0, abs=1.0)
     assert plan_ms["allow_overflow"] is True
-    assert plan_ms["kv_swap_high_watermark"] == 0.92
-    assert plan_ms["kv_swap_low_watermark"] == 0.80
+    assert plan_ms["kv_swap_high_watermark"] == 0.98
+    assert plan_ms["kv_swap_low_watermark"] == 0.92
     assert plan_ms["kv_swap_min_idle_s"] == 2.0
     assert plan_ms["prefer_kv_swap_over_expert_evict"] is True
     assert vmm_ms["prefer_kv_swap_over_expert_evict"] is True
 
     plan_ms_live8, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=8)
-    assert plan_ms_live8["fine_kv_pool_mib"] == 4032
-    assert plan_ms_live8["vmm_physical_pool_mib"] == 16576
-    assert plan_ms_live8["pt_reserve_mib"] == 6912
+    assert plan_ms_live8["fine_kv_pool_mib"] == 4288
+    assert plan_ms_live8["vmm_physical_pool_mib"] == 16832
+    assert plan_ms_live8["pt_reserve_mib"] == 6656
     assert plan_ms_live8["nccl_reserve_mib"] == 768
-    assert plan_ms_live8["max_pool_mib"] == pytest.approx(16576.0, abs=1.0)
+    assert plan_ms_live8["max_pool_mib"] == pytest.approx(16832.0, abs=1.0)
 
     # 1b. Unconstrained 40 GB MorphServe (1-GPU live free=24,256 MiB): 12,544 super + 4,544 fine = 17,088 MiB,
     #     leaving ~6.5 GiB live `free_drv + unused_pt` > 5,632 MiB `_should_scope_vae` decode gate!
@@ -2051,16 +2102,36 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     assert plan_prism["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_prism["prefer_kv_swap_over_expert_evict"] is False
 
-    # 3. Explicit 34 GiB BAGEL MorphServe quota (8-GPU & 1-GPU): exact 12,544 MiB super + 1,408 MiB fine
-    #    (`vmm = 13,952 MiB >= 12,544 + 1,344` for 3x1024px multiturn_edit) + 1,472 / 1,216 MiB VMM reserve.
+    # 3. Explicit 35.0 GiB (primary full 4-turn target) & 34.0 GiB BAGEL MorphServe quotas:
+    plan_q35, vmm_q35, ad_q35 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=35.0, num_gpus=8)
+    assert plan_q35["quota_constrained"] is True
+    assert plan_q35["allow_overflow"] is False
+    assert plan_q35["super_pool_mib"] == 12544
+    assert plan_q35["fine_kv_pool_mib"] == 1792
+    assert plan_q35["vmm_physical_pool_mib"] == 14336
+    assert plan_q35["cuda_nccl_reserve_mib"] == 1408.0
+    assert plan_q35["pytorch_cap_mib"] == pytest.approx(20096.0, abs=0.1)
+    assert plan_q35["prefer_kv_swap_over_expert_evict"] is False
+    assert vmm_q35["prefer_kv_swap_over_expert_evict"] is False
+    assert ad_q35._should_scope_vae_fn(True) is True
+    assert ad_q35._should_scope_vae_fn(False) is True
+
+    plan_q35_1g, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, quota_gib=35.0, num_gpus=1)
+    assert plan_q35_1g["quota_constrained"] is True
+    assert plan_q35_1g["super_pool_mib"] == 12544
+    assert plan_q35_1g["fine_kv_pool_mib"] == 1792
+    assert plan_q35_1g["vmm_physical_pool_mib"] == 14336
+    assert plan_q35_1g["cuda_nccl_reserve_mib"] == 1216.0
+    assert plan_q35_1g["pytorch_cap_mib"] == pytest.approx(20288.0, abs=0.1)
+
     plan_q34, vmm_q34, ad_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=34.0, num_gpus=8)
     assert plan_q34["quota_constrained"] is True
     assert plan_q34["allow_overflow"] is False
     assert plan_q34["super_pool_mib"] == 12544
     assert plan_q34["fine_kv_pool_mib"] == 1408
     assert plan_q34["vmm_physical_pool_mib"] == 13952
-    assert plan_q34["cuda_nccl_reserve_mib"] == 1472.0
-    assert plan_q34["pytorch_cap_mib"] == pytest.approx(19392.0, abs=0.1)
+    assert plan_q34["cuda_nccl_reserve_mib"] == 1408.0
+    assert plan_q34["pytorch_cap_mib"] == pytest.approx(19456.0, abs=0.1)
     assert plan_q34["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q34["prefer_kv_swap_over_expert_evict"] is False
     assert ad_q34._should_scope_vae_fn(True) is True
@@ -2083,12 +2154,19 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     assert plan_q33_1g["cuda_nccl_reserve_mib"] == 1216.0
     assert plan_q33_1g["pytorch_cap_mib"] == pytest.approx(19008.0, abs=0.1)
 
-    # 4. Explicit 34 GiB non-VMM baseline (`monolithic_dp`): symmetric 1,408 MiB CUDA/NCCL reserve.
+    # 4. Explicit 35.0 GiB & 34.0 GiB non-VMM baseline (`monolithic_dp`): calibrated 1,344 MiB CUDA/NCCL reserve.
+    plan_mono35, vmm_mono35, _ = _run_plan("monolithic_dp", with_pager=False, free_mib=11800, quota_gib=35.0)
+    assert plan_mono35["quota_constrained"] is True
+    assert plan_mono35["vmm_physical_pool_mib"] == 0
+    assert plan_mono35["cuda_nccl_reserve_mib"] == 1344.0
+    assert plan_mono35["pytorch_cap_mib"] == pytest.approx(35840.0 - 1344.0, abs=0.1)
+    assert vmm_mono35 == {}
+
     plan_mono34, vmm_mono34, _ = _run_plan("monolithic_dp", with_pager=False, free_mib=11800, quota_gib=34.0)
     assert plan_mono34["quota_constrained"] is True
     assert plan_mono34["vmm_physical_pool_mib"] == 0
-    assert plan_mono34["cuda_nccl_reserve_mib"] == 1408.0
-    assert plan_mono34["pytorch_cap_mib"] == pytest.approx(34816.0 - 1408.0, abs=0.1)
+    assert plan_mono34["cuda_nccl_reserve_mib"] == 1344.0
+    assert plan_mono34["pytorch_cap_mib"] == pytest.approx(34816.0 - 1344.0, abs=0.1)
     assert vmm_mono34 == {}
 
 
@@ -2195,13 +2273,14 @@ def test_tripool_transient_scope_preserves_cloner_default_pool_peak() -> None:
     finally:
         tripool_mod._TORCH = orig_torch
 
-    # 1. `reset_peak_memory_stats` must execute strictly ONCE, strictly BEFORE `cloner`, NEVER after `cloner`.
+    # 1. `reset_peak_memory_stats` must execute strictly ONCE, strictly BEFORE `cloner`, while
+    #    `set_per_process_memory_fraction(0.50)` is restored AFTER `cloner` drops `pool`.
     assert state["resets"] == 1
     idx_exit = state["events"].index(("exit_pool", True))
-    idx_restore = state["events"].index(("set_frac", 0.50))
     idx_reset = state["events"].index(("reset_peak", 1))
     idx_clone = state["events"].index(("clone", True))
-    assert idx_exit < idx_restore < idx_reset < idx_clone, f"bad ordering: {state['events']}"
+    idx_restore = state["events"].index(("set_frac", 0.50))
+    assert idx_exit < idx_reset < idx_clone < idx_restore, f"bad ordering: {state['events']}"
     # 2. Recorded default-pool HWM must equal the 600 MiB cloner spike (neither 5000 MiB MemPool nor erased 110 MiB).
     assert state["recorded_hwm_mib"] == 600.0
     assert state["peak_default_mib"] == 600.0
@@ -2275,9 +2354,10 @@ def test_tripool_transient_scope_preserves_cloner_default_pool_peak() -> None:
     vmm._pre_scope_hwm_cb = _update_hwm_pool
 
     def _fn_live_pooled() -> str:
-        pool_state["pool_live"] = 48 * MIB_B
-        pool_state["peak_total"] = max(pool_state["peak_total"], 3748 * MIB_B)
-        return "pooled_48m"
+        # Simulate 2.78 GiB (2,847 MiB) live Arena-2 private MemPool held across `cloner()`.
+        pool_state["pool_live"] = 2847 * MIB_B
+        pool_state["peak_total"] = max(pool_state["peak_total"], 6500 * MIB_B)
+        return "pooled_278g"
 
     def _cloner_with_live_pool(x: str) -> str:
         pool_state["default_cur"] = 600 * MIB_B
@@ -2288,10 +2368,10 @@ def test_tripool_transient_scope_preserves_cloner_default_pool_peak() -> None:
     tripool_mod._TORCH = _FakeTorchPoolRes
     try:
         out4 = vmm.run_in_transient_scope(_fn_live_pooled, clone_fn=_cloner_with_live_pool)
-        assert out4 == "cloned:pooled_48m"
+        assert out4 == "cloned:pooled_278g"
     finally:
         tripool_mod._TORCH = orig_torch
-    # Exact 600 MiB default-pool spike preserved (NOT 648 MiB double-counted, NOT erased 110 MiB!).
+    # Exact 600 MiB default-pool spike preserved (NOT 3,447 MiB double-counted, NOT erased 110 MiB!).
     assert vmm.last_scope_default_peak_bytes == 600 * MIB_B
     assert pool_state["recorded_hwm_b"] == 600 * MIB_B
     assert pool_state["peak_total"] == 110 * MIB_B
@@ -3707,3 +3787,778 @@ def test_bagel_mid_dit_preemption_strict_vmm_headroom_gate_and_oom_deferral() ->
     assert ad_e2e._active_ctx_pins.get("ar_fast_ar_oom", 0) == 0
     assert ad_e2e._active_ctx_pins.get("ar_light_ok", 0) == 0
     assert ad_e2e._active_ctx_pins.get("ar_oom_exhausted", 0) == 0
+
+
+def test_bagel_reset_for_new_suite_coalesces_carved_super_handles_and_resets_vmm_counters(
+    tmp_path: Path,
+) -> None:
+    """Verify `BagelCPTGAdapter.reset_for_new_suite()` prevents cross-QPS contamination:
+    1. Releases lingering contexts, flushes swaps, unmaps fine-bundled experts, and coalesces ALL
+       carved super-handles back to clean super handles before restoring initial `alpha`.
+    2. Resets BOTH C++ TriPool-VMM cumulative counters (`super_to_fine_carves`, `kv_swap_outs_total`,
+       `expert_auto_evictions_*`, `expert_manual_evictions`, `fine_to_super_bundles`, `overflow_creates`)
+       AND Python swap/recompute counters to exact 0 for the next QPS point."""
+    import numpy as np
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_adapter import BagelSessionContext, MIB
+    from morphserve.vmm import LayerExpertPager, LayerPackPlan, NumaMemfdMirror, ParamSlice, TriPoolVMM, VmmNaiveCache
+
+    vmm = TriPoolVMM(
+        device=0,
+        super_pool_mib=16,   # 2 x 8 MiB super handles
+        fine_kv_pool_mib=4,  # 2 x 2 MiB fine pages
+        super_handle_mib=8,
+        transient_va_gib=1,
+        kv_va_gib=1,
+        allow_overflow=False,
+        simulated=True,
+        materialize_va_bytes=True,
+        kv_swap_high_watermark=0.85,
+        kv_swap_low_watermark=0.65,
+        kv_swap_min_idle_s=0.0,
+        init_torch_cuda=False,
+    )
+    plans = [
+        LayerPackPlan(
+            layer_idx=lid,
+            used_bytes=4096,
+            params=[ParamSlice(name=f"w{lid}", offset=0, nbytes=4096, shape=(1024,), dtype_str="float32")],
+        )
+        for lid in range(2)
+    ]
+    spec = ExpertPartitionSpec(
+        name="bagel_reset_suite_exp",
+        plans=plans,
+        layer_stride_bytes=8 * MIB,
+        hook_modules=[],
+        vae_module=None,
+        install_module_hooks=False,
+        vae_encode_restore="none",
+    )
+    pager = LayerExpertPager(spec, numa_node=0)
+    mirror = NumaMemfdMirror.create(nbytes=16 * MIB, numa_node=0, name="bagel_reset_suite_mirror")
+    pipe, cache_cls = _build_bagel_stub(torch, num_layers=2, hidden=8)
+    pol = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        preemption_mode="non_preemptive",
+        initial_alphas={0: 1.0},
+    )
+    ad = BagelCPTGAdapter(
+        rank=0,
+        policy=pol,
+        bench_root=tmp_path,
+        pipeline=pipe,
+        naive_cache_cls=cache_cls,
+        device=torch.device("cpu"),
+    )
+    try:
+        pager.attach_mirror(mirror, owns_mirror=True)
+        pager.bind_vmm(vmm, initial_alpha=1.0)
+        ad.vmm = vmm
+        ad.pager = pager
+        ad._initial_bound_alpha = 1.0
+
+        # Suite 1: allocate 2 x 4 MiB KV caches (8 MiB > 4 MiB fine pool -> forces expert auto-eviction
+        # + super->fine carving!), swap one cache out, release the other, and reload experts onto fine bundles!
+        c1 = VmmNaiveCache(num_layers=1, vmm=vmm, max_seq_len=128, max_row_bytes=65536)
+        c2 = VmmNaiveCache(num_layers=1, vmm=vmm, max_seq_len=128, max_row_bytes=65536)
+        k_blk = np.ones((32, 128, 128), dtype=np.float32)  # 2 MiB
+        v_blk = np.ones((32, 128, 128), dtype=np.float32)  # 2 MiB
+        c1.append_kv(0, k_blk, v_blk)
+        c2.append_kv(0, k_blk, v_blk)
+        c1.swap_out_async()
+        vmm.flush_kv_swaps()
+        c2.close()
+        # Reload evicted expert layer -> must bundle carved fine pages into a SuperSlot (`expert_fine_bundles_current >= 1`)!
+        pager.set_residency_alpha(1.0)
+        ad._ctx_store["leaked_suite1_ctx"] = BagelSessionContext({"kv_lens": [32], "ropes": [32], "past_key_values": c1})
+        ad._kv_host_swap_outs = 7
+        ad._kv_host_swap_ins = 3
+        ad._kv_recompute_evictions = 2
+
+        st_dirty = ad.memory_and_vmm_stats()
+        v_dirty = st_dirty["vmm_stats"]
+        assert v_dirty["super_to_fine_carves"] >= 1
+        assert v_dirty["expert_auto_evictions_for_kv"] >= 1
+        assert v_dirty["kv_swap_outs_total"] >= 1
+        assert v_dirty["super_pool_total_handles"] < 2
+        assert v_dirty["expert_fine_bundles_current"] >= 1
+        assert st_dirty["kv_host_swap_outs"] >= 8
+
+        # Cross-QPS boundary: `reset_for_new_suite()` MUST coalesce ALL carved super-handles back,
+        # restore `alpha == 1.0` on clean super handles, and zero EVERY cumulative counter!
+        alpha_after = ad.reset_for_new_suite()
+        assert alpha_after == pytest.approx(1.0)
+        assert len(ad._ctx_store) == 0
+
+        st_clean = ad.memory_and_vmm_stats()
+        v_clean = st_clean["vmm_stats"]
+        assert v_clean["super_pool_total_handles"] == 2
+        assert v_clean["fine_pool_total_pages"] == 2
+        assert v_clean["expert_fine_bundles_current"] == 0
+        assert v_clean["expert_resident_layers_total"] == 2
+        assert v_clean["super_to_fine_carves"] == 0
+        assert v_clean["fine_to_super_bundles"] == 0
+        assert v_clean["expert_auto_evictions_for_kv"] == 0
+        assert v_clean["expert_auto_evictions_for_transient"] == 0
+        assert v_clean["expert_manual_evictions"] == 0
+        assert v_clean["overflow_creates"] == 0
+        assert v_clean["kv_swap_outs_total"] == 0
+        assert v_clean["kv_swap_ins_total"] == 0
+        assert st_clean["kv_host_swap_outs"] == 0
+        assert st_clean["kv_host_swap_ins"] == 0
+        assert st_clean["kv_recompute_evictions"] == 0
+    finally:
+        ad.vmm = None
+        ad.pager = None
+        pager.close()
+        vmm.shutdown()
+        ad.close()
+
+
+def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_swap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Item 4 (`diag-m1v4` 40 GB `q=0.40` AR TPOT & swap regression fixes):
+    1. `_is_heavy_preempt_cmd` classifies ANY swapped (even <= 256 MiB!) or recompute-dropped context as heavy.
+    2. Unconstrained 40 GB VMM skips premature Python swaps in `_ensure_ctx_resident` (both resident & native
+       VMM-swapped) / `_prepare_turn_inner` and only evicts exact deficit (`est_b - avail_dit`, no 512 MiB
+       phantom pad) in `prepare_stream_recv` / `unpack_state`.
+    3. Phase-2 1024px `generate_dit` runs pre-`vae.decode` `torch.cuda.empty_cache()` whenever `free_drv < 2,560 MiB`
+       and `unused_pt >= 256 MiB` (catching multi-1 GiB `vae.decode` `CUDACachingAllocator` OOM syncs).
+    4. `VmmNaiveCache.close()` and `truncate(0)` free all regions via ONE `kv_regions_free_batch` call."""
+    from contextlib import nullcontext
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_adapter import BagelSessionContext, MIB, _FallbackNaiveCache
+    from morphserve.vmm import VmmNaiveCache
+    from morphserve.worker import PreemptionSession, UnifiedPreemptiveScheduler
+
+    # --- 1. Unconstrained 40 GB VMM: no premature Python swaps in `_ensure_ctx_resident` / `_prepare_turn_inner`,
+    #        and exact-deficit only in `prepare_stream_recv` (no 512 MiB phantom pad)! ---
+    evict_calls: list[dict[str, Any]] = []
+    pipe, cache_cls = _build_bagel_stub(torch, num_layers=2, hidden=8)
+    pol40 = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=8,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_idle_kv_swap=True,
+        preemption_mode="non_preemptive",
+    )
+    ad = BagelCPTGAdapter(
+        rank=0,
+        policy=pol40,
+        bench_root=tmp_path,
+        pipeline=pipe,
+        naive_cache_cls=cache_cls,
+        device=torch.device("cpu"),
+    )
+    try:
+        ad.vmm = SimpleNamespace(stats_dict=lambda: {}, allow_overflow=True)
+        ad.pager = SimpleNamespace(num_layers=28, layer_stride_bytes=448 * MIB, total_mirror_bytes=12544 * MIB)
+        ad._quota_constrained = False
+        ad._main_cache_factory = lambda: cache_cls  # type: ignore[method-assign]
+        ad.available_kv_bytes = lambda *, for_dit=False: 400 * MIB  # type: ignore[method-assign]
+
+        def _rec_evict(
+            target_b: int,
+            exclude_ctx_ids: Any = (),
+            *,
+            for_dit: bool = False,
+            reclaim_delta_bytes: int | None = None,
+        ) -> int:
+            evict_calls.append(
+                {
+                    "target_b": int(target_b),
+                    "for_dit": bool(for_dit),
+                    "reclaim_delta_bytes": reclaim_delta_bytes,
+                }
+            )
+            return int(reclaim_delta_bytes or target_b)
+
+        ad.evict_idle_kv_to_host = _rec_evict  # type: ignore[method-assign]
+
+        # `_prepare_turn_inner` (new session) and `_ensure_ctx_resident` (both resident & native VMM-swapped)
+        # with 400 MiB free MUST NOT trigger premature Python swaps on unconstrained 40 GB VMM!
+        ad.prepare_turn("s_new", {"prompt": "hello world", "prepare_for_dit": False})
+        ad._ensure_ctx_resident("s_new", extra_needed_bytes=320 * MIB)
+        assert evict_calls == []
+
+        class _NativeSwappedStubCache(_FallbackNaiveCache):
+            def __init__(self, n_layers: int) -> None:
+                super().__init__(n_layers)
+                self._swapped = True
+
+            @property
+            def is_swapped(self) -> bool:
+                return self._swapped
+
+            def logical_bytes(self) -> int:
+                return 800 * MIB
+
+            def ensure_resident(self) -> int:
+                self._swapped = False
+                return 800 * MIB
+
+        ad._ctx_store["s_native_swapped"] = BagelSessionContext(
+            {"kv_lens": [16], "ropes": [16], "past_key_values": _NativeSwappedStubCache(2)}
+        )
+        ad._ensure_ctx_resident("s_native_swapped", extra_needed_bytes=320 * MIB)
+        assert evict_calls == []
+        assert ad._ctx_store["s_native_swapped"].is_swapped is False
+
+        # `prepare_stream_recv` with `est_b = 350 MiB <= 400 MiB` MUST NOT swap (previously swapped at `350 + 512 = 862 MiB`!).
+        empty_sec = {
+            "main": {
+                "meta": {"num_layers": 2, "kv_lens": [0], "ropes": [0], "total_bytes": 0, "layers": [None, None]},
+                "offset": 0,
+                "nbytes": 0,
+            }
+        }
+        meta_fit = {"logical_bytes": 350 * MIB, "total_bytes": 0, "sections": empty_sec, "image_sections": {}}
+        part_fit, _ = ad.prepare_stream_recv("rx_fit", meta_fit)
+        ad.abort_stream_recv("rx_fit", part_fit)
+        assert evict_calls == []
+
+        # `prepare_stream_recv` with `est_b = 600 MiB > 400 MiB` evicts ONLY exact `200 MiB` deficit!
+        meta_over = {"logical_bytes": 600 * MIB, "total_bytes": 0, "sections": empty_sec, "image_sections": {}}
+        part_over, _ = ad.prepare_stream_recv("rx_over", meta_over)
+        ad.abort_stream_recv("rx_over", part_over)
+        assert len(evict_calls) == 1
+        assert evict_calls[0]["for_dit"] is True
+        assert evict_calls[0]["reclaim_delta_bytes"] == 200 * MIB
+
+        # --- 2. `_is_heavy_preempt_cmd` classifies ANY swapped (even 64 MiB <= 256 MiB!) or recompute-dropped
+        #        context as heavy, AND Phase-2 1024px `generate_dit` runs `empty_cache()` at `free_drv = 900 MiB`! ---
+        captured_heavy_cb: list[Any] = []
+        empty_cache_calls: list[int] = []
+
+        class _SmallSwappedCache(_FallbackNaiveCache):
+            @property
+            def is_swapped(self) -> bool:
+                return True
+
+        ad.pager = None
+        ad.policy = EnginePolicyConfig.from_preset(
+            "morphserve",
+            num_gpus=8,
+            use_tripool_vmm=False,
+            use_expert_pager=False,
+            use_scoped_vae=True,
+            use_module3_cow_loopback=False,
+            preemption_mode="layer_chunk",
+        )
+        ad.sched = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk", step_executor=lambda t: setattr(t, "finished", True))
+        ad._ctx_store["small_swapped"] = BagelSessionContext(
+            {"kv_lens": [16], "ropes": [16], "past_key_values": _SmallSwappedCache(2)}
+        )
+        drop_sess = BagelSessionContext({"kv_lens": [16], "ropes": [16], "past_key_values": _FallbackNaiveCache(2)})
+        drop_sess._dropped_for_recompute = True
+        ad._ctx_store["dropped_recomp"] = drop_sess
+        ad._ctx_store["hot_text"] = BagelSessionContext(
+            {"kv_lens": [16], "ropes": [16], "past_key_values": _FallbackNaiveCache(2)}
+        )
+        ad._ctx_store["dit_1024"] = BagelSessionContext(
+            {"kv_lens": [16], "ropes": [16], "past_key_values": _FallbackNaiveCache(2)}
+        )
+
+        orig_gen = pipe.bagel.generate_image
+
+        def _capture_gen(**kw: Any):
+            if ad.sched is not None and ad.sched.external_arrival_poll is not None:
+                owner = getattr(ad.sched.external_arrival_poll, "__self__", None)
+                if isinstance(owner, PreemptionSession):
+                    captured_heavy_cb.append(owner._is_heavy_cmd)
+            return orig_gen(**kw)
+
+        pipe.bagel.generate_image = _capture_gen  # type: ignore[method-assign]
+        ad._ensure_scoped_vae_vmm_headroom = lambda *a, **kw: 0  # type: ignore[method-assign]
+        ad._ensure_cuda_driver_headroom_for_dit = lambda *a, **kw: 0  # type: ignore[method-assign]
+        ad._update_hwm = lambda: None  # type: ignore[method-assign]
+        ad.device = torch.device("cuda:0")
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        # 2,000 MiB free_drv (< 2,560 MiB, >= old 1,536 MiB!) and 512 MiB unused_pt -> MUST trigger pre-VAE `empty_cache()`!
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (2000 * MIB, 40442 * MIB))
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: 15750 * MIB)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: (15750 + 512) * MIB)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
+        monkeypatch.setattr(
+            torch.cuda,
+            "current_stream",
+            lambda dev=None: type("_S", (), {"cuda_stream": 0, "synchronize": lambda self: None})(),
+        )
+        monkeypatch.setattr(
+            torch.cuda,
+            "Event",
+            lambda enable_timing=True: type(
+                "_Ev",
+                (),
+                {
+                    "record": lambda self, s=None: None,
+                    "synchronize": lambda self: None,
+                    "elapsed_time": lambda self, o: 1.0,
+                },
+            )(),
+        )
+        monkeypatch.setattr(torch, "autocast", lambda **_kw: nullcontext())
+        res_dit = ad.generate_dit(
+            "dit_1024",
+            {"ctx_id": "dit_1024", "prompt": "1024 test", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 1},
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=lambda _a: None,
+        )
+        assert res_dit["status"] == "ok"
+        assert len(empty_cache_calls) >= 1
+        assert len(captured_heavy_cb) == 1 and callable(captured_heavy_cb[0])
+        is_heavy = captured_heavy_cb[0]
+        assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is True
+        assert is_heavy({"ctx_id": "dropped_recomp", "prompt": "hi"}) is True
+        assert is_heavy({"ctx_id": "hot_text", "prompt": "hi"}) is False
+    finally:
+        ad.device = torch.device("cpu")
+        ad.vmm = None
+        ad.pager = None
+        ad.close()
+
+    # --- 3. `VmmNaiveCache.truncate(0)` and `close()` use ONE `kv_regions_free_batch` call ---
+    batch_calls: list[list[int]] = []
+    single_calls: list[int] = []
+
+    class _BatchSpyVmm:
+        is_simulated = True
+
+        def kv_session_create(self) -> int:
+            return 1
+
+        def kv_session_destroy(self, _sid: int) -> None:
+            pass
+
+        def kv_regions_free_batch(self, rids: list[int], stream_ptr: int = 0) -> None:
+            batch_calls.append(sorted(int(r) for r in rids))
+
+        def kv_region_free(self, rid: int, stream_ptr: int = 0) -> None:
+            single_calls.append(int(rid))
+
+    spy_vmm = _BatchSpyVmm()
+    c_trunc = VmmNaiveCache(num_layers=4, vmm=spy_vmm)
+    for lidx in range(4):
+        c_trunc._region_ids[("k", lidx)] = lidx
+        c_trunc._region_ids[("v", lidx)] = 4 + lidx
+    c_trunc.truncate(0)
+    assert batch_calls == [[0, 1, 2, 3, 4, 5, 6, 7]]
+    assert single_calls == []
+    c_trunc.close()
+
+    batch_calls.clear()
+    c_close = VmmNaiveCache(num_layers=4, vmm=spy_vmm)
+    for lidx in range(4):
+        c_close._region_ids[("k", lidx)] = 10 + lidx
+        c_close._region_ids[("v", lidx)] = 20 + lidx
+    c_close.close()
+    assert batch_calls == [[10, 11, 12, 13, 20, 21, 22, 23]]
+    assert single_calls == []
+
+
+def test_osdi27_r1_quota35g_reset_suite_stats_and_batch_free_pure_python() -> None:
+    """Pure-Python (no torch, no .so) verification for Items 1, 3, and 4:
+    1. `TriPoolVMM.reset_suite_stats()` both via native C symbol AND fallback delta-baseline subtraction.
+    2. `bagel_quota_cuda_reserve_mib` and `WorkerBudgetPlanner.compute_bagel_quota_overrides` at 32..35 GiB.
+    3. `VmmNaiveCache.truncate(0)` and `close()` calling `kv_regions_free_batch` once."""
+    import ctypes
+    from morphserve._core import UnifiedVmmStatsC
+    from morphserve.engine.config import WorkerBudgetPlanner, bagel_quota_cuda_reserve_mib
+    import morphserve.vmm.tripool as tripool_mod
+    from morphserve.vmm.kv_cache import VmmNaiveCache
+
+    # 1. `bagel_quota_cuda_reserve_mib` & 35.0 GiB BAGEL quota planner math
+    assert bagel_quota_cuda_reserve_mib(1, use_tripool_vmm=True) == 1216.0
+    assert bagel_quota_cuda_reserve_mib(1, use_tripool_vmm=False) == 1152.0
+    assert bagel_quota_cuda_reserve_mib(8, use_tripool_vmm=True) == 1408.0
+    assert bagel_quota_cuda_reserve_mib(8, use_tripool_vmm=False) == 1344.0
+    assert bagel_quota_cuda_reserve_mib(16, use_tripool_vmm=True) == 1664.0
+
+    for q_gib, ngpus, exp_fine, exp_res, exp_pt in (
+        (32.0, 8, 512, 1408.0, 18304.0),
+        (33.0, 1, 1024, 1216.0, 19008.0),
+        (33.0, 8, 1024, 1408.0, 18816.0),
+        (34.0, 1, 1408, 1216.0, 19648.0),
+        (34.0, 8, 1408, 1408.0, 19456.0),
+        (35.0, 1, 1792, 1216.0, 20288.0),
+        (35.0, 8, 1792, 1408.0, 20096.0),
+    ):
+        ov, bud = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=ngpus, constrained_gib=q_gib)
+        assert ov["super_pool_mib"] == 12544
+        assert ov["fine_kv_pool_mib"] == exp_fine
+        assert ov["allow_vmm_overflow"] is False
+        assert bud["vmm_physical_pool_mib"] == float(12544 + exp_fine)
+        assert bud["cuda_nccl_reserve_mib"] == exp_res
+        assert bud["runtime_pytorch_budget_mib"] == exp_pt
+        assert bud["vmm_physical_pool_mib"] + bud["runtime_pytorch_budget_mib"] + bud["cuda_nccl_reserve_mib"] == pytest.approx(
+            q_gib * 1024.0
+        )
+
+    _, bud_mono = WorkerBudgetPlanner.compute_bagel_quota_overrides("monolithic_dp", num_gpus=8, constrained_gib=35.0)
+    assert bud_mono["cuda_nccl_reserve_mib"] == 1344.0
+    assert bud_mono["runtime_pytorch_budget_mib"] == 34496.0
+
+    # 2a. `TriPoolVMM.reset_suite_stats()` fallback delta-baseline subtraction (older .so without C symbol)
+    raw_counters = {
+        "super_pool_total_handles": 196,
+        "fine_pool_total_pages": 896,
+        "super_to_fine_carves": 186,
+        "kv_swap_outs_total": 21806,
+        "kv_swap_ins_total": 19049,
+        "expert_auto_evictions_for_transient": 42,
+        "expert_auto_evictions_for_kv": 11,
+        "overflow_creates": 5,
+    }
+
+    class _LegacyLib:
+        @staticmethod
+        def ms_vmm_get_stats(_h: Any, out_ptr: Any) -> None:
+            st = ctypes.cast(out_ptr, ctypes.POINTER(UnifiedVmmStatsC)).contents
+            for k, v in raw_counters.items():
+                setattr(st, k, v)
+
+    vmm_fb = tripool_mod.TriPoolVMM.__new__(tripool_mod.TriPoolVMM)
+    vmm_fb.lib = _LegacyLib()
+    vmm_fb._handle = 1
+    vmm_fb._closed = False
+    vmm_fb._suite_stats_baseline = {}
+    assert vmm_fb.stats_dict()["super_to_fine_carves"] == 186
+    assert vmm_fb.stats_dict()["kv_swap_outs_total"] == 21806
+
+    vmm_fb.reset_suite_stats()
+    d0 = vmm_fb.stats_dict()
+    assert d0["super_pool_total_handles"] == 196  # live gauge preserved!
+    assert d0["fine_pool_total_pages"] == 896
+    assert d0["super_to_fine_carves"] == 0
+    assert d0["kv_swap_outs_total"] == 0
+    assert d0["kv_swap_ins_total"] == 0
+    assert d0["expert_auto_evictions_for_transient"] == 0
+    assert d0["expert_auto_evictions_for_kv"] == 0
+    assert d0["overflow_creates"] == 0
+
+    # Subsequent Suite 2 activity reports exact delta only!
+    raw_counters["super_to_fine_carves"] += 3
+    raw_counters["kv_swap_outs_total"] += 56
+    d1 = vmm_fb.stats_dict()
+    assert d1["super_to_fine_carves"] == 3
+    assert d1["kv_swap_outs_total"] == 56
+
+    # 2b. `TriPoolVMM.reset_suite_stats()` native C symbol path
+    native_resets: list[int] = []
+
+    class _NativeLib(_LegacyLib):
+        @staticmethod
+        def ms_vmm_reset_suite_stats(_h: Any) -> None:
+            native_resets.append(1)
+            for k in ("super_to_fine_carves", "kv_swap_outs_total", "kv_swap_ins_total", "expert_auto_evictions_for_transient", "expert_auto_evictions_for_kv", "overflow_creates"):
+                raw_counters[k] = 0
+
+    vmm_nat = tripool_mod.TriPoolVMM.__new__(tripool_mod.TriPoolVMM)
+    vmm_nat.lib = _NativeLib()
+    vmm_nat._handle = 1
+    vmm_nat._closed = False
+    vmm_nat._suite_stats_baseline = {"super_to_fine_carves": 99}
+    vmm_nat.reset_suite_stats()
+    assert native_resets == [1]
+    assert vmm_nat._suite_stats_baseline == {}
+    assert vmm_nat.stats_dict()["super_to_fine_carves"] == 0
+    assert vmm_nat.stats_dict()["super_pool_total_handles"] == 196
+
+    # 3. `VmmNaiveCache.truncate(0)` resolves stream BEFORE clearing caches, and `close(stream_ptr=...)`
+    #    forwards non-blocking explicit `stream_ptr` via ONE `kv_regions_free_batch` call.
+    batch_calls: list[tuple[list[int], int]] = []
+    single_calls: list[int] = []
+
+    class _BatchSpyVmm:
+        is_simulated = True
+
+        def kv_session_create(self) -> int:
+            return 1
+
+        def kv_session_destroy(self, _sid: int) -> None:
+            pass
+
+        def kv_regions_free_batch(self, rids: list[int], stream_ptr: int = 0) -> None:
+            batch_calls.append((sorted(int(r) for r in rids), int(stream_ptr)))
+
+        def kv_region_free(self, rid: int, stream_ptr: int = 0) -> None:
+            single_calls.append(int(rid))
+
+    spy = _BatchSpyVmm()
+    c = VmmNaiveCache(num_layers=28, vmm=spy)
+    for lidx in range(28):
+        c._region_ids[("k", lidx)] = lidx
+        c._region_ids[("v", lidx)] = 28 + lidx
+    # Verify `_resolve_stream_ptr(None)` inspects `key_cache` BEFORE `truncate(0)` clears it!
+    saw_nonempty_key_cache: list[bool] = []
+    orig_resolve = c._resolve_stream_ptr
+
+    def _spy_resolve(sp: int | None) -> int:
+        saw_nonempty_key_cache.append(any(v is not None for v in dict.values(c.key_cache)))
+        return 0x1234 if sp is None else int(sp)
+
+    dict.__setitem__(c.key_cache, 0, object())
+    c._resolve_stream_ptr = _spy_resolve  # type: ignore[method-assign]
+    c.truncate(0)
+    assert saw_nonempty_key_cache == [True]
+    assert len(batch_calls) == 1 and len(batch_calls[0][0]) == 56 and batch_calls[0][1] == 0x1234
+    assert single_calls == []
+    c._resolve_stream_ptr = orig_resolve  # type: ignore[method-assign]
+    c.close()
+
+    batch_calls.clear()
+    c2 = VmmNaiveCache(num_layers=28, vmm=spy)
+    for lidx in range(28):
+        c2._region_ids[("k", lidx)] = 100 + lidx
+        c2._region_ids[("v", lidx)] = 200 + lidx
+    c2.close(stream_ptr=0xBEEF)
+    assert len(batch_calls) == 1 and len(batch_calls[0][0]) == 56 and batch_calls[0][1] == 0xBEEF
+    assert single_calls == []
+
+    # 4. `WorkerRuntime` `UNPIN_STREAM_CTX` forwards non-blocking `_xfer_send_stream.cuda_stream` after
+    #    completed `STREAM_SEND_NCCL` (`not was_unsent`), and passes `stream_ptr=None` on aborted/unsent stream_id!
+    from morphserve.engine.worker_runtime import WorkerRuntime
+
+    fin_calls: list[tuple[str, bool, int | None]] = []
+
+    class _StubFinishAdapter:
+        def finish_stream_send(
+            self,
+            ctx_id: str,
+            *,
+            release_ctx: bool = False,
+            stream_ptr: int | None = None,
+        ) -> None:
+            fin_calls.append((str(ctx_id), bool(release_ctx), stream_ptr))
+
+        def resident_alpha(self) -> float:
+            return 1.0
+
+        def available_kv_bytes(self, *, for_dit: bool = False) -> int:
+            return 0
+
+        def reported_kv_free_bytes(self) -> int:
+            return 0
+
+    rt = WorkerRuntime(
+        rank=0,
+        policy=SimpleNamespace(),
+        adapter=_StubFinishAdapter(),  # type: ignore[arg-type]
+        peer_mesh=None,
+        ack_sink=lambda _ack: None,
+    )
+    rt._xfer_send_stream = SimpleNamespace(cuda_stream=0xCAFE)
+    # 4a. Completed send (`stream_id` already popped by `STREAM_SEND_NCCL`) -> forwards `0xCAFE`!
+    ack_ok = rt._dispatch_xfer_cmd(
+        {"op": "UNPIN_STREAM_CTX", "cmd_id": "u1", "ctx_id": "c_sent", "stream_id": "st_done", "release_ctx": True}
+    )
+    assert ack_ok is not None and ack_ok["status"] == "ok"
+    assert fin_calls == [("c_sent", True, 0xCAFE)]
+
+    # 4b. Aborted/unsent send (`stream_id` still in `_stream_send_store`) -> MUST pass `stream_ptr=None`!
+    fin_calls.clear()
+    rt._stream_send_store["st_aborted"] = ("c_abort", [], None, 0)
+    ack_ab = rt._dispatch_xfer_cmd(
+        {"op": "UNPIN_STREAM_CTX", "cmd_id": "u2", "ctx_id": "c_abort", "stream_id": "st_aborted", "release_ctx": True}
+    )
+    assert ack_ab is not None and ack_ab["status"] == "ok"
+    assert fin_calls == [("c_abort", True, None)]
+
+    # 5. `TriPoolVMM.run_in_transient_scope`: exception inside `cloner()` MUST NOT pollute
+    #    `last_scope_default_peak_bytes` with private MemPool bytes AND must still restore quota after `del pool`!
+    from contextlib import contextmanager
+
+    MIB_B = 1024 * 1024
+    c_state = {
+        "default_b": 16000 * MIB_B,
+        "pool_live_b": 0,
+        "peak_b": 16000 * MIB_B,
+        "frac_events": [],
+        "resets": 0,
+    }
+
+    class _ExcPool:
+        def __del__(self) -> None:
+            c_state["pool_live_b"] = 0
+
+    class _ExcCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def set_per_process_memory_fraction(frac: float, _dev: int) -> None:
+            c_state["frac_events"].append((float(frac), int(c_state["pool_live_b"])))
+
+        @staticmethod
+        def MemPool(_alloc: Any) -> object:
+            return _ExcPool()
+
+        @staticmethod
+        @contextmanager
+        def use_mem_pool(_pool: Any):
+            yield
+
+        @staticmethod
+        def empty_cache() -> None:
+            pass
+
+        @staticmethod
+        def memory_reserved(_dev: int) -> int:
+            return int(c_state["default_b"] + c_state["pool_live_b"])
+
+        @staticmethod
+        def max_memory_reserved(_dev: int) -> int:
+            return int(c_state["peak_b"])
+
+        @staticmethod
+        def reset_peak_memory_stats(_dev: int) -> None:
+            c_state["resets"] += 1
+            c_state["peak_b"] = int(c_state["default_b"] + c_state["pool_live_b"])
+
+    class _ExcTorch:
+        cuda = _ExcCuda
+
+    class _ExcLib:
+        @staticmethod
+        def ms_vmm_scope_begin(_h: Any) -> int:
+            return 0
+
+        @staticmethod
+        def ms_vmm_scope_end(_h: Any, _s: Any) -> int:
+            return 0
+
+    vmm_exc = tripool_mod.TriPoolVMM.__new__(tripool_mod.TriPoolVMM)
+    vmm_exc.lib = _ExcLib()
+    vmm_exc._handle = 1
+    vmm_exc.device = 0
+    vmm_exc._pluggable = SimpleNamespace(allocator=lambda: object())
+    vmm_exc._pt_quota_fraction = 0.48
+    vmm_exc._pre_scope_hwm_cb = lambda: None
+    vmm_exc._last_scope_default_peak_bytes = 0
+    vmm_exc._scope_depth = 0
+    vmm_exc._raw_transient_frames = []
+    vmm_exc._current_stream_ptr = lambda: 0  # type: ignore[method-assign]
+    vmm_exc.maybe_evict_thinking_kv_on_high_watermark = lambda **kw: 0  # type: ignore[method-assign]
+    vmm_exc._release_raw_transient_frame = lambda popped, sp: None  # type: ignore[method-assign]
+    vmm_exc._torch_cuda_ready = lambda: True  # type: ignore[method-assign]
+
+    def _fn_pool_live() -> object:
+        c_state["pool_live_b"] = 2847 * MIB_B
+        c_state["peak_b"] = c_state["default_b"] + c_state["pool_live_b"]
+        return object()
+
+    def _failing_cloner(_x: Any) -> Any:
+        raise RuntimeError("injected cloner failure")
+
+    orig_torch = tripool_mod._TORCH
+    tripool_mod._TORCH = _ExcTorch
+    try:
+        with pytest.raises(RuntimeError, match="injected cloner failure"):
+            vmm_exc.run_in_transient_scope(_fn_pool_live, clone_fn=_failing_cloner)
+        assert vmm_exc.last_scope_default_peak_bytes == 0
+        assert c_state["resets"] == 2
+        assert c_state["frac_events"] == [(1.0, 0), (0.48, 0)]
+    finally:
+        tripool_mod._TORCH = orig_torch
+
+    # 6. `BagelCPTGAdapter.reset_for_new_suite()` drains `sync_expert_h2d` BEFORE inspecting
+    #    `expert_fine_bundles_current`, so in-flight background expert H2D prefetches cannot race past reset.
+    import threading
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter
+
+    order: list[str] = []
+    fine_bundles = {"n": 0}
+
+    class _OrderVmm:
+        allow_overflow = False
+
+        def flush_kv_swaps(self) -> int:
+            order.append("flush_kv_swaps")
+            return 0
+
+        def sync_expert_h2d(self, eid: int) -> None:
+            order.append(f"sync_expert_h2d:{eid}")
+            # Simulate a background prefetch finishing right as we sync, exposing a fine bundle!
+            fine_bundles["n"] = 2
+
+        def stats_dict(self) -> dict[str, int]:
+            order.append(f"stats_dict:{fine_bundles['n']}")
+            return {"expert_fine_bundles_current": fine_bundles["n"], "pool_total_bytes": 1024}
+
+        def coalesce_fine_to_super(self, max_super: int = 0) -> int:
+            order.append(f"coalesce:{max_super}")
+            return 2
+
+        def reset_suite_stats(self) -> None:
+            order.append("reset_suite_stats")
+
+        def reset_scope_default_peak(self) -> None:
+            order.append("reset_scope_default_peak")
+
+    class _OrderPager:
+        expert_id = 0
+
+        def set_residency_alpha(self, alpha: float) -> None:
+            order.append(f"set_alpha:{alpha:.1f}")
+            if alpha == 0.0:
+                fine_bundles["n"] = 0
+
+        def resident_alpha(self) -> float:
+            return 1.0
+
+    ad_ord = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad_ord._pending_h2d_weight_ms = {}
+    ad_ord._pending_vae_encode_ms = {}
+    ad_ord._pending_loaded_layers = {}
+    ad_ord._pending_h2d_weight_bytes = {}
+    ad_ord._ctx_lock = threading.RLock()
+    ad_ord._ctx_store = {}
+    ad_ord._active_ctx_pins = {}
+    ad_ord._ctx_last_used_s = {}
+    ad_ord._naive_offload_held_ctx_ids = set()
+    ad_ord.naive_offloader = None
+    ad_ord._kv_host_pinned_bytes = 0
+    ad_ord._kv_host_swap_outs = 5
+    ad_ord._kv_host_swap_ins = 5
+    ad_ord._kv_recompute_evictions = 1
+    ad_ord._kv_recompute_restores = 1
+    ad_ord._kv_recompute_total_ms = 12.0
+    ad_ord.vmm = _OrderVmm()
+    ad_ord.pager = _OrderPager()
+    ad_ord.device = SimpleNamespace(type="cpu")
+    ad_ord._initial_bound_alpha = 1.0
+    ad_ord.policy = SimpleNamespace(initial_alphas={0: 1.0}, super_handle_mib=64)
+    ad_ord.rank = 0
+    ad_ord._vmm_initial_pool_mib = 1.0
+
+    # Patch `reset_peak_memory_stats` superclass CUDA check cleanly without requiring torch installed
+    import sys
+
+    fake_torch_mod = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False))
+    prev_torch_mod = sys.modules.get("torch")
+    if prev_torch_mod is None:
+        sys.modules["torch"] = fake_torch_mod  # type: ignore[assignment]
+    try:
+        alpha_out = ad_ord.reset_for_new_suite()
+    finally:
+        if prev_torch_mod is None:
+            sys.modules.pop("torch", None)
+
+    assert alpha_out == pytest.approx(1.0)
+    assert ad_ord._kv_host_swap_outs == 0
+    assert ad_ord._kv_host_swap_ins == 0
+    assert ad_ord._kv_recompute_evictions == 0
+    assert order.index("sync_expert_h2d:0") < order.index("stats_dict:2")
+    assert order.index("stats_dict:2") < order.index("set_alpha:0.0")
+    assert order.index("set_alpha:0.0") < order.index("coalesce:0")
+    assert order.index("coalesce:0") < order.index("set_alpha:1.0")
+    last_reset_idx = max(i for i, ev in enumerate(order) if ev == "reset_suite_stats")
+    assert last_reset_idx > order.index("set_alpha:1.0")

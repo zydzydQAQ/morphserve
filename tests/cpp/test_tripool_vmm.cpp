@@ -1018,6 +1018,73 @@ void test_prefer_kv_swap_over_expert_evict_and_consistent_kv_budget() {
     MS_EXPECT(vmm->shutdown() == 0);
 }
 
+void test_reset_suite_stats_coalesce_and_batch_region_free() {
+    // 16 MiB super (2 x 8 MiB) + 4 MiB fine (2 x 2 MiB), strict cap (allow_overflow=false).
+    TriPoolVMMConfig cfg;
+    cfg.device = 0;
+    cfg.super_pool_mib = 16;
+    cfg.fine_kv_pool_mib = 4;
+    cfg.super_handle_mib = 8;
+    cfg.transient_va_gib = 1;
+    cfg.kv_va_gib = 1;
+    cfg.allow_overflow = false;
+    cfg.simulated = true;
+    cfg.materialize_sim_va = true;
+
+    auto vmm = TriPoolVMM::create(cfg);
+    const int eid = vmm->expert_register(2, 8, nullptr, 0);
+    MS_EXPECT(eid >= 0);
+    MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 2) == 0);
+    MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+
+    // Allocate 4 regions x 2 MiB + 1 more -> forces expert eviction + super->fine carve, then swap.
+    const uint64_t sid = vmm->kv_session_create();
+    std::vector<int32_t> rids;
+    for (int i = 0; i < 4; ++i) {
+        const int32_t rid = vmm->kv_region_alloc(4 * kMiB, sid);
+        MS_EXPECT(rid >= 0);
+        MS_EXPECT(vmm->kv_region_ensure(rid, 2 * kMiB, nullptr) != 0);
+        rids.push_back(rid);
+    }
+    MS_EXPECT(vmm->kv_region_swap_out_async(rids[0], 2 * kMiB, nullptr) == 1);
+    MS_EXPECT(vmm->kv_flush_swaps() == 0);
+
+    UnifiedVmmStatsPod st_before{};
+    vmm->get_stats(&st_before);
+    MS_EXPECT(st_before.super_to_fine_carves >= 1);
+    MS_EXPECT(st_before.expert_auto_evictions_for_kv >= 1);
+    MS_EXPECT(st_before.kv_swap_outs_total == 1);
+    MS_EXPECT(st_before.super_pool_total_handles < 2);
+
+    // Batch-free all 4 regions in one call (1 resident/swapped mix), coalesce back to 2 super handles, reload experts.
+    MS_EXPECT(vmm->kv_regions_free_batch(rids.data(), rids.size(), nullptr) == 0);
+    vmm->kv_session_destroy(sid);
+    MS_EXPECT(vmm->expert_evict_range(eid, 0, 2, nullptr) >= 0);
+    const size_t coalesced = vmm->coalesce_fine_to_super(0);
+    MS_EXPECT(coalesced >= 1);
+    MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 2) == 0);
+
+    // `reset_suite_stats()` clears cumulative counters & resets peaks to current live values without touching pool state!
+    vmm->reset_suite_stats();
+    UnifiedVmmStatsPod st_after{};
+    vmm->get_stats(&st_after);
+    MS_EXPECT(st_after.super_pool_total_handles == 2);
+    MS_EXPECT(st_after.fine_pool_total_pages == 2);
+    MS_EXPECT(st_after.expert_resident_layers_total == 2);
+    MS_EXPECT(st_after.expert_fine_bundles_current == 0);
+    MS_EXPECT(st_after.kv_mapped_pages_current == 0);
+    MS_EXPECT(st_after.kv_mapped_pages_peak == 0);
+    MS_EXPECT(st_after.super_to_fine_carves == 0);
+    MS_EXPECT(st_after.fine_to_super_bundles == 0);
+    MS_EXPECT(st_after.overflow_creates == 0);
+    MS_EXPECT(st_after.expert_manual_evictions == 0);
+    MS_EXPECT(st_after.expert_auto_evictions_for_transient == 0);
+    MS_EXPECT(st_after.expert_auto_evictions_for_kv == 0);
+    MS_EXPECT(st_after.kv_swap_outs_total == 0);
+    MS_EXPECT(st_after.kv_swap_ins_total == 0);
+    MS_EXPECT(vmm->shutdown() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1031,6 +1098,7 @@ int main() {
     test_lru_multibank_eviction_and_release_free_overflow();
     test_transient_bundles_before_expert_evict_and_expert_super_reserve();
     test_prefer_kv_swap_over_expert_evict_and_consistent_kv_budget();
+    test_reset_suite_stats_coalesce_and_batch_region_free();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] test_tripool_vmm (" << g_failures << " check(s) failed)\n";

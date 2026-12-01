@@ -245,11 +245,17 @@ def _truncate_bagel_cache(pkv: Any, target_seq_len: int) -> None:
                     pkv.value_cache[lidx] = v_sl
 
 
-def _close_ctx_vmm_if_any(ctx: dict[str, Any] | None) -> None:
+def _close_ctx_vmm_if_any(ctx: dict[str, Any] | None, *, stream_ptr: int | None = None) -> None:
     if ctx is None:
         return
     pkv = ctx.get("past_key_values")
     if pkv is not None and hasattr(pkv, "close"):
+        if stream_ptr is not None:
+            try:
+                pkv.close(stream_ptr=stream_ptr)
+                return
+            except TypeError:
+                pass
         pkv.close()
 
 
@@ -521,9 +527,9 @@ class BagelSessionContext:
         if pkv is not None and callable(getattr(pkv, "mark_thinking", None)):
             pkv.mark_thinking(trigger_watermark_check=trigger_watermark_check)
 
-    def drop_cfg_branches(self) -> None:
-        _close_ctx_vmm_if_any(self.cfg_text_ctx)
-        _close_ctx_vmm_if_any(self.cfg_img_ctx)
+    def drop_cfg_branches(self, *, stream_ptr: int | None = None) -> None:
+        _close_ctx_vmm_if_any(self.cfg_text_ctx, stream_ptr=stream_ptr)
+        _close_ctx_vmm_if_any(self.cfg_img_ctx, stream_ptr=stream_ptr)
         self.cfg_text_ctx = None
         self.cfg_img_ctx = None
         self.cfg_text_prefix_len = 0
@@ -831,12 +837,12 @@ class BagelSessionContext:
                 vmm.flush_kv_swaps()
         return 0, False
 
-    def close(self) -> int:
+    def close(self, *, stream_ptr: int | None = None) -> int:
         """Close all VMM regions and release any host swap buffer; returns released host-bundle bytes."""
         released_host_b = int(self._swapped_host_bundle["total_bytes"]) if self._swapped_host_bundle is not None else 0
         self._swapped_host_bundle = None
-        self.drop_cfg_branches()
-        _close_ctx_vmm_if_any(self.main_ctx)
+        self.drop_cfg_branches(stream_ptr=stream_ptr)
+        _close_ctx_vmm_if_any(self.main_ctx, stream_ptr=stream_ptr)
         self.main_ctx = None
         self.pending_deferral = None
         self.pending_vae_only_paths.clear()
@@ -2322,9 +2328,25 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     raise
             return session
         if session.is_swapped:
-            req_b = session.logical_bytes() + int(extra_needed_bytes) + 256 * MIB
-            if allow_auto_swap and self.available_kv_bytes() < req_b:
-                self.evict_idle_kv_to_host(req_b, exclude_ctx_ids=(ctx_id,))
+            if allow_auto_swap:
+                if self.vmm is None or self._quota_constrained:
+                    req_b = session.logical_bytes() + int(extra_needed_bytes) + 256 * MIB
+                    if self.available_kv_bytes() < req_b:
+                        self.evict_idle_kv_to_host(req_b, exclude_ctx_ids=(ctx_id,))
+                elif session._swapped_host_bundle is not None:
+                    # Native VMM swaps delegate exact-deficit eviction to C++ `kv_session_mark_active()`
+                    # (`0.98/0.92` watermark + demand-driven `pop_fine_handle_locked`), preventing cascading
+                    # `+256 MiB + extra_needed_bytes` Python swap storms; only pre-reclaim exact deficit
+                    # when restoring a non-VMM/aux host bundle.
+                    need_b = int(session.logical_bytes())
+                    avail_dit = self.available_kv_bytes(for_dit=True)
+                    if need_b > 0 and avail_dit < need_b:
+                        self.evict_idle_kv_to_host(
+                            need_b,
+                            exclude_ctx_ids=(ctx_id,),
+                            for_dit=True,
+                            reclaim_delta_bytes=need_b - avail_dit,
+                        )
             try:
                 restored_b, from_bundle = session.ensure_resident(
                     device=self.device,
@@ -2351,9 +2373,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self._sync_ctx_vmm_activity(ctx_id, active=True)
             return session
 
-        if allow_auto_swap and extra_needed_bytes > 0:
-            margin_b = (256 * MIB) if (self.vmm is not None and not self._quota_constrained) else (512 * MIB)
-            watermark_b = int(extra_needed_bytes) + margin_b
+        # On unconstrained 40 GB VMM, let C++ TriPoolVMM's high-watermark (`0.98/0.92`) and demand-driven
+        # `pop_fine_handle_locked` (`prefer_kv_swap_over_expert_evict=True`) evict strictly on genuine pool
+        # saturation instead of prematurely swapping entire 56-region sessions at `fine_kv - 576 MiB`.
+        if allow_auto_swap and extra_needed_bytes > 0 and (self.vmm is None or self._quota_constrained):
+            watermark_b = int(extra_needed_bytes) + 512 * MIB
             if self.available_kv_bytes() < watermark_b:
                 self.evict_idle_kv_to_host(watermark_b, exclude_ctx_ids=(ctx_id,))
             elif self.vmm is not None and self.pager is not None and self.available_kv_bytes(for_dit=True) < watermark_b:
@@ -2468,22 +2492,19 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 )
                 # Demand-driven 40 GB VMM sizing with hysteresis & watermarked retention (isolated from quota mode):
                 #  1. Align `eff_super_mib` to exact `moe_gen` mirror footprint (28 x 448 = 12,544 MiB on BAGEL).
-                #  2. Reserve `7,168 MiB` (1-GPU, `nccl_reserve=0`) / `6,912 MiB` (multi-GPU where `nccl_reserve=768`
-                #     already exceeds empirical `+336 MiB` 8-GPU NCCL growth over 1-GPU by `+432 MiB`) for paged
-                #     `morphserve` (6.5 GiB for `kv_vmm_only` / `prism_tetriserve_coloc`) outside `max_pool_b`.
-                #     Live A100 telemetry shows post-bind CUDA/cuBLAS/cuDNN/NCCL runtime growth consumes ~548 MiB
-                #     (1-GPU) / ~884 MiB (8-GPU), leaving ~6,536 MiB (1-GPU) / ~6,712 MiB (8-GPU) `free_drv + unused_pt`
-                #     before `vae.decode` — strictly ABOVE both `_should_scope_vae`'s `5,632 MiB` decode gate and
-                #     unscoped 1024px `b=1` FLUX `vae.decode` demand (~6,509 MiB worst-case reserved), avoiding
-                #     Arena-2 `MemPool` (`~6,112 MiB` `b=1` peak) swaps & transient expert evictions!
+                #  2. Reserve `7,168 MiB` (1-GPU, `nccl_reserve=0`) / `6,656 MiB` (multi-GPU, where `nccl_reserve=768`
+                #     yields `7,424 MiB` total headroom = `+256 MiB` over 1-GPU, matching live measured `+204.4 MiB`
+                #     8-GPU vs 1-GPU NCCL driver delta + `64 MiB` xfer staging!) for paged `morphserve` (`6,656 MiB`
+                #     for `kv_vmm_only` / `prism_tetriserve_coloc`) outside `max_pool_b`. This leaves ~6,536 MiB
+                #     (1-GPU) / ~6,676 MiB (8-GPU) `free_drv + unused_pt` — strictly > `5,632 MiB` decode gate.
                 #  3. For paged `morphserve`, pre-warm `eff_fine_mib` to the full 64 MiB-aligned safe VMM
-                #     headroom (capped at 8,192 MiB for 80 GB GPUs; ~4,544 MiB on 1-GPU / ~4,032-4,096 MiB on
+                #     headroom (capped at 8,192 MiB for 80 GB GPUs; ~4,544 MiB on 1-GPU / ~4,288-4,352 MiB on
                 #     8-GPU 40 GB A100) and align `max_pool_b` to `init_pool_mib` when within cap so 40 GB runs
                 #     incur ZERO 2 MiB `cuMemCreate` overflow storms and VMM never encroaches on PyTorch's
                 #     unscoped `vae.decode` headroom; keep `kv_vmm_only` at its 4,096 MiB warm floor.
-                #  4. Use consistent AR/DiT watermarks (0.92 high / 0.80 low / 2.0 s min idle) and
-                #     `prefer_kv_swap_over_expert_evict=True` so idle thinking KV swaps cleanly before ever
-                #     evicting hot resident `moe_gen` expert layers on 40 GB GPUs.
+                #  4. Use high-utilization watermarks (`0.98` high / `0.92` low / `2.0 s` min idle) and
+                #     `prefer_kv_swap_over_expert_evict=True` so idle thinking KV avoids premature swap ping-pong
+                #     below pool saturation while still swapping cleanly before ever evicting hot `moe_gen` experts.
                 handle_mib = max(2, int(self.policy.super_handle_mib))
                 if self.pager is not None:
                     mirror_mib = (
@@ -2494,7 +2515,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     if mirror_mib > 0:
                         aligned_mirror_mib = ((mirror_mib + handle_mib - 1) // handle_mib) * handle_mib
                         eff_super_mib = min(eff_super_mib, aligned_mirror_mib)
-                pt_reserve_mib = (6912 if nccl_reserve_mib > 0 else 7168) if (self.pager is not None) else 6656
+                pt_reserve_mib = (6656 if nccl_reserve_mib > 0 else 7168) if (self.pager is not None) else 6656
                 headroom_b = (nccl_reserve_mib + pt_reserve_mib) * MIB
                 unused_pt_b = max(
                     0,
@@ -2519,8 +2540,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     eff_fine_mib = min(target_fine_mib, rem_safe_mib)
                     init_pool_mib = eff_super_mib + eff_fine_mib
                     max_pool_b = max(init_pool_mib * MIB, avail_drv_b - headroom_b)
-                eff_kv_high_wm = 0.92
-                eff_kv_low_wm = 0.80
+                eff_kv_high_wm = 0.98
+                eff_kv_low_wm = 0.92
                 eff_kv_min_idle_s = 2.0
                 eff_prefer_kv_swap = bool(self.pager is not None)
                 self._memory_plan = {
@@ -3036,7 +3057,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
         session = existing_session
         if session is None:
-            if allow_auto_swap and self.available_kv_bytes() < est_delta + prep_margin:
+            if (
+                allow_auto_swap
+                and (self.vmm is None or self._quota_constrained)
+                and self.available_kv_bytes() < est_delta + prep_margin
+            ):
                 self.evict_idle_kv_to_host(est_delta + prep_margin, exclude_ctx_ids=(ctx_id,))
             session = BagelSessionContext(self._new_main_ctx())
             self._ctx_store[ctx_id] = session
@@ -3756,12 +3781,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     return True
                 ar_cid = str(ar_msg.get("ctx_id", ""))
                 ar_sess = self._ctx_store.get(ar_cid)
-                # Only classify large swapped KV contexts (>256 MiB, >20ms H2D swap-in) as heavy;
-                # small text-only swapped VMM contexts swap in within ~2-15ms without stalling TPOT.
+                # Treat ANY swapped or recompute-dropped KV context as heavy: even <= 256 MiB VMM
+                # swap-ins perform 28-56 region `cuMemMap` + `cuMemSetAccess` + H2D DMA (~15-40 ms),
+                # which would push an active mid-DiT AR task past its 101.4 ms TPOT SLO if admitted mid-yield.
                 return bool(
                     ar_sess is not None
-                    and ar_sess.is_swapped
-                    and int(ar_sess.logical_bytes()) > 256 * MIB
+                    and (ar_sess.is_swapped or ar_sess.is_dropped_for_recompute)
                 )
 
             def _reclaim_for_preempt(_tasks: list[ArDecodeTask]) -> int:
@@ -4048,7 +4073,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 int(torch.cuda.memory_reserved(self.device))
                                 - int(torch.cuda.memory_allocated(self.device)),
                             )
-                            if int(free_drv) < 512 * MIB and unused_pt >= 512 * MIB:
+                            # Reclaim fragmented Phase-1 DiT/CFG PyTorch blocks BEFORE 1024px FLUX `vae.decode`
+                            # requests multiple contiguous 1,024-1,026 MiB buffers (all active AR tasks are already
+                            # drained), preventing `CUDACachingAllocator` 1 GiB OOM full-device sync stalls.
+                            if int(free_drv) < 2560 * MIB and unused_pt >= 256 * MIB:
                                 self._update_hwm()
                                 torch.cuda.empty_cache()
                         else:
@@ -4245,7 +4273,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self._unpin_ctx_id(ctx_id)
                 raise
 
-    def finish_stream_send(self, ctx_id: str, *, release_ctx: bool = False) -> None:
+    def finish_stream_send(
+        self,
+        ctx_id: str,
+        *,
+        release_ctx: bool = False,
+        stream_ptr: int | None = None,
+    ) -> None:
         """Unpin (and optionally release) `ctx_id` after chunked NCCL send completes or aborts (safe from xfer thread)."""
         old: BagelSessionContext | None = None
         with self._ctx_lock:
@@ -4261,7 +4295,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     self._release_naive_hold(ctx_id)
                 old = self._ctx_store.pop(ctx_id, None)
         if old is not None:
-            freed_host_b = old.close()
+            freed_host_b = old.close(stream_ptr=stream_ptr)
             if freed_host_b > 0:
                 with self._ctx_lock:
                     self._kv_host_pinned_bytes = max(0, self._kv_host_pinned_bytes - freed_host_b)
@@ -4277,8 +4311,18 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self._pin_ctx_id(new_ctx_id)
         try:
             est_b = int(meta.get("logical_bytes", meta.get("total_bytes", 0)))
-            if allow_auto_swap and est_b > 0 and self.available_kv_bytes() < est_b + 512 * MIB:
-                self.evict_idle_kv_to_host(est_b + 512 * MIB, exclude_ctx_ids=(new_ctx_id,))
+            if allow_auto_swap and est_b > 0:
+                if self.vmm is not None and not self._quota_constrained:
+                    avail_dit = self.available_kv_bytes(for_dit=True)
+                    if avail_dit < est_b:
+                        self.evict_idle_kv_to_host(
+                            est_b,
+                            exclude_ctx_ids=(new_ctx_id,),
+                            for_dit=True,
+                            reclaim_delta_bytes=est_b - avail_dit,
+                        )
+                elif self.available_kv_bytes() < est_b + 512 * MIB:
+                    self.evict_idle_kv_to_host(est_b + 512 * MIB, exclude_ctx_ids=(new_ctx_id,))
             main_factory = self._main_cache_factory()
             aux_factory = self._aux_cache_factory()
             try:
@@ -4336,8 +4380,18 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         allow_auto_swap = self._auto_idle_kv_swap_enabled()
         with self._pinned_ctx(new_ctx_id):
             est_b = int(meta.get("logical_bytes", meta.get("total_bytes", 0)))
-            if allow_auto_swap and est_b > 0 and self.available_kv_bytes() < est_b + 512 * MIB:
-                self.evict_idle_kv_to_host(est_b + 512 * MIB, exclude_ctx_ids=(new_ctx_id,))
+            if allow_auto_swap and est_b > 0:
+                if self.vmm is not None and not self._quota_constrained:
+                    avail_dit = self.available_kv_bytes(for_dit=True)
+                    if avail_dit < est_b:
+                        self.evict_idle_kv_to_host(
+                            est_b,
+                            exclude_ctx_ids=(new_ctx_id,),
+                            for_dit=True,
+                            reclaim_delta_bytes=est_b - avail_dit,
+                        )
+                elif self.available_kv_bytes() < est_b + 512 * MIB:
+                    self.evict_idle_kv_to_host(est_b + 512 * MIB, exclude_ctx_ids=(new_ctx_id,))
             main_factory = self._main_cache_factory()
             aux_factory = self._aux_cache_factory()
             try:
@@ -4398,16 +4452,61 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         self._update_hwm()
                         torch.cuda.empty_cache()
 
+    def reset_peak_memory_stats(self) -> None:
+        self._kv_host_swap_outs = 0
+        self._kv_host_swap_ins = 0
+        self._kv_recompute_evictions = 0
+        self._kv_recompute_restores = 0
+        self._kv_recompute_total_ms = 0.0
+        super().reset_peak_memory_stats()
+
     def reset_for_new_suite(self) -> float:
         self._pending_h2d_weight_ms.clear()
         self._pending_vae_encode_ms.clear()
         self._pending_loaded_layers.clear()
         self._pending_h2d_weight_bytes.clear()
-        self._kv_recompute_evictions = 0
-        self._kv_recompute_restores = 0
-        self._kv_recompute_total_ms = 0.0
         self._release_naive_hold(force=True)
-        return super().reset_for_new_suite()
+        # Defensively release any lingering non-warmup contexts before coalescing VMM pools.
+        for cid in [k for k in list(self._ctx_store.keys()) if not k.startswith("__warm_")]:
+            self.release_context(cid)
+        if not any(s.is_swapped for s in self._ctx_store.values()):
+            self._kv_host_pinned_bytes = 0
+        if self.vmm is not None:
+            flush_fn = getattr(self.vmm, "flush_kv_swaps", None)
+            if callable(flush_fn):
+                flush_fn()
+            sync_h2d_fn = getattr(self.vmm, "sync_expert_h2d", None)
+            if callable(sync_h2d_fn) and self.pager is not None and int(getattr(self.pager, "expert_id", -1)) >= 0:
+                sync_h2d_fn(int(self.pager.expert_id))
+            vmm_st = self.vmm.stats_dict() if callable(getattr(self.vmm, "stats_dict", None)) else {}
+            # If resident expert layers hold fine-page bundles from prior super->fine carving,
+            # temporarily unmap experts so ALL carved fine pages return to `free_fine_handles_`
+            # and `coalesce_fine_to_super(0)` restores the clean super-handle pool before reload.
+            if int(vmm_st.get("expert_fine_bundles_current", 0)) > 0 and self.pager is not None:
+                self.pager.set_residency_alpha(0.0)
+            try:
+                import torch
+
+                if torch.cuda.is_available() and getattr(self.device, "type", "cuda") == "cuda":
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            if bool(getattr(self.vmm, "allow_overflow", False)):
+                rel_ovf = getattr(self.vmm, "release_free_overflow_bytes", None)
+                if callable(rel_ovf):
+                    rel_ovf(1 << 40)
+            coal_fn = getattr(self.vmm, "coalesce_fine_to_super", None)
+            if callable(coal_fn):
+                coal_fn(0)
+        alpha_now = super().reset_for_new_suite()
+        if self.vmm is not None:
+            coal_fn = getattr(self.vmm, "coalesce_fine_to_super", None)
+            if callable(coal_fn):
+                coal_fn(0)
+            # Re-zero VMM & peak counters AFTER coalescing + expert alpha restore so the new suite
+            # begins with exact 0 cumulative counters (carves, swaps, evictions, overflow, H2D).
+            self.reset_peak_memory_stats()
+        return alpha_now
 
     def memory_and_vmm_stats(self) -> dict[str, Any]:
         stats = super().memory_and_vmm_stats()

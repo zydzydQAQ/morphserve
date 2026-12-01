@@ -111,6 +111,7 @@ int ms_vmm_shutdown(ms_vmm_t* h);
 int ms_vmm_is_simulated(const ms_vmm_t* h);
 int ms_vmm_device(const ms_vmm_t* h);
 void ms_vmm_get_stats(ms_vmm_t* h, UnifiedVmmStatsC* out);
+void ms_vmm_reset_suite_stats(ms_vmm_t* h);
 uint64_t ms_vmm_kv_free_bytes(ms_vmm_t* h, int for_dit, uint64_t extra_driver_free_bytes);
 uint64_t ms_vmm_sync_kv_free_bytes(ms_vmm_t* h, int for_dit, uint64_t extra_driver_free_bytes);
 
@@ -170,6 +171,7 @@ uint64_t ms_vmm_kv_region_ensure(ms_vmm_t* h, int32_t region_id, size_t needed_b
 uint64_t ms_vmm_kv_region_va(ms_vmm_t* h, int32_t region_id);
 size_t ms_vmm_kv_region_mapped_bytes(ms_vmm_t* h, int32_t region_id);
 int ms_vmm_kv_region_free(ms_vmm_t* h, int32_t region_id, void* stream);
+int ms_vmm_kv_regions_free_batch(ms_vmm_t* h, const int32_t* region_ids, size_t count, void* stream);
 int ms_vmm_kv_region_set_evictable(
     ms_vmm_t* h,
     int32_t region_id,

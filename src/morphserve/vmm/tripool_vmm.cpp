@@ -1386,71 +1386,174 @@ size_t TriPoolVMM::kv_region_mapped_bytes(int32_t region_id) {
 }
 
 int TriPoolVMM::kv_region_free(int32_t region_id, void* stream) {
-    std::unique_lock<std::mutex> lock(mu_);
-    if (!initialized_) return -1;
-    if (region_id < 0 || static_cast<size_t>(region_id) >= kv_regions_.size()) return -2;
-    auto& reg = kv_regions_[static_cast<size_t>(region_id)];
-    if (!reg.active) return 0;
-    reg.evictable = false;
+    return kv_regions_free_batch(&region_id, 1, stream);
+}
+
+int TriPoolVMM::kv_regions_free_batch(const int32_t* region_ids, size_t count, void* stream) {
+    struct DetachedRegion {
+        int32_t rid = -1;
+        uint64_t va_base = 0;
+        size_t cap_bytes = 0;
+        std::vector<uint64_t> handles;
+        void* swap_event = nullptr;
+        void* swap_host_pinned = nullptr;
+        size_t swap_cap_bytes = 0;
+        bool unmapped = false;
+    };
+
+    std::vector<DetachedRegion> detached;
+    bool any_handles = false;
+    int early_rc = 0;
+    {
+        std::unique_lock<std::mutex> lock(mu_);
+        if (!initialized_) return -1;
+        if (!region_ids || count == 0) return 0;
+        if (count == 1) {
+            const int32_t rid0 = region_ids[0];
+            if (rid0 < 0 || static_cast<size_t>(rid0) >= kv_regions_.size()) return -2;
+        }
+        // Pin backend lifetime against concurrent `shutdown()` BEFORE any wait/detach.
+        // `shutdown()` sets `stop_streamer_ = true` + notifies `cv_ready_` before waiting
+        // for `active_h2d_syncs_ == 0`, so waking on `stop_streamer_` cannot deadlock.
+        ++active_h2d_syncs_;
+
+        detached.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            const int32_t rid = region_ids[i];
+            if (rid < 0 || static_cast<size_t>(rid) >= kv_regions_.size()) {
+                continue;
+            }
+            auto& reg = kv_regions_[static_cast<size_t>(rid)];
+            if (!reg.active) continue;
+            reg.evictable = false;
+            if (reg.state == KvRegionState::SWAP_OUT_FINISHING) {
+                cv_ready_.wait(lock, [&] {
+                    return !initialized_ || stop_streamer_ ||
+                           kv_regions_[static_cast<size_t>(rid)].state != KvRegionState::SWAP_OUT_FINISHING;
+                });
+                if (!initialized_ || stop_streamer_) {
+                    early_rc = -1;
+                    break;
+                }
+                if (!kv_regions_[static_cast<size_t>(rid)].active) continue;
+            }
+            auto& cur = kv_regions_[static_cast<size_t>(rid)];
+            if (cur.state == KvRegionState::SWAPPED) {
+                kv_swapped_pages_ =
+                    (kv_swapped_pages_ >= cur.swapped_pages) ? (kv_swapped_pages_ - cur.swapped_pages) : 0;
+                kv_swapped_bytes_current_ = (kv_swapped_bytes_current_ >= cur.swapped_valid_bytes)
+                                                ? (kv_swapped_bytes_current_ - cur.swapped_valid_bytes)
+                                                : 0;
+            }
+            if (cur.session_id != 0) {
+                auto sit = kv_sessions_.find(cur.session_id);
+                if (sit != kv_sessions_.end()) {
+                    sit->second.region_ids.erase(rid);
+                }
+                cur.session_id = 0;
+            }
+
+            DetachedRegion d;
+            d.rid = rid;
+            d.va_base = cur.va_base;
+            d.cap_bytes = cur.cap_bytes;
+            d.handles = std::move(cur.handles);
+            d.swap_event = cur.swap_event;
+            d.swap_host_pinned = cur.swap_host_pinned;
+            d.swap_cap_bytes = cur.swap_cap_bytes;
+            d.unmapped = d.handles.empty();
+            if (!d.handles.empty()) any_handles = true;
+
+            cur.va_base = 0;
+            cur.cap_bytes = 0;
+            cur.handles.clear();
+            cur.swap_event = nullptr;
+            cur.swap_host_pinned = nullptr;
+            cur.swap_cap_bytes = 0;
+            cur.swapped_valid_bytes = 0;
+            cur.swapped_pages = 0;
+            cur.evictable_valid_bytes = 0;
+            cur.state = KvRegionState::RESIDENT;
+            ++cur.generation;
+            cur.active = false;
+            detached.push_back(std::move(d));
+        }
+        if (detached.empty()) {
+            if (active_h2d_syncs_ > 0) --active_h2d_syncs_;
+            lock.unlock();
+            cv_ready_.notify_all();
+            return early_rc;
+        }
+    }
+
+    int rc = 0;
     try {
         backend_->ensure_context();
-        if (reg.state == KvRegionState::SWAP_OUT_FINISHING) {
-            cv_ready_.wait(lock, [&] {
-                return reg.state != KvRegionState::SWAP_OUT_FINISHING || stop_streamer_;
-            });
-            if (!reg.active) return 0;
-        }
-        if (reg.swap_event) {
-            backend_->sync_event(reg.swap_event);
-        }
-        if (reg.state == KvRegionState::SWAPPED) {
-            kv_swapped_pages_ = (kv_swapped_pages_ >= reg.swapped_pages) ? (kv_swapped_pages_ - reg.swapped_pages) : 0;
-            kv_swapped_bytes_current_ =
-                (kv_swapped_bytes_current_ >= reg.swapped_valid_bytes)
-                    ? (kv_swapped_bytes_current_ - reg.swapped_valid_bytes)
-                    : 0;
-        }
-        if (!reg.handles.empty()) {
-            backend_->sync_stream(stream);
-            const size_t n = reg.handles.size();
-            backend_->unmap_range(reg.va_base, n * min_gran_, /*was_host_accessible=*/true);
-            for (auto h : reg.handles) free_fine_handles_.push_back(h);
-            reg.handles.clear();
-            kv_mapped_pages_ = (kv_mapped_pages_ >= n) ? (kv_mapped_pages_ - n) : 0;
-        }
-        if (reg.swap_host_pinned) {
-            release_host_pinned_locked(reg.swap_host_pinned, reg.swap_cap_bytes);
-            reg.swap_host_pinned = nullptr;
-            reg.swap_cap_bytes = 0;
-        }
-        if (reg.swap_event) {
-            backend_->destroy_event(reg.swap_event);
-            reg.swap_event = nullptr;
-        }
-        if (reg.va_base) {
-            backend_->free_va(reg.va_base, reg.cap_bytes);
-            reg.va_base = 0;
-        }
-        if (reg.session_id != 0) {
-            auto sit = kv_sessions_.find(reg.session_id);
-            if (sit != kv_sessions_.end()) {
-                sit->second.region_ids.erase(region_id);
+        for (auto& d : detached) {
+            if (d.swap_event) {
+                backend_->sync_event(d.swap_event);
             }
-            reg.session_id = 0;
         }
-        reg.cap_bytes = 0;
-        reg.swapped_valid_bytes = 0;
-        reg.swapped_pages = 0;
-        reg.evictable_valid_bytes = 0;
-        reg.state = KvRegionState::RESIDENT;
-        ++reg.generation;
-        reg.active = false;
-        kv_free_regions_.push_back(region_id);
-        return 0;
+        if (any_handles) {
+            // Single stream sync outside `mu_` for the entire batch (avoids 56x `cuStreamSynchronize` + mutex stalls).
+            backend_->sync_stream(stream);
+        }
+        for (auto& d : detached) {
+            if (!d.handles.empty()) {
+                backend_->unmap_range(d.va_base, d.handles.size() * min_gran_, /*was_host_accessible=*/true);
+                d.unmapped = true;
+            }
+            if (d.swap_event) {
+                backend_->destroy_event(d.swap_event);
+                d.swap_event = nullptr;
+            }
+            if (d.va_base && d.unmapped) {
+                backend_->free_va(d.va_base, d.cap_bytes);
+                d.va_base = 0;
+            }
+        }
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[tripool_vmm] kv_region_free error: %s\n", e.what());
-        return -3;
+        std::fprintf(stderr, "[tripool_vmm] kv_regions_free_batch error: %s\n", e.what());
+        rc = -3;
+        for (auto& d : detached) {
+            if (d.swap_event) {
+                try {
+                    backend_->destroy_event(d.swap_event);
+                } catch (...) {
+                }
+                d.swap_event = nullptr;
+            }
+            if (d.va_base && d.unmapped) {
+                try {
+                    backend_->free_va(d.va_base, d.cap_bytes);
+                } catch (...) {
+                }
+                d.va_base = 0;
+            }
+        }
+    } catch (...) {
+        rc = -3;
     }
+
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        for (auto& d : detached) {
+            if (!d.handles.empty()) {
+                const size_t n = d.handles.size();
+                if (d.unmapped) {
+                    for (auto h : d.handles) free_fine_handles_.push_back(h);
+                }
+                kv_mapped_pages_ = (kv_mapped_pages_ >= n) ? (kv_mapped_pages_ - n) : 0;
+            }
+            if (d.swap_host_pinned) {
+                release_host_pinned_locked(d.swap_host_pinned, d.swap_cap_bytes);
+            }
+            kv_free_regions_.push_back(d.rid);
+        }
+        if (active_h2d_syncs_ > 0) --active_h2d_syncs_;
+    }
+    cv_ready_.notify_all();
+    return (rc != 0) ? rc : early_rc;
 }
 
 // ==================== Arena 3: Opportunistic Expert Cache ====================
@@ -2009,6 +2112,35 @@ void TriPoolVMM::get_stats(UnifiedVmmStatsPod* out) {
     out->kv_swap_d2h_bytes_total = kv_swap_d2h_bytes_total_;
     out->kv_swap_h2d_bytes_total = kv_swap_h2d_bytes_total_;
     out->kv_host_pinned_pool_bytes = kv_host_pinned_pool_bytes_;
+}
+
+void TriPoolVMM::reset_suite_stats() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (!initialized_) return;
+    kv_mapped_pages_peak_ = kv_mapped_pages_;
+    super_to_fine_carves_ = 0;
+    fine_to_super_bundles_ = 0;
+    transient_mapped_handles_peak_ = static_cast<uint64_t>(transient_mapped_slots_.size());
+    transient_alloc_calls_ = 0;
+    transient_free_calls_ = 0;
+    transient_scope_flushes_ = 0;
+    transient_map_us_ = 0.0;
+    transient_unmap_us_ = 0.0;
+    expert_prefetch_layers_completed_ = 0;
+    expert_wait_calls_ = 0;
+    expert_wait_stalls_ = 0;
+    expert_manual_evictions_ = 0;
+    expert_auto_evictions_for_transient_ = 0;
+    expert_auto_evictions_for_kv_ = 0;
+    expert_h2d_bytes_total_ = 0;
+    expert_map_us_ = 0.0;
+    expert_unmap_us_ = 0.0;
+    expert_h2d_submit_us_ = 0.0;
+    overflow_creates_ = 0;
+    kv_swap_outs_total_ = 0;
+    kv_swap_ins_total_ = 0;
+    kv_swap_d2h_bytes_total_ = 0;
+    kv_swap_h2d_bytes_total_ = 0;
 }
 
 // ==================== Internal Helpers ====================

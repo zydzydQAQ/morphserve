@@ -1702,13 +1702,13 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
         eng_hot.shutdown()
 
     # 3. `WorkerBudgetPlanner` BAGEL constrained-memory quota contract (including hardware NVML enforcement
-    #    and 33-34 GiB fine-KV allocation preventing single-session 1024px multi-turn KV starvation).
+    #    and 33-35 GiB fine-KV allocation preventing single-session 1024px 4-turn KV starvation).
     ov_ms, bud_ms = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=8, constrained_gib=32.0)
     assert ov_ms["gpu_memory_quota_mib"] == 32768.0
     assert ov_ms["super_pool_mib"] == 12544
     assert ov_ms["fine_kv_pool_mib"] == 512
     assert ov_ms["allow_vmm_overflow"] is False
-    assert bud_ms["cuda_nccl_reserve_mib"] == 1472.0
+    assert bud_ms["cuda_nccl_reserve_mib"] == 1408.0
     assert (
         abs(
             (bud_ms["vmm_physical_pool_mib"] + bud_ms["runtime_pytorch_budget_mib"] + bud_ms["cuda_nccl_reserve_mib"])
@@ -1719,9 +1719,11 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
 
     for q_gib, ngpus, exp_fine, exp_res, exp_pt in (
         (33.0, 1, 1024, 1216.0, 19008.0),
-        (33.0, 8, 1024, 1472.0, 18752.0),
+        (33.0, 8, 1024, 1408.0, 18816.0),
         (34.0, 1, 1408, 1216.0, 19648.0),
-        (34.0, 8, 1408, 1472.0, 19392.0),
+        (34.0, 8, 1408, 1408.0, 19456.0),
+        (35.0, 1, 1792, 1216.0, 20288.0),
+        (35.0, 8, 1792, 1408.0, 20096.0),
     ):
         ov_q, bud_q = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=ngpus, constrained_gib=q_gib)
         assert ov_q["super_pool_mib"] == 12544
@@ -1737,6 +1739,10 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
             )
             < 1e-3
         )
+    _, bud_mono35 = WorkerBudgetPlanner.compute_bagel_quota_overrides("monolithic_dp", num_gpus=8, constrained_gib=35.0)
+    assert bud_mono35["vmm_physical_pool_mib"] == 0.0
+    assert bud_mono35["cuda_nccl_reserve_mib"] == 1344.0
+    assert bud_mono35["runtime_pytorch_budget_mib"] == 34496.0
     pol_q = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, **ov_ms)
     ver = WorkerBudgetPlanner.verify_bagel_memory_quota(
         {

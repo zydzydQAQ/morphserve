@@ -582,13 +582,30 @@ class WorkerRuntime:
             if op == "UNPIN_STREAM_CTX":
                 cid = str(cmd["ctx_id"])
                 stream_id = cmd.get("stream_id")
+                was_unsent = False
                 if stream_id is not None:
                     with self._xfer_store_lock:
-                        self._stream_send_store.pop(str(stream_id), None)
+                        was_unsent = self._stream_send_store.pop(str(stream_id), None) is not None
+                rel_ctx = bool(cmd.get("release_ctx", False))
+                # After a completed `STREAM_SEND_NCCL` (`not was_unsent`), `_xfer_send_stream` already
+                # waited on the default-stream `ready_ev` and synchronized; pass its non-blocking stream
+                # handle so `VmmNaiveCache.close()` never issues `cuStreamSynchronize(0)` behind active
+                # main-thread DiT/AR compute kernels.
+                rel_stream_ptr: int | None = None
+                if rel_ctx and (not was_unsent) and self._xfer_send_stream is not None:
+                    raw_sptr = int(getattr(self._xfer_send_stream, "cuda_stream", 0) or 0)
+                    if raw_sptr != 0:
+                        rel_stream_ptr = raw_sptr
                 fin_fn = getattr(self.adapter, "finish_stream_send", None)
                 if callable(fin_fn):
-                    fin_fn(cid, release_ctx=bool(cmd.get("release_ctx", False)))
-                elif bool(cmd.get("release_ctx", False)):
+                    if rel_stream_ptr is not None:
+                        try:
+                            fin_fn(cid, release_ctx=rel_ctx, stream_ptr=rel_stream_ptr)
+                        except TypeError:
+                            fin_fn(cid, release_ctx=rel_ctx)
+                    else:
+                        fin_fn(cid, release_ctx=rel_ctx)
+                elif rel_ctx:
                     self.adapter.release_context(cid)
                 return self._emit_ack(
                     {

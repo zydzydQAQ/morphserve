@@ -739,6 +739,20 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         import torch
 
         gc.collect()
+        if self.vmm is not None:
+            flush_fn = getattr(self.vmm, "flush_kv_swaps", None)
+            if callable(flush_fn):
+                flush_fn()
+            sync_h2d_fn = getattr(self.vmm, "sync_expert_h2d", None)
+            if callable(sync_h2d_fn):
+                for pgr in (getattr(self, "pager", None), getattr(self, "vlm_pager", None)):
+                    eid = int(getattr(pgr, "expert_id", -1)) if pgr is not None else -1
+                    if eid >= 0:
+                        sync_h2d_fn(eid)
+            if callable(getattr(self.vmm, "reset_suite_stats", None)):
+                self.vmm.reset_suite_stats()
+            if callable(getattr(self.vmm, "reset_scope_default_peak", None)):
+                self.vmm.reset_scope_default_peak()
         if not torch.cuda.is_available() or getattr(self.device, "type", "cuda") != "cuda":
             self._max_pytorch_reserved_mib = 0.0
             self._max_driver_used_mib = self._vmm_physical_pool_mib()
@@ -753,8 +767,6 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(self.device)
-        if self.vmm is not None and callable(getattr(self.vmm, "reset_scope_default_peak", None)):
-            self.vmm.reset_scope_default_peak()
         poller = self._ensure_nvml_poller()
         poller_base = poller.reset() if poller is not None else 0.0
         pt_mib = float(torch.cuda.memory_reserved(self.device) / MIB)

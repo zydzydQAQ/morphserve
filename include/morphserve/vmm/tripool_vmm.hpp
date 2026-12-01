@@ -117,6 +117,7 @@ public:
     int shutdown();
     void notify_atexit_teardown() noexcept;
     void get_stats(UnifiedVmmStatsPod* out);
+    void reset_suite_stats();
     uint64_t kv_free_bytes(bool for_dit, uint64_t extra_driver_free_bytes = 0);
     uint64_t sync_kv_free_bytes(bool for_dit, uint64_t extra_driver_free_bytes = 0);
 
@@ -177,6 +178,7 @@ public:
     uint64_t kv_region_va(int32_t region_id);
     size_t kv_region_mapped_bytes(int32_t region_id);
     int kv_region_free(int32_t region_id, void* stream);
+    int kv_regions_free_batch(const int32_t* region_ids, size_t count, void* stream);
 
     int kv_region_set_evictable(int32_t region_id, int evictable, size_t valid_bytes, void* compute_stream);
     int kv_region_swap_out_async(int32_t region_id, size_t valid_bytes, void* compute_stream);

@@ -1302,9 +1302,19 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     pace_pending_ev = None
                 # On the final denoising step, skip mid-DiT preemption (worker drains immediately after DiT).
                 if steps >= 2 and step_counter >= steps:
+                    pace_pending_ev = None
                     return step_out
                 if not _can_preempt_within_slo():
+                    pace_pending_ev = None
                     return step_out
+                # Bubble-free 1-step double-buffered CUDA Event pacing so Python stays at most
+                # 1 diffusion step ahead of the GPU stream when `use_layer_chunk_preempt` is False
+                # (all 512px DiT turns and all `step_preemptive` / Regime B runs).
+                if (not use_layer_chunk_preempt) and is_cuda:
+                    ev_step = torch.cuda.current_stream(self.device).record_event()
+                    if pace_pending_ev is not None:
+                        pace_pending_ev.synchronize()
+                    pace_pending_ev = ev_step
                 # Under quota-constrained VMM co-paging, amortize the ~1.5 GiB tail swap across
                 # batched ARs after the first yield (first arrival always preempts immediately).
                 if need_vmm_handoff and last_vmm_yield_t > 0.0 and (time.perf_counter() - last_vmm_yield_t) < 0.45:
@@ -1317,6 +1327,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                             polled, time.perf_counter(), dit_slo_slack_ms - preempt_yield_ms
                         ):
                             return step_out
+                    pace_pending_ev = None
                     t_ar0 = time.perf_counter()
                     if need_vmm_handoff:
                         assert self.vmm is not None and self.pager is not None and self.vlm_pager is not None

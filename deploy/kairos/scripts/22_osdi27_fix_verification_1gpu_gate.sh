@@ -885,7 +885,7 @@ def main() -> None:
                                 prompt="A sleek ceramic vase with white tulips on a sunlit table.",
                                 height=512,
                                 width=512,
-                                dit_steps=16,
+                                dit_steps=24,
                             )
                         ],
                     ),
@@ -893,7 +893,7 @@ def main() -> None:
                         session_id="ivlu_ar_1",
                         quadrant="multi_image_vqa",
                         source_dataset="unit",
-                        arrival_offset_s=0.6,
+                        arrival_offset_s=3.0,
                         turns=[
                             InterleavedTurn(
                                 turn_idx=0,
@@ -907,7 +907,7 @@ def main() -> None:
                         session_id="ivlu_ar_2",
                         quadrant="multi_image_vqa",
                         source_dataset="unit",
-                        arrival_offset_s=1.0,
+                        arrival_offset_s=3.8,
                         turns=[
                             InterleavedTurn(
                                 turn_idx=0,
@@ -921,7 +921,7 @@ def main() -> None:
                         session_id="ivlu_dit_1024",
                         quadrant="highres_t2i",
                         source_dataset="unit",
-                        arrival_offset_s=4.0,
+                        arrival_offset_s=7.5,
                         turns=[
                             InterleavedTurn(
                                 turn_idx=0,
@@ -937,7 +937,7 @@ def main() -> None:
                         session_id="ivlu_ar_3",
                         quadrant="multi_image_vqa",
                         source_dataset="unit",
-                        arrival_offset_s=5.0,
+                        arrival_offset_s=10.5,
                         turns=[
                             InterleavedTurn(
                                 turn_idx=0,

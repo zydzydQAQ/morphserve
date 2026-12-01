@@ -1815,13 +1815,36 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         sub_pages = max(1, super_b // min_gran)
         pool_tot_b = int(vmm_st.get("pool_total_bytes", 0))
         max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-        grow_b = max(0, max_p_b - pool_tot_b) if max_p_b > 0 else 0
+        can_grow = bool(getattr(self.policy, "allow_vmm_overflow", True))
+        grow_b = max(0, max_p_b - pool_tot_b) if (can_grow and max_p_b > 0) else 0
+        # Reserve super slots required to reload any evicted `moe_gen` expert layers
+        # (matching C++ `TriPoolVMM::missing_expert_handles_locked()`), so handles held for
+        # in-flight async prefetch when `resident_alpha < 1.0` are not miscounted as VAE headroom.
+        num_exp_layers = int(getattr(self.pager, "num_layers", 0) or 0)
+        stride_b = int(getattr(self.pager, "layer_stride_bytes", 0) or 0)
+        if num_exp_layers > 0 and stride_b > 0:
+            full_expert_handles = num_exp_layers * ((stride_b + super_b - 1) // super_b)
+        else:
+            dit_expert_full = int(getattr(self.pager, "total_mirror_bytes", 0) or 0)
+            full_expert_handles = (dit_expert_full + super_b - 1) // super_b if dit_expert_full > 0 else 0
+        if full_expert_handles > 0 and "expert_mapped_handles_current" in vmm_st:
+            missing_expert_handles = max(
+                0,
+                full_expert_handles - int(vmm_st["expert_mapped_handles_current"]),
+            )
+        else:
+            missing_expert_handles = 0
         if "super_pool_free_handles" in vmm_st and "fine_pool_free_pages" in vmm_st:
             free_super_slots = int(vmm_st.get("super_pool_free_handles", 0))
             free_fine_slots = int(vmm_st.get("fine_pool_free_pages", 0)) // sub_pages
-            usable_free_b = (free_super_slots + free_fine_slots + (grow_b // super_b)) * super_b
+            usable_slots = max(0, free_super_slots + free_fine_slots + (grow_b // super_b) - missing_expert_handles)
+            usable_free_b = usable_slots * super_b
         else:
-            usable_free_b = ((int(vmm_st.get("pool_free_bytes", 0)) + grow_b) // super_b) * super_b
+            usable_slots = max(
+                0,
+                (int(vmm_st.get("pool_free_bytes", 0)) // super_b) + (grow_b // super_b) - missing_expert_handles,
+            )
+            usable_free_b = usable_slots * super_b
         need_b = ((max(0, int(vae_need_bytes)) + super_b - 1) // super_b) * super_b
         if usable_free_b >= need_b:
             return 0
@@ -2474,6 +2497,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             if is_u8 and img_or_u8.device != self.device:
                 img_or_u8 = img_or_u8.to(self.device)
             dev_type = getattr(self.device, "type", "cuda")
+            is_cuda = torch.cuda.is_available() and dev_type == "cuda"
             ac_enabled = dev_type != "cpu"
             with torch.inference_mode():
                 if update_vae:
@@ -2527,12 +2551,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         if (self.pager is not None and self.vmm is not None)
                         else nullcontext()
                     )
-                    if is_cuda and self.vmm is not None and self.pager is not None:
-                        self._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
-                    with gen_cm, torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
-                        ctx["past_key_values"] = self.pipeline.bagel.forward_cache_update_vae(
-                            self.pipeline.vae, ctx["past_key_values"], **vi
-                        )
+                    with gen_cm:
+                        if is_cuda and self.vmm is not None and self.pager is not None:
+                            self._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
+                        with torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
+                            ctx["past_key_values"] = self.pipeline.bagel.forward_cache_update_vae(
+                                self.pipeline.vae, ctx["past_key_values"], **vi
+                            )
                     ctx["kv_lens"], ctx["ropes"] = nl, nr
                     if vmm_vae0 is not None and self.vmm is not None and timing_out is not None:
                         vmm_vae1 = self.vmm.stats_dict()

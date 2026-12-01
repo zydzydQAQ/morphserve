@@ -1885,7 +1885,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     64 MiB-aligned fine-KV headroom (`5,888 MiB` at `free_mib=24,320`, zero overflow gap), applies
     0.92/0.80 watermarks + `prefer_kv_swap_over_expert_evict=True`, and enforces NVML-honest 34 GiB
     quotas (`12,544` super + `512` fine + `1,536` CUDA/NCCL reserve for VMM; `1,408` for non-VMM)."""
-    import torch
+    torch = pytest.importorskip("torch")
     import morphserve.models.bagel_adapter as bagel_mod
     from morphserve.engine.config import EnginePolicyConfig, WorkerBudgetPlanner
     from morphserve.models.bagel_adapter import BagelCPTGAdapter, MIB
@@ -1940,6 +1940,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
         ad._should_scope_vae_fn = None
         ad._max_pytorch_reserved_mib = 0.0
         ad._max_reserved_mib = 0.0
+        ad._vmm_initial_pool_mib = 0.0
         ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
         ad._update_hwm = lambda: None  # type: ignore[method-assign]
         ad.resident_alpha = lambda: 1.0  # type: ignore[method-assign]
@@ -2229,6 +2230,7 @@ def test_tripool_transient_scope_preserves_cloner_default_pool_peak() -> None:
 def test_worker_gpu_isolation_and_nvml_compute_app_audit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify P0-2(a): per-worker `CUDA_VISIBLE_DEVICES` isolation, pacer topology under `dev_cnt=1`,
     and `_GpuNvmlPoller` per-PID compute-app stray-context telemetry."""
+    import threading
     from morphserve.engine.worker_proc import _build_local_pacer_topology, _resolve_worker_cuda_visible_device
     from morphserve.models.base import _GpuNvmlPoller
     from morphserve.router.topology import ClusterTopologyProfile
@@ -2569,3 +2571,273 @@ def test_bagel_scoped_vae_headroom_super_slot_flooring_and_fast_ar_oom_fallback(
     ad._try_enable_fast_ar(_MockPkv(), reserve_tokens=68, exclude_ctx_ids=("s0",))
     assert reclaim_calls["n"] == 1
     assert fast_calls == [(True, 68), (True, 68), (False, None)]
+
+
+def test_bagel_scoped_vae_headroom_missing_expert_subtraction() -> None:
+    """Verify P0-4: `_ensure_scoped_vae_vmm_headroom` subtracts missing `moe_gen` expert handles
+    (`max(0, full_expert_handles - expert_mapped_handles_current)`) when `resident_alpha < 1.0`."""
+    from types import SimpleNamespace
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter, MIB
+
+    stats_ref: dict[str, Any] = {}
+    evict_calls: list[dict[str, Any]] = []
+    flushed = {"n": 0}
+
+    class _MockVmm:
+        max_pool_bytes = 18_432 * MIB
+
+        def stats_dict(self) -> dict[str, Any]:
+            return dict(stats_ref)
+
+        def flush_kv_swaps(self) -> None:
+            flushed["n"] += 1
+
+    ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad.vmm = _MockVmm()
+    # BAGEL `moe_gen`: 28 layers x 448 MiB = 12,544 MiB = 196 x 64 MiB super handles.
+    ad.pager = SimpleNamespace(num_layers=28, layer_stride_bytes=448 * MIB, total_mirror_bytes=12_544 * MIB)
+    ad._quota_constrained = False
+    ad.policy = SimpleNamespace(use_scoped_vae=True, super_handle_mib=64, use_idle_kv_swap=True)
+    ad._should_scope_vae_fn = lambda is_dec: True
+    ad.available_kv_bytes = lambda *, for_dit=False: 4000 * MIB  # type: ignore[method-assign]
+
+    def _fake_evict(
+        target_b: int,
+        exclude_ctx_ids: Any = (),
+        *,
+        for_dit: bool = False,
+        reclaim_delta_bytes: int | None = None,
+    ) -> int:
+        evict_calls.append({"target_b": target_b, "reclaim_delta_bytes": reclaim_delta_bytes, "for_dit": for_dit})
+        return int(reclaim_delta_bytes or 0)
+
+    ad.evict_idle_kv_to_host = _fake_evict  # type: ignore[method-assign]
+
+    # Case 1 (`resident_alpha = 20/28 < 1.0`): 56 super handles missing and sitting in `super_pool_free_handles`
+    # waiting for async prefetch, plus 10 fine bundles (320 pages). For 2,048 MiB (32 slots) VAE encode,
+    # usable slots = 56 + 10 - 56 = 10 -> exact deficit MUST be 22 x 64 MiB = 1,408 MiB (NOT 0!).
+    stats_ref.clear()
+    stats_ref.update(
+        {
+            "super_handle_bytes": 64 * MIB,
+            "min_granularity_bytes": 2 * MIB,
+            "super_pool_free_handles": 56,
+            "fine_pool_free_pages": 320,
+            "expert_mapped_handles_current": 140,
+            "pool_total_bytes": 18_432 * MIB,
+            "pool_free_bytes": (56 * 64 + 320 * 2) * MIB,
+        }
+    )
+    reclaimed_1 = ad._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
+    assert reclaimed_1 == 22 * 64 * MIB
+    assert len(evict_calls) == 1 and evict_calls[-1]["reclaim_delta_bytes"] == 22 * 64 * MIB
+    assert flushed["n"] == 1
+
+    # Case 2 (`resident_alpha < 1.0` spillover into fine bundles): 56 missing expert handles,
+    # only 20 free super handles + 60 free fine bundles (1,920 pages). Reload needs 20 super + 36 fine
+    # bundles, leaving 24 slots for VAE -> deficit for 32-slot VAE encode MUST be 8 x 64 MiB = 512 MiB.
+    stats_ref.update(
+        {
+            "super_pool_free_handles": 20,
+            "fine_pool_free_pages": 1920,
+            "expert_mapped_handles_current": 140,
+            "pool_free_bytes": (20 * 64 + 1920 * 2) * MIB,
+        }
+    )
+    reclaimed_2 = ad._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
+    assert reclaimed_2 == 8 * 64 * MIB
+    assert len(evict_calls) == 2 and evict_calls[-1]["reclaim_delta_bytes"] == 8 * 64 * MIB
+
+    # Case 3 (`pool_free_bytes` fallback branch without split pool counters): same 56 missing handles,
+    # 66 total free super slots -> 10 usable slots -> 22 x 64 MiB deficit.
+    stats_ref.clear()
+    stats_ref.update(
+        {
+            "super_handle_bytes": 64 * MIB,
+            "min_granularity_bytes": 2 * MIB,
+            "expert_mapped_handles_current": 140,
+            "pool_total_bytes": 18_432 * MIB,
+            "pool_free_bytes": 66 * 64 * MIB,
+        }
+    )
+    reclaimed_3 = ad._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
+    assert reclaimed_3 == 22 * 64 * MIB
+
+    # Case 4 (`resident_alpha == 1.0`): all 196 handles mapped -> 0 missing -> 32 free super handles suffice.
+    stats_ref.clear()
+    stats_ref.update(
+        {
+            "super_handle_bytes": 64 * MIB,
+            "min_granularity_bytes": 2 * MIB,
+            "super_pool_free_handles": 32,
+            "fine_pool_free_pages": 0,
+            "expert_mapped_handles_current": 196,
+            "pool_total_bytes": 18_432 * MIB,
+            "pool_free_bytes": 32 * 64 * MIB,
+        }
+    )
+    reclaimed_4 = ad._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
+    assert reclaimed_4 == 0
+    assert len(evict_calls) == 3
+
+    # Case 5 (total_mirror_bytes-only pager mock & extreme deficit clamping): 10 free handles < 56 missing
+    # -> usable_slots clamped to 0, deficit bounded by exact need (32 x 64 MiB = 2,048 MiB).
+    ad.pager = SimpleNamespace(total_mirror_bytes=12_544 * MIB)
+    stats_ref.clear()
+    stats_ref.update(
+        {
+            "super_handle_bytes": 64 * MIB,
+            "min_granularity_bytes": 2 * MIB,
+            "super_pool_free_handles": 10,
+            "fine_pool_free_pages": 0,
+            "expert_mapped_handles_current": 140,
+            "pool_total_bytes": 18_432 * MIB,
+            "pool_free_bytes": 10 * 64 * MIB,
+        }
+    )
+    reclaimed_5 = ad._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
+    assert reclaimed_5 == 2048 * MIB
+    assert len(evict_calls) == 4
+
+    # Case 6 (partial stats_dict omitting `expert_mapped_handles_current`): do NOT assume 0 mapped
+    # (196 missing) and trigger a spurious 2,048 MiB eviction when 32 super handles are free.
+    ad.pager = SimpleNamespace(num_layers=28, layer_stride_bytes=448 * MIB, total_mirror_bytes=12_544 * MIB)
+    stats_ref.clear()
+    stats_ref.update(
+        {
+            "super_handle_bytes": 64 * MIB,
+            "min_granularity_bytes": 2 * MIB,
+            "super_pool_free_handles": 32,
+            "fine_pool_free_pages": 0,
+            "pool_total_bytes": 18_432 * MIB,
+        }
+    )
+    reclaimed_6 = ad._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
+    assert reclaimed_6 == 0
+    assert len(evict_calls) == 4
+
+    # Case 7 (`pool_free_bytes` fallback branch floors pool_free_bytes and grow_b independently):
+    # 63 MiB free + 1 MiB growth -> 0 full 64 MiB super slots (must NOT merge into 1 phantom slot).
+    stats_ref.clear()
+    stats_ref.update(
+        {
+            "super_handle_bytes": 64 * MIB,
+            "min_granularity_bytes": 2 * MIB,
+            "expert_mapped_handles_current": 196,
+            "pool_total_bytes": (18_432 - 1) * MIB,
+            "pool_free_bytes": 63 * MIB,
+        }
+    )
+    reclaimed_7 = ad._ensure_scoped_vae_vmm_headroom(64 * MIB, is_decode=False)
+    assert reclaimed_7 == 64 * MIB
+    assert len(evict_calls) == 5
+
+    # Case 8 (`allow_vmm_overflow=False`): ungrowable `max_pool_bytes - pool_total_bytes` must NOT
+    # be counted as free super slots.
+    ad.policy = SimpleNamespace(
+        use_scoped_vae=True, super_handle_mib=64, use_idle_kv_swap=True, allow_vmm_overflow=False
+    )
+    stats_ref.clear()
+    stats_ref.update(
+        {
+            "super_handle_bytes": 64 * MIB,
+            "min_granularity_bytes": 2 * MIB,
+            "super_pool_free_handles": 0,
+            "fine_pool_free_pages": 0,
+            "expert_mapped_handles_current": 196,
+            "pool_total_bytes": 16_384 * MIB,
+        }
+    )
+    reclaimed_8 = ad._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
+    assert reclaimed_8 == 2048 * MIB
+    assert len(evict_calls) == 6
+
+
+def test_bagel_update_image_ctx_cuda_headroom_inside_generation_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `_update_image_ctx` defines `is_cuda` and calls `_ensure_scoped_vae_vmm_headroom`
+    strictly inside `pager.generation_mode(prefetch_all=True)` before `forward_cache_update_vae`."""
+    from contextlib import contextmanager, nullcontext
+    from types import SimpleNamespace
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter, MIB
+
+    events: list[tuple[str, Any]] = []
+
+    class _OrderedPager:
+        num_layers = 28
+        layer_stride_bytes = 448 * MIB
+        total_mirror_bytes = 12_544 * MIB
+
+        @contextmanager
+        def generation_mode(
+            self,
+            *,
+            prefetch_all: bool = True,
+            pacer: Any = None,
+            rank: int = 0,
+            exclude_session_ids: Any = (),
+        ):
+            events.append(("gen_enter", bool(prefetch_all)))
+            try:
+                yield
+            finally:
+                events.append(("gen_exit", True))
+
+    class _FakeBagel:
+        @staticmethod
+        def prepare_vae_images(**kw: Any) -> tuple[dict[str, Any], list[int], list[int]]:
+            events.append(("prepare_vae", True))
+            return {"dummy": 1}, [8], [8]
+
+        @staticmethod
+        def forward_cache_update_vae(_vae: Any, pkv: Any, **kw: Any) -> Any:
+            events.append(("forward_vae", kw.get("dummy")))
+            return pkv
+
+    ad_ctx = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad_ctx.naive_offloader = None
+    ad_ctx.device = torch.device("cuda:0")
+    ad_ctx.rank = 0
+    ad_ctx.pacer = None
+    ad_ctx.vmm = SimpleNamespace(stats_dict=lambda: {})
+    ad_ctx.pager = _OrderedPager()
+    ad_ctx.pipeline = SimpleNamespace(bagel=_FakeBagel(), vae=object(), new_token_ids={})
+
+    def _rec_headroom(vae_need_bytes: int, *, is_decode: bool, exclude_ctx_ids: Any = ()) -> int:
+        events.append(("headroom", (int(vae_need_bytes), bool(is_decode))))
+        return 0
+
+    ad_ctx._ensure_scoped_vae_vmm_headroom = _rec_headroom  # type: ignore[method-assign]
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", lambda _s: None)
+    monkeypatch.setattr(torch, "autocast", lambda **_kw: nullcontext())
+
+    ctx_state: dict[str, Any] = {
+        "kv_lens": [0],
+        "ropes": [0],
+        "past_key_values": SimpleNamespace(session_id=7),
+    }
+    ad_ctx._update_image_ctx(ctx_state, object(), update_vae=True, update_vit=False)
+    assert events == [
+        ("prepare_vae", True),
+        ("gen_enter", True),
+        ("headroom", (2048 * MIB, False)),
+        ("forward_vae", 1),
+        ("gen_exit", True),
+    ]
+    assert ctx_state["kv_lens"] == [8]
+    assert ctx_state["ropes"] == [8]
+
+    # CPU device with `torch.cuda.is_available() == True`: `is_cuda` MUST be False (skip headroom).
+    events.clear()
+    ad_ctx.device = torch.device("cpu")
+    ad_ctx._update_image_ctx(ctx_state, object(), update_vae=True, update_vit=False)
+    assert events == [
+        ("prepare_vae", True),
+        ("gen_enter", True),
+        ("forward_vae", 1),
+        ("gen_exit", True),
+    ]

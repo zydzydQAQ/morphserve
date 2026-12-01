@@ -707,8 +707,6 @@ def _stock_vllm_omni_worker_main(
                 is_oom = _is_oom_exc(exc)
                 err_msg = f"{type(exc).__name__}: {exc}"[:300]
                 try:
-                    import traceback
-
                     if exc.__traceback__ is not None:
                         traceback.clear_frames(exc.__traceback__)
                 except Exception:

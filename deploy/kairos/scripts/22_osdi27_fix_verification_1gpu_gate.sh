@@ -595,6 +595,8 @@ def main() -> None:
                             "peak_pytorch_reserved_mib": rep.peak_pytorch_reserved_mib,
                             "vmm_physical_pool_mib": rep.vmm_physical_pool_mib,
                             "peak_gpu_reserved_mib": rep.peak_gpu_reserved_mib,
+                            "peak_nvml_used_mib": rep.peak_nvml_used_mib,
+                            "peak_nvml_by_rank_mib": rep.peak_nvml_by_rank_mib,
                             "vmm_overflow_creates": rep.vmm_overflow_creates,
                         },
                         pol,
@@ -619,7 +621,10 @@ def main() -> None:
                         "combined_mib": round(float(rep.peak_pytorch_reserved_mib + rep.vmm_physical_pool_mib), 1),
                         "peak_nvml_mib": round(float(rep.peak_nvml_used_mib), 1),
                         "quota_passed": bool(ver.get("within_quota", False)),
-                        "nvml_within_quota": bool(float(rep.peak_nvml_used_mib) <= q_gib * 1024.0 + 256.0),
+                        "nvml_within_quota": bool(
+                            ver.get("nvml_within_quota", False)
+                            and 0.0 < float(rep.peak_nvml_used_mib) <= q_gib * 1024.0
+                        ),
                         "loaded_layers": total_loaded_layers,
                         "h2d_weight_mib": round(total_h2d_bytes / float(1024**2), 1),
                         "dit_p50_ms": float(rep.dit_turn_p50_ms),
@@ -651,7 +656,7 @@ def main() -> None:
                 print(
                     f"  [QUOTA {q_gib:.0f}GiB] {preset}: ok={info['completed']}/4 oom={info['oom']} err={info['err']} "
                     f"pt={info['peak_pt_mib']}MiB + vmm={info['vmm_pool_mib']}MiB = {info['combined_mib']}MiB "
-                    f"nvml={info['peak_nvml_mib']}MiB (quota_ok={info['quota_passed']}) "
+                    f"nvml={info['peak_nvml_mib']}MiB (quota_ok={info['quota_passed']} nvml_ok={info['nvml_within_quota']}) "
                     f"loaded_layers={info['loaded_layers']} h2d={info['h2d_weight_mib']}MiB"
                     + (f" start_err={info['start_failed']!r}" if "start_failed" in info else ""),
                     flush=True,
@@ -666,6 +671,7 @@ def main() -> None:
                 and m_ms["oom"] == 0
                 and m_ms["err"] == 0
                 and m_ms["quota_passed"]
+                and m_ms["nvml_within_quota"]
                 and m_ms["loaded_layers"] > 0
                 and m_ms["h2d_weight_mib"] > 0.0
             ):

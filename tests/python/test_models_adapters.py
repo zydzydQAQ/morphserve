@@ -3959,7 +3959,12 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
     )
     try:
         ad.vmm = SimpleNamespace(stats_dict=lambda: {}, allow_overflow=True)
-        ad.pager = SimpleNamespace(num_layers=28, layer_stride_bytes=448 * MIB, total_mirror_bytes=12544 * MIB)
+        ad.pager = SimpleNamespace(
+            num_layers=28,
+            layer_stride_bytes=448 * MIB,
+            total_mirror_bytes=12544 * MIB,
+            resident_alpha=lambda: 1.0,
+        )
         ad._quota_constrained = False
         ad._main_cache_factory = lambda: cache_cls  # type: ignore[method-assign]
         ad.available_kv_bytes = lambda *, for_dit=False: 400 * MIB  # type: ignore[method-assign]
@@ -4033,9 +4038,11 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         assert evict_calls[0]["reclaim_delta_bytes"] == 200 * MIB
 
         # --- 2. `_is_heavy_preempt_cmd` classifies ANY swapped (even 64 MiB <= 256 MiB!) or recompute-dropped
-        #        context as heavy, AND Phase-2 1024px `generate_dit` runs `empty_cache()` at `free_drv = 900 MiB`! ---
+        #        context as heavy, AND Phase-2 1024px `generate_dit` runs `empty_cache()` strictly at
+        #        `free_drv < 2,560 MiB` (2,000 MiB triggers; 2,600 MiB does not)! ---
         captured_heavy_cb: list[Any] = []
-        empty_cache_calls: list[int] = []
+        empty_cache_calls: list[str] = []
+        dit_phase = ["pre_dit"]
 
         class _SmallSwappedCache(_FallbackNaiveCache):
             @property
@@ -4048,6 +4055,7 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
             num_gpus=8,
             use_tripool_vmm=False,
             use_expert_pager=False,
+            use_idle_kv_swap=False,
             use_scoped_vae=True,
             use_module3_cow_loopback=False,
             preemption_mode="layer_chunk",
@@ -4073,7 +4081,9 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
                 owner = getattr(ad.sched.external_arrival_poll, "__self__", None)
                 if isinstance(owner, PreemptionSession):
                     captured_heavy_cb.append(owner._is_heavy_cmd)
-            return orig_gen(**kw)
+            out = orig_gen(**kw)
+            dit_phase[0] = "post_dit"
+            return out
 
         pipe.bagel.generate_image = _capture_gen  # type: ignore[method-assign]
         ad._ensure_scoped_vae_vmm_headroom = lambda *a, **kw: 0  # type: ignore[method-assign]
@@ -4081,11 +4091,11 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         ad._update_hwm = lambda: None  # type: ignore[method-assign]
         ad.device = torch.device("cuda:0")
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        # 2,000 MiB free_drv (< 2,560 MiB, >= old 1,536 MiB!) and 512 MiB unused_pt -> MUST trigger pre-VAE `empty_cache()`!
+        # 2,000 MiB free_drv (< 2,560 MiB, >= old 1,536 MiB!) and 512 MiB unused_pt -> MUST trigger Phase-2 pre-VAE `empty_cache()`!
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (2000 * MIB, 40442 * MIB))
         monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: 15750 * MIB)
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: (15750 + 512) * MIB)
-        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(dit_phase[0]))
         monkeypatch.setattr(
             torch.cuda,
             "current_stream",
@@ -4112,12 +4122,25 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
             emit_preempt_ack=lambda _a: None,
         )
         assert res_dit["status"] == "ok"
-        assert len(empty_cache_calls) >= 1
+        assert empty_cache_calls == ["post_dit"]
         assert len(captured_heavy_cb) == 1 and callable(captured_heavy_cb[0])
         is_heavy = captured_heavy_cb[0]
         assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is True
         assert is_heavy({"ctx_id": "dropped_recomp", "prompt": "hi"}) is True
         assert is_heavy({"ctx_id": "hot_text", "prompt": "hi"}) is False
+
+        # Negative boundary: 2,600 MiB free_drv (>= 2,560 MiB) MUST NOT trigger Phase-2 `empty_cache()`.
+        empty_cache_calls.clear()
+        dit_phase[0] = "pre_dit"
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (2600 * MIB, 40442 * MIB))
+        res_dit2 = ad.generate_dit(
+            "dit_1024",
+            {"ctx_id": "dit_1024", "prompt": "1024 test", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 2},
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=lambda _a: None,
+        )
+        assert res_dit2["status"] == "ok"
+        assert empty_cache_calls == []
     finally:
         ad.device = torch.device("cpu")
         ad.vmm = None

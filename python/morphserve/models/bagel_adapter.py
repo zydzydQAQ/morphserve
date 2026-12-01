@@ -1716,13 +1716,33 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             return 0
         return int(fn(int(max(0, target_bytes))))
 
-    def _reclaim_for_oom(self, exclude_ctx_ids: Iterable[str] = ()) -> bool:
-        """Full OOM recovery: evict idle KV, flush VMM swaps, trim overflow to driver, and defragment PyTorch cache."""
+    @staticmethod
+    def _clear_exc_traceback(exc: BaseException | None) -> None:
+        if exc is None or exc.__traceback__ is None:
+            return
+        try:
+            import traceback
+
+            traceback.clear_frames(exc.__traceback__)
+        except Exception:
+            pass
+
+    def _reclaim_for_oom(
+        self,
+        exclude_ctx_ids: Iterable[str] = (),
+        *,
+        exc: BaseException | None = None,
+    ) -> bool:
+        """Full OOM recovery: release exception stack locals, evict idle KV, flush VMM swaps, trim overflow, and defragment PyTorch cache."""
         import torch
 
         is_cuda = torch.cuda.is_available() and getattr(self.device, "type", "cuda") == "cuda"
         self._update_hwm()
         free_before = int(torch.cuda.mem_get_info(self.device)[0]) if is_cuda else 0
+        pt_res_before = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
+        pt_alloc_before = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
+        pt_unused_before = max(0, pt_res_before - pt_alloc_before)
+        self._clear_exc_traceback(exc)
         freed = 0
         if self._auto_idle_kv_swap_enabled():
             freed = int(self.evict_idle_kv_to_host(1 << 50, exclude_ctx_ids=exclude_ctx_ids, for_dit=False))
@@ -1736,7 +1756,16 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             gc.collect()
             torch.cuda.empty_cache()
         free_after = int(torch.cuda.mem_get_info(self.device)[0]) if is_cuda else 0
-        return bool(freed > 0 or vmm_trimmed > 0 or (free_after - free_before) >= 64 * MIB)
+        pt_res_after = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
+        pt_alloc_after = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
+        return bool(
+            freed > 0
+            or vmm_trimmed > 0
+            or (free_after - free_before) >= 32 * MIB
+            or (pt_res_before - pt_res_after) >= 32 * MIB
+            or (pt_alloc_before - pt_alloc_after) >= 32 * MIB
+            or (bool(getattr(self, "_quota_constrained", False)) and pt_unused_before >= 64 * MIB)
+        )
 
     def _ensure_cuda_driver_headroom_for_dit(
         self,
@@ -1966,7 +1995,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             try:
                 self._recompute_session_kv(ctx_id, session)
             except BaseException as exc:
-                if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,)):
+                if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,), exc=exc):
                     self._recompute_session_kv(ctx_id, session)
                 else:
                     raise
@@ -1984,7 +2013,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     vmm=self.vmm,
                 )
             except BaseException as exc:
-                if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,)):
+                if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,), exc=exc):
                     restored_b, from_bundle = session.ensure_resident(
                         device=self.device,
                         main_cache_factory=self._main_cache_factory(),
@@ -2688,6 +2717,17 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             return session.logical_bytes() + max(1, n_pending_imgs) * (192 * MIB)
 
         can_run_vae_here = prep_dit and (not is_fission_und) and (not pager_partial)
+        if bool(getattr(self, "_quota_constrained", False)) and has_images:
+            import torch
+
+            if torch.cuda.is_available() and getattr(self.device, "type", "cuda") == "cuda":
+                unused_pt = max(
+                    0,
+                    int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)),
+                )
+                if unused_pt >= 256 * MIB:
+                    self._update_hwm()
+                    torch.cuda.empty_cache()
         timing_out: dict[str, float] = {"h2d_weight_ms": 0.0, "vae_ms": 0.0}
         try:
             with session.atomic_kv_update():
@@ -2736,7 +2776,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     partial = self._ctx_store.pop(ctx_id, None)
                     if partial is not None:
                         partial.close()
-                if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,)):
+                if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=(ctx_id,), exc=exc):
                     return self._prepare_turn_inner(ctx_id, cmd)
                 raise
 
@@ -2793,7 +2833,20 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             for st in states:
                 pkv_init = st["ctx"]["past_key_values"]
                 if callable(getattr(pkv_init, "set_fast_ar_mode", None)):
-                    pkv_init.set_fast_ar_mode(True, reserve_tokens=st["max_tokens"] + 4)
+                    try:
+                        pkv_init.set_fast_ar_mode(True, reserve_tokens=st["max_tokens"] + 4)
+                    except BaseException as exc:
+                        if is_oom_exception(exc):
+                            self._reclaim_for_oom(exclude_ctx_ids=cids, exc=exc)
+                            try:
+                                pkv_init.set_fast_ar_mode(True, reserve_tokens=st["max_tokens"] + 4)
+                            except BaseException as exc2:
+                                if is_oom_exception(exc2):
+                                    pkv_init.set_fast_ar_mode(False)
+                                else:
+                                    raise
+                        else:
+                            raise
 
             try:
                 with torch.inference_mode(), torch.autocast(
@@ -2813,7 +2866,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         except BaseException as exc:
                             for st, plen in zip(active, prev_ar_lens):
                                 st["session"].rollback_main_kv(plen)
-                            if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=cids):
+                            if is_oom_exception(exc) and self._reclaim_for_oom(exclude_ctx_ids=cids, exc=exc):
                                 for st in active:
                                     pkv_re = st["ctx"]["past_key_values"]
                                     if callable(getattr(pkv_re, "set_fast_ar_mode", None)):
@@ -3430,6 +3483,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             if dit_attempt < max_dit_oom_retries and is_oom_exception(exc):
                                 self._update_hwm()
                                 free_before = int(torch.cuda.mem_get_info(self.device)[0]) if is_cuda else 0
+                                pt_res_before = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
+                                pt_alloc_before = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
+                                self._clear_exc_traceback(exc)
                                 freed = 0
                                 if use_idle_kv_swap:
                                     target_reclaim = (
@@ -3452,7 +3508,15 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                     gc.collect()
                                     torch.cuda.empty_cache()
                                 free_after = int(torch.cuda.mem_get_info(self.device)[0]) if is_cuda else 0
-                                if freed > 0 or vmm_trimmed > 0 or (free_after - free_before) >= 64 * MIB:
+                                pt_res_after = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
+                                pt_alloc_after = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
+                                if (
+                                    freed > 0
+                                    or vmm_trimmed > 0
+                                    or (free_after - free_before) >= 32 * MIB
+                                    or (pt_res_before - pt_res_after) >= 32 * MIB
+                                    or (pt_alloc_before - pt_alloc_after) >= 32 * MIB
+                                ):
                                     continue
                             raise
 

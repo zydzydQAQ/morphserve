@@ -381,15 +381,17 @@ def build_static_split_configs(num_gpus: int = 8, **overrides: Any) -> list[tupl
 def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:
     """Empirically grounded non-PyTorch CUDA/cuBLAS/cuDNN/NCCL (+ VMM metadata) reserve for BAGEL quotas.
 
-    Once per-worker `CUDA_VISIBLE_DEVICES` isolation eliminates multi-worker GPU-0 context bloat,
-    measured non-PyTorch NVML overhead on 8xA100 is ~1,110-1,240 MiB without VMM and ~1,360 MiB
-    with TriPool-VMM + host-mirror pinning. Deducting 1,408 MiB (non-VMM) / 1,536 MiB (VMM) on 8 GPUs
-    (896 / 1,024 MiB on 1 GPU, +32 MiB/GPU above 8 GPUs) keeps hardware NVML strictly <= quota_limit_mib.
+    Live 8xA100 `ms-r1-4ae3377-quota34g-8g` telemetry on non-GPU-0 ranks (zero stray contexts)
+    measured exact non-PyTorch CUDA/NCCL overhead of `+1,232 MiB` (`35,984 - 34,752 MiB`).
+    Once per-worker `CUDA_VISIBLE_DEVICES` isolation eliminates the `+3,477 MiB` multi-worker GPU-0
+    context bloat, deducting `1,280 MiB` (non-VMM) / `1,344 MiB` (VMM) on 8 GPUs (`768 / 896 MiB`
+    on 1 GPU, `+32 MiB/GPU` above 8 GPUs) preserves `20,416 MiB` PyTorch headroom for MorphServe at
+    34 GiB while keeping hardware NVML strictly `<= quota_limit_mib` (`20,416 + 13,056 + 1,232 = 34,704`).
     """
     n = max(1, int(num_gpus))
     if n < 2:
-        return 1024.0 if use_tripool_vmm else 896.0
-    base = 1536.0 if use_tripool_vmm else 1408.0
+        return 896.0 if use_tripool_vmm else 768.0
+    base = 1344.0 if use_tripool_vmm else 1280.0
     return float(base + 32.0 * max(0, n - 8))
 
 

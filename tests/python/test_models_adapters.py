@@ -1782,7 +1782,7 @@ def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swap
     )
     assert ov_p["fine_kv_pool_mib"] == 1024
     assert ov_p["allow_vmm_overflow"] is False
-    assert bud_p["cuda_nccl_reserve_mib"] == 1536.0
+    assert bud_p["cuda_nccl_reserve_mib"] == 1344.0
     assert bud_p["runtime_total_nvml_budget_mib"] == 34816.0
     assert (
         abs(
@@ -1997,24 +1997,24 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     assert plan_prism["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_prism["prefer_kv_swap_over_expert_evict"] is False
 
-    # 3. Explicit 34 GiB BAGEL MorphServe quota: exact 12,544 MiB super + 512 MiB fine + 1,536 MiB CUDA/NCCL reserve.
+    # 3. Explicit 34 GiB BAGEL MorphServe quota: exact 12,544 MiB super + 512 MiB fine + 1,344 MiB CUDA/NCCL reserve.
     plan_q34, vmm_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=34.0)
     assert plan_q34["quota_constrained"] is True
     assert plan_q34["allow_overflow"] is False
     assert plan_q34["super_pool_mib"] == 12544
     assert plan_q34["fine_kv_pool_mib"] == 512
     assert plan_q34["vmm_physical_pool_mib"] == 13056
-    assert plan_q34["cuda_nccl_reserve_mib"] == 1536.0
-    assert plan_q34["pytorch_cap_mib"] == pytest.approx(34816.0 - 13056.0 - 1536.0, abs=0.1)
+    assert plan_q34["cuda_nccl_reserve_mib"] == 1344.0
+    assert plan_q34["pytorch_cap_mib"] == pytest.approx(34816.0 - 13056.0 - 1344.0, abs=0.1)
     assert plan_q34["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q34["prefer_kv_swap_over_expert_evict"] is False
 
-    # 4. Explicit 34 GiB non-VMM baseline (`monolithic_dp`): symmetric 1,408 MiB CUDA/NCCL reserve.
+    # 4. Explicit 34 GiB non-VMM baseline (`monolithic_dp`): symmetric 1,280 MiB CUDA/NCCL reserve.
     plan_mono34, vmm_mono34 = _run_plan("monolithic_dp", with_pager=False, free_mib=11800, quota_gib=34.0)
     assert plan_mono34["quota_constrained"] is True
     assert plan_mono34["vmm_physical_pool_mib"] == 0
-    assert plan_mono34["cuda_nccl_reserve_mib"] == 1408.0
-    assert plan_mono34["pytorch_cap_mib"] == pytest.approx(34816.0 - 1408.0, abs=0.1)
+    assert plan_mono34["cuda_nccl_reserve_mib"] == 1280.0
+    assert plan_mono34["pytorch_cap_mib"] == pytest.approx(34816.0 - 1280.0, abs=0.1)
     assert vmm_mono34 == {}
 
 
@@ -2205,3 +2205,135 @@ def test_worker_gpu_isolation_and_nvml_compute_app_audit(monkeypatch: pytest.Mon
     assert dirty["nvml_compute_app_count"] == 3
     assert dirty["nvml_stray_pid_count"] == 2
     assert dirty["nvml_stray_used_mib"] == 992.0
+
+
+def test_vmm_naive_cache_append_inplace_atomic_rollback_on_v_oom() -> None:
+    """Verify `VmmNaiveCache.append_inplace` rolls back K length/region atomically when V raises OOM,
+    so subsequent `truncate()` / `mark_thinking()` / `ensure_resident()` never materialize mismatched
+    K vs V sequence lengths (root cause of `mha_fwd`: `v dimension 1 must have size 15443, got 10541`)."""
+    import numpy as np
+    from morphserve.vmm.kv_cache import VmmNaiveCache
+    from morphserve.vmm.tripool import VmmOutOfMemoryError
+
+    class _MockSimVmm:
+        def __init__(self) -> None:
+            self.is_simulated = True
+            self.allow_overflow = False
+            self._next_rid = 1
+            self._bufs: dict[int, bytearray] = {}
+            self._mapped: dict[int, int] = {}
+            self._swapped: set[int] = set()
+            self.fail_next_ensure = False
+
+        def stats_dict(self) -> dict[str, int]:
+            return {"min_granularity_bytes": 2 * 1024 * 1024}
+
+        def kv_session_create(self) -> int:
+            return 1
+
+        def kv_session_destroy(self, _sid: int) -> None:
+            pass
+
+        def kv_session_touch(self, _sid: int) -> None:
+            pass
+
+        def kv_session_set_pinned(self, _sid: int, _p: bool) -> None:
+            pass
+
+        def kv_region_alloc(self, cap: int, session_id: int = 0) -> int:
+            rid = self._next_rid
+            self._next_rid += 1
+            self._bufs[rid] = bytearray(max(2 * 1024 * 1024, int(cap)))
+            self._mapped[rid] = 0
+            return rid
+
+        def kv_region_ensure(self, rid: int, needed_b: int, stream_ptr: int = 0) -> None:
+            if self.fail_next_ensure:
+                self.fail_next_ensure = False
+                raise VmmOutOfMemoryError("injected V append OOM")
+            gran = 2 * 1024 * 1024
+            aligned = ((max(1, int(needed_b)) + gran - 1) // gran) * gran
+            if aligned > len(self._bufs[rid]):
+                self._bufs[rid].extend(b"\x00" * (aligned - len(self._bufs[rid])))
+            self._mapped[rid] = max(self._mapped[rid], aligned)
+
+        def kv_region_mapped_bytes(self, rid: int) -> int:
+            return int(self._mapped.get(rid, 0))
+
+        def kv_region_uint8_view(self, rid: int, nbytes: int) -> memoryview:
+            return memoryview(self._bufs[rid])[: int(nbytes)]
+
+        def kv_region_free(self, rid: int, stream_ptr: int = 0) -> None:
+            self._bufs.pop(rid, None)
+            self._mapped.pop(rid, None)
+            self._swapped.discard(rid)
+
+    vmm = _MockSimVmm()
+    cache = VmmNaiveCache(num_layers=2, vmm=vmm, max_seq_len=128)
+    try:
+        # 1. Existing layer 0 with len=4: K grows to len=10, then V raises VmmOutOfMemoryError.
+        k0 = np.ones((4, 2, 4), dtype=np.float32)
+        v0 = np.full((4, 2, 4), 2.0, dtype=np.float32)
+        fk0, fv0 = cache.append_inplace(0, k0, v0)
+        assert fk0.shape == (4, 2, 4) and fv0.shape == (4, 2, 4)
+
+        k_grow = np.full((6, 2, 4), 3.0, dtype=np.float32)
+        v_grow = np.full((6, 2, 4), 4.0, dtype=np.float32)
+        orig_single = cache._append_single_kind_inplace
+
+        def _fail_on_v(kind: str, lidx: int, step_t: Any, prev_v: Any) -> Any:
+            if kind == "v":
+                raise VmmOutOfMemoryError("injected V OOM after K append")
+            return orig_single(kind, lidx, step_t, prev_v)
+
+        cache._append_single_kind_inplace = _fail_on_v  # type: ignore[method-assign]
+        try:
+            with pytest.raises(VmmOutOfMemoryError, match="injected V OOM"):
+                cache.append_inplace(0, k_grow, v_grow)
+        finally:
+            cache._append_single_kind_inplace = orig_single  # type: ignore[method-assign]
+
+        # K length MUST roll back to 4 matching V, and rebuilding views from `_lengths` MUST stay aligned!
+        assert cache._lengths[("k", 0)] == 4
+        assert cache._lengths[("v", 0)] == 4
+        assert int(cache.key_cache[0].shape[0]) == 4
+        assert int(cache.value_cache[0].shape[0]) == 4
+        cache._refresh_layer_view_from_capacity(("k", 0), cache._region_ids[("k", 0)], cache._mapped_bytes[("k", 0)])
+        cache._refresh_layer_view_from_capacity(("v", 0), cache._region_ids[("v", 0)], cache._mapped_bytes[("v", 0)])
+        assert int(cache.key_cache[0].shape[0]) == 4
+        assert int(cache.value_cache[0].shape[0]) == 4
+
+        # 2. Fresh empty layer 1: K allocates, then V raises OOM -> K region & length MUST be released cleanly.
+        cache._append_single_kind_inplace = _fail_on_v  # type: ignore[method-assign]
+        try:
+            with pytest.raises(VmmOutOfMemoryError, match="injected V OOM"):
+                cache.append_inplace(1, k0, v0)
+        finally:
+            cache._append_single_kind_inplace = orig_single  # type: ignore[method-assign]
+
+        assert ("k", 1) not in cache._region_ids
+        assert ("k", 1) not in cache._lengths
+        assert cache.key_cache[1] is None
+        assert cache.value_cache[1] is None
+
+        # 3. Shared-layer promotion during K (>1 MiB half_b) followed by V OOM still keeps K/V aligned at len=4.
+        big_k = np.ones((40000, 2, 4), dtype=np.float32)
+        big_v = np.ones((40000, 2, 4), dtype=np.float32)
+        cache._append_single_kind_inplace = _fail_on_v  # type: ignore[method-assign]
+        try:
+            with pytest.raises(VmmOutOfMemoryError, match="injected V OOM"):
+                cache.append_inplace(0, big_k, big_v)
+        finally:
+            cache._append_single_kind_inplace = orig_single  # type: ignore[method-assign]
+        assert cache._lengths[("k", 0)] == 4 and cache._lengths[("v", 0)] == 4
+        cache._refresh_layer_view_from_capacity(("k", 0), cache._region_ids[("k", 0)], cache._mapped_bytes[("k", 0)])
+        cache._refresh_layer_view_from_capacity(("v", 0), cache._region_ids[("v", 0)], cache._mapped_bytes[("v", 0)])
+        assert int(cache.key_cache[0].shape[0]) == 4 and int(cache.value_cache[0].shape[0]) == 4
+
+        # 4. `truncate(4)` clamps stale `_lengths` even if `key_cache[0]` already has length 4.
+        cache._lengths[("k", 0)] = 10
+        cache.truncate(4)
+        assert cache._lengths[("k", 0)] == 4
+        assert cache._lengths[("v", 0)] == 4
+    finally:
+        cache.close()

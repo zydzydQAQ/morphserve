@@ -954,10 +954,35 @@ class VmmNaiveCache:
             dict.__setitem__(self.value_cache, lidx, fv)
             return fk, fv
 
+        had_k_len = ("k", lidx) in self._lengths
+        old_k_len = int(self._lengths.get(("k", lidx), 0))
+        had_k_region = ("k", lidx) in self._region_ids
+
         fk = self._append_single_kind_inplace("k", lidx, nk, prev_k)
-        # Re-read `prev_v` after K append in case K promoted a shared layer page to dedicated regions.
-        prev_v_cur = dict.get(self.value_cache, lidx)
-        fv = self._append_single_kind_inplace("v", lidx, nv, prev_v_cur)
+        try:
+            # Re-read `prev_v` after K append in case K promoted a shared layer page to dedicated regions.
+            prev_v_cur = dict.get(self.value_cache, lidx)
+            fv = self._append_single_kind_inplace("v", lidx, nv, prev_v_cur)
+        except BaseException:
+            # Atomic K/V rollback on V OOM/error: never leave `_lengths[("k", lidx)]` ahead of V,
+            # which would later cause swap-in/rebuild to materialize mismatched K/V sequence lengths.
+            if prev_k is None and old_k_len == 0:
+                if not had_k_region:
+                    try:
+                        self._release_slot("k", lidx)
+                    except Exception:
+                        pass
+                dict.__setitem__(self.key_cache, lidx, None)
+                self._lengths.pop(("k", lidx), None)
+            else:
+                if had_k_len or old_k_len > 0:
+                    self._lengths[("k", lidx)] = old_k_len
+                else:
+                    self._lengths.pop(("k", lidx), None)
+                cur_k = dict.get(self.key_cache, lidx)
+                if cur_k is not None and int(cur_k.shape[0]) > old_k_len:
+                    dict.__setitem__(self.key_cache, lidx, self._tag_owner(cur_k[:old_k_len]))
+            raise
         dict.__setitem__(self.key_cache, lidx, fk)
         dict.__setitem__(self.value_cache, lidx, fv)
         return fk, fv
@@ -1012,6 +1037,7 @@ class VmmNaiveCache:
                 cur = dict.get(mp, lidx)
                 if cur is not None and int(cur.shape[0]) > target:
                     dict.__setitem__(mp, lidx, self._tag_owner(cur[:target]))
+                if (kind, lidx) in self._lengths and int(self._lengths[(kind, lidx)]) > target:
                     self._lengths[(kind, lidx)] = target
 
     # ==================== Internal VMM Region & Capacity View Management ====================
@@ -1251,6 +1277,7 @@ class VmmNaiveCache:
             self._row_bytes[key] = row_b
             return new_rid
 
+        allocated_new = False
         if rid is None:
             # Split-half shared 2 MiB region: allocate ONE shared VMM page when neither K nor V
             # exists yet on `layer_idx` and `req_b <= half_b` (halves BAGEL floor 112 -> 56 MiB).
@@ -1277,10 +1304,21 @@ class VmmNaiveCache:
 
             cap = max(self.default_max_va_bytes, self.max_seq_len * row_b, req_b)
             rid = self._alloc_vmm_region(cap)
+            allocated_new = True
             self._region_ids[key] = rid
             self._region_caps[key] = cap
 
-        self._ensure_vmm_region_with_reclaim(rid, req_b, delta_b, excl, stream_ptr)
+        try:
+            self._ensure_vmm_region_with_reclaim(rid, req_b, delta_b, excl, stream_ptr)
+        except BaseException:
+            if allocated_new:
+                self._region_ids.pop(key, None)
+                self._region_caps.pop(key, None)
+                try:
+                    self.vmm.kv_region_free(rid, stream_ptr=stream_ptr)
+                except Exception:
+                    pass
+            raise
 
         self._mapped_bytes[key] = int(self.vmm.kv_region_mapped_bytes(rid))
         self._row_bytes[key] = row_b

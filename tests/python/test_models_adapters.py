@@ -1709,3 +1709,163 @@ def test_internvlu_dit_slo_budget_preemption_guard(tmp_path: Path) -> None:
         assert r4["status"] == "ok" and r4["yield_count"] == 0 and acks_aged_lo == []
     finally:
         ad.close()
+
+
+def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swapped(tmp_path: Path) -> None:
+    """Verify W5.1 stream metadata preserves `_last_dit_cfg_split_idx` / `_last_dit_prompt`,
+    `prepare_stream_send` rejects VMM-swapped sessions onto main thread, and `prism_tetriserve_coloc`
+    BAGEL quota budget allocates symmetric 1024 MiB fine KV pool."""
+    import threading
+    import torch
+    from morphserve.engine.config import EnginePolicyConfig, WorkerBudgetPlanner
+    from morphserve.models.bagel_adapter import (
+        BagelCPTGAdapter,
+        BagelSessionContext,
+        _FallbackNaiveCache,
+        _NeedsMainThreadRecomputeError,
+        pack_bagel_multi_context,
+        unpack_bagel_multi_context,
+    )
+
+    # 1. Stream pack/unpack preserves recompute CFG split metadata across GPUs.
+    pkv = _FallbackNaiveCache(num_layers=2)
+    pkv.key_cache[0] = torch.ones((4, 2, 4), dtype=torch.bfloat16)
+    pkv.value_cache[0] = torch.ones((4, 2, 4), dtype=torch.bfloat16)
+    pkv.key_cache[1] = torch.ones((4, 2, 4), dtype=torch.bfloat16)
+    pkv.value_cache[1] = torch.ones((4, 2, 4), dtype=torch.bfloat16)
+    sess = BagelSessionContext(
+        {"kv_lens": [4], "ropes": [2], "past_key_values": pkv},
+        replay_events=[{"kind": "text", "text": "hello"}, {"kind": "text", "text": "paint a sunset"}],
+        last_dit_cfg_split_idx=1,
+        last_dit_prompt="paint a sunset",
+    )
+    packed = pack_bagel_multi_context(sess, include_cfg_text_dup=False, device="cpu")
+    assert packed.meta.get("last_dit_cfg_split_idx") == 1
+    assert packed.meta.get("last_dit_prompt") == "paint a sunset"
+    restored = unpack_bagel_multi_context(
+        packed.meta,
+        packed.payload,
+        main_cache_factory=_FallbackNaiveCache,
+        aux_cache_factory=_FallbackNaiveCache,
+        use_cow_rebind=True,
+    )
+    assert restored._last_dit_cfg_split_idx == 1
+    assert restored._last_dit_prompt == "paint a sunset"
+    assert len(restored.replay_events) == 2
+
+    # 2. `prepare_stream_send` rejects VMM-swapped contexts (`session.is_swapped == True`)
+    #    even when `_swapped_host_bundle is None` so xfer thread never mutates KV store or runs eviction.
+    class _FakeSwappedCache(_FallbackNaiveCache):
+        @property
+        def is_swapped(self) -> bool:
+            return True
+
+    pol = EnginePolicyConfig.from_preset("morphserve_kv_recompute", num_gpus=2, use_tripool_vmm=False)
+    ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad.policy = pol
+    ad.device = torch.device("cpu")
+    ad._ctx_lock = threading.RLock()
+    ad._ctx_store = {
+        "c_vmm_swapped": BagelSessionContext({"kv_lens": [4], "ropes": [2], "past_key_values": _FakeSwappedCache(2)})
+    }
+    ad._active_ctx_pins = {}
+    raised = False
+    try:
+        ad.prepare_stream_send("c_vmm_swapped", include_cfg_dup=False)
+    except _NeedsMainThreadRecomputeError:
+        raised = True
+    assert raised, "prepare_stream_send MUST raise _NeedsMainThreadRecomputeError for VMM-swapped contexts"
+
+    # 3. `prism_tetriserve_coloc` BAGEL quota budget allocates 1024 MiB fine KV at >=32 GiB.
+    ov_p, bud_p = WorkerBudgetPlanner.compute_bagel_quota_overrides(
+        "prism_tetriserve_coloc", num_gpus=8, constrained_gib=34.0
+    )
+    assert ov_p["fine_kv_pool_mib"] == 1024
+    assert ov_p["allow_vmm_overflow"] is False
+    assert abs((bud_p["vmm_physical_pool_mib"] + bud_p["runtime_pytorch_budget_mib"]) - 34816.0) < 1e-3
+
+
+def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
+    """Verify W1.1 `TriPoolVMM.run_in_transient_scope` restores PyTorch memory fraction strictly BEFORE
+    `clone_fn` allocates outputs into the default PyTorch allocator."""
+    from contextlib import contextmanager
+    import morphserve.vmm.tripool as tripool_mod
+
+    events: list[tuple[str, Any]] = []
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return False
+
+        @staticmethod
+        def set_per_process_memory_fraction(frac: float, dev: int) -> None:
+            events.append(("set_frac", float(frac)))
+
+        @staticmethod
+        def MemPool(_alloc: Any) -> object:
+            return object()
+
+        @staticmethod
+        @contextmanager
+        def use_mem_pool(_pool: Any):
+            events.append(("enter_pool", True))
+            try:
+                yield
+            finally:
+                events.append(("exit_pool", True))
+
+        @staticmethod
+        def empty_cache() -> None:
+            events.append(("empty_cache", True))
+
+        @staticmethod
+        def reset_peak_memory_stats(_dev: int) -> None:
+            events.append(("reset_peak", True))
+
+    class _FakeTorch:
+        cuda = _FakeCuda
+
+    class _FakeLib:
+        @staticmethod
+        def ms_vmm_scope_begin(_h: Any) -> int:
+            return 0
+
+        @staticmethod
+        def ms_vmm_scope_end(_h: Any, _s: Any) -> int:
+            return 0
+
+    class _FakePluggable:
+        @staticmethod
+        def allocator() -> object:
+            return object()
+
+    vmm = tripool_mod.TriPoolVMM.__new__(tripool_mod.TriPoolVMM)
+    vmm.lib = _FakeLib()
+    vmm._handle = 1
+    vmm.device = 0
+    vmm._pluggable = _FakePluggable()
+    vmm._pt_quota_fraction = 0.49
+    vmm._pre_scope_hwm_cb = None
+    vmm._scope_depth = 0
+    vmm._raw_transient_frames = []
+    vmm._current_stream_ptr = lambda: 0  # type: ignore[method-assign]
+    vmm.maybe_evict_thinking_kv_on_high_watermark = lambda **kw: 0  # type: ignore[method-assign]
+    vmm._release_raw_transient_frame = lambda popped, sp: None  # type: ignore[method-assign]
+    vmm._torch_cuda_ready = lambda: False  # type: ignore[method-assign]
+
+    orig_torch = tripool_mod._TORCH
+    tripool_mod._TORCH = _FakeTorch
+    try:
+        out = vmm.run_in_transient_scope(
+            lambda: (events.append(("fn", True)) or "ok"),
+            clone_fn=lambda x: (events.append(("clone", True)) or x),
+        )
+        assert out == "ok"
+    finally:
+        tripool_mod._TORCH = orig_torch
+
+    idx_exit = events.index(("exit_pool", True))
+    idx_restore = events.index(("set_frac", 0.49))
+    idx_clone = events.index(("clone", True))
+    assert idx_exit < idx_restore < idx_clone, f"expected fraction restored before clone_fn, got {events}"

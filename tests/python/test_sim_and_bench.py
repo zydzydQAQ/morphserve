@@ -1356,3 +1356,105 @@ def test_workload_stationarity_and_vllm_omni_dynamic_image_res(tmp_path: Path) -
     assert s0["ar_turn_image_res"] == [1024, 1024]
     assert s0["turn_records"][0]["image_res"] == 1024
     assert s0["turn_records"][2]["image_res"] == 1024
+
+
+def test_vllm_omni_kv_snapshot_rollback_dict_and_list_zero_alloc() -> None:
+    """Verify W2 in-worker OOM KV rollback handles dict-backed NaiveCache (stock vllm-omni) and list-backed
+    caches using zero-copy slices without calling `.contiguous()` inside an OOM handler."""
+    import numpy as np
+    from morphserve.bench.run_vllm_omni_baseline_8gpu import _restore_kv_ctx_snapshot, _snapshot_kv_ctx
+
+    class _NoContiguousArray:
+        """Minimal tensor-like object that fails if `.contiguous()` is invoked (simulating OOM-inside-OOM)."""
+
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        @property
+        def shape(self) -> tuple[int, ...]:
+            return self._arr.shape
+
+        def __getitem__(self, item: Any) -> "_NoContiguousArray":
+            return _NoContiguousArray(self._arr[item])
+
+        def contiguous(self) -> "_NoContiguousArray":
+            raise MemoryError("contiguous() must never allocate during OOM rollback")
+
+    class _DictNaiveCache:
+        def __init__(self) -> None:
+            self.key_cache: dict[int, Any] = {
+                0: _NoContiguousArray(np.arange(12, dtype=np.float32).reshape(6, 2)),
+                1: None,
+            }
+            self.value_cache: dict[int, Any] = {
+                0: _NoContiguousArray(np.arange(12, dtype=np.float32).reshape(6, 2)),
+                1: None,
+            }
+
+    ctx_dict = {"kv_lens": [6], "ropes": [3], "past_key_values": _DictNaiveCache()}
+    snap_d = _snapshot_kv_ctx(ctx_dict)
+    assert snap_d[2] == {0: 6, 1: 0}
+    # Simulate partial Turn-1 / cot_then_dit mutation before OOM
+    ctx_dict["kv_lens"] = [14]
+    ctx_dict["ropes"] = [11]
+    ctx_dict["past_key_values"].key_cache[0] = _NoContiguousArray(np.zeros((14, 2), dtype=np.float32))
+    ctx_dict["past_key_values"].value_cache[0] = _NoContiguousArray(np.zeros((14, 2), dtype=np.float32))
+    ctx_dict["past_key_values"].key_cache[1] = _NoContiguousArray(np.zeros((8, 2), dtype=np.float32))
+    ctx_dict["past_key_values"].value_cache[1] = _NoContiguousArray(np.zeros((8, 2), dtype=np.float32))
+
+    _restore_kv_ctx_snapshot(ctx_dict, snap_d)
+    assert ctx_dict["kv_lens"] == [6] and ctx_dict["ropes"] == [3]
+    assert ctx_dict["past_key_values"].key_cache[0].shape == (6, 2)
+    assert ctx_dict["past_key_values"].value_cache[0].shape == (6, 2)
+    assert ctx_dict["past_key_values"].key_cache[1] is None
+    assert ctx_dict["past_key_values"].value_cache[1] is None
+
+    class _ListNaiveCache:
+        def __init__(self) -> None:
+            self.key_cache: list[Any] = [_NoContiguousArray(np.zeros((4, 2), dtype=np.float32)), None]
+            self.value_cache: list[Any] = [_NoContiguousArray(np.zeros((4, 2), dtype=np.float32)), None]
+
+    ctx_list = {"kv_lens": [4], "ropes": [2], "past_key_values": _ListNaiveCache()}
+    snap_l = _snapshot_kv_ctx(ctx_list)
+    ctx_list["kv_lens"] = [9]
+    ctx_list["past_key_values"].key_cache[0] = _NoContiguousArray(np.zeros((9, 2), dtype=np.float32))
+    ctx_list["past_key_values"].value_cache[0] = _NoContiguousArray(np.zeros((9, 2), dtype=np.float32))
+    ctx_list["past_key_values"].key_cache[1] = _NoContiguousArray(np.zeros((5, 2), dtype=np.float32))
+    ctx_list["past_key_values"].value_cache[1] = _NoContiguousArray(np.zeros((5, 2), dtype=np.float32))
+    _restore_kv_ctx_snapshot(ctx_list, snap_l)
+    assert ctx_list["kv_lens"] == [4]
+    assert ctx_list["past_key_values"].key_cache[0].shape == (4, 2)
+    assert ctx_list["past_key_values"].key_cache[1] is None
+
+
+def test_scale_arrivals_sparse_phases_and_zero_deltas() -> None:
+    """Verify W4.1 `scale_arrivals_to_qps` anchors endpoints when sparse phases get k_p=1 and avoids
+    timestamp collapse when a trace block contains all-zero inter-arrival deltas."""
+    from morphserve.engine.workload import scale_arrivals_to_qps
+
+    # Sparse low-QPS sub-stream: warmup=60s (k_p=1), steady=150s (k_p=3), cooldown=30s (k_p=1)
+    offs_sparse = scale_arrivals_to_qps(
+        [0.5, 1.5, 0.2, 1.8] * 10,
+        target_qps=0.02,
+        count=5,
+        target_span_s=240.0,
+        phase_spans=(60.0, 150.0, 30.0),
+    )
+    assert len(offs_sparse) == 5
+    assert offs_sparse[0] == 0.0
+    assert offs_sparse[-1] == 240.0
+    assert all(offs_sparse[i] <= offs_sparse[i + 1] for i in range(len(offs_sparse) - 1))
+
+    # All-zero trace deltas must fall back to uniform spacing inside each block instead of collapsing.
+    offs_zero = scale_arrivals_to_qps(
+        [0.0] * 40,
+        target_qps=0.25,
+        count=60,
+        target_span_s=240.0,
+        phase_spans=(60.0, 150.0, 30.0),
+    )
+    assert len(offs_zero) == 60
+    assert offs_zero[0] == 0.0
+    assert offs_zero[-1] == 240.0
+    assert len(set(offs_zero)) == 60, "all-zero deltas must not collapse timestamps to block midpoints"
+    assert all(offs_zero[i] < offs_zero[i + 1] for i in range(len(offs_zero) - 1))

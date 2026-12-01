@@ -123,6 +123,54 @@ def _probe_image_max_edge(
     return res
 
 
+def _snapshot_kv_ctx(ctx: dict[str, Any]) -> tuple[list[int], list[int], dict[int, int]]:
+    """Snapshot `NaiveCache` sequence lengths (supporting both dict-backed and list-backed caches)."""
+    pkv = ctx.get("past_key_values")
+    kc = getattr(pkv, "key_cache", None) if pkv is not None else None
+    layer_lens: dict[int, int] = {}
+    if isinstance(kc, dict):
+        for li, t in kc.items():
+            layer_lens[int(li)] = int(t.shape[0]) if (t is not None and hasattr(t, "shape")) else 0
+    elif isinstance(kc, list):
+        for li, t in enumerate(kc):
+            layer_lens[li] = int(t.shape[0]) if (t is not None and hasattr(t, "shape")) else 0
+    return list(ctx.get("kv_lens") or []), list(ctx.get("ropes") or []), layer_lens
+
+
+def _restore_kv_ctx_snapshot(ctx: dict[str, Any], snap: tuple[list[int], list[int], dict[int, int]]) -> None:
+    """Zero-allocation rollback of `NaiveCache` (dict or list) after an in-worker OOM before retry."""
+    kv_lens_s, ropes_s, layer_lens = snap
+    ctx["kv_lens"] = list(kv_lens_s)
+    ctx["ropes"] = list(ropes_s)
+    pkv = ctx.get("past_key_values")
+    if pkv is None:
+        return
+    kc = getattr(pkv, "key_cache", None)
+    vc = getattr(pkv, "value_cache", None)
+    if isinstance(kc, dict) and isinstance(vc, dict):
+        for li in list(kc.keys()):
+            prev_len = int(layer_lens.get(int(li), 0))
+            kt = kc.get(li)
+            if kt is not None and hasattr(kt, "shape") and int(kt.shape[0]) > prev_len:
+                kc[li] = kt[:prev_len] if prev_len > 0 else None
+        for li in list(vc.keys()):
+            prev_len = int(layer_lens.get(int(li), 0))
+            vt = vc.get(li)
+            if vt is not None and hasattr(vt, "shape") and int(vt.shape[0]) > prev_len:
+                vc[li] = vt[:prev_len] if prev_len > 0 else None
+    elif isinstance(kc, list) and isinstance(vc, list):
+        for li in range(len(kc)):
+            prev_len = int(layer_lens.get(li, 0))
+            kt = kc[li]
+            if kt is not None and hasattr(kt, "shape") and int(kt.shape[0]) > prev_len:
+                kc[li] = kt[:prev_len] if prev_len > 0 else None
+        for li in range(len(vc)):
+            prev_len = int(layer_lens.get(li, 0))
+            vt = vc[li]
+            if vt is not None and hasattr(vt, "shape") and int(vt.shape[0]) > prev_len:
+                vc[li] = vt[:prev_len] if prev_len > 0 else None
+
+
 def _build_aligned_suite(
     raw_suite: WorkloadSuite,
     *,
@@ -413,26 +461,6 @@ def _stock_vllm_omni_worker_main(
                 ctx["past_key_values"] = pipeline.bagel.forward_cache_update_vit(ctx["past_key_values"], **vti)
             ctx["kv_lens"], ctx["ropes"] = nlv, nrv
 
-    def _snapshot_ctx(ctx: dict[str, Any]) -> tuple[list[int], list[int], list[int]]:
-        pkv = ctx["past_key_values"]
-        kc = getattr(pkv, "key_cache", [])
-        layer_lens = [int(t.shape[0]) if torch.is_tensor(t) else 0 for t in kc]
-        return list(ctx["kv_lens"]), list(ctx["ropes"]), layer_lens
-
-    def _restore_ctx_snapshot(ctx: dict[str, Any], snap: tuple[list[int], list[int], list[int]]) -> None:
-        kv_lens_s, ropes_s, layer_lens = snap
-        ctx["kv_lens"] = list(kv_lens_s)
-        ctx["ropes"] = list(ropes_s)
-        pkv = ctx["past_key_values"]
-        kc = getattr(pkv, "key_cache", None)
-        vc = getattr(pkv, "value_cache", None)
-        if isinstance(kc, list) and isinstance(vc, list):
-            for li, prev_len in enumerate(layer_lens):
-                if li < len(kc) and torch.is_tensor(kc[li]) and int(kc[li].shape[0]) > prev_len:
-                    kc[li] = kc[li][:prev_len].contiguous() if prev_len > 0 else None
-                if li < len(vc) and torch.is_tensor(vc[li]) and int(vc[li].shape[0]) > prev_len:
-                    vc[li] = vc[li][:prev_len].contiguous() if prev_len > 0 else None
-
     def _run_ar_decode(
         ctx: dict[str, Any], prompt: str, max_toks: int, enq_s: float
     ) -> tuple[str, int, float, list[float]]:
@@ -558,7 +586,7 @@ def _stock_vllm_omni_worker_main(
         t_start = time.perf_counter()
 
         had_existing_ctx = sid in sessions_kv
-        ctx_snap = _snapshot_ctx(sessions_kv[sid]) if had_existing_ctx else None
+        ctx_snap = _snapshot_kv_ctx(sessions_kv[sid]) if had_existing_ctx else None
 
         for worker_attempt in range(max_worker_oom_retries + 1):
             try:
@@ -677,13 +705,21 @@ def _stock_vllm_omni_worker_main(
                 break
             except BaseException as exc:
                 is_oom = _is_oom_exc(exc)
+                err_msg = f"{type(exc).__name__}: {exc}"[:300]
+                try:
+                    import traceback
+
+                    if exc.__traceback__ is not None:
+                        traceback.clear_frames(exc.__traceback__)
+                except Exception:
+                    pass
                 if is_oom:
                     worker_oom_events += 1
                     if worker_attempt < max_worker_oom_retries:
-                        # Roll back partial KV mutations from this failed attempt, flush cache, and retry
-                        # symmetrically (up to 2 in-worker cleanup retries, matching MorphServe workers).
+                        # Roll back partial KV mutations with zero GPU allocation, clear traceback frames,
+                        # flush cache, and retry symmetrically (up to 2 in-worker cleanup retries).
                         if had_existing_ctx and ctx_snap is not None and sid in sessions_kv:
-                            _restore_ctx_snapshot(sessions_kv[sid], ctx_snap)
+                            _restore_kv_ctx_snapshot(sessions_kv[sid], ctx_snap)
                         else:
                             sessions_kv.pop(sid, None)
                         gc.collect()
@@ -699,7 +735,7 @@ def _stock_vllm_omni_worker_main(
                         "cmd_id": cmd_id,
                         "rank": rank,
                         "status": status,
-                        "error": f"{type(exc).__name__}: {exc}"[:300],
+                        "error": err_msg,
                         "peak_reserved_mib": round(_update_peak(), 2),
                         "worker_oom_retries": worker_attempt,
                         "worker_oom_events": worker_oom_events,

@@ -388,12 +388,14 @@ def _build_windowed_internvlu_suite(
     steady_s: float = DEFAULT_INTERNVLU_STEADY_S,
     cooldown_s: float = DEFAULT_INTERNVLU_COOLDOWN_S,
     min_sessions: int = 48,
+    min_steady_sessions: int = 0,
 ) -> WorkloadSuite:
     """Expand an InternVL-U base suite into a fixed `>= 120s` steady-state time-windowed trace."""
     burst_deltas, gentd_deltas = _load_optional_trace_deltas(bench_root)
     kwargs: dict[str, Any] = {
         "arrival_duration_s": float(arrival_duration_s),
         "min_sessions": max(1, int(min_sessions)),
+        "min_steady_sessions": max(0, int(min_steady_sessions)),
         "warmup_s": float(warmup_s),
         "steady_s": float(steady_s),
     }
@@ -523,6 +525,8 @@ def run_internvlu_generality_validation(
     warmup_s: float = DEFAULT_INTERNVLU_WARMUP_S,
     steady_s: float = DEFAULT_INTERNVLU_STEADY_S,
     cooldown_s: float = DEFAULT_INTERNVLU_COOLDOWN_S,
+    min_steady_sessions: int = 0,
+    policies: tuple[str, ...] | None = None,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -555,6 +559,7 @@ def run_internvlu_generality_validation(
             steady_s=steady_s,
             cooldown_s=cooldown_s,
             min_sessions=max(40, int(num_sessions)),
+            min_steady_sessions=min_steady_sessions,
         )
     )
     eff_steady_a_s = float(suite_a.steady_s) if smoke_1gpu else effective_steady_window_s(suite_a)
@@ -581,9 +586,13 @@ def run_internvlu_generality_validation(
     # monolithic_dp, static_nccl_fission, and symmetric prism_tetriserve_coloc when the full 14 GiB
     # InternVL-U model fits easily in HBM.
     regime_a_policies = (
-        ("morphserve", "monolithic_dp")
-        if (smoke_1gpu or num_gpus < 2)
-        else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc")
+        tuple(policies)
+        if policies
+        else (
+            ("morphserve", "monolithic_dp")
+            if (smoke_1gpu or num_gpus < 2)
+            else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc")
+        )
     )
     regime_a_results: list[dict[str, Any]] = []
     parity_outcomes: dict[str, list[dict[str, Any]]] = {}
@@ -664,16 +673,21 @@ def run_internvlu_generality_validation(
             steady_s=steady_s,
             cooldown_s=cooldown_s,
             min_sessions=b_sessions,
+            min_steady_sessions=min_steady_sessions,
         )
     )
     eff_steady_b_s = float(suite_b.steady_s) if smoke_1gpu else effective_steady_window_s(suite_b)
     regime_b_policies = (
-        ("morphserve", "monolithic_dp")
-        if smoke_1gpu
+        tuple(policies)
+        if policies
         else (
-            ("morphserve", "monolithic_dp", "naive_host_offload")
-            if num_gpus < 2
-            else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc", "naive_host_offload")
+            ("morphserve", "monolithic_dp")
+            if smoke_1gpu
+            else (
+                ("morphserve", "monolithic_dp", "naive_host_offload")
+                if num_gpus < 2
+                else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc", "naive_host_offload")
+            )
         )
     )
     regime_b_results: list[dict[str, Any]] = []
@@ -815,12 +829,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--warmup-s", type=float, default=DEFAULT_INTERNVLU_WARMUP_S)
     parser.add_argument("--steady-s", type=float, default=DEFAULT_INTERNVLU_STEADY_S)
     parser.add_argument("--cooldown-s", type=float, default=DEFAULT_INTERNVLU_COOLDOWN_S)
+    parser.add_argument("--min-steady-sessions", type=int, default=0)
+    parser.add_argument("--policies", type=str, default=None)
     parser.add_argument("--smoke-1gpu", action="store_true")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    parsed_pols = (
+        tuple(tok.strip() for tok in str(args.policies).split(",") if tok.strip()) if args.policies else None
+    )
     rep = run_internvlu_generality_validation(
         model_dir=args.model_dir,
         vendor_dir=args.vendor_dir,
@@ -836,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
         warmup_s=args.warmup_s,
         steady_s=args.steady_s,
         cooldown_s=args.cooldown_s,
+        min_steady_sessions=args.min_steady_sessions,
+        policies=parsed_pols,
     )
     return 0 if rep.get("status") == "ok" else 2
 

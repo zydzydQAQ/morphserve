@@ -453,25 +453,25 @@ class TriPoolVMM:
         d["physical_pool_bytes"] = int(d["pool_total_bytes"])
         return d
 
-    def kv_free_bytes(self, for_dit: bool = False) -> int:
+    def kv_free_bytes(self, for_dit: bool = False, extra_driver_free_bytes: int = 0) -> int:
         if self._closed or not self._handle:
             return 0
         return int(
             self.lib.ms_vmm_kv_free_bytes(
                 ctypes.c_void_p(self._handle),
                 1 if for_dit else 0,
-                ctypes.c_uint64(0),
+                ctypes.c_uint64(max(0, int(extra_driver_free_bytes))),
             )
         )
 
-    def sync_kv_free_bytes(self, for_dit: bool = False) -> int:
+    def sync_kv_free_bytes(self, for_dit: bool = False, extra_driver_free_bytes: int = 0) -> int:
         if self._closed or not self._handle:
             return 0
         return int(
             self.lib.ms_vmm_sync_kv_free_bytes(
                 ctypes.c_void_p(self._handle),
                 1 if for_dit else 0,
-                ctypes.c_uint64(0),
+                ctypes.c_uint64(max(0, int(extra_driver_free_bytes))),
             )
         )
 
@@ -898,8 +898,13 @@ class TriPoolVMM:
             if self._pt_quota_fraction is not None and self._scope_depth == 1:
                 _TORCH.cuda.set_per_process_memory_fraction(1.0, self.device)
                 lifted_frac = True
-            with _TORCH.cuda.use_mem_pool(pool):
-                pooled_out = fn(*args, **kwargs)
+            try:
+                with _TORCH.cuda.use_mem_pool(pool):
+                    pooled_out = fn(*args, **kwargs)
+            finally:
+                if lifted_frac and self._pt_quota_fraction is not None:
+                    _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
+                    lifted_frac = False
             try:
                 safe_out = cloner(pooled_out)
             except BaseException:

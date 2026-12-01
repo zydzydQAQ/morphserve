@@ -61,12 +61,19 @@ def compute_vmm_available_kv_bytes(
     *,
     has_pageable_experts: bool = False,
     for_dit: bool = False,
+    extra_driver_free_bytes: int = 0,
 ) -> int:
     """Compute real-time free + drop-clean reclaimable KV capacity in bytes for a `TriPoolVMM` backend."""
     if vmm is None:
         return 0
+    extra_b = max(0, int(extra_driver_free_bytes))
     kv_free_fn = getattr(vmm, "kv_free_bytes", None)
     if callable(kv_free_fn):
+        if extra_b > 0:
+            try:
+                return max(0, int(kv_free_fn(for_dit=bool(for_dit), extra_driver_free_bytes=extra_b)))
+            except TypeError:
+                pass
         try:
             return max(0, int(kv_free_fn(for_dit=bool(for_dit))))
         except TypeError:

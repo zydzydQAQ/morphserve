@@ -443,6 +443,8 @@ class BagelSessionContext:
         last_img_u8: Any = None,
         last_img_pil: Any = None,
         replay_events: list[dict[str, Any]] | None = None,
+        last_dit_cfg_split_idx: int = -1,
+        last_dit_prompt: str | None = None,
     ) -> None:
         self.main_ctx: dict[str, Any] | None = main_ctx
         self.cfg_text_ctx: dict[str, Any] | None = cfg_text_ctx
@@ -459,8 +461,8 @@ class BagelSessionContext:
         self.is_dropped_for_recompute: bool = False
         self._recompute_dropped_bytes: int = 0
         self._dropped_cfg_snapshot: dict[str, Any] | None = None
-        self._last_dit_cfg_split_idx: int = -1
-        self._last_dit_prompt: str | None = None
+        self._last_dit_cfg_split_idx: int = int(last_dit_cfg_split_idx)
+        self._last_dit_prompt: str | None = last_dit_prompt
 
     @property
     def main_pkv(self) -> Any | None:
@@ -674,13 +676,13 @@ class BagelSessionContext:
             "cfg_text_kv_lens": list(self.cfg_text_ctx["kv_lens"]) if (has_cfg_text and self.cfg_text_ctx is not None) else None,
         }
 
-        _close_ctx_vmm_if_any(self.main_ctx)
         self.drop_cfg_branches()
+        _close_ctx_vmm_if_any(self.main_ctx)
         self.main_ctx = None
         self._swapped_host_bundle = bundle
         return total_bytes, True
 
-    def drop_for_recompute(self) -> int:
+    def drop_for_recompute(self, *, device: Any = None) -> int:
         """Drop live GPU KV tensors completely (`kv_eviction_mode='recompute'`), keeping only lightweight replay history."""
         if self.is_dropped_for_recompute or self.is_swapped or self.main_ctx is None:
             return 0
@@ -696,7 +698,10 @@ class BagelSessionContext:
             self._dropped_cfg_snapshot = None
         if torch.cuda.is_available() and torch.cuda.is_initialized():
             try:
-                torch.cuda.current_stream().synchronize()
+                if device is not None and getattr(device, "type", "cuda") == "cuda":
+                    torch.cuda.current_stream(device).synchronize()
+                else:
+                    torch.cuda.current_stream().synchronize()
             except Exception:
                 pass
         # Drop CoW child branches BEFORE unmapping parent `main_ctx` VMM VA ranges.
@@ -765,8 +770,8 @@ class BagelSessionContext:
         """Close all VMM regions and release any host swap buffer; returns released host-bundle bytes."""
         released_host_b = int(self._swapped_host_bundle["total_bytes"]) if self._swapped_host_bundle is not None else 0
         self._swapped_host_bundle = None
-        _close_ctx_vmm_if_any(self.main_ctx)
         self.drop_cfg_branches()
+        _close_ctx_vmm_if_any(self.main_ctx)
         self.main_ctx = None
         self.pending_deferral = None
         self.pending_vae_only_paths.clear()
@@ -992,6 +997,16 @@ def collect_bagel_stream_views(
         "include_cfg_text_dup": bool(include_cfg_text_dup),
         "pending_vae_only_paths": list(session.pending_vae_only_paths),
         **({"replay_events": replay_wire} if replay_wire else {}),
+        **(
+            {"last_dit_cfg_split_idx": int(session._last_dit_cfg_split_idx)}
+            if int(session._last_dit_cfg_split_idx) >= 0
+            else {}
+        ),
+        **(
+            {"last_dit_prompt": str(session._last_dit_prompt)}
+            if session._last_dit_prompt is not None
+            else {}
+        ),
         **defer_meta,
         "sections": sections,
         "image_sections": image_sections,
@@ -1186,6 +1201,8 @@ def finalize_bagel_stream_recv(
         last_img_u8=last_img_u8,
         last_img_pil=last_img_pil,
         replay_events=_decode_wire_replay_events(meta),
+        last_dit_cfg_split_idx=int(meta.get("last_dit_cfg_split_idx", -1)),
+        last_dit_prompt=(str(meta["last_dit_prompt"]) if meta.get("last_dit_prompt") is not None else None),
     )
 
 
@@ -1259,6 +1276,8 @@ def unpack_bagel_multi_context(
         last_img_u8=last_img_u8,
         last_img_pil=last_img_pil,
         replay_events=_decode_wire_replay_events(meta),
+        last_dit_cfg_split_idx=int(meta.get("last_dit_cfg_split_idx", -1)),
+        last_dit_prompt=(str(meta["last_dit_prompt"]) if meta.get("last_dit_prompt") is not None else None),
     )
 
 
@@ -1485,20 +1504,32 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         raw_quota_mib = getattr(self.policy, "gpu_memory_quota_mib", None)
         raw_frac = getattr(self.policy, "gpu_memory_fraction", None)
         if self.vmm is not None:
-            vmm_avail = compute_vmm_available_kv_bytes(
-                self.vmm,
-                has_pageable_experts=(self.pager is not None),
-                for_dit=for_dit,
-            )
-            vmm_st = self.vmm.stats_dict()
-            vmm_includes_overflow = callable(getattr(self.vmm, "kv_free_bytes", None)) or ("kv_free_bytes" in vmm_st)
+            extra_drv_free = 0
+            free_drv = 0
+            total_drv = 0
+            cap_b: int | None = None
             if self.policy.allow_vmm_overflow and is_cuda:
                 free_drv, total_drv = torch.cuda.mem_get_info(self.device)
-                cap_b: int | None = None
                 if raw_quota_mib is not None and float(raw_quota_mib) > 0.0:
                     cap_b = int(float(raw_quota_mib) * MIB)
                 elif raw_frac is not None:
                     cap_b = int(total_drv * float(raw_frac))
+                if cap_b is None:
+                    unused_pt = max(
+                        0,
+                        int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)),
+                    )
+                    reserve_b = min(1536 * MIB, int(total_drv) // 16) if int(total_drv) > 0 else (1536 * MIB)
+                    extra_drv_free = max(0, int(free_drv) + unused_pt - reserve_b)
+            vmm_avail = compute_vmm_available_kv_bytes(
+                self.vmm,
+                has_pageable_experts=(self.pager is not None),
+                for_dit=for_dit,
+                extra_driver_free_bytes=extra_drv_free,
+            )
+            vmm_st = self.vmm.stats_dict()
+            vmm_includes_overflow = callable(getattr(self.vmm, "kv_free_bytes", None)) or ("kv_free_bytes" in vmm_st)
+            if self.policy.allow_vmm_overflow and is_cuda:
                 if cap_b is not None:
                     cur_used_b = int(torch.cuda.memory_reserved(self.device)) + int(self._vmm_physical_pool_mib() * MIB)
                     extra_b = max(0, cap_b - cur_used_b - 512 * MIB)
@@ -1509,7 +1540,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         return min(vmm_avail, in_pool + extra_b)
                     return vmm_avail + extra_b
                 if not vmm_includes_overflow:
-                    return vmm_avail + max(0, int(free_drv) - 1024 * MIB)
+                    return vmm_avail + extra_drv_free
             return vmm_avail
 
         if not is_cuda:
@@ -1617,7 +1648,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 if self._active_ctx_pins.get(cid, 0) > 0 or self._ctx_store.get(cid) is not session:
                     continue
                 if use_recompute:
-                    reclaimed = session.drop_for_recompute()
+                    reclaimed = session.drop_for_recompute(device=self.device)
                     evicted_total += reclaimed
                     if reclaimed > 0:
                         self._kv_recompute_evictions += 1
@@ -1994,7 +2025,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     # `kv_vmm_only` (`prism_tetriserve_coloc`) under explicit BAGEL quota
                     eff_super_mib = 0
                     rem_for_fine = max(64.0, quota_mib - base_pt_mib - 1536.0)
-                    eff_fine_mib = min(512, max(64, (int(rem_for_fine) // 64) * 64))
+                    fine_cap = max(256, min(1024, eff_fine_mib)) if eff_fine_mib > 0 else 1024
+                    eff_fine_mib = min(fine_cap, max(64, (int(rem_for_fine) // 64) * 64))
                     init_pool_mib = eff_fine_mib
                     pt_cap_mib = max(256.0, quota_mib - float(init_pool_mib) - 64.0)
                     max_pool_b = int(init_pool_mib) * MIB
@@ -2225,6 +2257,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             if swapped and timing_out is not None:
                 timing_out["h2d_weight_ms"] = timing_out.get("h2d_weight_ms", 0.0) + (
                     (time.perf_counter() - t_sw0) * 1000.0
+                )
+                timing_out["loaded_layers"] = int(timing_out.get("loaded_layers", 0)) + int(self.num_expert_layers)
+                timing_out["h2d_weight_bytes"] = int(timing_out.get("h2d_weight_bytes", 0)) + int(
+                    getattr(self.naive_offloader, "total_bytes", 0)
                 )
         try:
             is_u8 = torch.is_tensor(img_or_u8)
@@ -2916,9 +2952,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     self.evict_idle_kv_to_host(extra_dit_kv, exclude_ctx_ids=(ctx_id,), for_dit=True)
                 self._ensure_cuda_driver_headroom_for_dit(est_dit_vae_bytes, exclude_ctx_ids=(ctx_id,))
             elif use_idle_kv_swap:
-                # Fair symmetric idle-KV protection for `monolithic_kv_swap` & `prism_tetriserve_coloc`:
-                # proactively reclaim idle KV if free HBM is below estimated DiT+VAE spike (`4.5 GiB` / `7.5 GiB`).
-                est_dit_vae_bytes_base = int(7.5 * GIB) if (height >= 1024 or width >= 1024) else int(4.5 * GIB)
+                # Fair symmetric idle-KV protection for `monolithic_kv_swap`, `static_nccl_fission_kvswap`,
+                # and `prism_tetriserve_coloc`: reclaim only the actual HBM deficit (releasing free VMM
+                # overflow handles first before swapping live idle sessions) using the same 5.5/3.5 GiB
+                # DiT+VAE headroom threshold.
+                est_dit_vae_bytes_base = int(5.5 * GIB) if (height >= 1024 or width >= 1024) else int(3.5 * GIB)
                 if is_cuda:
                     free_drv, _ = torch.cuda.mem_get_info(self.device)
                     unused_pt = max(
@@ -2930,16 +2968,28 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     free_hbm_est = self.available_kv_bytes(for_dit=False)
                 if free_hbm_est < est_dit_vae_bytes_base:
                     deficit = est_dit_vae_bytes_base - free_hbm_est
-                    target_avail = max(est_dit_vae_bytes_base, self.available_kv_bytes(for_dit=False) + deficit)
-                    reclaimed_b = self.evict_idle_kv_to_host(target_avail, exclude_ctx_ids=(ctx_id,), for_dit=False)
-                    if self.vmm is not None and reclaimed_b > 0:
-                        flush_fn = getattr(self.vmm, "flush_kv_swaps", None)
-                        if callable(flush_fn):
-                            flush_fn()
-                        self._release_vmm_overflow_to_driver(deficit)
-                    if reclaimed_b > 0 and is_cuda:
-                        self._update_hwm()
-                        torch.cuda.empty_cache()
+                    if self.vmm is not None:
+                        trimmed = self._release_vmm_overflow_to_driver(deficit)
+                        if trimmed > 0 and is_cuda:
+                            free_drv, _ = torch.cuda.mem_get_info(self.device)
+                            unused_pt = max(
+                                0,
+                                int(torch.cuda.memory_reserved(self.device))
+                                - int(torch.cuda.memory_allocated(self.device)),
+                            )
+                            free_hbm_est = int(free_drv) + unused_pt
+                    if free_hbm_est < est_dit_vae_bytes_base:
+                        rem_deficit = est_dit_vae_bytes_base - free_hbm_est
+                        target_avail = self.available_kv_bytes(for_dit=False) + rem_deficit
+                        reclaimed_b = self.evict_idle_kv_to_host(target_avail, exclude_ctx_ids=(ctx_id,), for_dit=False)
+                        if self.vmm is not None and reclaimed_b > 0:
+                            flush_fn = getattr(self.vmm, "flush_kv_swaps", None)
+                            if callable(flush_fn):
+                                flush_fn()
+                            self._release_vmm_overflow_to_driver(rem_deficit)
+                        if reclaimed_b > 0 and is_cuda:
+                            self._update_hwm()
+                            torch.cuda.empty_cache()
 
             if has_pending:
                 defer_timing: dict[str, float] = {"h2d_weight_ms": 0.0, "vae_ms": 0.0}
@@ -3515,9 +3565,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             torch.cuda.set_device(self.device)
         with self._ctx_lock:
             session = self._ctx_store.get(ctx_id)
-            if session is not None and (
-                session.is_dropped_for_recompute or session._swapped_host_bundle is not None
-            ):
+            if session is not None and (session.is_dropped_for_recompute or session.is_swapped):
                 raise _NeedsMainThreadRecomputeError(ctx_id)
             self._pin_ctx_id(ctx_id)
             try:

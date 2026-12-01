@@ -934,7 +934,8 @@ def run_suite_b_skews_and_parity(
                 print(
                     f"[M2.3-SKEW] policy={_preset} skew={spec.extra_fields['skew_tag']} n={len(spec.suite.sessions)} "
                     f"steady_goodput={rep.joint_slo_goodput_rps:.3f} "
-                    f"steady_slo={rep.joint_slo_attainment_pct}% ship={rep.path_a_ships} morph={rep.path_b_morphs} "
+                    f"steady_slo={rep.joint_slo_attainment_pct}% ship={rep.path_a_ships} "
+                    f"morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} "
                     f"oom={rep.oom_sessions} err={rep.error_sessions}"
                     + (f" sample_err={errs[0]!r}" if errs else ""),
                     flush=True,

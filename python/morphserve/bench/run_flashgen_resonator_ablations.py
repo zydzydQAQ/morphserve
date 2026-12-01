@@ -138,6 +138,8 @@ def _summarize(tag: str, rep: dict[str, Any]) -> dict[str, Any]:
         "effective_hbm_util_mean_pct": rep.get("effective_hbm_util_mean_pct"),
         "path_a_ships": int(rep.get("path_a_ships", 0)),
         "path_b_morphs": int(rep.get("path_b_morphs", 0)),
+        "path_b_weight_morphs": int(rep.get("path_b_weight_morphs", rep.get("path_b_morphs", 0))),
+        "path_b_local_hot": int(rep.get("path_b_local_hot", 0)),
         "queue_reorders_total": int(rep.get("queue_reorders_total", 0)),
         "queue_memory_bypasses_total": int(rep.get("queue_memory_bypasses_total", 0)),
         "queue_starvation_promotions_total": int(rep.get("queue_starvation_promotions_total", 0)),

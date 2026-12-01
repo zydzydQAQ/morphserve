@@ -243,7 +243,10 @@ def scale_arrivals_to_qps(
                 k_p = int(phase_counts.get(str(p_idx), 0))
                 if actual_p_dur <= 1e-6:
                     continue
-                n_sub = max(1, int(round(actual_p_dur / eff_block_s)))
+                if k_p <= 0:
+                    t_cur = p_end
+                    continue
+                n_sub = max(1, min(k_p, int(round(actual_p_dur / eff_block_s))))
                 sub_step = actual_p_dur / float(n_sub)
                 sub_weights = {str(sb): sub_step for sb in range(n_sub)}
                 sub_counts = hamilton_apportion(k_p, sub_weights)
@@ -254,7 +257,7 @@ def scale_arrivals_to_qps(
                     block_counts_list.append(int(sub_counts.get(str(sb), 0)))
                 t_cur = p_end
     if not blocks:
-        n_sub = max(1, int(round(eff_span / eff_block_s)))
+        n_sub = max(1, min(n, int(round(eff_span / eff_block_s))))
         sub_step = eff_span / float(n_sub)
         sub_weights = {str(sb): sub_step for sb in range(n_sub)}
         sub_counts = hamilton_apportion(n, sub_weights)
@@ -274,19 +277,23 @@ def scale_arrivals_to_qps(
         cursor += 1
         return val
 
+    nonempty_indices = [i for i, cnt in enumerate(block_counts_list) if int(cnt) > 0]
+    first_nonempty = nonempty_indices[0] if nonempty_indices else -1
+    last_nonempty = nonempty_indices[-1] if nonempty_indices else -1
+
     for b_idx, (t0, t1) in enumerate(blocks):
         k = int(block_counts_list[b_idx])
         if k <= 0:
             continue
         dur = max(0.0, t1 - t0)
-        is_first = b_idx == 0
-        is_last = b_idx == (m_blocks - 1)
+        is_first = (b_idx == first_nonempty) and (t0 <= 1e-6)
+        is_last = (b_idx == last_nonempty) and (abs(t1 - eff_span) <= 1e-6)
 
         if dur <= 1e-9:
             offsets.extend([round(min(t0, eff_span), 4)] * k)
             continue
 
-        if m_blocks == 1:
+        if m_blocks == 1 or (is_first and is_last):
             inner = [_next_delta() for _ in range(k - 1)]
             s_in = sum(inner)
             offsets.append(0.0)
@@ -298,7 +305,7 @@ def scale_arrivals_to_qps(
                     offsets.append(round(min(acc, eff_span), 4))
                 offsets[-1] = round(eff_span, 4)
             else:
-                step = dur / float(k - 1)
+                step = dur / float(max(1, k - 1))
                 for i in range(1, k):
                     offsets.append(round(i * step, 4))
             continue
@@ -308,6 +315,8 @@ def scale_arrivals_to_qps(
                 offsets.append(0.0)
             else:
                 inner = [_next_delta() for _ in range(k - 1)]
+                if sum(inner) <= 0.0:
+                    inner = [1.0] * (k - 1)
                 tail_gap = max(0.05, _next_delta())
                 total_w = sum(inner) + tail_gap
                 sc = dur / total_w
@@ -323,6 +332,8 @@ def scale_arrivals_to_qps(
             else:
                 lead_gap = max(0.05, _next_delta())
                 inner = [_next_delta() for _ in range(k - 1)]
+                if sum(inner) <= 0.0:
+                    inner = [1.0] * (k - 1)
                 total_w = lead_gap + sum(inner)
                 sc = dur / total_w
                 min_lo = min(eff_span, t0 + 1e-3)
@@ -335,6 +346,8 @@ def scale_arrivals_to_qps(
         else:
             lead_gap = max(0.05, _next_delta())
             inner = [_next_delta() for _ in range(k - 1)]
+            if k > 1 and sum(inner) <= 0.0:
+                inner = [1.0] * (k - 1)
             tail_gap = max(0.05, _next_delta())
             total_w = lead_gap + sum(inner) + tail_gap
             sc = dur / total_w

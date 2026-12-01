@@ -1026,7 +1026,42 @@ class VmmNaiveCache:
     ) -> None:
         try:
             self.vmm.kv_region_ensure(rid, req_b, stream_ptr=stream_ptr)
-        except MemoryError:
+        except (MemoryError, RuntimeError) as exc:
+            low = str(exc).lower()
+            is_oom = isinstance(exc, MemoryError) or ("out of memory" in low) or ("cuda_error_out_of_memory" in low)
+            if not is_oom:
+                raise
+            # Under overflow-enabled operation (e.g., 40 GB BAGEL), PyTorch's caching allocator may hold
+            # multi-GiB of unused VAE/DiT scratch blocks that hide free HBM from `cuMemCreate`.
+            # Release unused PyTorch cache back to CUDA driver FIRST before swapping live thinking KV.
+            if (
+                bool(getattr(self.vmm, "allow_overflow", False))
+                and not getattr(self.vmm, "is_simulated", False)
+                and _TORCH is not None
+                and _TORCH.cuda.is_available()
+                and _TORCH.cuda.is_initialized()
+            ):
+                try:
+                    dev_i = int(getattr(self.vmm, "device", 0))
+                    unused_pt = max(
+                        0,
+                        int(_TORCH.cuda.memory_reserved(dev_i)) - int(_TORCH.cuda.memory_allocated(dev_i)),
+                    )
+                    if unused_pt >= 128 * MIB:
+                        _TORCH.cuda.empty_cache()
+                        try:
+                            self.vmm.kv_region_ensure(rid, req_b, stream_ptr=stream_ptr)
+                            return
+                        except (MemoryError, RuntimeError) as retry_exc:
+                            rlow = str(retry_exc).lower()
+                            if not (
+                                isinstance(retry_exc, MemoryError)
+                                or ("out of memory" in rlow)
+                                or ("cuda_error_out_of_memory" in rlow)
+                            ):
+                                raise
+                except Exception:
+                    pass
             if hasattr(self.vmm, "reclaim_thinking_kv_bytes"):
                 reclaimed = self.vmm.reclaim_thinking_kv_bytes(
                     max(2 * MIB, reclaim_hint),

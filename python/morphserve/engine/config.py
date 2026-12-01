@@ -488,7 +488,7 @@ class WorkerBudgetPlanner:
             }
             return overrides, budget
         if policy_name == "prism_tetriserve_coloc":
-            fine_mib = 256
+            fine_mib = 1024 if quota_mib >= 32768.0 else 512
             overrides["super_pool_mib"] = 0
             overrides["fine_kv_pool_mib"] = fine_mib
             overrides["allow_vmm_overflow"] = False

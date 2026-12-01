@@ -549,6 +549,7 @@ def _prepare_e2e_suite(
     steady_s: float = 150.0,
     cooldown_s: float = 30.0,
     min_sessions: int = 40,
+    min_steady_sessions: int = 0,
 ) -> WorkloadSuite:
     if synthetic_e2e:
         n_syn = int(num_sessions) if num_sessions is not None else 16
@@ -573,6 +574,7 @@ def _prepare_e2e_suite(
         gentd26_deltas=gentd_d,
         arrival_duration_s=float(arrival_duration_s),
         min_sessions=eff_min,
+        min_steady_sessions=int(min_steady_sessions),
         max_sessions=eff_max,
         warmup_s=float(warmup_s),
         steady_s=float(steady_s),
@@ -597,6 +599,7 @@ def run_multinode_e2e_benchmark(
     steady_s: float = 150.0,
     cooldown_s: float = 30.0,
     min_sessions: int = 40,
+    min_steady_sessions: int = 0,
     policies: Sequence[str] = MAIN_QPS_POLICIES,
     model_family: str = "bagel",
     intra_bw: float = 8.37,
@@ -654,6 +657,7 @@ def run_multinode_e2e_benchmark(
             steady_s=steady_s,
             cooldown_s=cooldown_s,
             min_sessions=min_sessions,
+            min_steady_sessions=min_steady_sessions,
         )
     suite = suites_by_qps[primary_qps]
     quadrant_counts: dict[str, int] = defaultdict(int)
@@ -747,6 +751,7 @@ def run_multinode_e2e_benchmark(
 
                 entry = {
                     "offered_qps": q_val,
+                    "actual_steady_arrival_qps": float(rep.actual_steady_arrival_qps),
                     "steady_state_window_mode": str(rep.steady_state_window_mode),
                     "steady_window_start_s": float(rep.steady_window_start_s),
                     "steady_window_end_s": float(rep.steady_window_end_s),
@@ -766,6 +771,10 @@ def run_multinode_e2e_benchmark(
                     "kv_host_swap_ins": int(rep.kv_host_swap_ins),
                     "vmm_physical_pool_mib": float(rep.vmm_physical_pool_mib),
                     "per_turn_stats": rep.per_turn_stats,
+                    "path_a_ships": int(rep.path_a_ships),
+                    "path_b_morphs": int(rep.path_b_morphs),
+                    "path_b_weight_morphs": int(rep.path_b_weight_morphs),
+                    "path_b_local_hot": int(rep.path_b_local_hot),
                     "cross_node_ships": int(rep.cross_node_ships),
                     "max_cross_node_ship_bytes": int(rep.max_cross_node_ship_bytes),
                     "peak_nvml_used_mib": float(rep.peak_nvml_used_mib),
@@ -855,6 +864,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steady-s", type=float, default=150.0)
     parser.add_argument("--cooldown-s", type=float, default=30.0)
     parser.add_argument("--min-sessions", type=int, default=40)
+    parser.add_argument("--min-steady-sessions", type=int, default=0)
     parser.add_argument("--qps", type=float, default=1.6)
     parser.add_argument(
         "--qps-points",
@@ -919,6 +929,7 @@ def main(argv: list[str] | None = None) -> int:
         steady_s=args.steady_s,
         cooldown_s=args.cooldown_s,
         min_sessions=args.min_sessions,
+        min_steady_sessions=args.min_steady_sessions,
         policies=pol_list,
         model_family=args.model_family,
         intra_bw=intra_bw,

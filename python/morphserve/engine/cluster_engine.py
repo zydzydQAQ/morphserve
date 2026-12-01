@@ -839,17 +839,13 @@ class MorphServeClusterEngine:
 
     @staticmethod
     def _supports_mid_dit_preemption(eff_policy: EnginePolicyConfig) -> bool:
-        """True when workers can safely preempt active DiT steps (in Regime B, requires TriPool-VMM co-paging)."""
-        if eff_policy.preemption_mode == "non_preemptive":
-            return False
-        if eff_policy.cptg_architecture == "bridge_mllm_dit":
-            raw_quota = getattr(eff_policy, "gpu_memory_quota_mib", None)
-            raw_frac = getattr(eff_policy, "gpu_memory_fraction", None)
-            if (raw_quota is not None and float(raw_quota) > 0.0) or (
-                raw_frac is not None and float(raw_frac) < 0.999
-            ):
-                return bool(eff_policy.use_tripool_vmm and eff_policy.use_expert_pager)
-        return True
+        """True symmetrically whenever `preemption_mode != 'non_preemptive'`.
+
+        In InternVL-U Regime B (12 GiB), both VLM and Decoder weights are statically resident under
+        `prism_tetriserve_coloc`, so step-boundary AR preemption during 512px DiT fits within 12 GiB
+        with per-request OOM isolation in `InternVLUCPTGAdapter._serve_preempted_wave`.
+        """
+        return str(eff_policy.preemption_mode) != "non_preemptive"
 
     def _feasible_wait_map(
         self,

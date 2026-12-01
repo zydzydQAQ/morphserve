@@ -985,7 +985,15 @@ def main() -> None:
                     "sessions": sess_brief,
                 }
                 print(f"  [W3-IVLU-12G] prism_tetriserve_coloc: {ivlu_info}", flush=True)
-                if ivlu_info["err"] != 0:
+                by_iv_id = {x["id"]: x for x in sess_brief}
+                if (
+                    ivlu_info["err"] != 0
+                    or ivlu_info["preempted_ar_count"] < 1
+                    or ivlu_info["total_yields"] < 1
+                    or by_iv_id.get("ivlu_dit_512", {}).get("status") != "ok"
+                    or by_iv_id.get("ivlu_ar_1", {}).get("status") != "ok"
+                    or by_iv_id.get("ivlu_ar_2", {}).get("status") != "ok"
+                ):
                     w3_ivlu_ok = False
             finally:
                 eng_iv.shutdown()
@@ -995,6 +1003,8 @@ def main() -> None:
             _fail("w3_internvlu_12g_prism", f"{type(exc).__name__}: {exc}")
 
         summary["checks"]["w3_internvlu_12g_prism"] = {"ok": w3_ivlu_ok, **ivlu_info}
+        if not w3_ivlu_ok and "error" not in summary["checks"]["w3_internvlu_12g_prism"]:
+            _fail("w3_internvlu_12g_prism", f"InternVL-U 12 GiB Prism preemption check failed: {ivlu_info}")
 
     out_path = run_dir / "fix-verification-summary.json"
     out_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

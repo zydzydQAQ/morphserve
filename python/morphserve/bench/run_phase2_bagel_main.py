@@ -383,8 +383,13 @@ def run_suite_a_qps_and_ablations(
         if gpu_memory_quota_mib is not None and float(gpu_memory_quota_mib) > 0.0:
             quota_ab_specs: list[tuple[str, EnginePolicyConfig]] = []
             for ab_name, ab_cfg in ablation_specs:
+                eff_quota_key = (
+                    "morphserve"
+                    if (ab_cfg.use_tripool_vmm and ab_cfg.use_expert_pager)
+                    else ("prism_tetriserve_coloc" if ab_cfg.kv_vmm_only else ab_cfg.policy_name)
+                )
                 q_ov, _ = WorkerBudgetPlanner.compute_bagel_quota_overrides(
-                    ab_cfg.policy_name,
+                    eff_quota_key,
                     num_gpus=num_gpus,
                     constrained_gib=float(gpu_memory_quota_mib) / 1024.0,
                 )

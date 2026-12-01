@@ -1003,7 +1003,7 @@ def test_cluster_engine_concurrent_ar_waiters_no_livelock_and_batch_before_dit(t
 
 
 def test_cluster_engine_mid_dit_preemption_gate_for_internvlu_regimes() -> None:
-    """Mid-DiT preemption is active for BAGEL, InternVL-U Regime A, and Regime B with TriPool-VMM co-paging; disabled without VMM pager."""
+    """Mid-DiT preemption is enabled symmetrically whenever `preemption_mode != 'non_preemptive'` (including 12 GiB Prism+TetriServe)."""
     pol_bagel = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, model_family="bagel")
     pol_ivlu_a = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, model_family="internvl_u")
     pol_ivlu_b_quota = EnginePolicyConfig.from_preset(
@@ -1025,8 +1025,8 @@ def test_cluster_engine_mid_dit_preemption_gate_for_internvlu_regimes() -> None:
     assert MorphServeClusterEngine._supports_mid_dit_preemption(pol_ivlu_a) is True
     assert MorphServeClusterEngine._supports_mid_dit_preemption(pol_ivlu_b_quota) is True
     assert MorphServeClusterEngine._supports_mid_dit_preemption(pol_ivlu_b_frac) is True
-    assert MorphServeClusterEngine._supports_mid_dit_preemption(pol_ivlu_b_no_pager) is False
-    assert MorphServeClusterEngine._supports_mid_dit_preemption(pol_prism_b) is False
+    assert MorphServeClusterEngine._supports_mid_dit_preemption(pol_ivlu_b_no_pager) is True
+    assert MorphServeClusterEngine._supports_mid_dit_preemption(pol_prism_b) is True
     assert MorphServeClusterEngine._supports_mid_dit_preemption(pol_nonpre) is False
 
 

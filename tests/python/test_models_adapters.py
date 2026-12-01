@@ -1086,15 +1086,16 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
     finally:
         ad_a.close()
 
-    # 2. Regime B (quota-constrained): scheduler.step MUST NOT be wrapped (prevents VLM<->Decoder thrash).
+    # 2. Regime B (quota-constrained without VMM pager, e.g. `prism_tetriserve_coloc` at 12 GiB):
+    #    scheduler.step IS symmetrically wrapped so 512px DiT supports step preemption, with per-request
+    #    OOM isolation ensuring any AR OOM never aborts the active DiT turn.
     pipe_b, step_pipe_b = _make_stub_pipe()
     pol_b = EnginePolicyConfig.from_preset(
-        "morphserve",
+        "prism_tetriserve_coloc",
         num_gpus=1,
         model_family="internvl_u",
         use_tripool_vmm=False,
         use_expert_pager=False,
-        preemption_mode="layer_chunk",
         gpu_memory_quota_mib=12288.0,
     )
     ad_b = InternVLUCPTGAdapter(rank=0, policy=pol_b, bench_root=tmp_path, pipeline=pipe_b, device=torch.device("cpu"))
@@ -1106,18 +1107,40 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
             "gw": 32,
             "bridge_bytes": 64,
         }
+        ad_b._ctx_store["ar_b_ok"] = {"prompt": "describe", "history": [], "images": [], "bridge_bytes": 64}
+        ad_b._ctx_store["ar_b_oom"] = {"prompt": "oom", "history": [], "images": [], "bridge_bytes": 64}
+
+        def _fake_decode_ar_b(batch_cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            if len(batch_cmds) > 1:
+                raise RuntimeError("injected batch error")
+            if batch_cmds[0].get("ctx_id") == "ar_b_oom":
+                raise MemoryError("CUDA out of memory")
+            return [{"text": "ok", "tokens": 2, "ttft_ms": 11.0, "tpots_ms": [6.0], "kv_bytes": 64}]
+
+        ad_b.decode_ar_batch = _fake_decode_ar_b  # type: ignore[method-assign]
+        queued_b = [
+            [
+                {"cmd_id": "c_b_ok", "ctx_id": "ar_b_ok", "prompt": "describe", "max_ar_tokens": 4},
+                {"cmd_id": "c_b_oom", "ctx_id": "ar_b_oom", "prompt": "oom", "max_ar_tokens": 4},
+            ],
+            [],
+            [],
+            [],
+        ]
         acks_b: list[dict[str, Any]] = []
         res_b = ad_b.generate_dit(
             "dit_b",
             {"height": 32, "width": 32, "dit_steps": 4, "seed": 7},
-            poll_preempt_cmds=lambda: [{"cmd_id": "c_never", "ctx_id": "x"}],
+            poll_preempt_cmds=lambda: queued_b.pop(0) if queued_b else [],
             emit_preempt_ack=acks_b.append,
         )
         assert res_b["status"] == "ok"
-        assert step_pipe_b.step_wrapped_seen == [False]
+        assert step_pipe_b.step_wrapped_seen == [True]
         assert step_pipe_b.scheduler.step == step_pipe_b.orig_step
-        assert res_b["yield_count"] == 0
-        assert acks_b == []
+        assert res_b["yield_count"] == 1
+        by_b = {a["cmd_id"]: a for a in acks_b}
+        assert by_b["c_b_ok"]["status"] == "ok" and by_b["c_b_ok"]["preempted_mid_dit"] is True
+        assert by_b["c_b_oom"]["status"] == "oom"
     finally:
         ad_b.close()
 

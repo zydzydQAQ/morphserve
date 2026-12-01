@@ -311,6 +311,7 @@ class LayerExpertPager:
         self.layer_stride_mib = spec.layer_stride_mib
         self.total_mirror_bytes = self.num_layers * self.layer_stride_bytes
         self._should_wait_predicate = should_wait_predicate
+        self._should_scope_vae_predicate: Callable[[bool], bool] | None = None
         self._vae_output_cloner = vae_output_cloner if vae_output_cloner is not None else spec.vae_output_cloner
 
         self.mirror: NumaMemfdMirror | None = None
@@ -495,6 +496,10 @@ class LayerExpertPager:
         """Register an optional predicate gating `wait_layer_if_needed` (e.g. `mode == 'gen'`)."""
         self._should_wait_predicate = predicate
 
+    def set_scope_vae_gate(self, predicate: Callable[[bool], bool] | None) -> None:
+        """Register an optional predicate deciding when VAE calls engage VMM Arena-2 borrowing (`is_decode -> bool`)."""
+        self._should_scope_vae_predicate = predicate
+
     def wait_layer_if_needed(self, layer_idx: int, method_tag: str = "forward") -> None:
         """Synchronize compute stream with background H2D prefetch for `layer_idx` when generation is active."""
         if self.vmm is None or not self._generation_active:
@@ -549,6 +554,27 @@ class LayerExpertPager:
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             assert self.vmm is not None
             vmm = self.vmm
+            if self._should_scope_vae_predicate is not None and not self._should_scope_vae_predicate(is_decode):
+                try:
+                    return orig_fn(*args, **kwargs)
+                except BaseException as exc:
+                    low = str(exc).lower()
+                    is_oom = (
+                        isinstance(exc, MemoryError)
+                        or type(exc).__name__ == "OutOfMemoryError"
+                        or "out of memory" in low
+                        or "cudaerrormemoryallocation" in low
+                    )
+                    if not is_oom:
+                        raise
+                    try:
+                        import torch
+
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    # Seamless fallback into VMM Arena-2 borrowing if PyTorch hits an unexpected spike.
             was_gen_active = self._generation_active
             had_pending_prefetch = self._has_pending_async_prefetch
             prev_res = vmm.expert_resident_count(self.expert_id)

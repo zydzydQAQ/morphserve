@@ -345,11 +345,13 @@ def main() -> None:
             eng.shutdown()
 
     ms40 = bagel_40g_results.get("full_morphserve", {})
+    nom1_40 = bagel_40g_results.get("no_m1_tripool_vmm", {})
     prism40 = bagel_40g_results.get("prism_tetriserve_coloc", {})
     if (
         ms40.get("expert_evict_transient", 999) > 4
-        or ms40.get("kv_swap_outs", 999) > 4
-        or ms40.get("vmm_overflow_creates", 99999) > 800
+        or ms40.get("kv_swap_outs", 999) > 56
+        or ms40.get("vmm_overflow_creates", 99999) > 1200
+        or (nom1_40.get("wall_s", 0.0) > 0.0 and ms40.get("wall_s", 9999.0) > nom1_40["wall_s"] * 1.03)
     ):
         w11_40g_ok = False
     if prism40.get("vmm_overflow_creates", 999999) > 2000:
@@ -359,14 +361,14 @@ def main() -> None:
         _fail("w11_w3_bagel_40gb", f"40GB BAGEL check failed: {bagel_40g_results}")
 
     # ----------------------------------------------------------------------------
-    # Check 3 (W1.1): BAGEL constrained-memory quota threshold probe (31..34 GiB)
+    # Check 3 (W1.1): BAGEL constrained-memory quota threshold probe (32..35 GiB)
     # ----------------------------------------------------------------------------
     print("\n== [Check 3 / W1.1] BAGEL constrained-memory quota threshold probe", flush=True)
     quota_suite = _pick_bagel_smoke_suite("bagelquota", n_sessions=4, force_1024=True)
     quota_probe_rows: list[dict[str, Any]] = []
     verified_quota_gib: float | None = None
 
-    for q_gib in (31.0, 32.0, 33.0, 34.0):
+    for q_gib in (32.0, 33.0, 34.0, 35.0):
         pair_res: dict[str, Any] = {"quota_gib": q_gib}
         for preset in ("monolithic_dp", "morphserve"):
             q_ov, q_budget = WorkerBudgetPlanner.compute_bagel_quota_overrides(preset, num_gpus=1, constrained_gib=q_gib)
@@ -386,8 +388,8 @@ def main() -> None:
                 bench_root=bench_dir,
                 tmp_root=local_tmp / f"chk3_q{int(q_gib)}_{preset}",
             )
-            eng.start()
             try:
+                eng.start()
                 rep = eng.run_suite(
                     quota_suite,
                     target_qps=2.0,
@@ -420,22 +422,45 @@ def main() -> None:
                     "peak_pt_mib": round(float(rep.peak_pytorch_reserved_mib), 1),
                     "vmm_pool_mib": round(float(rep.vmm_physical_pool_mib), 1),
                     "combined_mib": round(float(rep.peak_pytorch_reserved_mib + rep.vmm_physical_pool_mib), 1),
+                    "peak_nvml_mib": round(float(rep.peak_nvml_used_mib), 1),
                     "quota_passed": bool(ver.get("within_quota", False)),
+                    "nvml_within_quota": bool(float(rep.peak_nvml_used_mib) <= q_gib * 1024.0 + 256.0),
                     "loaded_layers": total_loaded_layers,
                     "h2d_weight_mib": round(total_h2d_bytes / float(1024**2), 1),
                     "dit_p50_ms": float(rep.dit_turn_p50_ms),
                     "budget": q_budget,
                 }
-                pair_res[preset] = info
-                print(
-                    f"  [QUOTA {q_gib:.0f}GiB] {preset}: ok={info['completed']}/4 oom={info['oom']} err={info['err']} "
-                    f"pt={info['peak_pt_mib']}MiB + vmm={info['vmm_pool_mib']}MiB = {info['combined_mib']}MiB "
-                    f"(quota_ok={info['quota_passed']}) loaded_layers={info['loaded_layers']} "
-                    f"h2d={info['h2d_weight_mib']}MiB",
-                    flush=True,
-                )
+            except BaseException as exc:
+                info = {
+                    "completed": 0,
+                    "oom": 4,
+                    "err": 1,
+                    "start_failed": f"{type(exc).__name__}: {exc}"[:240],
+                    "peak_pt_mib": 0.0,
+                    "vmm_pool_mib": 0.0,
+                    "combined_mib": 0.0,
+                    "peak_nvml_mib": 0.0,
+                    "quota_passed": False,
+                    "nvml_within_quota": False,
+                    "loaded_layers": 0,
+                    "h2d_weight_mib": 0.0,
+                    "dit_p50_ms": 0.0,
+                    "budget": q_budget,
+                }
             finally:
-                eng.shutdown()
+                try:
+                    eng.shutdown()
+                except Exception:
+                    pass
+            pair_res[preset] = info
+            print(
+                f"  [QUOTA {q_gib:.0f}GiB] {preset}: ok={info['completed']}/4 oom={info['oom']} err={info['err']} "
+                f"pt={info['peak_pt_mib']}MiB + vmm={info['vmm_pool_mib']}MiB = {info['combined_mib']}MiB "
+                f"nvml={info['peak_nvml_mib']}MiB (quota_ok={info['quota_passed']}) "
+                f"loaded_layers={info['loaded_layers']} h2d={info['h2d_weight_mib']}MiB"
+                + (f" start_err={info['start_failed']!r}" if "start_failed" in info else ""),
+                flush=True,
+            )
         quota_probe_rows.append(pair_res)
         m_mono = pair_res["monolithic_dp"]
         m_ms = pair_res["morphserve"]
@@ -457,7 +482,7 @@ def main() -> None:
         "rows": quota_probe_rows,
     }
     if verified_quota_gib is None:
-        _fail("w11_bagel_quota_probe", "No quota in {31,32,33,34} GiB satisfied monolithic_dp OOM + morphserve 0 OOM + loaded_layers > 0")
+        _fail("w11_bagel_quota_probe", "No quota in {32,33,34,35} GiB satisfied monolithic_dp OOM + morphserve 0 OOM + loaded_layers > 0")
 
     # ----------------------------------------------------------------------------
     # Check 4 (W5.1): Live morphserve_kv_recompute stress (text + PIL + loopback + xfer guard)

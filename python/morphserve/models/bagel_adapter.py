@@ -1961,6 +1961,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             eff_allow_overflow = bool(self.policy.allow_vmm_overflow)
             max_pool_b = 0
             pt_cap_mib: float | None = None
+            eff_pt_frac: float | None = None
 
             if quota_mib is not None:
                 # Explicit constrained-memory BAGEL quota mode: enforce hard physical conservation
@@ -1993,8 +1994,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     max_pool_b = int(init_pool_mib) * MIB
 
                 if is_cuda and pt_cap_mib is not None and total_dev_mib > 0.0:
-                    pt_frac = min(1.0, max(0.05, float(pt_cap_mib) / float(total_dev_mib)))
-                    torch.cuda.set_per_process_memory_fraction(pt_frac, self.device)
+                    eff_pt_frac = min(1.0, max(0.05, float(pt_cap_mib) / float(total_dev_mib)))
+                    torch.cuda.set_per_process_memory_fraction(eff_pt_frac, self.device)
                 self._memory_plan = {
                     "quota_constrained": True,
                     "quota_mib": round(quota_mib, 2),
@@ -2019,15 +2020,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     else 0
                 )
                 # Demand-driven 40 GB VMM sizing:
-                #  - Scoped VAE (`self.pager is not None and use_scoped_vae`): reserve 2.5 GiB + NCCL for
-                #    PyTorch activations/CFG, keep a modest 512 MiB warm fine KV floor (NOT 3.5 GiB!), and
-                #    let Arena-2 grow native 64 MiB super handles once up to `max_pool_b` (~20.5 GiB) so
-                #    1024px VAE decode runs at full super-handle speed with near-zero expert evictions.
-                #  - Unscoped VAE (`no_m1_scoped_vae` or `prism_tetriserve_coloc` `kv_vmm_only`): reserve
-                #    5.5 GiB + NCCL for PyTorch unscoped 1024px FLUX VAE, and give `kv_vmm_only` symmetric
-                #    warm fine KV retention (up to 1024 MiB) instead of 64 MiB starvation.
+                #  - Reserve 6.0 GiB + NCCL for PyTorch activations/fast-path VAE when headroom is plentiful,
+                #    keep a modest 512 MiB warm fine KV floor (NOT 3.5 GiB!), and let Arena-1 grow fine KV
+                #    on demand up to `max_pool_b` (~17-18 GiB). When HBM tightens (`eff_free < 6 GiB`) or
+                #    under explicit memory quota, Scoped VAE automatically engages VMM Arena-2 borrowing.
+                #  - Give `kv_vmm_only` (`prism_tetriserve_coloc`) symmetric warm fine KV retention (up to 1024 MiB)
+                #    instead of 64 MiB starvation.
                 use_scoped = bool(self.pager is not None and self.policy.use_scoped_vae)
-                pt_reserve_mib = 4608 if use_scoped else 6656
+                pt_reserve_mib = 6144 if use_scoped else 6656
                 headroom_b = (nccl_reserve_mib + pt_reserve_mib) * MIB
                 safe_pool_mib = max(
                     eff_super_mib + 256,
@@ -2058,10 +2058,31 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 allow_overflow=eff_allow_overflow,
                 max_pool_bytes=max_pool_b,
             )
+            if hasattr(self.vmm, "set_scoped_torch_hooks"):
+                self.vmm.set_scoped_torch_hooks(
+                    pt_quota_fraction=eff_pt_frac,
+                    pre_scope_hwm_cb=self._update_hwm,
+                )
             if self.pager is not None:
                 init_alpha = float(self.policy.initial_alphas.get(self.rank, 1.0))
                 self._initial_bound_alpha = init_alpha
                 self.pager.bind_vmm(self.vmm, initial_alpha=init_alpha)
+                if self.policy.use_scoped_vae and hasattr(self.pager, "set_scope_vae_gate"):
+                    def _should_scope_vae(is_decode: bool) -> bool:
+                        if self._quota_constrained:
+                            return True
+                        if not is_cuda:
+                            return True
+                        free_d, _ = torch.cuda.mem_get_info(self.device)
+                        unused_p = max(
+                            0,
+                            int(torch.cuda.memory_reserved(self.device))
+                            - int(torch.cuda.memory_allocated(self.device)),
+                        )
+                        need_b = (6144 * MIB) if is_decode else (3072 * MIB)
+                        return (int(free_d) + unused_p) < need_b
+
+                    self.pager.set_scope_vae_gate(_should_scope_vae)
         elif quota_mib is not None and is_cuda and total_dev_mib > 0.0:
             # Non-VMM baselines (`monolithic_dp`, `no_m1_tripool_vmm`, `static_nccl_fission`, etc.)
             # enforce the exact same total GPU quota via PyTorch's per-process allocator ceiling.

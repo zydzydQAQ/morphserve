@@ -322,6 +322,8 @@ class TriPoolVMM:
         self._handle: int = 0
         self._has_torch_cuda = False
         self._pluggable: Any = None
+        self._pt_quota_fraction: float | None = None
+        self._pre_scope_hwm_cb: Callable[[], None] | None = None
         self._scope_depth: int = 0
         self._raw_transient_frames: list[list[tuple[int, int]]] = []
         self._mu = threading.RLock()
@@ -838,6 +840,24 @@ class TriPoolVMM:
             self._release_raw_transient_frame(popped, end_s_ptr)
             self.lib.ms_vmm_scope_end(ctypes.c_void_p(self._handle), ctypes.c_void_p(end_s_ptr))
 
+    def set_scoped_torch_hooks(
+        self,
+        *,
+        pt_quota_fraction: float | None = None,
+        pre_scope_hwm_cb: Callable[[], None] | None = None,
+    ) -> None:
+        """Configure PyTorch allocator fraction and HWM hooks around `CUDAPluggableAllocator` transient scopes.
+
+        PyTorch's `CUDACachingAllocator` counts `MemPool(CUDAPluggableAllocator)` allocations against
+        `set_per_process_memory_fraction` and `max_memory_reserved()` even though those allocations are
+        physically backed by TriPoolVMM's already-counted pool (`allow_overflow=False`). Temporarily
+        lifting the fraction strictly while `use_mem_pool(pool)` is active (and restoring it before
+        cloning outputs into the default pool) avoids double-counting while keeping true physical HBM
+        (`native PyTorch + TriPoolVMM` and hardware NVML) strictly within quota.
+        """
+        self._pt_quota_fraction = None if pt_quota_fraction is None else float(pt_quota_fraction)
+        self._pre_scope_hwm_cb = pre_scope_hwm_cb
+
     def run_in_transient_scope(
         self,
         fn: Callable[..., Any],
@@ -866,12 +886,18 @@ class TriPoolVMM:
                 self._release_raw_transient_frame(popped, end_s_ptr)
                 self.lib.ms_vmm_scope_end(ctypes.c_void_p(self._handle), ctypes.c_void_p(end_s_ptr))
 
+        if self._pre_scope_hwm_cb is not None and self._scope_depth == 0:
+            self._pre_scope_hwm_cb()
         pool = _TORCH.cuda.MemPool(self._pluggable.allocator())
         self.lib.ms_vmm_scope_begin(ctypes.c_void_p(self._handle))
         self._scope_depth += 1
         self._raw_transient_frames.append(frame)
         pooled_out = None
+        lifted_frac = False
         try:
+            if self._pt_quota_fraction is not None and self._scope_depth == 1:
+                _TORCH.cuda.set_per_process_memory_fraction(1.0, self.device)
+                lifted_frac = True
             with _TORCH.cuda.use_mem_pool(pool):
                 pooled_out = fn(*args, **kwargs)
             try:
@@ -895,6 +921,12 @@ class TriPoolVMM:
             popped = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
             pooled_out = None
             del pool
+            if lifted_frac and self._pt_quota_fraction is not None:
+                _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
+                lifted_frac = False
+            if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():
+                _TORCH.cuda.reset_peak_memory_stats(self.device)
+                self._pre_scope_hwm_cb()
             end_s_ptr = explicit_stream if explicit_stream != 0 else self._current_stream_ptr()
             self._release_raw_transient_frame(popped, end_s_ptr)
             self.lib.ms_vmm_scope_end(ctypes.c_void_p(self._handle), ctypes.c_void_p(end_s_ptr))

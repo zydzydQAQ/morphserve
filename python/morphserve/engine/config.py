@@ -475,7 +475,7 @@ class WorkerBudgetPlanner:
         }
         if policy_name in ("morphserve", "morphserve_kv_recompute"):
             super_mib = 14336
-            fine_mib = 512 if quota_mib <= 33792.0 else 1024
+            fine_mib = 512 if quota_mib <= 35840.0 else 1024
             vmm_mib = float(super_mib + fine_mib)
             overrides["super_pool_mib"] = super_mib
             overrides["fine_kv_pool_mib"] = fine_mib

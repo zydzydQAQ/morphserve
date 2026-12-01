@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "dcd9be4e701da8c0b2eff0dc30146eb643fe0ad2",
+  "short_commit": "dcd9be4",
+  "subject": "bench(vllm-omni): fix stock AR decode hook and session cleanup on error",
+  "built_utc": "2026-11-30T07:41:52+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 293,
+  "bytes": 21528678
+}

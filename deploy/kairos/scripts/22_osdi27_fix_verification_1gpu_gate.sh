@@ -144,6 +144,191 @@ import time
 from typing import Any
 
 
+def _run_w51_recompute_child(
+    bagel_dir_str: str,
+    bench_dir_str: str,
+    sample_img: str,
+    out_json_str: str,
+) -> None:
+    import gc
+    import json
+    from pathlib import Path
+    import torch
+    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter, _NeedsMainThreadRecomputeError
+
+    recomp_pol = EnginePolicyConfig.from_preset("morphserve_kv_recompute", num_gpus=1, model_family="bagel")
+    adapter = BagelCPTGAdapter(
+        rank=0,
+        policy=recomp_pol,
+        model_dir=Path(bagel_dir_str),
+        bench_root=Path(bench_dir_str),
+        device=torch.device("cuda:0"),
+    )
+    recomp_info: dict[str, Any] = {}
+    w51_ok = True
+    try:
+        adapter.attach_expert_mirror(None, populate=True)
+        adapter.bind_runtime_resources()
+        adapter.warmup()
+
+        cid_a = "recomp_stress_a"
+        cid_b = "recomp_stress_b"
+        adapter.prepare_turn(
+            cid_a,
+            {
+                "prompt": "Inspect this source image carefully and summarize key objects.",
+                "image_paths": [sample_img],
+                "use_prev_image": False,
+                "prepare_for_dit": False,
+            },
+        )
+        ar_0 = adapter.decode_ar(cid_a, max_tokens=16)
+        assert int(ar_0.get("tokens", 0)) > 0
+
+        adapter.prepare_turn(
+            cid_a,
+            {
+                "prompt": "Add warm golden sunset lighting.",
+                "image_paths": [],
+                "use_prev_image": False,
+                "prepare_for_dit": True,
+                "modality_plan": "dit_edit",
+                "height": 1024,
+                "width": 1024,
+                "dit_steps": 6,
+            },
+        )
+        adapter.generate_dit(
+            cid_a,
+            {
+                "ctx_id": cid_a,
+                "prompt": "Add warm golden sunset lighting.",
+                "height": 1024,
+                "width": 1024,
+                "dit_steps": 6,
+                "seed": 52,
+            },
+        )
+        sess_a = adapter._ctx_store[cid_a]
+        # Evict cid_a via adapter.evict_idle_kv_to_host (exercises real kv_eviction_mode="recompute" path)
+        dropped_b1 = adapter.evict_idle_kv_to_host(1 << 50, exclude_ctx_ids=(cid_b,))
+        assert sess_a.is_dropped_for_recompute and dropped_b1 > 0
+        assert sess_a.last_img_u8 is not None and not sess_a.last_img_u8.is_cuda
+
+        # Run a concurrent 1024px session B while A is dropped to stress VMM page unmap/remap reuse
+        adapter.prepare_turn(
+            cid_b,
+            {
+                "prompt": "Render a calm alpine lake at sunrise.",
+                "image_paths": [],
+                "use_prev_image": False,
+                "prepare_for_dit": True,
+                "modality_plan": "dit_t2i",
+                "height": 1024,
+                "width": 1024,
+                "dit_steps": 6,
+            },
+        )
+        dit_b = adapter.generate_dit(
+            cid_b,
+            {
+                "ctx_id": cid_b,
+                "prompt": "Render a calm alpine lake at sunrise.",
+                "height": 1024,
+                "width": 1024,
+                "dit_steps": 6,
+                "seed": 54,
+            },
+        )
+        assert dit_b.get("status") == "ok"
+
+        raised_needs_recomp = False
+        try:
+            adapter.prepare_stream_send(cid_a, include_cfg_dup=False)
+        except _NeedsMainThreadRecomputeError:
+            raised_needs_recomp = True
+        assert raised_needs_recomp, "prepare_stream_send MUST raise _NeedsMainThreadRecomputeError for dropped ctx"
+
+        restored_b1 = adapter.ensure_ctx_resident(cid_a)
+        assert restored_b1 > 0 and not sess_a.is_dropped_for_recompute
+        assert sess_a.last_img_u8 is not None and sess_a.last_img_u8.is_cuda
+
+        adapter.prepare_turn(
+            cid_a,
+            {
+                "prompt": "Inspect the generated sunset image and propose one concrete refinement.",
+                "image_paths": [],
+                "use_prev_image": True,
+                "prepare_for_dit": False,
+            },
+        )
+        ar_loop = adapter.decode_ar(cid_a, max_tokens=16)
+        assert int(ar_loop.get("tokens", 0)) > 0
+
+        dropped_b2 = sess_a.drop_for_recompute()
+        assert sess_a.is_dropped_for_recompute and dropped_b2 > 0
+        adapter.prepare_turn(
+            cid_a,
+            {
+                "prompt": "Increase contrast and refine reflections.",
+                "image_paths": [],
+                "use_prev_image": True,
+                "prepare_for_dit": True,
+                "modality_plan": "dit_edit",
+                "height": 1024,
+                "width": 1024,
+                "dit_steps": 6,
+            },
+        )
+        dit_2 = adapter.generate_dit(
+            cid_a,
+            {
+                "ctx_id": cid_a,
+                "prompt": "Increase contrast and refine reflections.",
+                "height": 1024,
+                "width": 1024,
+                "dit_steps": 6,
+                "seed": 53,
+            },
+        )
+        torch.cuda.synchronize("cuda:0")
+
+        st_rec = adapter.memory_and_vmm_stats()
+        recomp_info = {
+            "dropped_b1": int(dropped_b1),
+            "dropped_b2": int(dropped_b2),
+            "raised_needs_recompute_on_xfer": raised_needs_recomp,
+            "kv_recompute_evictions": int(st_rec.get("kv_recompute_evictions", 0)),
+            "kv_recompute_restores": int(st_rec.get("kv_recompute_restores", 0)),
+            "kv_recompute_total_ms": float(st_rec.get("kv_recompute_total_ms", 0.0)),
+            "dit_b_ms": float(dit_b.get("elapsed_ms", 0.0)),
+            "dit2_ms": float(dit_2.get("elapsed_ms", 0.0)),
+            "ar_loop_tokens": int(ar_loop.get("tokens", 0)),
+        }
+        if (
+            recomp_info["kv_recompute_restores"] < 2
+            or not raised_needs_recomp
+            or recomp_info["dit2_ms"] <= 0.0
+            or recomp_info["ar_loop_tokens"] <= 0
+        ):
+            w51_ok = False
+    except BaseException as exc:
+        import traceback
+
+        w51_ok = False
+        recomp_info["exception"] = f"{type(exc).__name__}: {exc}"
+        recomp_info["traceback"] = traceback.format_exc()[-1200:]
+    finally:
+        adapter.close()
+        del adapter
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    Path(out_json_str).write_text(json.dumps({"ok": w51_ok, **recomp_info}, indent=2), encoding="utf-8")
+
+
 def main() -> None:
     bagel_dir = Path(sys.argv[1])
     ivlu_dir = Path(sys.argv[2])
@@ -499,185 +684,36 @@ def main() -> None:
     # ----------------------------------------------------------------------------
     if "4" in enabled_checks:
         print("\n== [Check 4 / W5.1] Live morphserve_kv_recompute stress test", flush=True)
-        import torch
-        from morphserve.models.bagel_adapter import BagelCPTGAdapter, _NeedsMainThreadRecomputeError
+        import multiprocessing as mp
 
-        recomp_pol = EnginePolicyConfig.from_preset("morphserve_kv_recompute", num_gpus=1, model_family="bagel")
-        adapter = BagelCPTGAdapter(
-            rank=0,
-            policy=recomp_pol,
-            model_dir=bagel_dir,
-            bench_root=bench_dir,
-            device=torch.device("cuda:0"),
-        )
-        adapter.bind_runtime_resources()
-        recomp_info: dict[str, Any] = {}
-        w51_ok = True
-        try:
-            sample_img = ""
-            for s in raw_main.sessions:
-                for t in s.turns:
-                    if t.image_paths:
-                        sample_img = t.image_paths[0]
-                        break
-                if sample_img:
+        sample_img = ""
+        for s in raw_main.sessions:
+            for t in s.turns:
+                if t.image_paths:
+                    sample_img = t.image_paths[0]
                     break
-            assert sample_img, "No sample image found in Interleaved-Bench v2"
+            if sample_img:
+                break
+        assert sample_img, "No sample image found in Interleaved-Bench v2"
 
-            cid_a = "recomp_stress_a"
-            cid_b = "recomp_stress_b"
-            adapter.prepare_turn(
-                cid_a,
-                {
-                    "prompt": "Inspect this source image carefully and summarize key objects.",
-                    "image_paths": [sample_img],
-                    "use_prev_image": False,
-                    "prepare_for_dit": False,
-                },
-            )
-            ar_0 = adapter.decode_ar(cid_a, max_tokens=16)
-            assert int(ar_0.get("tokens", 0)) > 0
+        recomp_out = local_tmp / "w51_recompute_res.json"
+        ctx_mp = mp.get_context("spawn")
+        proc = ctx_mp.Process(
+            target=_run_w51_recompute_child,
+            args=(str(bagel_dir), str(bench_dir), sample_img, str(recomp_out)),
+        )
+        proc.start()
+        proc.join()
+        if proc.exitcode == 0 and recomp_out.is_file():
+            recomp_res = json.loads(recomp_out.read_text(encoding="utf-8"))
+        else:
+            recomp_res = {"ok": False, "exception": f"child exited with code {proc.exitcode}"}
 
-            adapter.prepare_turn(
-                cid_a,
-                {
-                    "prompt": "Add warm golden sunset lighting.",
-                    "image_paths": [],
-                    "use_prev_image": False,
-                    "prepare_for_dit": True,
-                    "modality_plan": "dit_edit",
-                    "height": 1024,
-                    "width": 1024,
-                    "dit_steps": 6,
-                },
-            )
-            adapter.generate_dit(
-                cid_a,
-                {
-                    "ctx_id": cid_a,
-                    "prompt": "Add warm golden sunset lighting.",
-                    "height": 1024,
-                    "width": 1024,
-                    "dit_steps": 6,
-                    "seed": 52,
-                },
-            )
-            sess_a = adapter._ctx_store[cid_a]
-            # Evict cid_a via adapter.evict_idle_kv_to_host (exercises real kv_eviction_mode="recompute" path)
-            dropped_b1 = adapter.evict_idle_kv_to_host(1 << 50, exclude_ctx_ids=(cid_b,))
-            assert sess_a.is_dropped_for_recompute and dropped_b1 > 0
-            assert sess_a.last_img_u8 is not None and not sess_a.last_img_u8.is_cuda
-
-            # Run a concurrent 1024px session B while A is dropped to stress VMM page unmap/remap reuse
-            adapter.prepare_turn(
-                cid_b,
-                {
-                    "prompt": "Render a calm alpine lake at sunrise.",
-                    "image_paths": [],
-                    "use_prev_image": False,
-                    "prepare_for_dit": True,
-                    "modality_plan": "dit_t2i",
-                    "height": 1024,
-                    "width": 1024,
-                    "dit_steps": 6,
-                },
-            )
-            dit_b = adapter.generate_dit(
-                cid_b,
-                {
-                    "ctx_id": cid_b,
-                    "prompt": "Render a calm alpine lake at sunrise.",
-                    "height": 1024,
-                    "width": 1024,
-                    "dit_steps": 6,
-                    "seed": 54,
-                },
-            )
-            assert dit_b.get("status") == "ok"
-
-            raised_needs_recomp = False
-            try:
-                adapter.prepare_stream_send(cid_a, include_cfg_dup=False)
-            except _NeedsMainThreadRecomputeError:
-                raised_needs_recomp = True
-            assert raised_needs_recomp, "prepare_stream_send MUST raise _NeedsMainThreadRecomputeError for dropped ctx"
-
-            restored_b1 = adapter.ensure_ctx_resident(cid_a)
-            assert restored_b1 > 0 and not sess_a.is_dropped_for_recompute
-            assert sess_a.last_img_u8 is not None and sess_a.last_img_u8.is_cuda
-
-            adapter.prepare_turn(
-                cid_a,
-                {
-                    "prompt": "Inspect the generated sunset image and propose one concrete refinement.",
-                    "image_paths": [],
-                    "use_prev_image": True,
-                    "prepare_for_dit": False,
-                },
-            )
-            ar_loop = adapter.decode_ar(cid_a, max_tokens=16)
-            assert int(ar_loop.get("tokens", 0)) > 0
-
-            dropped_b2 = sess_a.drop_for_recompute()
-            assert sess_a.is_dropped_for_recompute and dropped_b2 > 0
-            adapter.prepare_turn(
-                cid_a,
-                {
-                    "prompt": "Increase contrast and refine reflections.",
-                    "image_paths": [],
-                    "use_prev_image": True,
-                    "prepare_for_dit": True,
-                    "modality_plan": "dit_edit",
-                    "height": 1024,
-                    "width": 1024,
-                    "dit_steps": 6,
-                },
-            )
-            dit_2 = adapter.generate_dit(
-                cid_a,
-                {
-                    "ctx_id": cid_a,
-                    "prompt": "Increase contrast and refine reflections.",
-                    "height": 1024,
-                    "width": 1024,
-                    "dit_steps": 6,
-                    "seed": 53,
-                },
-            )
-            torch.cuda.synchronize("cuda:0")
-
-            st_rec = adapter.memory_and_vmm_stats()
-            recomp_info = {
-                "dropped_b1": int(dropped_b1),
-                "dropped_b2": int(dropped_b2),
-                "raised_needs_recompute_on_xfer": raised_needs_recomp,
-                "kv_recompute_evictions": int(st_rec.get("kv_recompute_evictions", 0)),
-                "kv_recompute_restores": int(st_rec.get("kv_recompute_restores", 0)),
-                "kv_recompute_total_ms": float(st_rec.get("kv_recompute_total_ms", 0.0)),
-                "dit_b_ms": float(dit_b.get("elapsed_ms", 0.0)),
-                "dit2_ms": float(dit_2.get("elapsed_ms", 0.0)),
-                "ar_loop_tokens": int(ar_loop.get("tokens", 0)),
-            }
-            print(f"  [W5.1] PASS: {recomp_info}", flush=True)
-            if (
-                recomp_info["kv_recompute_restores"] < 2
-                or not raised_needs_recomp
-                or recomp_info["dit2_ms"] <= 0.0
-                or recomp_info["ar_loop_tokens"] <= 0
-            ):
-                w51_ok = False
-        except BaseException as exc:
-            w51_ok = False
-            recomp_info["exception"] = f"{type(exc).__name__}: {exc}"
-            _fail("w51_kv_recompute", f"{type(exc).__name__}: {exc}")
-        finally:
-            adapter.close()
-            del adapter
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-        summary["checks"]["w51_kv_recompute"] = {"ok": w51_ok, **recomp_info}
+        summary["checks"]["w51_kv_recompute"] = recomp_res
+        if recomp_res.get("ok"):
+            print(f"  [W5.1] PASS: {recomp_res}", flush=True)
+        else:
+            _fail("w51_kv_recompute", str(recomp_res.get("exception") or recomp_res))
 
     # ----------------------------------------------------------------------------
     # Check 5 (W2): Live 1-GPU Vanilla vLLM-Omni baseline smoke (event TTFT/TPOT + dynamic ar_img_res)
@@ -765,8 +801,9 @@ def main() -> None:
                 think_range=(0.2, 0.2),
                 think_dist="constant",
                 think_median_s=0.2,
+                arrival_duration_s=2.0,
                 warmup_s=0.0,
-                steady_s=0.0,
+                steady_s=2.0,
                 cooldown_s=0.0,
                 min_sessions=2,
             )

@@ -404,7 +404,11 @@ TriPoolVMM::KvBudgetSnapshot TriPoolVMM::compute_kv_budget_locked(bool for_dit) 
         experts_.empty() ? uint64_t{0} : static_cast<uint64_t>(experts_[0].va_bytes),
         pinned_expert_va_bytes);
 
-    b.fixed_non_kv_bytes = b.transient_bytes + (for_dit ? b.dit_expert_full_bytes : b.expert_pinned_bytes);
+    const uint64_t non_kv_expert_bytes =
+        (cfg_.prefer_kv_swap_over_expert_evict && cfg_.allow_overflow && cfg_.max_pool_bytes > 0)
+            ? std::max(b.expert_mapped_bytes, for_dit ? b.dit_expert_full_bytes : b.expert_pinned_bytes)
+            : (for_dit ? b.dit_expert_full_bytes : b.expert_pinned_bytes);
+    b.fixed_non_kv_bytes = b.transient_bytes + non_kv_expert_bytes;
     b.effective_pool_bytes =
         (cfg_.max_pool_bytes > 0)
             ? (cfg_.allow_overflow ? cfg_.max_pool_bytes : std::min(b.pool_total_bytes, cfg_.max_pool_bytes))
@@ -627,11 +631,23 @@ uint64_t TriPoolVMM::pop_fine_handle_locked(
             ++overflow_creates_;
             break;
         }
-        if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) {
-            continue;
-        }
-        if (evict_one_thinking_kv_region_locked(stream, exclude_region_id)) {
-            continue;
+        if (cfg_.prefer_kv_swap_over_expert_evict) {
+            // Unconstrained 40 GB demand-driven mode: swap idle thinking KV to Host Pinned DRAM
+            // BEFORE evicting hot resident `moe_gen` expert layers (which would trigger super->fine
+            // carving + H2D reload penalties), retaining expert eviction strictly as a final OOM backstop.
+            if (evict_one_thinking_kv_region_locked(stream, exclude_region_id)) {
+                continue;
+            }
+            if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) {
+                continue;
+            }
+        } else {
+            if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) {
+                continue;
+            }
+            if (evict_one_thinking_kv_region_locked(stream, exclude_region_id)) {
+                continue;
+            }
         }
         const uint64_t post_evict_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
         const bool over_cap = (cfg_.max_pool_bytes > 0) && ((post_evict_pool_b + min_gran_) > cfg_.max_pool_bytes);

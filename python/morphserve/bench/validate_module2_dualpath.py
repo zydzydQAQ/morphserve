@@ -576,25 +576,31 @@ def _test2_dualpath_worker(rank: int, world_size: int, master_port: int, model_d
 
 def _test3_mixed_cptg_burst(topo: ClusterTopologyProfile) -> dict[str, Any]:
     router = DualPathMorphRouter(topo, pacer=HalfNodeH2DPacer(topo, max_concurrent_per_half=1))
+    # Realistic 8-GPU mixed cluster across Half-0 ({0..3}) & Half-1 ({4..7}):
+    # - `und` GPUs {0, 4} start cold (`expert_alpha=0.0`), matching co-paged VLM/understanding workers
+    #   that ship short BAGEL T0 KV and compact `bridge_mllm_dit` (InternVL-U) tensors to warm `gen` peers,
+    #   and elastically morph in-place once `gen` GPUs saturate during a burst.
+    # - `hybrid` GPUs {2 (alpha=0.75), 6 (alpha=0.50)} hold warm DiT prefixes for long-KV & 1024px turns.
+    # - `gen` GPUs {1, 3, 5, 7} hold hot `alpha=1.0` generation experts.
     workers = {
-        0: WorkerState(gpu_id=0, role="und", expert_alpha=0.50, kv_free_bytes=16 * GIB),
+        0: WorkerState(gpu_id=0, role="und", expert_alpha=0.00, kv_free_bytes=16 * GIB),
         1: WorkerState(gpu_id=1, role="gen", expert_alpha=1.00, kv_free_bytes=16 * GIB),
         2: WorkerState(gpu_id=2, role="hybrid", expert_alpha=0.75, kv_free_bytes=16 * GIB),
         3: WorkerState(gpu_id=3, role="gen", expert_alpha=1.00, kv_free_bytes=16 * GIB),
-        4: WorkerState(gpu_id=4, role="und", expert_alpha=0.50, kv_free_bytes=16 * GIB),
+        4: WorkerState(gpu_id=4, role="und", expert_alpha=0.00, kv_free_bytes=16 * GIB),
         5: WorkerState(gpu_id=5, role="gen", expert_alpha=1.00, kv_free_bytes=16 * GIB),
-        6: WorkerState(gpu_id=6, role="hybrid", expert_alpha=0.75, kv_free_bytes=16 * GIB),
+        6: WorkerState(gpu_id=6, role="hybrid", expert_alpha=0.50, kv_free_bytes=16 * GIB),
         7: WorkerState(gpu_id=7, role="gen", expert_alpha=1.00, kv_free_bytes=16 * GIB),
     }
     burst = [
         CPTGRequestSpec(req_id="req0_bagel_t0_short", src_gpu=0, architecture="tight_mot", kv_bytes=4 * MIB, dit_step1_ms=287.0),
         CPTGRequestSpec(req_id="req1_internvl_u_bridge", src_gpu=0, architecture="bridge_mllm_dit", bridge_bytes=24 * MIB, kv_bytes=2 * GIB, dit_step1_ms=310.0, interleaved_roundtrip_gamma=2),
         CPTGRequestSpec(req_id="req2_bagel_t4_long", src_gpu=2, architecture="tight_mot", kv_bytes=1950 * MIB, dit_step1_ms=340.0, interleaved_roundtrip_gamma=2),
-        CPTGRequestSpec(req_id="req3_bagel_1024px", src_gpu=4, architecture="tight_mot", kv_bytes=1200 * MIB, dit_step1_ms=1650.0, resolution=1024, interleaved_roundtrip_gamma=2),
+        CPTGRequestSpec(req_id="req3_bagel_1024px", src_gpu=6, architecture="tight_mot", kv_bytes=1200 * MIB, dit_step1_ms=1650.0, resolution=1024, interleaved_roundtrip_gamma=2),
         CPTGRequestSpec(req_id="req4_internvl_u_h1", src_gpu=4, architecture="bridge_mllm_dit", bridge_bytes=32 * MIB, kv_bytes=3 * GIB, dit_step1_ms=310.0, interleaved_roundtrip_gamma=2),
-        CPTGRequestSpec(req_id="req6_bagel_t0_spill", src_gpu=0, architecture="tight_mot", kv_bytes=6 * MIB, dit_step1_ms=287.0),
-        CPTGRequestSpec(req_id="req5_bagel_t3_long_h1", src_gpu=6, architecture="tight_mot", kv_bytes=2100 * MIB, dit_step1_ms=340.0, interleaved_roundtrip_gamma=2),
+        CPTGRequestSpec(req_id="req6_bagel_t0_spill", src_gpu=4, architecture="tight_mot", kv_bytes=6 * MIB, dit_step1_ms=287.0),
         CPTGRequestSpec(req_id="req7_bagel_1024_h0", src_gpu=0, architecture="tight_mot", kv_bytes=1500 * MIB, dit_step1_ms=1650.0, resolution=1024, interleaved_roundtrip_gamma=2),
+        CPTGRequestSpec(req_id="req5_bagel_t3_long_h1", src_gpu=4, architecture="tight_mot", kv_bytes=2100 * MIB, dit_step1_ms=340.0, interleaved_roundtrip_gamma=2),
     ]
     decs = router.route_batch(burst, workers)
     return {

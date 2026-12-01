@@ -96,6 +96,7 @@ struct TriPoolVMMConfig {
     double kv_swap_low_watermark = 0.65;
     double kv_swap_min_idle_s = 1.0;
     uint64_t max_pool_bytes = 0;  // 0 = unbounded by soft pool cap
+    bool prefer_kv_swap_over_expert_evict = false;  // Swap idle thinking KV before evicting resident experts
 };
 
 // Instance-owned three-arena Virtual Memory Manager over `PageBackend` (`CudaPageAdapter` / `HostMmapPageAdapter`).

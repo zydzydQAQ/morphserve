@@ -282,6 +282,10 @@ class ClusterRunReport:
     kv_saved_recompute_ms: float = 0.0
     alpha_timeline: list[dict[str, float]] = field(default_factory=list)
     latency_breakdown_ms: dict[str, Any] = field(default_factory=dict)
+    nvml_compute_apps_by_rank: dict[str, Any] = field(default_factory=dict)
+    nvml_max_stray_pid_count: int = 0
+    nvml_max_stray_used_mib: float = 0.0
+    peak_nvml_by_rank_mib: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -3027,9 +3031,28 @@ class MorphServeClusterEngine:
         sm_util_samples: list[float] = []
         mem_util_samples: list[float] = []
         hbm_util_samples: list[float] = []
-        for item in raw_stats:
+        nvml_apps_by_rank: dict[str, Any] = {}
+        peak_nvml_by_rank: dict[str, float] = {}
+        max_stray_pids = 0
+        max_stray_mib = 0.0
+        for g_idx, item in enumerate(raw_stats):
             if isinstance(item, Mapping):
                 st_d = dict(item)
+                rk_key = str(st_d.get("rank", g_idx))
+                if isinstance(st_d.get("peak_nvml_used_mib"), (int, float)):
+                    peak_nvml_by_rank[rk_key] = round(float(st_d["peak_nvml_used_mib"]), 2)
+                if "nvml_compute_apps" in st_d:
+                    stray_cnt = int(st_d.get("nvml_stray_pid_count", 0) or 0)
+                    stray_mib = round(float(st_d.get("nvml_stray_used_mib", 0.0) or 0.0), 2)
+                    max_stray_pids = max(max_stray_pids, stray_cnt)
+                    max_stray_mib = max(max_stray_mib, stray_mib)
+                    nvml_apps_by_rank[rk_key] = {
+                        "worker_pid": int(st_d.get("worker_pid", 0) or 0),
+                        "device": str(st_d.get("nvml_device_selector", "")),
+                        "apps": list(st_d.get("nvml_compute_apps") or ()),
+                        "stray_pid_count": stray_cnt,
+                        "stray_used_mib": stray_mib,
+                    }
                 sm_val = st_d.get("nvml_sm_util_mean_pct")
                 has_sm = isinstance(sm_val, (int, float)) and int(
                     st_d.get("nvml_sm_util_samples", 1 if float(sm_val) > 0.0 else 0)
@@ -3116,6 +3139,12 @@ class MorphServeClusterEngine:
         agg["queue_starvation_promotions_total"] = int(q_starv)
         if "alpha_timeline" not in agg:
             agg["alpha_timeline"] = alpha_timeline
+        if nvml_apps_by_rank:
+            agg["nvml_compute_apps_by_rank"] = nvml_apps_by_rank
+            agg["nvml_max_stray_pid_count"] = int(max_stray_pids)
+            agg["nvml_max_stray_used_mib"] = round(float(max_stray_mib), 2)
+        if peak_nvml_by_rank:
+            agg["peak_nvml_by_rank_mib"] = peak_nvml_by_rank
         return ClusterRunReport.from_dict(agg)
 
     def run_suite(

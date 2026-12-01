@@ -88,6 +88,7 @@ class MsVmmConfigC(ctypes.Structure):
         ("kv_swap_low_watermark", ctypes.c_double),
         ("kv_swap_min_idle_s", ctypes.c_double),
         ("max_pool_bytes", ctypes.c_uint64),
+        ("prefer_kv_swap_over_expert_evict", ctypes.c_int),
     ]
 
 

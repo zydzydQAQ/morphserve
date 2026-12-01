@@ -85,6 +85,7 @@ typedef struct MsVmmConfigC {
     double kv_swap_low_watermark;
     double kv_swap_min_idle_s;
     uint64_t max_pool_bytes;
+    int prefer_kv_swap_over_expert_evict;
 } MsVmmConfigC;
 
 typedef struct ms_vmm_handle ms_vmm_t;

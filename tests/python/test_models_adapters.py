@@ -1776,13 +1776,21 @@ def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swap
         raised = True
     assert raised, "prepare_stream_send MUST raise _NeedsMainThreadRecomputeError for VMM-swapped contexts"
 
-    # 3. `prism_tetriserve_coloc` BAGEL quota budget allocates 1024 MiB fine KV at >=32 GiB.
+    # 3. `prism_tetriserve_coloc` BAGEL quota budget allocates 1024 MiB fine KV + honest CUDA/NCCL reserve at >=32 GiB.
     ov_p, bud_p = WorkerBudgetPlanner.compute_bagel_quota_overrides(
         "prism_tetriserve_coloc", num_gpus=8, constrained_gib=34.0
     )
     assert ov_p["fine_kv_pool_mib"] == 1024
     assert ov_p["allow_vmm_overflow"] is False
-    assert abs((bud_p["vmm_physical_pool_mib"] + bud_p["runtime_pytorch_budget_mib"]) - 34816.0) < 1e-3
+    assert bud_p["cuda_nccl_reserve_mib"] == 1536.0
+    assert bud_p["runtime_total_nvml_budget_mib"] == 34816.0
+    assert (
+        abs(
+            (bud_p["vmm_physical_pool_mib"] + bud_p["runtime_pytorch_budget_mib"] + bud_p["cuda_nccl_reserve_mib"])
+            - 34816.0
+        )
+        < 1e-3
+    )
 
 
 def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
@@ -1873,11 +1881,12 @@ def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
 
 def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     """Verify unconstrained 40 GB BAGEL aligns `super_pool_mib` to exact `moe_gen` mirror footprint
-    (12,544 MiB), pre-warms 3,584 MiB fine KV (3,072 MiB symmetrically for `prism_tetriserve_coloc`),
-    reserves 5.5 GiB for PyTorch+NCCL outside `max_pool_b`, and leaves 34 GiB quota untouched."""
+    (12,544 MiB), pre-warms 5,632 MiB fine KV (4,096 MiB for `prism_tetriserve_coloc`), applies
+    0.92/0.80 watermarks + `prefer_kv_swap_over_expert_evict=True`, and enforces NVML-honest 34 GiB
+    quotas (`12,544` super + `512` fine + `1,536` CUDA/NCCL reserve for VMM; `1,408` for non-VMM)."""
     import torch
     import morphserve.models.bagel_adapter as bagel_mod
-    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.engine.config import EnginePolicyConfig, WorkerBudgetPlanner
     from morphserve.models.bagel_adapter import BagelCPTGAdapter, MIB
 
     captured: list[dict[str, Any]] = []
@@ -1905,14 +1914,24 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
         def enable_shared_prefix_cfg(self, **kwargs: Any) -> None:
             pass
 
-    def _run_plan(policy_name: str, *, with_pager: bool, free_mib: int, quota_mib: float | None = None) -> dict[str, Any]:
+    def _run_plan(
+        policy_name: str,
+        *,
+        with_pager: bool,
+        free_mib: int,
+        quota_gib: float | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         ov: dict[str, Any] = {"preemption_mode": "non_preemptive"}
-        if quota_mib is not None:
-            ov["gpu_memory_quota_mib"] = float(quota_mib)
+        if quota_gib is not None:
+            q_ov, _ = WorkerBudgetPlanner.compute_bagel_quota_overrides(
+                policy_name, num_gpus=8, constrained_gib=quota_gib
+            )
+            ov.update(q_ov)
         pol = EnginePolicyConfig.from_preset(policy_name, num_gpus=8, **ov)
         ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
         ad.policy = pol
         ad.rank = 0
+        ad.cuda_device_index = 0
         ad.device = torch.device("cuda:0")
         ad.pager = _FakePager() if with_pager else None
         ad.interceptor = _FakeInterceptor()
@@ -1926,6 +1945,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
         ad._vmm_physical_pool_mib = lambda: float(ad._vmm_initial_pool_mib)  # type: ignore[method-assign]
         ad.reported_kv_free_bytes = lambda: 0  # type: ignore[method-assign]
 
+        captured.clear()
         orig_vmm = bagel_mod.TriPoolVMM
         orig_avail = torch.cuda.is_available
         orig_mem_info = torch.cuda.mem_get_info
@@ -1942,7 +1962,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = lambda f, d=None: None  # type: ignore[assignment]
             ad.bind_runtime_resources()
-            return dict(ad._memory_plan)
+            return dict(ad._memory_plan), (dict(captured[-1]) if captured else {})
         finally:
             bagel_mod.TriPoolVMM = orig_vmm  # type: ignore[assignment]
             torch.cuda.is_available = orig_avail  # type: ignore[assignment]
@@ -1952,25 +1972,236 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = orig_set_frac  # type: ignore[assignment]
 
-    # 1. Unconstrained 40 GB MorphServe: exact 12,544 MiB super + 3,584 MiB warm fine + 5.5 GiB PT/NCCL headroom.
-    plan_ms = _run_plan("morphserve", with_pager=True, free_mib=24320)
+    # 1. Unconstrained 40 GB MorphServe: exact 12,544 MiB super + 5,632 MiB warm fine + 4,864 MiB PT/NCCL reserve.
+    plan_ms, vmm_ms = _run_plan("morphserve", with_pager=True, free_mib=24320)
     assert plan_ms["quota_constrained"] is False
     assert plan_ms["super_pool_mib"] == 12544
-    assert plan_ms["fine_kv_pool_mib"] == 3584
-    assert plan_ms["vmm_physical_pool_mib"] == 16128
-    assert plan_ms["max_pool_mib"] == pytest.approx(24320 - (4608 + 1024), abs=1.0)
+    assert plan_ms["fine_kv_pool_mib"] == 5632
+    assert plan_ms["vmm_physical_pool_mib"] == 18176
+    assert plan_ms["pt_reserve_mib"] == 4096
+    assert plan_ms["nccl_reserve_mib"] == 768
+    assert plan_ms["max_pool_mib"] == pytest.approx(24320 - (4096 + 768), abs=1.0)
     assert plan_ms["allow_overflow"] is True
+    assert plan_ms["kv_swap_high_watermark"] == 0.92
+    assert plan_ms["kv_swap_low_watermark"] == 0.80
+    assert plan_ms["kv_swap_min_idle_s"] == 2.0
+    assert plan_ms["prefer_kv_swap_over_expert_evict"] is True
+    assert vmm_ms["prefer_kv_swap_over_expert_evict"] is True
 
-    # 2. Unconstrained 40 GB Prism+TetriServe (`kv_vmm_only`): symmetric 3,072 MiB warm fine floor.
-    plan_prism = _run_plan("prism_tetriserve_coloc", with_pager=False, free_mib=11800)
+    # 2. Unconstrained 40 GB Prism+TetriServe (`kv_vmm_only`): symmetric 4,096 MiB warm fine floor.
+    plan_prism, vmm_prism = _run_plan("prism_tetriserve_coloc", with_pager=False, free_mib=11800)
     assert plan_prism["quota_constrained"] is False
     assert plan_prism["super_pool_mib"] == 0
-    assert plan_prism["fine_kv_pool_mib"] == 3072
+    assert plan_prism["fine_kv_pool_mib"] == 4096
     assert plan_prism["allow_overflow"] is True
+    assert plan_prism["prefer_kv_swap_over_expert_evict"] is False
+    assert vmm_prism["prefer_kv_swap_over_expert_evict"] is False
 
-    # 3. Explicit 34 GiB BAGEL quota remains 100% isolated (`allow_overflow=False`, 14,336 MiB super pool).
-    plan_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_mib=34816.0)
+    # 3. Explicit 34 GiB BAGEL MorphServe quota: exact 12,544 MiB super + 512 MiB fine + 1,536 MiB CUDA/NCCL reserve.
+    plan_q34, vmm_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=34.0)
     assert plan_q34["quota_constrained"] is True
     assert plan_q34["allow_overflow"] is False
-    assert plan_q34["super_pool_mib"] == 14336
-    assert plan_q34["fine_kv_pool_mib"] == 256
+    assert plan_q34["super_pool_mib"] == 12544
+    assert plan_q34["fine_kv_pool_mib"] == 512
+    assert plan_q34["vmm_physical_pool_mib"] == 13056
+    assert plan_q34["cuda_nccl_reserve_mib"] == 1536.0
+    assert plan_q34["pytorch_cap_mib"] == pytest.approx(34816.0 - 13056.0 - 1536.0, abs=0.1)
+    assert plan_q34["prefer_kv_swap_over_expert_evict"] is False
+    assert vmm_q34["prefer_kv_swap_over_expert_evict"] is False
+
+    # 4. Explicit 34 GiB non-VMM baseline (`monolithic_dp`): symmetric 1,408 MiB CUDA/NCCL reserve.
+    plan_mono34, vmm_mono34 = _run_plan("monolithic_dp", with_pager=False, free_mib=11800, quota_gib=34.0)
+    assert plan_mono34["quota_constrained"] is True
+    assert plan_mono34["vmm_physical_pool_mib"] == 0
+    assert plan_mono34["cuda_nccl_reserve_mib"] == 1408.0
+    assert plan_mono34["pytorch_cap_mib"] == pytest.approx(34816.0 - 1408.0, abs=0.1)
+    assert vmm_mono34 == {}
+
+
+def test_tripool_transient_scope_preserves_cloner_default_pool_peak() -> None:
+    """Verify P0-2(d): `TriPoolVMM.run_in_transient_scope` clears ONLY Arena-2 MemPool double-count
+    strictly BEFORE `cloner(pooled_out)` and NEVER erases real default-pool peaks incurred during `cloner`."""
+    from contextlib import contextmanager
+    import morphserve.vmm.tripool as tripool_mod
+
+    state = {
+        "cur_default_mib": 100.0,
+        "peak_default_mib": 100.0,
+        "recorded_hwm_mib": 0.0,
+        "resets": 0,
+        "events": [],
+    }
+
+    class _FakeCuda:
+        @staticmethod
+        def is_available() -> bool:
+            return True
+
+        @staticmethod
+        def set_per_process_memory_fraction(frac: float, dev: int) -> None:
+            state["events"].append(("set_frac", float(frac)))
+
+        @staticmethod
+        def MemPool(_alloc: Any) -> object:
+            return object()
+
+        @staticmethod
+        @contextmanager
+        def use_mem_pool(_pool: Any):
+            state["events"].append(("enter_pool", True))
+            try:
+                yield
+            finally:
+                state["events"].append(("exit_pool", True))
+
+        @staticmethod
+        def empty_cache() -> None:
+            state["events"].append(("empty_cache", True))
+
+        @staticmethod
+        def reset_peak_memory_stats(_dev: int) -> None:
+            state["resets"] += 1
+            state["events"].append(("reset_peak", state["resets"]))
+            state["peak_default_mib"] = state["cur_default_mib"]
+
+    class _FakeTorch:
+        cuda = _FakeCuda
+
+    class _FakeLib:
+        @staticmethod
+        def ms_vmm_scope_begin(_h: Any) -> int:
+            return 0
+
+        @staticmethod
+        def ms_vmm_scope_end(_h: Any, _s: Any) -> int:
+            return 0
+
+    class _FakePluggable:
+        @staticmethod
+        def allocator() -> object:
+            return object()
+
+    def _update_hwm() -> None:
+        state["events"].append(("update_hwm", float(state["peak_default_mib"])))
+        state["recorded_hwm_mib"] = max(float(state["recorded_hwm_mib"]), float(state["peak_default_mib"]))
+
+    vmm = tripool_mod.TriPoolVMM.__new__(tripool_mod.TriPoolVMM)
+    vmm.lib = _FakeLib()
+    vmm._handle = 1
+    vmm.device = 0
+    vmm._pluggable = _FakePluggable()
+    vmm._pt_quota_fraction = 0.50
+    vmm._pre_scope_hwm_cb = _update_hwm
+    vmm._scope_depth = 0
+    vmm._raw_transient_frames = []
+    vmm._current_stream_ptr = lambda: 0  # type: ignore[method-assign]
+    vmm.maybe_evict_thinking_kv_on_high_watermark = lambda **kw: 0  # type: ignore[method-assign]
+    vmm._release_raw_transient_frame = lambda popped, sp: None  # type: ignore[method-assign]
+    vmm._torch_cuda_ready = lambda: True  # type: ignore[method-assign]
+
+    def _fn_arena2_spike() -> str:
+        # Arena-2 MemPool allocation inflates PyTorch's reported peak to 5000 MiB (double-counted).
+        state["peak_default_mib"] = 5000.0
+        state["events"].append(("fn", True))
+        return "pooled"
+
+    def _cloner_default_spike(x: str) -> str:
+        # Real default-pool transient spike during clone (600 MiB) then settles to 110 MiB.
+        state["cur_default_mib"] = 600.0
+        state["peak_default_mib"] = max(state["peak_default_mib"], 600.0)
+        state["cur_default_mib"] = 110.0
+        state["events"].append(("clone", True))
+        return f"cloned:{x}"
+
+    orig_torch = tripool_mod._TORCH
+    tripool_mod._TORCH = _FakeTorch
+    try:
+        out = vmm.run_in_transient_scope(_fn_arena2_spike, clone_fn=_cloner_default_spike)
+        assert out == "cloned:pooled"
+    finally:
+        tripool_mod._TORCH = orig_torch
+
+    # 1. `reset_peak_memory_stats` must execute strictly ONCE, strictly BEFORE `cloner`, NEVER after `cloner`.
+    assert state["resets"] == 1
+    idx_exit = state["events"].index(("exit_pool", True))
+    idx_restore = state["events"].index(("set_frac", 0.50))
+    idx_reset = state["events"].index(("reset_peak", 1))
+    idx_clone = state["events"].index(("clone", True))
+    assert idx_exit < idx_restore < idx_reset < idx_clone, f"bad ordering: {state['events']}"
+    # 2. Recorded default-pool HWM must equal the 600 MiB cloner spike (neither 5000 MiB MemPool nor erased 110 MiB).
+    assert state["recorded_hwm_mib"] == 600.0
+    assert state["peak_default_mib"] == 600.0
+
+    # 3. Exception inside `fn()` before `cloner` must still scrub the Arena-2 double-count peak cleanly.
+    state["cur_default_mib"] = 120.0
+    state["peak_default_mib"] = 120.0
+    state["recorded_hwm_mib"] = 0.0
+    state["resets"] = 0
+    state["events"].clear()
+
+    def _fn_fail() -> str:
+        state["peak_default_mib"] = 4800.0
+        raise RuntimeError("boom inside Arena-2")
+
+    tripool_mod._TORCH = _FakeTorch
+    try:
+        with pytest.raises(RuntimeError, match="boom inside Arena-2"):
+            vmm.run_in_transient_scope(_fn_fail, clone_fn=lambda x: x)
+    finally:
+        tripool_mod._TORCH = orig_torch
+    assert state["resets"] == 1
+    assert state["recorded_hwm_mib"] == 120.0
+    assert state["peak_default_mib"] == 120.0
+
+
+def test_worker_gpu_isolation_and_nvml_compute_app_audit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify P0-2(a): per-worker `CUDA_VISIBLE_DEVICES` isolation, pacer topology under `dev_cnt=1`,
+    and `_GpuNvmlPoller` per-PID compute-app stray-context telemetry."""
+    from morphserve.engine.worker_proc import _build_local_pacer_topology, _resolve_worker_cuda_visible_device
+    from morphserve.models.base import _GpuNvmlPoller
+    from morphserve.router.topology import ClusterTopologyProfile
+
+    assert _resolve_worker_cuda_visible_device("", 0) == "0"
+    assert _resolve_worker_cuda_visible_device("", 5) == "5"
+    assert _resolve_worker_cuda_visible_device("4,5,6,7", 2) == "6"
+    assert _resolve_worker_cuda_visible_device("GPU-aaa,GPU-bbb,GPU-ccc", 1) == "GPU-bbb"
+    assert _resolve_worker_cuda_visible_device("GPU-solo", 3) == "GPU-solo"
+
+    topo = ClusterTopologyProfile.a100_pcie_8gpu_default()
+    p_topo = _build_local_pacer_topology(topo, global_rank=5, eff_gpn=8, dev_cnt=1)
+    assert p_topo.num_gpus == 1
+    assert p_topo.half_group_of(0).group_id == topo.half_group_of(5).group_id
+    assert p_topo.half_group_of(0).numa_node == topo.half_group_of(5).numa_node
+
+    poller = _GpuNvmlPoller.__new__(_GpuNvmlPoller)
+    poller.rank = 5
+    poller.device = "cuda:0"
+    poller._lock = threading.Lock()
+    poller._selector_kind = "index"
+    poller._selector_value = 5
+    poller._peak_compute_apps = []
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "5")
+    assert poller._resolve_device_selector() == ("index", 5)
+    poller.device = "cuda"
+    assert poller._resolve_device_selector() == ("index", 5)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-deadbeef")
+    assert poller._resolve_device_selector() == ("uuid", "GPU-deadbeef")
+
+    # Clean isolated GPU: single PID == worker_pid -> 0 stray contexts.
+    poller.query_compute_processes = lambda: [{"pid": 4242, "used_mib": 32100.0}]  # type: ignore[method-assign]
+    clean = poller.compute_apps_summary(worker_pid=4242)
+    assert clean["nvml_compute_app_count"] == 1
+    assert clean["nvml_stray_pid_count"] == 0
+    assert clean["nvml_stray_used_mib"] == 0.0
+
+    # Stray-context GPU-0 failure signature: 2 foreign worker PIDs holding 496 MiB each.
+    poller._peak_compute_apps = [
+        {"pid": 4242, "used_mib": 32100.0},
+        {"pid": 4243, "used_mib": 496.0},
+        {"pid": 4244, "used_mib": 496.0},
+    ]
+    dirty = poller.compute_apps_summary(worker_pid=4242)
+    assert dirty["nvml_compute_app_count"] == 3
+    assert dirty["nvml_stray_pid_count"] == 2
+    assert dirty["nvml_stray_used_mib"] == 992.0

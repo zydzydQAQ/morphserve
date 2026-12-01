@@ -957,6 +957,67 @@ void test_transient_bundles_before_expert_evict_and_expert_super_reserve() {
     }
 }
 
+void test_prefer_kv_swap_over_expert_evict_and_consistent_kv_budget() {
+    TriPoolVMMConfig cfg;
+    cfg.device = 0;
+    cfg.super_pool_mib = 16;   // 2 x 8 MiB super handles (exact fit for 2 resident expert layers)
+    cfg.fine_kv_pool_mib = 4;  // 2 x 2 MiB fine pages
+    cfg.super_handle_mib = 8;
+    cfg.transient_va_gib = 1;
+    cfg.kv_va_gib = 1;
+    cfg.allow_overflow = true;
+    cfg.max_pool_bytes = 26 * kMiB;  // +6 MiB fine overflow headroom
+    cfg.prefer_kv_swap_over_expert_evict = true;
+    cfg.simulated = true;
+    cfg.materialize_sim_va = true;
+
+    auto vmm = TriPoolVMM::create(cfg);
+    const int eid = vmm->expert_register(2, 8, nullptr, 0);
+    MS_EXPECT(eid >= 0);
+    MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 2) == 0);
+    MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+
+    // With `prefer_kv_swap_over_expert_evict=true`, AR and DiT KV budgets agree (no AR->DiT watermark cliff).
+    MS_EXPECT(vmm->kv_free_bytes(/*for_dit=*/false, 8 * kMiB) == 10 * kMiB);
+    MS_EXPECT(vmm->kv_free_bytes(/*for_dit=*/true, 8 * kMiB) == 10 * kMiB);
+
+    const uint64_t sid_think = vmm->kv_session_create();
+    const int32_t rid_think = vmm->kv_region_alloc(4 * kMiB, sid_think);
+    MS_EXPECT(vmm->kv_region_ensure(rid_think, 4 * kMiB, nullptr) != 0);
+    const size_t valid_4m = 4 * kMiB;
+    MS_EXPECT(vmm->kv_session_mark_thinking(sid_think, &rid_think, &valid_4m, 1, false, nullptr) == 0);
+
+    // Grow active KV to 6 MiB -> fills remaining 6 MiB headroom up to `max_pool_bytes` cleanly.
+    const uint64_t sid_act = vmm->kv_session_create();
+    const int32_t rid_act = vmm->kv_region_alloc(16 * kMiB, sid_act);
+    MS_EXPECT(vmm->kv_region_ensure(rid_act, 6 * kMiB, nullptr) != 0);
+    MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+
+    // Exceeding `max_pool_bytes` by 4 MiB MUST swap out the thinking KV region BEFORE evicting
+    // any resident Arena-0 expert layers or carving super handles.
+    MS_EXPECT(vmm->kv_region_ensure(rid_act, 10 * kMiB, nullptr) != 0);
+    MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+    UnifiedVmmStatsPod st_swap{};
+    vmm->get_stats(&st_swap);
+    MS_EXPECT(st_swap.kv_swap_outs_total >= 1);
+    MS_EXPECT(st_swap.expert_auto_evictions_for_kv == 0);
+    MS_EXPECT(st_swap.super_to_fine_carves == 0);
+    MS_EXPECT(st_swap.pool_total_bytes == 26 * kMiB);
+
+    // Once no thinking KV remains, further growth still falls back to tail expert eviction cleanly.
+    MS_EXPECT(vmm->kv_region_ensure(rid_act, 14 * kMiB, nullptr) != 0);
+    MS_EXPECT(vmm->expert_resident_count(eid) == 1);
+    UnifiedVmmStatsPod st_fallback{};
+    vmm->get_stats(&st_fallback);
+    MS_EXPECT(st_fallback.expert_auto_evictions_for_kv == 1);
+
+    MS_EXPECT(vmm->kv_region_free(rid_act, nullptr) == 0);
+    MS_EXPECT(vmm->kv_region_free(rid_think, nullptr) == 0);
+    vmm->kv_session_destroy(sid_act);
+    vmm->kv_session_destroy(sid_think);
+    MS_EXPECT(vmm->shutdown() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -969,6 +1030,7 @@ int main() {
     test_oom_exceptions_strict_and_capped();
     test_lru_multibank_eviction_and_release_free_overflow();
     test_transient_bundles_before_expert_evict_and_expert_super_reserve();
+    test_prefer_kv_swap_over_expert_evict_and_consistent_kv_budget();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] test_tripool_vmm (" << g_failures << " check(s) failed)\n";

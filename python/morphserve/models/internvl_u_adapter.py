@@ -356,8 +356,10 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         *,
         pipeline: Any | None = None,
         device: Any | None = None,
+        device_index: int | None = None,
     ) -> None:
         self.rank = int(rank)
+        self.cuda_device_index = int(self.rank if device_index is None else device_index)
         self.policy = policy
         self.model_dir = Path(model_dir) if model_dir is not None else Path(".")
         self.bench_root = Path(bench_root) if bench_root is not None else Path(".")
@@ -370,12 +372,16 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
 
         if device is not None:
             self.device = device
+            if getattr(device, "index", None) is not None:
+                self.cuda_device_index = int(device.index)
         elif pipeline is not None and getattr(pipeline, "device", None) is not None:
             self.device = pipeline.device
+            if getattr(self.device, "index", None) is not None:
+                self.cuda_device_index = int(self.device.index)
         else:
             import torch
 
-            self.device = torch.device(f"cuda:{self.rank}")
+            self.device = torch.device(f"cuda:{self.cuda_device_index}")
 
         is_static_fission = policy.routing_mode in ("static_nccl_fission", "twostage_shm")
         raw_frac = getattr(policy, "gpu_memory_fraction", None)
@@ -410,7 +416,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             self.pipe = load_internvlu_pipeline(
                 self.model_dir,
                 vendor_dir=vendor_p,
-                device_index=self.rank,
+                device_index=self.cuda_device_index,
                 defer_decoder_gpu=defer_decoder,
                 defer_vlm_gpu=copage_vlm,
                 drop_vlm_on_load=drop_vlm,
@@ -529,7 +535,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
 
             self._vmm_initial_pool_mib = float(plan["vmm_physical_pool_mib"])
             self.vmm = TriPoolVMM(
-                device=self.rank,
+                device=self.cuda_device_index,
                 super_pool_mib=int(plan["super_pool_mib"]),
                 fine_kv_pool_mib=int(plan["fine_kv_pool_mib"]),
                 super_handle_mib=int(self.policy.super_handle_mib),

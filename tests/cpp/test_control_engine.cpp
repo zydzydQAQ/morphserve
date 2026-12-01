@@ -716,6 +716,39 @@ void test_worker_budget_planner() {
         {"vmm_overflow_creates", 1},
     };
     MS_CHECK(!WorkerBudgetPlanner::verify_internvlu_memory_quota(ovf_rep, pol_12g, 12.0).at("within_quota").get<bool>());
+
+    // Hardware NVML ceiling must be enforced jointly with `combined_physical_mib`.
+    const nlohmann::json nvml_ok_rep = {
+        {"peak_pytorch_reserved_mib", 5100.0},
+        {"vmm_physical_pool_mib", 6688.0},
+        {"peak_nvml_used_mib", 12200.0},
+        {"vmm_overflow_creates", 0},
+    };
+    const auto v_nvml_ok = WorkerBudgetPlanner::verify_internvlu_memory_quota(nvml_ok_rep, pol_12g, 12.0);
+    MS_CHECK(v_nvml_ok.at("within_quota").get<bool>());
+    MS_CHECK(v_nvml_ok.at("nvml_within_quota").get<bool>());
+    MS_CHECK(std::abs(v_nvml_ok.at("peak_nvml_used_mib").get<double>() - 12200.0) < 1e-6);
+
+    const nlohmann::json nvml_breach_rep = {
+        {"peak_pytorch_reserved_mib", 5100.0},
+        {"vmm_physical_pool_mib", 6688.0},
+        {"peak_nvml_used_mib", 12800.0},
+        {"vmm_overflow_creates", 0},
+    };
+    const auto v_nvml_bad = WorkerBudgetPlanner::verify_internvlu_memory_quota(nvml_breach_rep, pol_12g, 12.0);
+    MS_CHECK(!v_nvml_bad.at("within_quota").get<bool>());
+    MS_CHECK(!v_nvml_bad.at("nvml_within_quota").get<bool>());
+    MS_CHECK(std::abs(v_nvml_bad.at("peak_nvml_used_mib").get<double>() - 12800.0) < 1e-6);
+
+    const nlohmann::json nvml_alias_breach_rep = {
+        {"peak_pytorch_reserved_mib", 5100.0},
+        {"vmm_physical_pool_mib", 6688.0},
+        {"nvml_peak_used_mib", 12500.0},
+        {"vmm_overflow_creates", 0},
+    };
+    const auto v_nvml_alias = WorkerBudgetPlanner::verify_internvlu_memory_quota(nvml_alias_breach_rep, pol_12g, 12.0);
+    MS_CHECK(!v_nvml_alias.at("within_quota").get<bool>());
+    MS_CHECK(!v_nvml_alias.at("nvml_within_quota").get<bool>());
 }
 
 void test_morph_control_engine_transitions_slos_and_aggregation() {

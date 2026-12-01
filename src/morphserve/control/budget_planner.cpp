@@ -251,13 +251,23 @@ nlohmann::json WorkerBudgetPlanner::verify_internvlu_memory_quota(
         combined_physical_mib = pytorch_reserved_mib;
     }
 
+    double peak_nvml_used_mib = 0.0;
+    for (const char* key : {"peak_nvml_used_mib", "nvml_peak_used_mib"}) {
+        if (run_result.contains(key) && run_result[key].is_number()) {
+            peak_nvml_used_mib = round_2(run_result[key].get<double>());
+            break;
+        }
+    }
+    const bool nvml_ok = (peak_nvml_used_mib <= 0.0) || (peak_nvml_used_mib <= quota_limit_mib);
     const bool overflow_ok = (!policy.use_tripool_vmm) || (run_result.value("vmm_overflow_creates", 0) == 0);
     return {
         {"quota_limit_mib", quota_limit_mib},
         {"pytorch_peak_reserved_mib", pytorch_reserved_mib},
         {"vmm_physical_pool_mib", vmm_physical_pool_mib},
         {"combined_physical_mib", combined_physical_mib},
-        {"within_quota", (combined_physical_mib <= quota_limit_mib) && overflow_ok},
+        {"peak_nvml_used_mib", peak_nvml_used_mib},
+        {"nvml_within_quota", nvml_ok},
+        {"within_quota", (combined_physical_mib <= quota_limit_mib) && nvml_ok && overflow_ok},
     };
 }
 

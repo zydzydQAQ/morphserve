@@ -305,6 +305,7 @@ ms_vmm_t* ms_vmm_create(const MsVmmConfigC* cfg) {
         c.kv_swap_low_watermark = (cfg->kv_swap_low_watermark > 0.0) ? cfg->kv_swap_low_watermark : 0.65;
         c.kv_swap_min_idle_s = cfg->kv_swap_min_idle_s;
         c.max_pool_bytes = cfg->max_pool_bytes;
+        c.prefer_kv_swap_over_expert_evict = (cfg->prefer_kv_swap_over_expert_evict != 0);
         auto inst = morphserve::vmm::TriPoolVMM::create(c);
         return new ms_vmm_handle{std::move(inst)};
     }

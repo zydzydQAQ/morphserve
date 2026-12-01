@@ -378,6 +378,21 @@ def build_static_split_configs(num_gpus: int = 8, **overrides: Any) -> list[tupl
     return _parse_named_policy_list(raw)
 
 
+def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:
+    """Empirically grounded non-PyTorch CUDA/cuBLAS/cuDNN/NCCL (+ VMM metadata) reserve for BAGEL quotas.
+
+    Once per-worker `CUDA_VISIBLE_DEVICES` isolation eliminates multi-worker GPU-0 context bloat,
+    measured non-PyTorch NVML overhead on 8xA100 is ~1,110-1,240 MiB without VMM and ~1,360 MiB
+    with TriPool-VMM + host-mirror pinning. Deducting 1,408 MiB (non-VMM) / 1,536 MiB (VMM) on 8 GPUs
+    (896 / 1,024 MiB on 1 GPU, +32 MiB/GPU above 8 GPUs) keeps hardware NVML strictly <= quota_limit_mib.
+    """
+    n = max(1, int(num_gpus))
+    if n < 2:
+        return 1024.0 if use_tripool_vmm else 896.0
+    base = 1536.0 if use_tripool_vmm else 1408.0
+    return float(base + 32.0 * max(0, n - 8))
+
+
 class WorkerBudgetPlanner:
     """Public Python adapter over C++17 `morphserve::control::WorkerBudgetPlanner` (`ms_budget_*`)."""
 
@@ -474,36 +489,49 @@ class WorkerBudgetPlanner:
             "gpu_memory_quota_mib": quota_mib,
         }
         if policy_name in ("morphserve", "morphserve_kv_recompute"):
-            super_mib = 14336
+            # Exact BAGEL `moe_gen` mirror footprint: 28 layers x 448 MiB = 12,544 MiB (12.25 GiB).
+            super_mib = 12544
             fine_mib = 512 if quota_mib <= 35840.0 else 1024
             vmm_mib = float(super_mib + fine_mib)
+            reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=True)
+            pt_budget_mib = round(max(0.0, quota_mib - vmm_mib - reserve_mib), 2)
             overrides["super_pool_mib"] = super_mib
             overrides["fine_kv_pool_mib"] = fine_mib
             overrides["allow_vmm_overflow"] = False
             budget = {
                 "quota_limit_mib": quota_mib,
                 "vmm_physical_pool_mib": vmm_mib,
-                "runtime_pytorch_budget_mib": round(max(0.0, quota_mib - vmm_mib), 2),
-                "runtime_combined_budget_mib": quota_mib,
+                "cuda_nccl_reserve_mib": round(reserve_mib, 2),
+                "runtime_pytorch_budget_mib": pt_budget_mib,
+                "runtime_combined_budget_mib": round(pt_budget_mib + vmm_mib, 2),
+                "runtime_total_nvml_budget_mib": quota_mib,
             }
             return overrides, budget
         if policy_name == "prism_tetriserve_coloc":
             fine_mib = 1024 if quota_mib >= 32768.0 else 512
+            reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=True)
+            pt_budget_mib = round(max(0.0, quota_mib - float(fine_mib) - reserve_mib), 2)
             overrides["super_pool_mib"] = 0
             overrides["fine_kv_pool_mib"] = fine_mib
             overrides["allow_vmm_overflow"] = False
             budget = {
                 "quota_limit_mib": quota_mib,
                 "vmm_physical_pool_mib": float(fine_mib),
-                "runtime_pytorch_budget_mib": round(max(0.0, quota_mib - float(fine_mib)), 2),
-                "runtime_combined_budget_mib": quota_mib,
+                "cuda_nccl_reserve_mib": round(reserve_mib, 2),
+                "runtime_pytorch_budget_mib": pt_budget_mib,
+                "runtime_combined_budget_mib": round(pt_budget_mib + float(fine_mib), 2),
+                "runtime_total_nvml_budget_mib": quota_mib,
             }
             return overrides, budget
+        reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=False)
+        pt_budget_mib = round(max(0.0, quota_mib - reserve_mib), 2)
         budget = {
             "quota_limit_mib": quota_mib,
             "vmm_physical_pool_mib": 0.0,
-            "runtime_pytorch_budget_mib": quota_mib,
-            "runtime_combined_budget_mib": quota_mib,
+            "cuda_nccl_reserve_mib": round(reserve_mib, 2),
+            "runtime_pytorch_budget_mib": pt_budget_mib,
+            "runtime_combined_budget_mib": pt_budget_mib,
+            "runtime_total_nvml_budget_mib": quota_mib,
         }
         return overrides, budget
 
@@ -514,7 +542,7 @@ class WorkerBudgetPlanner:
         *,
         constrained_gib: float = 32.0,
     ) -> dict[str, Any]:
-        """Audit observed `PyTorch peak_reserved_mib + TriPool-VMM physical_pool_mib <= quota_limit_mib` for BAGEL."""
+        """Audit observed `combined_physical_mib <= quota_limit_mib` AND `peak_nvml_used_mib <= quota_limit_mib`."""
         return WorkerBudgetPlanner.verify_internvlu_memory_quota(
             run_result=run_result,
             policy=policy,
@@ -530,6 +558,7 @@ __all__ = [
     "VALID_POLICIES",
     "VARIANT_POLICIES",
     "WorkerBudgetPlanner",
+    "bagel_quota_cuda_reserve_mib",
     "build_ablation_configs",
     "build_static_split_configs",
 ]

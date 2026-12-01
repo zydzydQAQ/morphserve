@@ -1458,3 +1458,49 @@ def test_scale_arrivals_sparse_phases_and_zero_deltas() -> None:
     assert offs_zero[-1] == 240.0
     assert len(set(offs_zero)) == 60, "all-zero deltas must not collapse timestamps to block midpoints"
     assert all(offs_zero[i] < offs_zero[i + 1] for i in range(len(offs_zero) - 1))
+
+
+def test_validate_module2_test3_mixed_cptg_burst_passes_on_default_and_live_a100_topology() -> None:
+    """Verify P1-3: `validate_module2_dualpath._test3_mixed_cptg_burst` cleanly exercises both Path A
+    (`state_ship`) and Path B (`in_place_morph`) across all 8 GPUs on both default and live A100 topologies."""
+    from morphserve.bench.validate_module2_dualpath import _test3_mixed_cptg_burst
+    from morphserve.router.topology import ClusterTopologyProfile, PcieHalfGroup
+
+    live_a100_topo = ClusterTopologyProfile(
+        num_gpus=8,
+        gpu_names=["NVIDIA A100-PCIE-40GB"] * 8,
+        half_groups=[
+            PcieHalfGroup(group_id=0, numa_node=0, gpu_ids=(0, 1, 2, 3), aggregate_h2d_gbps=12.4, solo_h2d_gbps=11.85),
+            PcieHalfGroup(group_id=1, numa_node=1, gpu_ids=(4, 5, 6, 7), aggregate_h2d_gbps=12.4, solo_h2d_gbps=11.85),
+        ],
+        p2p_bw_gbps=[
+            [0.0, 9.11, 9.84, 9.11, 9.98, 9.11, 9.97, 9.10],
+            [9.84, 0.0, 9.84, 9.11, 9.97, 9.10, 9.97, 9.10],
+            [9.84, 9.11, 0.0, 9.11, 9.98, 9.10, 9.95, 9.10],
+            [9.84, 9.11, 9.84, 0.0, 9.96, 9.11, 9.97, 9.10],
+            [9.98, 9.11, 9.98, 9.10, 0.0, 9.11, 9.86, 9.11],
+            [9.98, 9.10, 9.97, 9.11, 9.85, 0.0, 9.85, 9.11],
+            [9.96, 9.10, 9.97, 9.10, 9.86, 9.11, 0.0, 9.11],
+            [9.98, 9.10, 9.97, 9.11, 9.86, 9.11, 9.86, 0.0],
+        ],
+        intra_half_p2p_cap_gbps=19.67,
+        cross_half_p2p_cap_gbps=9.98,
+        inter_node_p2p_cap_gbps=11.5,
+        gpus_per_node=8,
+        intra_node_handoff_ms=3.0,
+        inter_node_handoff_ms=8.0,
+    )
+
+    for label, topo in (
+        ("default_a100", ClusterTopologyProfile.a100_pcie_8gpu_default()),
+        ("live_a100", live_a100_topo),
+    ):
+        t3 = _test3_mixed_cptg_burst(topo)
+        assert t3["bridge_all_shipped"] is True, f"{label}: {t3}"
+        assert t3["short_all_shipped"] is True, f"{label}: {t3}"
+        assert t3["long_and_1024_all_in_place"] is True, f"{label}: {t3}"
+        decs = t3["decisions"]
+        assert len(decs) == 8
+        assert len({d["dst_gpu"] for d in decs}) == 8, f"{label}: expected all 8 GPUs utilized: {decs}"
+        assert any(d["path"] == "state_ship" for d in decs)
+        assert any(d["path"] == "in_place_morph" for d in decs)

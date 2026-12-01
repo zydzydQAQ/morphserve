@@ -316,6 +316,7 @@ class TriPoolVMM:
         kv_swap_low_watermark: float = 0.65,
         kv_swap_min_idle_s: float = 1.0,
         max_pool_bytes: int | None = None,
+        prefer_kv_swap_over_expert_evict: bool = False,
         init_torch_cuda: bool = True,
     ) -> None:
         self._closed = True
@@ -344,6 +345,7 @@ class TriPoolVMM:
         self.kv_swap_low_watermark = lo
         self.kv_swap_min_idle_s = max(0.0, float(kv_swap_min_idle_s))
         self.max_pool_bytes = int(max_pool_bytes) if max_pool_bytes is not None else None
+        self.prefer_kv_swap_over_expert_evict = bool(prefer_kv_swap_over_expert_evict)
 
         self.lib, self.so_path = load_core_lib(so_path, prefer_vmm_alias=(not self.is_simulated))
 
@@ -371,6 +373,7 @@ class TriPoolVMM:
             kv_swap_low_watermark=self.kv_swap_low_watermark,
             kv_swap_min_idle_s=self.kv_swap_min_idle_s,
             max_pool_bytes=int(self.max_pool_bytes or 0),
+            prefer_kv_swap_over_expert_evict=1 if self.prefer_kv_swap_over_expert_evict else 0,
         )
         h = int(self.lib.ms_vmm_create(ctypes.byref(cfg)) or 0)
         if h == 0:
@@ -894,6 +897,7 @@ class TriPoolVMM:
         self._raw_transient_frames.append(frame)
         pooled_out = None
         lifted_frac = False
+        mempool_peak_cleared = False
         try:
             if self._pt_quota_fraction is not None and self._scope_depth == 1:
                 _TORCH.cuda.set_per_process_memory_fraction(1.0, self.device)
@@ -905,6 +909,13 @@ class TriPoolVMM:
                 if lifted_frac and self._pt_quota_fraction is not None:
                     _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
                     lifted_frac = False
+            # Clear ONLY the Arena-2 `MemPool(CUDAPluggableAllocator)` peak double-count accrued inside
+            # `fn()` strictly BEFORE `cloner(pooled_out)` allocates on the default PyTorch allocator so
+            # pre-scope peaks (already snapshotted above) and any default-pool spike during `cloner()`
+            # are BOTH preserved faithfully and never wiped in `finally`.
+            if self._pre_scope_hwm_cb is not None and self._scope_depth == 1 and self._torch_cuda_ready():
+                _TORCH.cuda.reset_peak_memory_stats(self.device)
+                mempool_peak_cleared = True
             try:
                 safe_out = cloner(pooled_out)
             except BaseException:
@@ -930,7 +941,8 @@ class TriPoolVMM:
                 _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
                 lifted_frac = False
             if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():
-                _TORCH.cuda.reset_peak_memory_stats(self.device)
+                if not mempool_peak_cleared:
+                    _TORCH.cuda.reset_peak_memory_stats(self.device)
                 self._pre_scope_hwm_cb()
             end_s_ptr = explicit_stream if explicit_stream != 0 else self._current_stream_ptr()
             self._release_raw_transient_frame(popped, end_s_ptr)
@@ -1170,6 +1182,7 @@ class SimulatedTriPoolBackend(TriPoolVMM):
         kv_swap_low_watermark: float = 0.65,
         kv_swap_min_idle_s: float = 1.0,
         max_pool_bytes: int | None = None,
+        prefer_kv_swap_over_expert_evict: bool = False,
     ) -> None:
         pool_gib = max(16, (max(0, int(super_pool_mib)) + max(0, int(fine_kv_pool_mib)) + 2047) // 1024)
         super().__init__(
@@ -1186,5 +1199,6 @@ class SimulatedTriPoolBackend(TriPoolVMM):
             kv_swap_low_watermark=kv_swap_low_watermark,
             kv_swap_min_idle_s=kv_swap_min_idle_s,
             max_pool_bytes=max_pool_bytes,
+            prefer_kv_swap_over_expert_evict=prefer_kv_swap_over_expert_evict,
             init_torch_cuda=False,
         )

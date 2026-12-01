@@ -1701,22 +1701,49 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
     finally:
         eng_hot.shutdown()
 
-    # 3. `WorkerBudgetPlanner` BAGEL constrained-memory quota contract.
+    # 3. `WorkerBudgetPlanner` BAGEL constrained-memory quota contract (including hardware NVML enforcement).
     ov_ms, bud_ms = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=8, constrained_gib=32.0)
     assert ov_ms["gpu_memory_quota_mib"] == 32768.0
+    assert ov_ms["super_pool_mib"] == 12544
+    assert ov_ms["fine_kv_pool_mib"] == 512
     assert ov_ms["allow_vmm_overflow"] is False
-    assert abs((bud_ms["vmm_physical_pool_mib"] + bud_ms["runtime_pytorch_budget_mib"]) - 32768.0) < 1e-3
+    assert bud_ms["cuda_nccl_reserve_mib"] == 1536.0
+    assert (
+        abs(
+            (bud_ms["vmm_physical_pool_mib"] + bud_ms["runtime_pytorch_budget_mib"] + bud_ms["cuda_nccl_reserve_mib"])
+            - 32768.0
+        )
+        < 1e-3
+    )
     pol_q = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, **ov_ms)
     ver = WorkerBudgetPlanner.verify_bagel_memory_quota(
         {
             "peak_pytorch_reserved_mib": 16500.0,
             "vmm_physical_pool_mib": bud_ms["vmm_physical_pool_mib"],
             "peak_reserved_mib": 16500.0 + bud_ms["vmm_physical_pool_mib"],
+            "peak_nvml_used_mib": 31900.0,
         },
         pol_q,
         constrained_gib=32.0,
     )
     assert ver["within_quota"] is True
+    assert ver["nvml_within_quota"] is True
+    assert ver["peak_nvml_used_mib"] == 31900.0
+
+    # Even when PyTorch+VMM stays below quota, an NVML breach MUST fail `within_quota`.
+    ver_nvml_bad = WorkerBudgetPlanner.verify_bagel_memory_quota(
+        {
+            "peak_pytorch_reserved_mib": 16500.0,
+            "vmm_physical_pool_mib": bud_ms["vmm_physical_pool_mib"],
+            "peak_reserved_mib": 16500.0 + bud_ms["vmm_physical_pool_mib"],
+            "peak_nvml_used_mib": 34000.0,
+        },
+        pol_q,
+        constrained_gib=32.0,
+    )
+    assert ver_nvml_bad["within_quota"] is False
+    assert ver_nvml_bad["nvml_within_quota"] is False
+    assert ver_nvml_bad["peak_nvml_used_mib"] == 34000.0
 
 
 def test_nccl_stream_needs_recompute_serializes_on_main_thread(tmp_path: Path) -> None:

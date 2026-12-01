@@ -11,6 +11,7 @@ import gc
 import json
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 from typing import Any, Callable
@@ -280,8 +281,12 @@ class _GpuNvmlPoller:
         self._pynvml: Any = None
         self._nvml_lib: Any = None
         self._nvml_handle: Any = None
+        self._selector_kind: str = "index"
+        self._selector_value: int | str = 0
 
         self._peak_used_mib: float = 0.0
+        self._peak_compute_apps: list[dict[str, int | float]] = []
+        self._last_apps_query_s: float = 0.0
         self._sm_util_sum: float = 0.0
         self._sm_util_samples: int = 0
         self._mem_util_sum: float = 0.0
@@ -308,8 +313,12 @@ class _GpuNvmlPoller:
         raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         if raw_vis:
             entries = [tok.strip() for tok in raw_vis.split(",") if tok.strip()]
+            entry: str | None = None
             if 0 <= logical_idx < len(entries):
                 entry = entries[logical_idx]
+            elif len(entries) == 1 and dev_idx is None:
+                entry = entries[0]
+            if entry is not None:
                 if entry.startswith("GPU-") or entry.startswith("MIG-"):
                     return ("uuid", entry)
                 try:
@@ -320,6 +329,8 @@ class _GpuNvmlPoller:
 
     def _init_backend(self) -> None:
         kind, selector = self._resolve_device_selector()
+        self._selector_kind = str(kind)
+        self._selector_value = selector
 
         # 1. Preferred: `pynvml` (`nvidia-ml-py`)
         try:
@@ -435,11 +446,62 @@ class _GpuNvmlPoller:
             pass
         return 0.0, None, None, None
 
+    def query_compute_processes(self) -> list[dict[str, int | float]]:
+        """Query per-PID compute contexts resident on this physical GPU (`[{pid, used_mib}, ...]`)."""
+        apps: list[dict[str, int | float]] = []
+        if self._backend == "pynvml" and self._pynvml is not None and self._nvml_handle is not None:
+            try:
+                raw_procs = self._pynvml.nvmlDeviceGetComputeRunningProcesses(self._nvml_handle)
+                for proc in raw_procs or ():
+                    pid = int(getattr(proc, "pid", 0) or 0)
+                    raw_mem = getattr(proc, "usedGpuMemory", 0)
+                    used_mib = (
+                        round(float(raw_mem) / float(MIB), 2)
+                        if isinstance(raw_mem, (int, float)) and int(raw_mem) > 0 and int(raw_mem) < (1 << 60)
+                        else 0.0
+                    )
+                    if pid > 0:
+                        apps.append({"pid": pid, "used_mib": used_mib})
+                apps.sort(key=lambda x: (-float(x["used_mib"]), int(x["pid"])))
+                return apps
+            except Exception:
+                apps = []
+
+        # Fallback: targeted single-GPU `nvidia-smi` query (driver-version-safe across NVML ABI revisions).
+        try:
+            cmd = [
+                "nvidia-smi",
+                f"--id={self._selector_value}",
+                "--query-compute-apps=pid,used_memory",
+                "--format=csv,noheader,nounits",
+            ]
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, text=True, timeout=2.0)
+            for line in out.splitlines():
+                parts = [tok.strip() for tok in line.split(",")]
+                if len(parts) < 2:
+                    continue
+                try:
+                    pid = int(parts[0])
+                except ValueError:
+                    continue
+                try:
+                    used_mib = round(float(parts[1]), 2)
+                except ValueError:
+                    used_mib = 0.0
+                if pid > 0:
+                    apps.append({"pid": pid, "used_mib": used_mib})
+            apps.sort(key=lambda x: (-float(x["used_mib"]), int(x["pid"])))
+        except Exception:
+            pass
+        return apps
+
     def sample_once(self) -> float:
         used_mib, sm_pct, mem_pct, hbm_pct = self._query_raw()
+        new_peak = False
         with self._lock:
             if used_mib > self._peak_used_mib:
                 self._peak_used_mib = used_mib
+                new_peak = True
             if sm_pct is not None:
                 self._sm_util_sum += sm_pct
                 self._sm_util_samples += 1
@@ -449,12 +511,22 @@ class _GpuNvmlPoller:
             if hbm_pct is not None:
                 self._hbm_util_sum += hbm_pct
                 self._hbm_util_samples += 1
+        if new_peak and used_mib > 0.0:
+            now_s = time.monotonic()
+            if self._backend == "pynvml" or (now_s - self._last_apps_query_s) >= 2.0:
+                self._last_apps_query_s = now_s
+                apps = self.query_compute_processes()
+                if apps:
+                    with self._lock:
+                        self._peak_compute_apps = apps
         return used_mib
 
     def reset(self) -> float:
         used_mib, _, _, _ = self._query_raw()
+        apps = self.query_compute_processes() if used_mib > 0.0 else []
         with self._lock:
             self._peak_used_mib = used_mib
+            self._peak_compute_apps = list(apps)
             self._sm_util_sum = 0.0
             self._sm_util_samples = 0
             self._mem_util_sum = 0.0
@@ -462,6 +534,23 @@ class _GpuNvmlPoller:
             self._hbm_util_sum = 0.0
             self._hbm_util_samples = 0
         return used_mib
+
+    def compute_apps_summary(self, *, worker_pid: int | None = None) -> dict[str, Any]:
+        """Return compact per-PID compute-app audit on this physical GPU (highlighting any stray PIDs)."""
+        cur_apps = self.query_compute_processes()
+        with self._lock:
+            peak_apps = list(self._peak_compute_apps)
+        apps = peak_apps if len(peak_apps) >= len(cur_apps) and peak_apps else cur_apps
+        my_pid = int(os.getpid() if worker_pid is None else worker_pid)
+        stray = [p for p in apps if int(p.get("pid", 0)) != my_pid]
+        return {
+            "worker_pid": my_pid,
+            "nvml_device_selector": str(self._selector_value),
+            "nvml_compute_apps": apps,
+            "nvml_compute_app_count": int(len(apps)),
+            "nvml_stray_pid_count": int(len(stray)),
+            "nvml_stray_used_mib": round(sum(float(p.get("used_mib", 0.0)) for p in stray), 2),
+        }
 
     def snapshot(self) -> tuple[float, float, int]:
         with self._lock:
@@ -713,6 +802,8 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         self._update_hwm()
         vmm_st = self.vmm.stats_dict() if self.vmm is not None else {}
         nvml_peak = self._max_driver_used_mib if self._max_driver_used_mib > 0.0 else self._max_reserved_mib
+        poller = getattr(self, "_nvml_poller", None)
+        comp_apps = poller.compute_apps_summary() if poller is not None else {}
         return {
             "peak_reserved_mib": round(self._max_pytorch_reserved_mib, 2),
             "combined_physical_mib": round(self._max_reserved_mib, 2),
@@ -733,6 +824,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
             "kv_host_swap_outs": int(vmm_st.get("kv_swap_outs_total", 0)),
             "kv_host_swap_ins": int(vmm_st.get("kv_swap_ins_total", 0)),
             "kv_host_pinned_bytes": int(vmm_st.get("kv_swapped_bytes_current", 0)),
+            **comp_apps,
         }
 
 

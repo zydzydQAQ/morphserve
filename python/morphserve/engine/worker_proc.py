@@ -22,6 +22,19 @@ from .config import EnginePolicyConfig
 from .worker_runtime import WorkerFleet, WorkerRuntime
 
 
+def _resolve_worker_cuda_visible_device(parent_vis: str, local_slot: int) -> str:
+    """Select the single physical GPU entry for `local_slot` from parent `CUDA_VISIBLE_DEVICES`."""
+    slot = max(0, int(local_slot))
+    raw = str(parent_vis or "").strip()
+    if raw:
+        entries = [tok.strip() for tok in raw.split(",") if tok.strip()]
+        if 0 <= slot < len(entries):
+            return entries[slot]
+        if len(entries) == 1:
+            return entries[0]
+    return str(slot)
+
+
 def _localize_policy_for_device(policy: EnginePolicyConfig, global_rank: int, local_dev: int) -> EnginePolicyConfig:
     """Align `local_dev` role & initial_alpha with `global_rank` when `global_rank >= gpus_per_node`."""
     if int(global_rank) == int(local_dev):
@@ -54,6 +67,29 @@ def _build_local_pacer_topology(
     dev_cnt: int,
 ) -> ClusterTopologyProfile:
     """Build a device-index-keyed topology mapping each local CUDA device on this node to its global PCIe half-group."""
+    if int(dev_cnt) <= 1:
+        grp = global_topo.half_group_of(int(global_rank))
+        return ClusterTopologyProfile(
+            num_gpus=1,
+            gpu_names=[global_topo.gpu_names[0] if global_topo.gpu_names else "NVIDIA A100-PCIE-40GB"],
+            half_groups=[
+                PcieHalfGroup(
+                    group_id=grp.group_id,
+                    numa_node=grp.numa_node,
+                    gpu_ids=(0,),
+                    aggregate_h2d_gbps=grp.aggregate_h2d_gbps,
+                    solo_h2d_gbps=grp.solo_h2d_gbps,
+                )
+            ],
+            p2p_bw_gbps=[[0.0]],
+            intra_half_p2p_cap_gbps=global_topo.intra_half_p2p_cap_gbps,
+            cross_half_p2p_cap_gbps=global_topo.cross_half_p2p_cap_gbps,
+            inter_node_p2p_cap_gbps=global_topo.inter_node_p2p_cap_gbps,
+            gpus_per_node=1,
+            intra_node_handoff_ms=global_topo.intra_node_handoff_ms,
+            inter_node_handoff_ms=global_topo.inter_node_handoff_ms,
+        )
+
     node_idx = int(global_rank) // max(1, int(eff_gpn))
     node_start = node_idx * max(1, int(eff_gpn))
     node_end = min(int(global_topo.num_gpus), node_start + max(1, int(eff_gpn)))
@@ -99,7 +135,10 @@ def _instantiate_gpu_adapter(
     model_dir: Path,
     bench_root: Path,
     numa_node: int,
+    *,
+    device_index: int | None = None,
 ) -> CPTGModelAdapter:
+    eff_dev = int(rank if device_index is None else device_index)
     if policy.model_family == "internvl_u":
         return InternVLUCPTGAdapter(
             rank=rank,
@@ -107,6 +146,7 @@ def _instantiate_gpu_adapter(
             model_dir=model_dir,
             bench_root=bench_root,
             numa_node=numa_node,
+            device_index=eff_dev,
         )
     if policy.model_family == "synthetic":
         return SyntheticCPTGAdapter(rank=rank, policy=policy)
@@ -116,6 +156,7 @@ def _instantiate_gpu_adapter(
         model_dir=model_dir,
         bench_root=bench_root,
         numa_node=numa_node,
+        device_index=eff_dev,
     )
 
 
@@ -136,16 +177,18 @@ def run_worker_process(
 
     dev_cnt = max(1, torch.cuda.device_count()) if torch.cuda.is_available() else max(1, gpus_per_node or policy.num_gpus)
     eff_gpn = int(gpus_per_node) if gpus_per_node is not None else min(8, max(1, min(policy.num_gpus, dev_cnt)))
-    local_dev = rank % dev_cnt if torch.cuda.is_available() else (rank % eff_gpn)
     if torch.cuda.is_available():
+        # Under per-worker `CUDA_VISIBLE_DEVICES=<phys_gpu>` isolation (`dev_cnt == 1`), logical
+        # CUDA ordinal 0 IS this worker's own physical GPU while `rank` stays the true global rank.
+        local_dev = 0 if dev_cnt == 1 else (rank % dev_cnt)
         torch.cuda.set_device(local_dev)
+    else:
+        local_dev = rank % eff_gpn
 
     topo = default_topology_for(policy.num_gpus, gpus_per_node=eff_gpn)
     grp = topo.half_group_of(rank)
     numa_node = grp.numa_node
-    pacer_topo = _build_local_pacer_topology(topo, rank, eff_gpn, dev_cnt)
-    pacer = HalfNodeH2DPacer(pacer_topo, max_concurrent_per_half=1) if policy.use_h2d_pacer else None
-    local_policy = _localize_policy_for_device(policy, rank, local_dev)
+    pacer = HalfNodeH2DPacer(topo, max_concurrent_per_half=1) if policy.use_h2d_pacer else None
 
     adapter: CPTGModelAdapter | None = None
     shared_mirror: NumaMemfdMirror | None = None
@@ -156,11 +199,12 @@ def run_worker_process(
 
     try:
         adapter = _instantiate_gpu_adapter(
-            rank=local_dev,
-            policy=local_policy,
+            rank=rank,
+            policy=policy,
             model_dir=Path(model_dir_str),
             bench_root=Path(bench_root_str),
             numa_node=numa_node,
+            device_index=local_dev,
         )
 
         # Phase 1: Per-half-group (intra-node NUMA socket) shared `NumaMemfdMirror` handshake.
@@ -449,6 +493,12 @@ class LocalNodeWorkerHost:
                 )
             self._mp_ctx = mp.get_context("spawn")
             self._ack_q = self._mp_ctx.Queue()
+            parent_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+            has_cuda = bool(torch.cuda.is_available())
+            isolate_gpu = (
+                has_cuda
+                and os.environ.get("MORPHSERVE_ISOLATE_WORKER_GPU", "1").strip().lower() not in ("0", "false", "no")
+            )
             for gr in self.global_ranks:
                 q = self._mp_ctx.Queue()
                 self._cmd_qs[gr] = q
@@ -465,7 +515,18 @@ class LocalNodeWorkerHost:
                     ),
                     daemon=False,
                 )
-                proc.start()
+                prev_vis = os.environ.get("CUDA_VISIBLE_DEVICES")
+                if isolate_gpu:
+                    local_slot = int(gr) % max(1, int(self.gpus_per_node))
+                    os.environ["CUDA_VISIBLE_DEVICES"] = _resolve_worker_cuda_visible_device(parent_vis, local_slot)
+                try:
+                    proc.start()
+                finally:
+                    if isolate_gpu:
+                        if prev_vis is None:
+                            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+                        else:
+                            os.environ["CUDA_VISIBLE_DEVICES"] = prev_vis
                 self._procs[gr] = proc
 
             sample_grp = self.topology.half_group_of(self.global_ranks[0])

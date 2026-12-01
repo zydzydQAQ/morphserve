@@ -1302,7 +1302,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self._naive_cache_cls = getattr(pipeline, "naive_cache_cls", _FallbackNaiveCache)
 
         if device is not None:
-            self.device = device
+            if isinstance(device, str):
+                import torch
+
+                self.device = torch.device(device)
+            else:
+                self.device = device
         elif pipeline is not None and getattr(pipeline, "device", None) is not None:
             self.device = pipeline.device
         else:
@@ -1347,6 +1352,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self._pending_loaded_layers: dict[str, int] = {}
         self._pending_h2d_weight_bytes: dict[str, int] = {}
         self._quota_constrained: bool = False
+        self._should_scope_vae_fn: Any = None
         self._memory_plan: dict[str, Any] = {}
 
         if getattr(self.pipeline.bagel, "language_model", None) is not None:
@@ -2087,6 +2093,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         need_b = (6144 * MIB) if is_decode else (3072 * MIB)
                         return (int(free_d) + unused_p) < need_b
 
+                    self._should_scope_vae_fn = _should_scope_vae
                     self.pager.set_scope_vae_gate(_should_scope_vae)
         elif quota_mib is not None and is_cuda and total_dev_mib > 0.0:
             # Non-VMM baselines (`monolithic_dp`, `no_m1_tripool_vmm`, `static_nccl_fission`, etc.)
@@ -3313,7 +3320,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         if self.policy.use_scoped_vae:
                             # On unconstrained 40 GB BAGEL, proactively swap idle thinking KV if Arena-2
                             # lacks ~4.75 GiB free headroom so 1024px Scoped VAE avoids evicting hot `moe_gen`.
-                            if (not self._quota_constrained) and use_idle_kv_swap and self.pager is not None:
+                            if (
+                                (not self._quota_constrained)
+                                and use_idle_kv_swap
+                                and self.pager is not None
+                                and (self._should_scope_vae_fn is None or bool(self._should_scope_vae_fn(True)))
+                            ):
                                 vmm_pre_vae = self.vmm.stats_dict()
                                 pool_free_b = int(vmm_pre_vae.get("pool_free_bytes", 0))
                                 pool_tot_b = int(vmm_pre_vae.get("pool_total_bytes", 0))

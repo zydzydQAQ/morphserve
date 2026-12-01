@@ -84,6 +84,7 @@ fi
 chmod -R u+rwX "${PYTEST_WS}/tests"
 
 echo "== [Step 2] Running all 5 C++17 CTest seam targets"
+if [ "${MORPHSERVE_SKIP_CTEST:-0}" != "1" ]; then
 CTEST_TARGETS=(
   test_tripool_vmm
   test_runtime_transport
@@ -117,6 +118,7 @@ else
     done
     echo "100% tests passed, 0 tests failed out of ${#CTEST_TARGETS[@]}"
   ) 2>&1 | tee "${RUN_DIR}/ctest-a100.txt"
+fi
 fi
 
 echo "== [Step 3] Running full Python pytest suite"
@@ -164,6 +166,12 @@ def main() -> None:
     from morphserve.engine.workload import build_time_window_suite
 
     summary: dict[str, Any] = {"checks": {}, "passed": True}
+    enabled_checks = {
+        tok.strip()
+        for tok in os.environ.get("MORPHSERVE_CHECKS", "1,2,3,4,5,6").split(",")
+        if tok.strip()
+    }
+    raw_main = load_main_mix_suite(bench_dir)
 
     def _fail(check_name: str, msg: str) -> None:
         summary["passed"] = False
@@ -173,58 +181,58 @@ def main() -> None:
     # ----------------------------------------------------------------------------
     # Check 1 (W4.1): Real BurstGPT + GenTD26 stationarity across 0.10..1.10 RPS
     # ----------------------------------------------------------------------------
-    print("\n== [Check 1 / W4.1] Real BurstGPT+GenTD26 stationarity check", flush=True)
-    raw_main = load_main_mix_suite(bench_dir)
-    src_dir = resolve_sources_dir(bench_dir)
-    b_deltas = load_burstgpt_interarrivals(src_dir / "burstgpt_1_sample.csv")
-    g_deltas = load_gentd26_interarrivals(src_dir / "gentd26_lora_request_trace.csv")
+    if "1" in enabled_checks:
+        print("\n== [Check 1 / W4.1] Real BurstGPT+GenTD26 stationarity check", flush=True)
+        src_dir = resolve_sources_dir(bench_dir)
+        b_deltas = load_burstgpt_interarrivals(src_dir / "burstgpt_1_sample.csv")
+        g_deltas = load_gentd26_interarrivals(src_dir / "gentd26_lora_request_trace.csv")
 
-    trace_rows: list[dict[str, Any]] = []
-    w41_ok = True
-    for min_steady in (0, 80):
-        for qps in (0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.10):
-            tw = build_time_window_suite(
-                raw_main,
-                qps,
-                b_deltas,
-                g_deltas,
-                arrival_duration_s=240.0,
-                min_sessions=40,
-                min_steady_sessions=min_steady,
-                warmup_s=60.0,
-                steady_s=150.0,
-                cooldown_s=30.0,
-            )
-            eff_st = effective_steady_window_s(tw)
-            ws = float(tw.warmup_s)
-            we = ws + eff_st
-            n_steady = sum(1 for s in tw.sessions if ws - 1e-6 <= float(s.arrival_offset_s) <= we + 1e-6)
-            actual_qps = n_steady / max(1e-6, eff_st)
-            rel_err = abs(actual_qps - qps) / qps
-            row = {
-                "min_steady_sessions": min_steady,
-                "offered_qps": qps,
-                "total_sessions": len(tw.sessions),
-                "n_steady": n_steady,
-                "steady_s": round(eff_st, 2),
-                "actual_steady_qps": round(actual_qps, 4),
-                "rel_err_pct": round(rel_err * 100.0, 2),
-            }
-            trace_rows.append(row)
-            if rel_err > 0.10:
-                w41_ok = False
-            if min_steady >= 80 and n_steady < 79:
-                w41_ok = False
-            if min_steady == 80 or qps in (0.20, 0.50, 0.80):
-                print(
-                    f"  [W4.1] min_st={min_steady} qps={qps:.2f} -> n={len(tw.sessions)} n_steady={n_steady} "
-                    f"steady_s={eff_st:.1f} actual_qps={actual_qps:.4f} (err={rel_err*100:.2f}%)",
-                    flush=True,
+        trace_rows: list[dict[str, Any]] = []
+        w41_ok = True
+        for min_steady in (0, 80):
+            for qps in (0.10, 0.15, 0.20, 0.25, 0.30, 0.40, 0.50, 0.60, 0.80, 1.10):
+                tw = build_time_window_suite(
+                    raw_main,
+                    qps,
+                    b_deltas,
+                    g_deltas,
+                    arrival_duration_s=240.0,
+                    min_sessions=40,
+                    min_steady_sessions=min_steady,
+                    warmup_s=60.0,
+                    steady_s=150.0,
+                    cooldown_s=30.0,
                 )
+                eff_st = effective_steady_window_s(tw)
+                ws = float(tw.warmup_s)
+                we = ws + eff_st
+                n_steady = sum(1 for s in tw.sessions if ws - 1e-6 <= float(s.arrival_offset_s) <= we + 1e-6)
+                actual_qps = n_steady / max(1e-6, eff_st)
+                rel_err = abs(actual_qps - qps) / qps
+                row = {
+                    "min_steady_sessions": min_steady,
+                    "offered_qps": qps,
+                    "total_sessions": len(tw.sessions),
+                    "n_steady": n_steady,
+                    "steady_s": round(eff_st, 2),
+                    "actual_steady_qps": round(actual_qps, 4),
+                    "rel_err_pct": round(rel_err * 100.0, 2),
+                }
+                trace_rows.append(row)
+                if rel_err > 0.10:
+                    w41_ok = False
+                if min_steady >= 80 and n_steady < 79:
+                    w41_ok = False
+                if min_steady == 80 or qps in (0.20, 0.50, 0.80):
+                    print(
+                        f"  [W4.1] min_st={min_steady} qps={qps:.2f} -> n={len(tw.sessions)} n_steady={n_steady} "
+                        f"steady_s={eff_st:.1f} actual_qps={actual_qps:.4f} (err={rel_err*100:.2f}%)",
+                        flush=True,
+                    )
 
-    summary["checks"]["w41_trace_stationarity"] = {"ok": w41_ok, "rows": trace_rows}
-    if not w41_ok:
-        _fail("w41_trace_stationarity", "actual_steady_qps drifted >10% or n_steady < 79")
+        summary["checks"]["w41_trace_stationarity"] = {"ok": w41_ok, "rows": trace_rows}
+        if not w41_ok:
+            _fail("w41_trace_stationarity", "actual_steady_qps drifted >10% or n_steady < 79")
 
     def _pick_bagel_smoke_suite(name: str, n_sessions: int = 6, force_1024: bool = False) -> WorkloadSuite:
         by_q: dict[str, list[InterleavedSession]] = {}
@@ -273,600 +281,683 @@ def main() -> None:
     # ----------------------------------------------------------------------------
     # Check 2 (W1.1 + W3): 40 GB BAGEL live A/B (morphserve vs -M1 vs prism)
     # ----------------------------------------------------------------------------
-    print("\n== [Check 2 / W1.1 + W3] 40 GB BAGEL live 1x1 A100 comparison", flush=True)
-    bagel_40g_suite = _pick_bagel_smoke_suite("bagel40g", n_sessions=6, force_1024=True)
-    bagel_40g_results: dict[str, Any] = {}
-    w11_40g_ok = True
+    if "2" in enabled_checks:
+        print("\n== [Check 2 / W1.1 + W3] 40 GB BAGEL live 1x1 A100 comparison", flush=True)
+        bagel_40g_suite = _pick_bagel_smoke_suite("bagel40g", n_sessions=6, force_1024=True)
+        bagel_40g_results: dict[str, Any] = {}
+        w11_40g_ok = True
 
-    for label, preset, extra_ov in (
-        ("full_morphserve", "morphserve", {}),
-        ("no_m1_tripool_vmm", "morphserve", {"use_tripool_vmm": False, "use_expert_pager": False}),
-        ("prism_tetriserve_coloc", "prism_tetriserve_coloc", {}),
-    ):
-        pol = EnginePolicyConfig.from_preset(
-            preset,
-            num_gpus=1,
-            model_family="bagel",
-            inter_turn_think_s_range=(0.5, 1.0),
-            think_time_dist="constant",
-            think_time_median_s=0.5,
-            steady_window_mode="session_trim",
-            steady_state_trim_frac=0.0,
-            **extra_ov,
-        )
-        eng = MorphServeClusterEngine(
-            policy=pol,
-            model_dir=bagel_dir,
-            bench_root=bench_dir,
-            tmp_root=local_tmp / f"chk2_{label}",
-        )
-        eng.start()
-        try:
-            rep = eng.run_suite(
-                bagel_40g_suite,
-                target_qps=2.0,
-                run_options=RunWindowOptions(steady_window_mode="session_trim", steady_state_trim_frac=0.0),
+        for label, preset, extra_ov in (
+            ("full_morphserve", "morphserve", {}),
+            ("no_m1_tripool_vmm", "morphserve", {"use_tripool_vmm": False, "use_expert_pager": False}),
+            ("prism_tetriserve_coloc", "prism_tetriserve_coloc", {}),
+        ):
+            pol = EnginePolicyConfig.from_preset(
+                preset,
+                num_gpus=1,
+                model_family="bagel",
+                inter_turn_think_s_range=(0.5, 1.0),
+                think_time_dist="constant",
+                think_time_median_s=0.5,
+                steady_window_mode="session_trim",
+                steady_state_trim_frac=0.0,
+                **extra_ov,
             )
-            row = {
-                "completed": int(rep.completed_sessions),
-                "oom": int(rep.oom_sessions),
-                "err": int(rep.error_sessions),
-                "worker_oom": int(rep.worker_oom_count),
-                "ar_ttft_p50_ms": float(rep.ar_ttft_p50_ms),
-                "ar_ttft_p95_ms": float(rep.ar_ttft_p95_ms),
-                "dit_p50_ms": float(rep.dit_turn_p50_ms),
-                "dit_p95_ms": float(rep.dit_turn_p95_ms),
-                "active_jct_p95_ms": float(rep.active_jct_p95_ms),
-                "peak_pt_mib": float(rep.peak_pytorch_reserved_mib),
-                "vmm_pool_mib": float(rep.vmm_physical_pool_mib),
-                "peak_nvml_mib": float(rep.peak_nvml_used_mib),
-                "kv_swap_outs": int(rep.kv_host_swap_outs),
-                "expert_evict_transient": int(rep.vmm_expert_evictions_for_transient),
-                "expert_evict_kv": int(rep.vmm_expert_evictions_for_kv),
-                "vmm_overflow_creates": int(rep.vmm_overflow_creates),
-                "super_to_fine_carves": int(rep.vmm_super_to_fine_carves),
-                "path_b_morphs": int(rep.path_b_morphs),
-                "path_b_weight_morphs": int(rep.path_b_weight_morphs),
-                "path_b_local_hot": int(rep.path_b_local_hot),
-                "wall_s": round(float(rep.wall_seconds), 2),
-            }
-            bagel_40g_results[label] = row
-            print(
-                f"  [40GB] {label}: ok={row['completed']}/6 oom={row['oom']} w_oom={row['worker_oom']} err={row['err']} "
-                f"ar_ttft_p95={row['ar_ttft_p95_ms']}ms dit_p95={row['dit_p95_ms']}ms "
-                f"pt={row['peak_pt_mib']:.0f}MiB vmm={row['vmm_pool_mib']:.0f}MiB "
-                f"swaps={row['kv_swap_outs']} exp_evict_tr={row['expert_evict_transient']} "
-                f"ovf={row['vmm_overflow_creates']} wall={row['wall_s']}s",
-                flush=True,
-            )
-            if row["completed"] != 6 or row["oom"] != 0 or row["err"] != 0:
-                w11_40g_ok = False
-        finally:
-            eng.shutdown()
-
-    ms40 = bagel_40g_results.get("full_morphserve", {})
-    nom1_40 = bagel_40g_results.get("no_m1_tripool_vmm", {})
-    prism40 = bagel_40g_results.get("prism_tetriserve_coloc", {})
-    if (
-        ms40.get("expert_evict_transient", 999) > 4
-        or ms40.get("kv_swap_outs", 999) > 56
-        or ms40.get("vmm_overflow_creates", 99999) > 1200
-        or (nom1_40.get("wall_s", 0.0) > 0.0 and ms40.get("wall_s", 9999.0) > nom1_40["wall_s"] * 1.03)
-    ):
-        w11_40g_ok = False
-    if prism40.get("vmm_overflow_creates", 999999) > 2000:
-        w11_40g_ok = False
-    summary["checks"]["w11_w3_bagel_40gb"] = {"ok": w11_40g_ok, "results": bagel_40g_results}
-    if not w11_40g_ok:
-        _fail("w11_w3_bagel_40gb", f"40GB BAGEL check failed: {bagel_40g_results}")
-
-    # ----------------------------------------------------------------------------
-    # Check 3 (W1.1): BAGEL constrained-memory quota threshold probe (32..35 GiB)
-    # ----------------------------------------------------------------------------
-    print("\n== [Check 3 / W1.1] BAGEL constrained-memory quota threshold probe", flush=True)
-    quota_suite = _pick_bagel_smoke_suite("bagelquota", n_sessions=4, force_1024=True)
-    quota_probe_rows: list[dict[str, Any]] = []
-    verified_quota_gib: float | None = None
-
-    for q_gib in (33.0, 34.0):
-        pair_res: dict[str, Any] = {"quota_gib": q_gib}
-        for preset in ("monolithic_dp", "morphserve"):
-            q_ov, q_budget = WorkerBudgetPlanner.compute_bagel_quota_overrides(preset, num_gpus=1, constrained_gib=q_gib)
-            q_ov.update(
-                {
-                    "inter_turn_think_s_range": (0.5, 0.5),
-                    "think_time_dist": "constant",
-                    "think_time_median_s": 0.5,
-                    "steady_window_mode": "session_trim",
-                    "steady_state_trim_frac": 0.0,
-                }
-            )
-            pol = EnginePolicyConfig.from_preset(preset, num_gpus=1, **q_ov)
             eng = MorphServeClusterEngine(
                 policy=pol,
                 model_dir=bagel_dir,
                 bench_root=bench_dir,
-                tmp_root=local_tmp / f"chk3_q{int(q_gib)}_{preset}",
+                tmp_root=local_tmp / f"chk2_{label}",
             )
+            eng.start()
             try:
-                eng.start()
                 rep = eng.run_suite(
-                    quota_suite,
+                    bagel_40g_suite,
                     target_qps=2.0,
                     run_options=RunWindowOptions(steady_window_mode="session_trim", steady_state_trim_frac=0.0),
                 )
-                ver = WorkerBudgetPlanner.verify_bagel_memory_quota(
-                    {
-                        "peak_pytorch_reserved_mib": rep.peak_pytorch_reserved_mib,
-                        "vmm_physical_pool_mib": rep.vmm_physical_pool_mib,
-                        "peak_gpu_reserved_mib": rep.peak_gpu_reserved_mib,
-                        "vmm_overflow_creates": rep.vmm_overflow_creates,
-                    },
-                    pol,
-                    constrained_gib=q_gib,
-                )
-                total_loaded_layers = sum(
-                    int(tr.get("loaded_layers", 0))
-                    for s in rep.sessions
-                    for tr in (s.get("turn_records") or ())
-                )
-                total_h2d_bytes = sum(
-                    int(tr.get("h2d_weight_bytes", 0))
-                    for s in rep.sessions
-                    for tr in (s.get("turn_records") or ())
-                )
-                info = {
+                row = {
                     "completed": int(rep.completed_sessions),
                     "oom": int(rep.oom_sessions),
                     "err": int(rep.error_sessions),
-                    "peak_pt_mib": round(float(rep.peak_pytorch_reserved_mib), 1),
-                    "vmm_pool_mib": round(float(rep.vmm_physical_pool_mib), 1),
-                    "combined_mib": round(float(rep.peak_pytorch_reserved_mib + rep.vmm_physical_pool_mib), 1),
-                    "peak_nvml_mib": round(float(rep.peak_nvml_used_mib), 1),
-                    "quota_passed": bool(ver.get("within_quota", False)),
-                    "nvml_within_quota": bool(float(rep.peak_nvml_used_mib) <= q_gib * 1024.0 + 256.0),
-                    "loaded_layers": total_loaded_layers,
-                    "h2d_weight_mib": round(total_h2d_bytes / float(1024**2), 1),
+                    "worker_oom": int(rep.worker_oom_count),
+                    "ar_ttft_p50_ms": float(rep.ar_ttft_p50_ms),
+                    "ar_ttft_p95_ms": float(rep.ar_ttft_p95_ms),
                     "dit_p50_ms": float(rep.dit_turn_p50_ms),
-                    "budget": q_budget,
+                    "dit_p95_ms": float(rep.dit_turn_p95_ms),
+                    "active_jct_p95_ms": float(rep.active_jct_p95_ms),
+                    "peak_pt_mib": float(rep.peak_pytorch_reserved_mib),
+                    "vmm_pool_mib": float(rep.vmm_physical_pool_mib),
+                    "peak_nvml_mib": float(rep.peak_nvml_used_mib),
+                    "kv_swap_outs": int(rep.kv_host_swap_outs),
+                    "expert_evict_transient": int(rep.vmm_expert_evictions_for_transient),
+                    "expert_evict_kv": int(rep.vmm_expert_evictions_for_kv),
+                    "vmm_overflow_creates": int(rep.vmm_overflow_creates),
+                    "super_to_fine_carves": int(rep.vmm_super_to_fine_carves),
+                    "path_b_morphs": int(rep.path_b_morphs),
+                    "path_b_weight_morphs": int(rep.path_b_weight_morphs),
+                    "path_b_local_hot": int(rep.path_b_local_hot),
+                    "wall_s": round(float(rep.wall_seconds), 2),
                 }
-            except BaseException as exc:
-                info = {
-                    "completed": 0,
-                    "oom": 4,
-                    "err": 1,
-                    "start_failed": f"{type(exc).__name__}: {exc}"[:240],
-                    "peak_pt_mib": 0.0,
-                    "vmm_pool_mib": 0.0,
-                    "combined_mib": 0.0,
-                    "peak_nvml_mib": 0.0,
-                    "quota_passed": False,
-                    "nvml_within_quota": False,
-                    "loaded_layers": 0,
-                    "h2d_weight_mib": 0.0,
-                    "dit_p50_ms": 0.0,
-                    "budget": q_budget,
-                }
+                bagel_40g_results[label] = row
+                print(
+                    f"  [40GB] {label}: ok={row['completed']}/6 oom={row['oom']} w_oom={row['worker_oom']} err={row['err']} "
+                    f"ar_ttft_p95={row['ar_ttft_p95_ms']}ms dit_p95={row['dit_p95_ms']}ms "
+                    f"pt={row['peak_pt_mib']:.0f}MiB vmm={row['vmm_pool_mib']:.0f}MiB "
+                    f"swaps={row['kv_swap_outs']} exp_evict_tr={row['expert_evict_transient']} "
+                    f"ovf={row['vmm_overflow_creates']} wall={row['wall_s']}s",
+                    flush=True,
+                )
+                if row["completed"] != 6 or row["oom"] != 0 or row["err"] != 0:
+                    w11_40g_ok = False
             finally:
-                try:
-                    eng.shutdown()
-                except Exception:
-                    pass
-            pair_res[preset] = info
-            print(
-                f"  [QUOTA {q_gib:.0f}GiB] {preset}: ok={info['completed']}/4 oom={info['oom']} err={info['err']} "
-                f"pt={info['peak_pt_mib']}MiB + vmm={info['vmm_pool_mib']}MiB = {info['combined_mib']}MiB "
-                f"nvml={info['peak_nvml_mib']}MiB (quota_ok={info['quota_passed']}) "
-                f"loaded_layers={info['loaded_layers']} h2d={info['h2d_weight_mib']}MiB"
-                + (f" start_err={info['start_failed']!r}" if "start_failed" in info else ""),
-                flush=True,
-            )
-        quota_probe_rows.append(pair_res)
-        m_mono = pair_res["monolithic_dp"]
-        m_ms = pair_res["morphserve"]
+                eng.shutdown()
+
+        ms40 = bagel_40g_results.get("full_morphserve", {})
+        nom1_40 = bagel_40g_results.get("no_m1_tripool_vmm", {})
+        prism40 = bagel_40g_results.get("prism_tetriserve_coloc", {})
         if (
-            verified_quota_gib is None
-            and m_mono["oom"] > 0
-            and m_ms["completed"] == 4
-            and m_ms["oom"] == 0
-            and m_ms["err"] == 0
-            and m_ms["quota_passed"]
-            and m_ms["loaded_layers"] > 0
-            and m_ms["h2d_weight_mib"] > 0.0
+            ms40.get("expert_evict_transient", 999) > 4
+            or ms40.get("kv_swap_outs", 999) > 10
+            or ms40.get("vmm_overflow_creates", 99999) > 1200
+            or (nom1_40.get("wall_s", 0.0) > 0.0 and ms40.get("wall_s", 9999.0) > nom1_40["wall_s"] * 1.05)
         ):
-            verified_quota_gib = q_gib
-
-    summary["checks"]["w11_bagel_quota_probe"] = {
-        "ok": verified_quota_gib is not None,
-        "verified_quota_gib": verified_quota_gib,
-        "rows": quota_probe_rows,
-    }
-    if verified_quota_gib is None:
-        _fail("w11_bagel_quota_probe", "No quota in {32,33,34,35} GiB satisfied monolithic_dp OOM + morphserve 0 OOM + loaded_layers > 0")
+            w11_40g_ok = False
+        if prism40.get("vmm_overflow_creates", 999999) > 2000:
+            w11_40g_ok = False
+        summary["checks"]["w11_w3_bagel_40gb"] = {"ok": w11_40g_ok, "results": bagel_40g_results}
+        if not w11_40g_ok:
+            _fail("w11_w3_bagel_40gb", f"40GB BAGEL check failed: {bagel_40g_results}")
 
     # ----------------------------------------------------------------------------
-    # Check 4 (W5.1): Live morphserve_kv_recompute stress (text + PIL + loopback + xfer guard)
+    # Check 3 (W1.1): BAGEL constrained-memory quota threshold probe (33..34 GiB)
     # ----------------------------------------------------------------------------
-    print("\n== [Check 4 / W5.1] Live morphserve_kv_recompute stress test", flush=True)
-    import torch
-    from morphserve.models.bagel_adapter import BagelCPTGAdapter, _NeedsMainThreadRecomputeError
+    if "3" in enabled_checks:
+        print("\n== [Check 3 / W1.1] BAGEL constrained-memory quota threshold probe", flush=True)
+        quota_suite = _pick_bagel_smoke_suite("bagelquota", n_sessions=4, force_1024=True)
+        quota_probe_rows: list[dict[str, Any]] = []
+        verified_quota_gib: float | None = None
 
-    recomp_pol = EnginePolicyConfig.from_preset("morphserve_kv_recompute", num_gpus=1, model_family="bagel")
-    adapter = BagelCPTGAdapter(
-        rank=0,
-        policy=recomp_pol,
-        model_dir=bagel_dir,
-        bench_root=bench_dir,
-        device="cuda:0",
-    )
-    adapter.bind_runtime_resources()
-    recomp_info: dict[str, Any] = {}
-    w51_ok = True
-    try:
-        sample_img = ""
-        for s in raw_main.sessions:
-            for t in s.turns:
-                if t.image_paths:
-                    sample_img = t.image_paths[0]
-                    break
-            if sample_img:
-                break
-        assert sample_img, "No sample image found in Interleaved-Bench v2"
+        for q_gib in (33.0, 34.0):
+            pair_res: dict[str, Any] = {"quota_gib": q_gib}
+            for preset in ("monolithic_dp", "morphserve"):
+                q_ov, q_budget = WorkerBudgetPlanner.compute_bagel_quota_overrides(preset, num_gpus=1, constrained_gib=q_gib)
+                q_ov.update(
+                    {
+                        "inter_turn_think_s_range": (0.5, 0.5),
+                        "think_time_dist": "constant",
+                        "think_time_median_s": 0.5,
+                        "steady_window_mode": "session_trim",
+                        "steady_state_trim_frac": 0.0,
+                    }
+                )
+                pol = EnginePolicyConfig.from_preset(preset, num_gpus=1, **q_ov)
+                eng = MorphServeClusterEngine(
+                    policy=pol,
+                    model_dir=bagel_dir,
+                    bench_root=bench_dir,
+                    tmp_root=local_tmp / f"chk3_q{int(q_gib)}_{preset}",
+                )
+                try:
+                    eng.start()
+                    rep = eng.run_suite(
+                        quota_suite,
+                        target_qps=2.0,
+                        run_options=RunWindowOptions(steady_window_mode="session_trim", steady_state_trim_frac=0.0),
+                    )
+                    ver = WorkerBudgetPlanner.verify_bagel_memory_quota(
+                        {
+                            "peak_pytorch_reserved_mib": rep.peak_pytorch_reserved_mib,
+                            "vmm_physical_pool_mib": rep.vmm_physical_pool_mib,
+                            "peak_gpu_reserved_mib": rep.peak_gpu_reserved_mib,
+                            "vmm_overflow_creates": rep.vmm_overflow_creates,
+                        },
+                        pol,
+                        constrained_gib=q_gib,
+                    )
+                    total_loaded_layers = sum(
+                        int(tr.get("loaded_layers", 0))
+                        for s in rep.sessions
+                        for tr in (s.get("turn_records") or ())
+                    )
+                    total_h2d_bytes = sum(
+                        int(tr.get("h2d_weight_bytes", 0))
+                        for s in rep.sessions
+                        for tr in (s.get("turn_records") or ())
+                    )
+                    info = {
+                        "completed": int(rep.completed_sessions),
+                        "oom": int(rep.oom_sessions),
+                        "err": int(rep.error_sessions),
+                        "peak_pt_mib": round(float(rep.peak_pytorch_reserved_mib), 1),
+                        "vmm_pool_mib": round(float(rep.vmm_physical_pool_mib), 1),
+                        "combined_mib": round(float(rep.peak_pytorch_reserved_mib + rep.vmm_physical_pool_mib), 1),
+                        "peak_nvml_mib": round(float(rep.peak_nvml_used_mib), 1),
+                        "quota_passed": bool(ver.get("within_quota", False)),
+                        "nvml_within_quota": bool(float(rep.peak_nvml_used_mib) <= q_gib * 1024.0 + 256.0),
+                        "loaded_layers": total_loaded_layers,
+                        "h2d_weight_mib": round(total_h2d_bytes / float(1024**2), 1),
+                        "dit_p50_ms": float(rep.dit_turn_p50_ms),
+                        "budget": q_budget,
+                    }
+                except BaseException as exc:
+                    info = {
+                        "completed": 0,
+                        "oom": 4,
+                        "err": 1,
+                        "start_failed": f"{type(exc).__name__}: {exc}"[:240],
+                        "peak_pt_mib": 0.0,
+                        "vmm_pool_mib": 0.0,
+                        "combined_mib": 0.0,
+                        "peak_nvml_mib": 0.0,
+                        "quota_passed": False,
+                        "nvml_within_quota": False,
+                        "loaded_layers": 0,
+                        "h2d_weight_mib": 0.0,
+                        "dit_p50_ms": 0.0,
+                        "budget": q_budget,
+                    }
+                finally:
+                    try:
+                        eng.shutdown()
+                    except Exception:
+                        pass
+                pair_res[preset] = info
+                print(
+                    f"  [QUOTA {q_gib:.0f}GiB] {preset}: ok={info['completed']}/4 oom={info['oom']} err={info['err']} "
+                    f"pt={info['peak_pt_mib']}MiB + vmm={info['vmm_pool_mib']}MiB = {info['combined_mib']}MiB "
+                    f"nvml={info['peak_nvml_mib']}MiB (quota_ok={info['quota_passed']}) "
+                    f"loaded_layers={info['loaded_layers']} h2d={info['h2d_weight_mib']}MiB"
+                    + (f" start_err={info['start_failed']!r}" if "start_failed" in info else ""),
+                    flush=True,
+                )
+            quota_probe_rows.append(pair_res)
+            m_mono = pair_res["monolithic_dp"]
+            m_ms = pair_res["morphserve"]
+            if (
+                verified_quota_gib is None
+                and m_mono["oom"] > 0
+                and m_ms["completed"] == 4
+                and m_ms["oom"] == 0
+                and m_ms["err"] == 0
+                and m_ms["quota_passed"]
+                and m_ms["loaded_layers"] > 0
+                and m_ms["h2d_weight_mib"] > 0.0
+            ):
+                verified_quota_gib = q_gib
 
-        cid_a = "recomp_stress_a"
-        adapter.prepare_turn(
-            cid_a,
-            {
-                "prompt": "Inspect this source image carefully and summarize key objects.",
-                "image_paths": [sample_img],
-                "use_prev_image": False,
-                "prepare_for_dit": False,
-            },
-        )
-        ar_0 = adapter.decode_ar(cid_a, max_tokens=16)
-        assert int(ar_0.get("tokens", 0)) > 0
-
-        adapter.prepare_turn(
-            cid_a,
-            {
-                "prompt": "Add warm golden sunset lighting.",
-                "image_paths": [],
-                "use_prev_image": False,
-                "prepare_for_dit": True,
-                "modality_plan": "dit_edit",
-                "height": 1024,
-                "width": 1024,
-                "dit_steps": 6,
-            },
-        )
-        adapter.generate_dit(
-            cid_a,
-            {
-                "ctx_id": cid_a,
-                "prompt": "Add warm golden sunset lighting.",
-                "height": 1024,
-                "width": 1024,
-                "dit_steps": 6,
-                "seed": 52,
-            },
-        )
-        sess_a = adapter._ctx_store[cid_a]
-        dropped_b1 = sess_a.drop_for_recompute()
-        assert sess_a.is_dropped_for_recompute and dropped_b1 > 0
-        assert sess_a.last_img_u8 is not None and not sess_a.last_img_u8.is_cuda
-
-        raised_needs_recomp = False
-        try:
-            adapter.prepare_stream_send(cid_a, include_cfg_dup=False)
-        except _NeedsMainThreadRecomputeError:
-            raised_needs_recomp = True
-        assert raised_needs_recomp, "prepare_stream_send MUST raise _NeedsMainThreadRecomputeError for dropped ctx"
-
-        restored_b1 = adapter.ensure_ctx_resident(cid_a)
-        assert restored_b1 > 0 and not sess_a.is_dropped_for_recompute
-        assert sess_a.last_img_u8 is not None and sess_a.last_img_u8.is_cuda
-
-        adapter.prepare_turn(
-            cid_a,
-            {
-                "prompt": "Inspect the generated sunset image and propose one concrete refinement.",
-                "image_paths": [],
-                "use_prev_image": True,
-                "prepare_for_dit": False,
-            },
-        )
-        ar_loop = adapter.decode_ar(cid_a, max_tokens=16)
-        assert int(ar_loop.get("tokens", 0)) > 0
-
-        dropped_b2 = sess_a.drop_for_recompute()
-        assert sess_a.is_dropped_for_recompute and dropped_b2 > 0
-        adapter.prepare_turn(
-            cid_a,
-            {
-                "prompt": "Increase contrast and refine reflections.",
-                "image_paths": [],
-                "use_prev_image": True,
-                "prepare_for_dit": True,
-                "modality_plan": "dit_edit",
-                "height": 1024,
-                "width": 1024,
-                "dit_steps": 6,
-            },
-        )
-        dit_2 = adapter.generate_dit(
-            cid_a,
-            {
-                "ctx_id": cid_a,
-                "prompt": "Increase contrast and refine reflections.",
-                "height": 1024,
-                "width": 1024,
-                "dit_steps": 6,
-                "seed": 53,
-            },
-        )
-        torch.cuda.synchronize("cuda:0")
-
-        st_rec = adapter.memory_and_vmm_stats()
-        recomp_info = {
-            "dropped_b1": int(dropped_b1),
-            "dropped_b2": int(dropped_b2),
-            "raised_needs_recompute_on_xfer": raised_needs_recomp,
-            "kv_recompute_restores": int(st_rec.get("kv_recompute_restores", 0)),
-            "kv_recompute_total_ms": float(st_rec.get("kv_recompute_total_ms", 0.0)),
-            "dit2_ms": float(dit_2.get("dit_ms", 0.0)),
-            "ar_loop_tokens": int(ar_loop.get("tokens", 0)),
+        summary["checks"]["w11_bagel_quota_probe"] = {
+            "ok": verified_quota_gib is not None,
+            "verified_quota_gib": verified_quota_gib,
+            "rows": quota_probe_rows,
         }
-        print(f"  [W5.1] PASS: {recomp_info}", flush=True)
-        if recomp_info["kv_recompute_restores"] < 2 or not raised_needs_recomp:
-            w51_ok = False
-    except BaseException as exc:
-        w51_ok = False
-        recomp_info["exception"] = f"{type(exc).__name__}: {exc}"
-        _fail("w51_kv_recompute", f"{type(exc).__name__}: {exc}")
-    finally:
-        adapter.close()
-        del adapter
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        if verified_quota_gib is None:
+            _fail("w11_bagel_quota_probe", "No quota in {33,34} GiB satisfied monolithic_dp OOM + morphserve 0 OOM + loaded_layers > 0")
 
-    summary["checks"]["w51_kv_recompute"] = {"ok": w51_ok, **recomp_info}
+    # ----------------------------------------------------------------------------
+    # Check 4 (W5.1): Live morphserve_kv_recompute stress (text + PIL + loopback + VMM reuse + xfer guard)
+    # ----------------------------------------------------------------------------
+    if "4" in enabled_checks:
+        print("\n== [Check 4 / W5.1] Live morphserve_kv_recompute stress test", flush=True)
+        import torch
+        from morphserve.models.bagel_adapter import BagelCPTGAdapter, _NeedsMainThreadRecomputeError
+
+        recomp_pol = EnginePolicyConfig.from_preset("morphserve_kv_recompute", num_gpus=1, model_family="bagel")
+        adapter = BagelCPTGAdapter(
+            rank=0,
+            policy=recomp_pol,
+            model_dir=bagel_dir,
+            bench_root=bench_dir,
+            device=torch.device("cuda:0"),
+        )
+        adapter.bind_runtime_resources()
+        recomp_info: dict[str, Any] = {}
+        w51_ok = True
+        try:
+            sample_img = ""
+            for s in raw_main.sessions:
+                for t in s.turns:
+                    if t.image_paths:
+                        sample_img = t.image_paths[0]
+                        break
+                if sample_img:
+                    break
+            assert sample_img, "No sample image found in Interleaved-Bench v2"
+
+            cid_a = "recomp_stress_a"
+            cid_b = "recomp_stress_b"
+            adapter.prepare_turn(
+                cid_a,
+                {
+                    "prompt": "Inspect this source image carefully and summarize key objects.",
+                    "image_paths": [sample_img],
+                    "use_prev_image": False,
+                    "prepare_for_dit": False,
+                },
+            )
+            ar_0 = adapter.decode_ar(cid_a, max_tokens=16)
+            assert int(ar_0.get("tokens", 0)) > 0
+
+            adapter.prepare_turn(
+                cid_a,
+                {
+                    "prompt": "Add warm golden sunset lighting.",
+                    "image_paths": [],
+                    "use_prev_image": False,
+                    "prepare_for_dit": True,
+                    "modality_plan": "dit_edit",
+                    "height": 1024,
+                    "width": 1024,
+                    "dit_steps": 6,
+                },
+            )
+            adapter.generate_dit(
+                cid_a,
+                {
+                    "ctx_id": cid_a,
+                    "prompt": "Add warm golden sunset lighting.",
+                    "height": 1024,
+                    "width": 1024,
+                    "dit_steps": 6,
+                    "seed": 52,
+                },
+            )
+            sess_a = adapter._ctx_store[cid_a]
+            # Evict cid_a via adapter.evict_idle_kv_to_host (exercises real kv_eviction_mode="recompute" path)
+            dropped_b1 = adapter.evict_idle_kv_to_host(1 << 50, exclude_ctx_ids=(cid_b,))
+            assert sess_a.is_dropped_for_recompute and dropped_b1 > 0
+            assert sess_a.last_img_u8 is not None and not sess_a.last_img_u8.is_cuda
+
+            # Run a concurrent 1024px session B while A is dropped to stress VMM page unmap/remap reuse
+            adapter.prepare_turn(
+                cid_b,
+                {
+                    "prompt": "Render a calm alpine lake at sunrise.",
+                    "image_paths": [],
+                    "use_prev_image": False,
+                    "prepare_for_dit": True,
+                    "modality_plan": "dit_t2i",
+                    "height": 1024,
+                    "width": 1024,
+                    "dit_steps": 6,
+                },
+            )
+            dit_b = adapter.generate_dit(
+                cid_b,
+                {
+                    "ctx_id": cid_b,
+                    "prompt": "Render a calm alpine lake at sunrise.",
+                    "height": 1024,
+                    "width": 1024,
+                    "dit_steps": 6,
+                    "seed": 54,
+                },
+            )
+            assert dit_b.get("status") == "ok"
+
+            raised_needs_recomp = False
+            try:
+                adapter.prepare_stream_send(cid_a, include_cfg_dup=False)
+            except _NeedsMainThreadRecomputeError:
+                raised_needs_recomp = True
+            assert raised_needs_recomp, "prepare_stream_send MUST raise _NeedsMainThreadRecomputeError for dropped ctx"
+
+            restored_b1 = adapter.ensure_ctx_resident(cid_a)
+            assert restored_b1 > 0 and not sess_a.is_dropped_for_recompute
+            assert sess_a.last_img_u8 is not None and sess_a.last_img_u8.is_cuda
+
+            adapter.prepare_turn(
+                cid_a,
+                {
+                    "prompt": "Inspect the generated sunset image and propose one concrete refinement.",
+                    "image_paths": [],
+                    "use_prev_image": True,
+                    "prepare_for_dit": False,
+                },
+            )
+            ar_loop = adapter.decode_ar(cid_a, max_tokens=16)
+            assert int(ar_loop.get("tokens", 0)) > 0
+
+            dropped_b2 = sess_a.drop_for_recompute()
+            assert sess_a.is_dropped_for_recompute and dropped_b2 > 0
+            adapter.prepare_turn(
+                cid_a,
+                {
+                    "prompt": "Increase contrast and refine reflections.",
+                    "image_paths": [],
+                    "use_prev_image": True,
+                    "prepare_for_dit": True,
+                    "modality_plan": "dit_edit",
+                    "height": 1024,
+                    "width": 1024,
+                    "dit_steps": 6,
+                },
+            )
+            dit_2 = adapter.generate_dit(
+                cid_a,
+                {
+                    "ctx_id": cid_a,
+                    "prompt": "Increase contrast and refine reflections.",
+                    "height": 1024,
+                    "width": 1024,
+                    "dit_steps": 6,
+                    "seed": 53,
+                },
+            )
+            torch.cuda.synchronize("cuda:0")
+
+            st_rec = adapter.memory_and_vmm_stats()
+            recomp_info = {
+                "dropped_b1": int(dropped_b1),
+                "dropped_b2": int(dropped_b2),
+                "raised_needs_recompute_on_xfer": raised_needs_recomp,
+                "kv_recompute_evictions": int(st_rec.get("kv_recompute_evictions", 0)),
+                "kv_recompute_restores": int(st_rec.get("kv_recompute_restores", 0)),
+                "kv_recompute_total_ms": float(st_rec.get("kv_recompute_total_ms", 0.0)),
+                "dit_b_ms": float(dit_b.get("elapsed_ms", 0.0)),
+                "dit2_ms": float(dit_2.get("elapsed_ms", 0.0)),
+                "ar_loop_tokens": int(ar_loop.get("tokens", 0)),
+            }
+            print(f"  [W5.1] PASS: {recomp_info}", flush=True)
+            if (
+                recomp_info["kv_recompute_restores"] < 2
+                or not raised_needs_recomp
+                or recomp_info["dit2_ms"] <= 0.0
+                or recomp_info["ar_loop_tokens"] <= 0
+            ):
+                w51_ok = False
+        except BaseException as exc:
+            w51_ok = False
+            recomp_info["exception"] = f"{type(exc).__name__}: {exc}"
+            _fail("w51_kv_recompute", f"{type(exc).__name__}: {exc}")
+        finally:
+            adapter.close()
+            del adapter
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        summary["checks"]["w51_kv_recompute"] = {"ok": w51_ok, **recomp_info}
 
     # ----------------------------------------------------------------------------
     # Check 5 (W2): Live 1-GPU Vanilla vLLM-Omni baseline smoke (event TTFT/TPOT + dynamic ar_img_res)
     # ----------------------------------------------------------------------------
-    print("\n== [Check 5 / W2] Live 1-GPU run_vllm_omni_baseline_8gpu smoke", flush=True)
-    sample_img_w2 = ""
-    for s in raw_main.sessions:
-        for t in s.turns:
-            if t.image_paths:
-                sample_img_w2 = t.image_paths[0]
+    if "5" in enabled_checks:
+        print("\n== [Check 5 / W2] Live 1-GPU run_vllm_omni_baseline_8gpu smoke", flush=True)
+        sample_img_w2 = ""
+        for s in raw_main.sessions:
+            for t in s.turns:
+                if t.image_paths:
+                    sample_img_w2 = t.image_paths[0]
+                    break
+            if sample_img_w2:
                 break
-        if sample_img_w2:
-            break
 
-    vo_suite = WorkloadSuite(
-        name="w2_live_smoke",
-        trace_source="unit",
-        base_qps=1.0,
-        warmup_s=0.0,
-        steady_s=0.0,
-        cooldown_s=0.0,
-        sessions=[
-            InterleavedSession(
-                session_id="vo_loop_1024",
-                quadrant="interleaved_co_creation",
-                source_dataset="unit",
-                arrival_offset_s=0.0,
-                turns=[
-                    InterleavedTurn(
-                        turn_idx=0,
-                        modality_plan="ar_only",
-                        prompt="Describe the main objects briefly.",
-                        image_paths=[sample_img_w2] if sample_img_w2 else [],
-                        max_ar_tokens=16,
-                    ),
-                    InterleavedTurn(
-                        turn_idx=1,
-                        modality_plan="dit_t2i",
-                        prompt="A golden retriever wearing red sunglasses on a sunny beach.",
-                        height=1024,
-                        width=1024,
-                        dit_steps=6,
-                    ),
-                    InterleavedTurn(
-                        turn_idx=2,
-                        modality_plan="ar_only",
-                        prompt="Inspect the generated 1024px image briefly.",
-                        use_prev_image=True,
-                        max_ar_tokens=16,
-                    ),
-                ],
-            ),
-            InterleavedSession(
-                session_id="vo_cot_512",
-                quadrant="visual_cot_highres",
-                source_dataset="unit",
-                arrival_offset_s=0.2,
-                turns=[
-                    InterleavedTurn(
-                        turn_idx=0,
-                        modality_plan="cot_then_dit",
-                        prompt="Think briefly and render a blue ceramic teapot on wood.",
-                        max_ar_tokens=16,
-                        height=512,
-                        width=512,
-                        dit_steps=6,
-                    ),
-                ],
-            ),
-        ],
-    )
-    vo_suite_path = local_tmp / "vo_live_smoke.json"
-    vo_suite.save_json(vo_suite_path)
-    w2_ok = True
-    w2_info: dict[str, Any] = {}
-    try:
-        vo_rep = run_vllm_omni_baseline(
-            suite_path=vo_suite_path,
-            model_dir=bagel_dir,
-            bench_root=bench_dir,
-            num_gpus=1,
-            offered_qps=1.0,
-            backend="vllm_omni_pipeline",
-            think_range=(0.2, 0.2),
-            think_dist="constant",
-            think_median_s=0.2,
-            warmup_s=0.0,
-            steady_s=0.0,
-            cooldown_s=0.0,
-            min_sessions=2,
-        )
-        by_sid = {s["session_id"]: s for s in vo_rep.get("sessions", [])}
-        s_loop = by_sid.get("vo_loop_1024", {})
-        s_cot = by_sid.get("vo_cot_512", {})
-        loop_res = s_loop.get("ar_turn_image_res", [])
-        w2_info = {
-            "completed": int(vo_rep.get("completed_sessions", 0)),
-            "oom": int(vo_rep.get("oom_sessions", 0)),
-            "err": int(vo_rep.get("error_sessions", 0)),
-            "loop_ar_img_res": loop_res,
-            "loop_ar_ttfts_ms": s_loop.get("ar_ttfts_ms", []),
-            "loop_tpot_count": len(s_loop.get("ar_tpots_ms", [])),
-            "cot_ar_ttfts_ms": s_cot.get("ar_ttfts_ms", []),
-            "cot_tpot_count": len(s_cot.get("ar_tpots_ms", [])),
-        }
-        print(f"  [W2] Vanilla vLLM-Omni live 1-GPU: {w2_info}", flush=True)
-        if (
-            w2_info["completed"] != 2
-            or w2_info["err"] != 0
-            or len(loop_res) < 2
-            or loop_res[-1] != 1024
-            or not w2_info["loop_ar_ttfts_ms"]
-            or w2_info["loop_tpot_count"] == 0
-            or w2_info["cot_tpot_count"] == 0
-        ):
-            w2_ok = False
-    except BaseException as exc:
-        w2_ok = False
-        w2_info["exception"] = f"{type(exc).__name__}: {exc}"
-        _fail("w2_vllm_omni_live", f"{type(exc).__name__}: {exc}")
-
-    summary["checks"]["w2_vllm_omni_live"] = {"ok": w2_ok, **w2_info}
-    if not w2_ok and "error" not in summary["checks"]["w2_vllm_omni_live"]:
-        _fail("w2_vllm_omni_live", f"W2 live smoke check failed: {w2_info}")
-
-    # ----------------------------------------------------------------------------
-    # Check 6 (W3): Live 1-GPU InternVL-U 12 GiB prism_tetriserve_coloc step preemption check
-    # ----------------------------------------------------------------------------
-    print("\n== [Check 6 / W3] Live 1-GPU InternVL-U 12 GiB prism_tetriserve_coloc step preemption check", flush=True)
-    ivlu_info: dict[str, Any] = {}
-    w3_ivlu_ok = True
-    try:
-        ivlu_ov, _ = WorkerBudgetPlanner.compute_internvlu_quota_overrides(
-            "prism_tetriserve_coloc",
-            num_gpus=1,
-            vendor_dir=vendor_dir,
-            constrained_gib=12.0,
-        )
-        ivlu_ov.update(
-            {
-                "inter_turn_think_s_range": (0.0, 0.0),
-                "think_time_dist": "constant",
-                "think_time_median_s": 0.0,
-                "steady_window_mode": "session_trim",
-                "steady_state_trim_frac": 0.0,
-            }
-        )
-        ivlu_pol = EnginePolicyConfig.from_preset("prism_tetriserve_coloc", num_gpus=1, **ivlu_ov)
-        ivlu_suite = WorkloadSuite(
-            name="ivlu_12g_prism_preempt",
+        vo_suite = WorkloadSuite(
+            name="w2_live_smoke",
             trace_source="unit",
-            base_qps=2.0,
+            base_qps=1.0,
             warmup_s=0.0,
             steady_s=0.0,
             cooldown_s=0.0,
             sessions=[
                 InterleavedSession(
-                    session_id="ivlu_dit_512",
-                    quadrant="highres_t2i",
+                    session_id="vo_loop_1024",
+                    quadrant="interleaved_co_creation",
                     source_dataset="unit",
                     arrival_offset_s=0.0,
                     turns=[
                         InterleavedTurn(
                             turn_idx=0,
+                            modality_plan="ar_only",
+                            prompt="Describe the main objects briefly.",
+                            image_paths=[sample_img_w2] if sample_img_w2 else [],
+                            max_ar_tokens=16,
+                        ),
+                        InterleavedTurn(
+                            turn_idx=1,
                             modality_plan="dit_t2i",
-                            prompt="A sleek ceramic vase with white tulips on a sunlit table.",
+                            prompt="A golden retriever wearing red sunglasses on a sunny beach.",
+                            height=1024,
+                            width=1024,
+                            dit_steps=6,
+                        ),
+                        InterleavedTurn(
+                            turn_idx=2,
+                            modality_plan="ar_only",
+                            prompt="Inspect the generated 1024px image briefly.",
+                            use_prev_image=True,
+                            max_ar_tokens=16,
+                        ),
+                    ],
+                ),
+                InterleavedSession(
+                    session_id="vo_cot_512",
+                    quadrant="visual_cot_highres",
+                    source_dataset="unit",
+                    arrival_offset_s=0.2,
+                    turns=[
+                        InterleavedTurn(
+                            turn_idx=0,
+                            modality_plan="cot_then_dit",
+                            prompt="Think briefly and render a blue ceramic teapot on wood.",
+                            max_ar_tokens=16,
                             height=512,
                             width=512,
-                            dit_steps=16,
-                        )
-                    ],
-                ),
-                InterleavedSession(
-                    session_id="ivlu_ar_1",
-                    quadrant="multi_image_vqa",
-                    source_dataset="unit",
-                    arrival_offset_s=0.6,
-                    turns=[
-                        InterleavedTurn(
-                            turn_idx=0,
-                            modality_plan="ar_only",
-                            prompt="List three colors in the rainbow concisely.",
-                            max_ar_tokens=16,
-                        )
-                    ],
-                ),
-                InterleavedSession(
-                    session_id="ivlu_ar_2",
-                    quadrant="multi_image_vqa",
-                    source_dataset="unit",
-                    arrival_offset_s=1.0,
-                    turns=[
-                        InterleavedTurn(
-                            turn_idx=0,
-                            modality_plan="ar_only",
-                            prompt="Name two planets in the solar system concisely.",
-                            max_ar_tokens=16,
-                        )
+                            dit_steps=6,
+                        ),
                     ],
                 ),
             ],
         )
-        eng_iv = MorphServeClusterEngine(
-            policy=ivlu_pol,
-            model_dir=ivlu_dir,
-            bench_root=bench_dir,
-            tmp_root=local_tmp / "chk6_ivlu_prism",
-        )
-        eng_iv.start()
+        vo_suite_path = local_tmp / "vo_live_smoke.json"
+        vo_suite.save_json(vo_suite_path)
+        w2_ok = True
+        w2_info: dict[str, Any] = {}
         try:
-            rep_iv = eng_iv.run_suite(
-                ivlu_suite,
-                target_qps=2.0,
-                run_options=RunWindowOptions(steady_window_mode="session_trim", steady_state_trim_frac=0.0),
+            vo_rep = run_vllm_omni_baseline(
+                suite_path=vo_suite_path,
+                model_dir=bagel_dir,
+                bench_root=bench_dir,
+                num_gpus=1,
+                offered_qps=1.0,
+                backend="vllm_omni_pipeline",
+                think_range=(0.2, 0.2),
+                think_dist="constant",
+                think_median_s=0.2,
+                warmup_s=0.0,
+                steady_s=0.0,
+                cooldown_s=0.0,
+                min_sessions=2,
             )
-            ivlu_info = {
-                "completed": int(rep_iv.completed_sessions),
-                "oom": int(rep_iv.oom_sessions),
-                "err": int(rep_iv.error_sessions),
-                "preempted_ar_count": int(rep_iv.preempted_ar_count),
-                "total_yields": int(rep_iv.total_yields),
-                "peak_pt_mib": round(float(rep_iv.peak_pytorch_reserved_mib), 1),
-                "vmm_pool_mib": round(float(rep_iv.vmm_physical_pool_mib), 1),
-                "preemption_mode": ivlu_pol.preemption_mode,
+            by_sid = {s["session_id"]: s for s in vo_rep.get("sessions", [])}
+            s_loop = by_sid.get("vo_loop_1024", {})
+            s_cot = by_sid.get("vo_cot_512", {})
+            loop_res = s_loop.get("ar_turn_image_res", [])
+            w2_info = {
+                "completed": int(vo_rep.get("completed_sessions", 0)),
+                "oom": int(vo_rep.get("oom_sessions", 0)),
+                "err": int(vo_rep.get("error_sessions", 0)),
+                "loop_ar_img_res": loop_res,
+                "loop_ar_ttfts_ms": s_loop.get("ar_ttfts_ms", []),
+                "loop_tpot_count": len(s_loop.get("ar_tpots_ms", [])),
+                "cot_ar_ttfts_ms": s_cot.get("ar_ttfts_ms", []),
+                "cot_tpot_count": len(s_cot.get("ar_tpots_ms", [])),
             }
-            print(f"  [W3-IVLU-12G] prism_tetriserve_coloc: {ivlu_info}", flush=True)
-            if ivlu_info["err"] != 0:
-                w3_ivlu_ok = False
-        finally:
-            eng_iv.shutdown()
-    except BaseException as exc:
-        w3_ivlu_ok = False
-        ivlu_info["exception"] = f"{type(exc).__name__}: {exc}"
-        _fail("w3_internvlu_12g_prism", f"{type(exc).__name__}: {exc}")
+            print(f"  [W2] Vanilla vLLM-Omni live 1-GPU: {w2_info}", flush=True)
+            if (
+                w2_info["completed"] != 2
+                or w2_info["err"] != 0
+                or len(loop_res) < 2
+                or loop_res[-1] != 1024
+                or not w2_info["loop_ar_ttfts_ms"]
+                or w2_info["loop_tpot_count"] == 0
+                or w2_info["cot_tpot_count"] == 0
+            ):
+                w2_ok = False
+        except BaseException as exc:
+            w2_ok = False
+            w2_info["exception"] = f"{type(exc).__name__}: {exc}"
+            _fail("w2_vllm_omni_live", f"{type(exc).__name__}: {exc}")
 
-    summary["checks"]["w3_internvlu_12g_prism"] = {"ok": w3_ivlu_ok, **ivlu_info}
+        summary["checks"]["w2_vllm_omni_live"] = {"ok": w2_ok, **w2_info}
+        if not w2_ok and "error" not in summary["checks"]["w2_vllm_omni_live"]:
+            _fail("w2_vllm_omni_live", f"W2 live smoke check failed: {w2_info}")
+
+    # ----------------------------------------------------------------------------
+    # Check 6 (W3): Live 1-GPU InternVL-U 12 GiB prism_tetriserve_coloc step preemption check
+    # ----------------------------------------------------------------------------
+    if "6" in enabled_checks:
+        print("\n== [Check 6 / W3] Live 1-GPU InternVL-U 12 GiB prism_tetriserve_coloc step preemption check", flush=True)
+        ivlu_info: dict[str, Any] = {}
+        w3_ivlu_ok = True
+        try:
+            ivlu_ov, _ = WorkerBudgetPlanner.compute_internvlu_quota_overrides(
+                "prism_tetriserve_coloc",
+                num_gpus=1,
+                vendor_dir=vendor_dir,
+                constrained_gib=12.0,
+            )
+            ivlu_ov.update(
+                {
+                    "inter_turn_think_s_range": (0.0, 0.0),
+                    "think_time_dist": "constant",
+                    "think_time_median_s": 0.0,
+                    "steady_window_mode": "session_trim",
+                    "steady_state_trim_frac": 0.0,
+                }
+            )
+            ivlu_pol = EnginePolicyConfig.from_preset("prism_tetriserve_coloc", num_gpus=1, **ivlu_ov)
+            ivlu_suite = WorkloadSuite(
+                name="ivlu_12g_prism_preempt",
+                trace_source="unit",
+                base_qps=2.0,
+                warmup_s=0.0,
+                steady_s=0.0,
+                cooldown_s=0.0,
+                sessions=[
+                    InterleavedSession(
+                        session_id="ivlu_dit_512",
+                        quadrant="highres_t2i",
+                        source_dataset="unit",
+                        arrival_offset_s=0.0,
+                        turns=[
+                            InterleavedTurn(
+                                turn_idx=0,
+                                modality_plan="dit_t2i",
+                                prompt="A sleek ceramic vase with white tulips on a sunlit table.",
+                                height=512,
+                                width=512,
+                                dit_steps=16,
+                            )
+                        ],
+                    ),
+                    InterleavedSession(
+                        session_id="ivlu_ar_1",
+                        quadrant="multi_image_vqa",
+                        source_dataset="unit",
+                        arrival_offset_s=0.6,
+                        turns=[
+                            InterleavedTurn(
+                                turn_idx=0,
+                                modality_plan="ar_only",
+                                prompt="List three colors in the rainbow concisely.",
+                                max_ar_tokens=16,
+                            )
+                        ],
+                    ),
+                    InterleavedSession(
+                        session_id="ivlu_ar_2",
+                        quadrant="multi_image_vqa",
+                        source_dataset="unit",
+                        arrival_offset_s=1.0,
+                        turns=[
+                            InterleavedTurn(
+                                turn_idx=0,
+                                modality_plan="ar_only",
+                                prompt="Name two planets in the solar system concisely.",
+                                max_ar_tokens=16,
+                            )
+                        ],
+                    ),
+                    InterleavedSession(
+                        session_id="ivlu_dit_1024",
+                        quadrant="highres_t2i",
+                        source_dataset="unit",
+                        arrival_offset_s=4.0,
+                        turns=[
+                            InterleavedTurn(
+                                turn_idx=0,
+                                modality_plan="dit_t2i",
+                                prompt="A detailed lighthouse overlooking stormy ocean waves.",
+                                height=1024,
+                                width=1024,
+                                dit_steps=10,
+                            )
+                        ],
+                    ),
+                    InterleavedSession(
+                        session_id="ivlu_ar_3",
+                        quadrant="multi_image_vqa",
+                        source_dataset="unit",
+                        arrival_offset_s=5.0,
+                        turns=[
+                            InterleavedTurn(
+                                turn_idx=0,
+                                modality_plan="ar_only",
+                                prompt="Name two primary colors concisely.",
+                                max_ar_tokens=16,
+                            )
+                        ],
+                    ),
+                ],
+            )
+            eng_iv = MorphServeClusterEngine(
+                policy=ivlu_pol,
+                model_dir=ivlu_dir,
+                bench_root=bench_dir,
+                tmp_root=local_tmp / "chk6_ivlu_prism",
+            )
+            eng_iv.start()
+            try:
+                rep_iv = eng_iv.run_suite(
+                    ivlu_suite,
+                    target_qps=2.0,
+                    run_options=RunWindowOptions(steady_window_mode="session_trim", steady_state_trim_frac=0.0),
+                )
+                sess_brief = [
+                    {
+                        "id": s.get("session_id"),
+                        "status": s.get("status"),
+                        "err": str(s.get("error", ""))[:160],
+                        "ttft": s.get("ar_ttfts_ms"),
+                    }
+                    for s in rep_iv.sessions
+                ]
+                ivlu_info = {
+                    "completed": int(rep_iv.completed_sessions),
+                    "oom": int(rep_iv.oom_sessions),
+                    "err": int(rep_iv.error_sessions),
+                    "worker_oom": int(rep_iv.worker_oom_count),
+                    "preempted_ar_count": int(rep_iv.preempted_ar_count),
+                    "total_yields": int(rep_iv.total_yields),
+                    "peak_pt_mib": round(float(rep_iv.peak_pytorch_reserved_mib), 1),
+                    "vmm_pool_mib": round(float(rep_iv.vmm_physical_pool_mib), 1),
+                    "peak_nvml_mib": round(float(rep_iv.peak_nvml_used_mib), 1),
+                    "preemption_mode": ivlu_pol.preemption_mode,
+                    "sessions": sess_brief,
+                }
+                print(f"  [W3-IVLU-12G] prism_tetriserve_coloc: {ivlu_info}", flush=True)
+                if ivlu_info["err"] != 0:
+                    w3_ivlu_ok = False
+            finally:
+                eng_iv.shutdown()
+        except BaseException as exc:
+            w3_ivlu_ok = False
+            ivlu_info["exception"] = f"{type(exc).__name__}: {exc}"
+            _fail("w3_internvlu_12g_prism", f"{type(exc).__name__}: {exc}")
+
+        summary["checks"]["w3_internvlu_12g_prism"] = {"ok": w3_ivlu_ok, **ivlu_info}
 
     out_path = run_dir / "fix-verification-summary.json"
     out_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

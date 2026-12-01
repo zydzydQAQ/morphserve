@@ -285,7 +285,18 @@ class _GpuNvmlPoller:
         self._init_backend()
 
     def _resolve_device_selector(self) -> tuple[str, int | str]:
-        dev_idx = getattr(self.device, "index", None)
+        dev_idx: int | None = None
+        if isinstance(self.device, str):
+            raw_dev = self.device.strip()
+            if ":" in raw_dev:
+                try:
+                    dev_idx = int(raw_dev.rsplit(":", 1)[-1])
+                except ValueError:
+                    dev_idx = None
+        else:
+            raw_idx = getattr(self.device, "index", None)
+            if isinstance(raw_idx, int):
+                dev_idx = raw_idx
         logical_idx = int(dev_idx) if dev_idx is not None else int(self.rank)
         raw_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
         if raw_vis:

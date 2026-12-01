@@ -1869,3 +1869,103 @@ def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
     idx_restore = events.index(("set_frac", 0.49))
     idx_clone = events.index(("clone", True))
     assert idx_exit < idx_restore < idx_clone, f"expected fraction restored before clone_fn, got {events}"
+
+
+def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
+    """Verify unconstrained 40 GB BAGEL aligns `super_pool_mib` to exact `moe_gen` mirror footprint
+    (12,544 MiB), pre-warms 3,584 MiB fine KV (3,072 MiB symmetrically for `prism_tetriserve_coloc`),
+    reserves 5.5 GiB for PyTorch+NCCL outside `max_pool_b`, and leaves 34 GiB quota untouched."""
+    import torch
+    import morphserve.models.bagel_adapter as bagel_mod
+    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter, MIB
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeVmm:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.append(dict(kwargs))
+            self.max_pool_bytes = int(kwargs.get("max_pool_bytes", 0))
+
+        def set_scoped_torch_hooks(self, **kwargs: Any) -> None:
+            pass
+
+    class _FakePager:
+        total_mirror_bytes = 28 * 448 * MIB  # 12,544 MiB (exact BAGEL moe_gen)
+        num_layers = 28
+        layer_stride_bytes = 448 * MIB
+
+        def bind_vmm(self, vmm: Any, initial_alpha: float = 1.0) -> None:
+            pass
+
+        def set_scope_vae_gate(self, fn: Any) -> None:
+            pass
+
+    class _FakeInterceptor:
+        def enable_shared_prefix_cfg(self, **kwargs: Any) -> None:
+            pass
+
+    def _run_plan(policy_name: str, *, with_pager: bool, free_mib: int, quota_mib: float | None = None) -> dict[str, Any]:
+        ov: dict[str, Any] = {}
+        if quota_mib is not None:
+            ov["gpu_memory_quota_mib"] = float(quota_mib)
+        pol = EnginePolicyConfig.from_preset(policy_name, num_gpus=8, **ov)
+        ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+        ad.policy = pol
+        ad.rank = 0
+        ad.device = torch.device("cuda:0")
+        ad.pager = _FakePager() if with_pager else None
+        ad.interceptor = _FakeInterceptor()
+        ad.vmm = None
+        ad._should_scope_vae_fn = None
+        ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
+        ad._update_hwm = lambda: None  # type: ignore[method-assign]
+
+        orig_vmm = bagel_mod.TriPoolVMM
+        orig_avail = torch.cuda.is_available
+        orig_mem_info = torch.cuda.mem_get_info
+        orig_alloc = torch.cuda.memory_allocated
+        orig_res = torch.cuda.memory_reserved
+        orig_empty = torch.cuda.empty_cache
+        orig_set_frac = torch.cuda.set_per_process_memory_fraction
+        try:
+            bagel_mod.TriPoolVMM = _FakeVmm  # type: ignore[assignment]
+            torch.cuda.is_available = lambda: True  # type: ignore[assignment]
+            torch.cuda.mem_get_info = lambda dev=None: (free_mib * MIB, 40442 * MIB)  # type: ignore[assignment]
+            torch.cuda.memory_allocated = lambda dev=None: 15400 * MIB  # type: ignore[assignment]
+            torch.cuda.memory_reserved = lambda dev=None: 15400 * MIB  # type: ignore[assignment]
+            torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
+            torch.cuda.set_per_process_memory_fraction = lambda f, d=None: None  # type: ignore[assignment]
+            ad.bind_runtime_resources()
+            return dict(ad._memory_plan)
+        finally:
+            bagel_mod.TriPoolVMM = orig_vmm  # type: ignore[assignment]
+            torch.cuda.is_available = orig_avail  # type: ignore[assignment]
+            torch.cuda.mem_get_info = orig_mem_info  # type: ignore[assignment]
+            torch.cuda.memory_allocated = orig_alloc  # type: ignore[assignment]
+            torch.cuda.memory_reserved = orig_res  # type: ignore[assignment]
+            torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
+            torch.cuda.set_per_process_memory_fraction = orig_set_frac  # type: ignore[assignment]
+
+    # 1. Unconstrained 40 GB MorphServe: exact 12,544 MiB super + 3,584 MiB warm fine + 5.5 GiB PT/NCCL headroom.
+    plan_ms = _run_plan("morphserve", with_pager=True, free_mib=24320)
+    assert plan_ms["quota_constrained"] is False
+    assert plan_ms["super_pool_mib"] == 12544
+    assert plan_ms["fine_kv_pool_mib"] == 3584
+    assert plan_ms["vmm_physical_pool_mib"] == 16128
+    assert plan_ms["max_pool_mib"] == pytest.approx(24320 - (4608 + 1024), abs=1.0)
+    assert plan_ms["allow_overflow"] is True
+
+    # 2. Unconstrained 40 GB Prism+TetriServe (`kv_vmm_only`): symmetric 3,072 MiB warm fine floor.
+    plan_prism = _run_plan("prism_tetriserve_coloc", with_pager=False, free_mib=11800)
+    assert plan_prism["quota_constrained"] is False
+    assert plan_prism["super_pool_mib"] == 0
+    assert plan_prism["fine_kv_pool_mib"] == 3072
+    assert plan_prism["allow_overflow"] is True
+
+    # 3. Explicit 34 GiB BAGEL quota remains 100% isolated (`allow_overflow=False`, 14,336 MiB super pool).
+    plan_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_mib=34816.0)
+    assert plan_q34["quota_constrained"] is True
+    assert plan_q34["allow_overflow"] is False
+    assert plan_q34["super_pool_mib"] == 14336
+    assert plan_q34["fine_kv_pool_mib"] == 256

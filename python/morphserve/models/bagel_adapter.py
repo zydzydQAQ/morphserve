@@ -1711,7 +1711,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         if self.vmm is None or not (torch.cuda.is_available() and getattr(self.device, "type", "cuda") == "cuda"):
             return 0
         needed = int(needed_driver_bytes)
-        min_raw_drv = 512 * MIB if self._quota_constrained else 1024 * MIB
+        min_raw_drv = 512 * MIB
         free_drv, _ = torch.cuda.mem_get_info(self.device)
         unused_pt = max(
             0,
@@ -2057,15 +2057,28 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     )
                     else 0
                 )
-                # Demand-driven 40 GB VMM sizing:
-                #  - Reserve 6.0 GiB + NCCL for PyTorch activations/fast-path VAE when headroom is plentiful,
-                #    keep a modest 512 MiB warm fine KV floor (NOT 3.5 GiB!), and let Arena-1 grow fine KV
-                #    on demand up to `max_pool_b` (~17-18 GiB). When HBM tightens (`eff_free < 6 GiB`) or
-                #    under explicit memory quota, Scoped VAE automatically engages VMM Arena-2 borrowing.
-                #  - Give `kv_vmm_only` (`prism_tetriserve_coloc`) symmetric warm fine KV retention (up to 1024 MiB)
-                #    instead of 64 MiB starvation.
+                # Demand-driven 40 GB VMM sizing (isolated from explicit quota modes above):
+                #  1. Align unconstrained `eff_super_mib` to the actual `moe_gen` mirror footprint
+                #     (e.g., 28 x 448 MiB = 12,544 MiB on BAGEL instead of 14,336 MiB) so zero idle
+                #     super handles sit in `free_super_handles_` triggering carve<->overflow thrash.
+                #  2. Reserve 4.5 GiB + NCCL (5.5 GiB total on 8-GPU) outside `max_pool_b` so PyTorch
+                #     DiT/CFG/fast-path-VAE and TriPoolVMM never tug-of-war over the same 3-4 GiB.
+                #  3. Pre-warm a 3,584 MiB fine-KV retention floor (`base_fine_pages_`) within safe
+                #     headroom (and symmetrically 3,072 MiB for `kv_vmm_only` / `prism_tetriserve_coloc`)
+                #     so multi-turn concurrency avoids thousands of `cuMemCreate` overflow syscalls and
+                #     `release_free_overflow_to_driver` never tears down the warm KV pool.
+                if self.pager is not None:
+                    mirror_mib = (
+                        int((int(self.pager.total_mirror_bytes) + MIB - 1) // MIB)
+                        if int(getattr(self.pager, "total_mirror_bytes", 0)) > 0
+                        else 0
+                    )
+                    handle_mib = max(2, int(self.policy.super_handle_mib))
+                    if mirror_mib > 0:
+                        aligned_mirror_mib = ((mirror_mib + handle_mib - 1) // handle_mib) * handle_mib
+                        eff_super_mib = min(eff_super_mib, aligned_mirror_mib)
                 use_scoped = bool(self.pager is not None and self.policy.use_scoped_vae)
-                pt_reserve_mib = 3584 if use_scoped else 6656
+                pt_reserve_mib = 4608 if use_scoped else 6656
                 headroom_b = (nccl_reserve_mib + pt_reserve_mib) * MIB
                 unused_pt_b = max(
                     0,
@@ -2076,7 +2089,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     eff_super_mib + 256,
                     int(max(0, avail_drv_b - headroom_b) // MIB),
                 )
-                target_fine_mib = max(eff_fine_mib, 512) if (self.pager is not None) else max(eff_fine_mib, 1024)
+                target_fine_mib = max(eff_fine_mib, 3584) if (self.pager is not None) else max(eff_fine_mib, 3072)
                 eff_fine_mib = min(target_fine_mib, max(256, safe_pool_mib - eff_super_mib))
                 init_pool_mib = eff_super_mib + eff_fine_mib
                 max_pool_b = max(init_pool_mib * MIB, avail_drv_b - headroom_b)
@@ -2122,7 +2135,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             int(torch.cuda.memory_reserved(self.device))
                             - int(torch.cuda.memory_allocated(self.device)),
                         )
-                        need_b = (6144 * MIB) if is_decode else (3072 * MIB)
+                        need_b = (5120 * MIB) if is_decode else (2560 * MIB)
                         return (int(free_d) + unused_p) < need_b
 
                     self._should_scope_vae_fn = _should_scope_vae
@@ -3381,7 +3394,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 pool_tot_b = int(vmm_pre_vae.get("pool_total_bytes", 0))
                                 max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
                                 grow_b = max(0, max_p_b - pool_tot_b) if max_p_b > 0 else 0
-                                vae_need_b = 4864 * MIB
+                                vae_need_b = 3584 * MIB
                                 if (pool_free_b + grow_b) < vae_need_b:
                                     deficit_b = vae_need_b - (pool_free_b + grow_b)
                                     self.evict_idle_kv_to_host(

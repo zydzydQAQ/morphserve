@@ -332,6 +332,8 @@ def compute_sustainable_qps_summary(sweep_results: Sequence[dict[str, Any]]) -> 
                     "kv_host_swap_ins": int(r.get("kv_host_swap_ins", 0)),
                     "vmm_physical_pool_mib": float(r.get("vmm_physical_pool_mib", 0.0)),
                     "peak_nvml_used_mib": float(r.get("peak_nvml_used_mib", 0.0)),
+                    "nvml_max_stray_pid_count": int(r.get("nvml_max_stray_pid_count", 0)),
+                    "nvml_max_stray_used_mib": float(r.get("nvml_max_stray_used_mib", 0.0)),
                 }
             )
 
@@ -370,6 +372,8 @@ def compute_sustainable_qps_summary(sweep_results: Sequence[dict[str, Any]]) -> 
             "total_steady_oom_sessions": sum(c["steady_oom_sessions"] for c in curve),
             "total_oom_sessions": sum(c["oom_sessions"] for c in curve),
             "max_nvml_peak_used_mib": max((c["peak_nvml_used_mib"] for c in curve), default=0.0),
+            "max_nvml_stray_pid_count": max((c["nvml_max_stray_pid_count"] for c in curve), default=0),
+            "max_nvml_stray_used_mib": max((c["nvml_max_stray_used_mib"] for c in curve), default=0.0),
             "slo_attainment_curve": curve,
         }
     return summary

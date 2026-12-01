@@ -339,6 +339,7 @@ def run_suite_a_qps_and_ablations(
                 f"sess_slo={rep.joint_slo_attainment_pct}% steady_surv={rep.steady_state_survival_pct}% "
                 f"active_jct_p95={rep.active_jct_p95_ms}ms "
                 f"ar_tpot_p95={rep.ar_tpot_p95_ms}ms dit_p95={rep.dit_turn_p95_ms}ms "
+                f"peak_nvml={rep.peak_nvml_used_mib}MiB stray_pids={getattr(rep, 'nvml_max_stray_pid_count', 0)} "
                 f"morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} "
                 f"swaps={rep.kv_host_swap_outs} "
                 f"steady_oom={rep.steady_oom_sessions} "

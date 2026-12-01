@@ -254,8 +254,15 @@ nlohmann::json WorkerBudgetPlanner::verify_internvlu_memory_quota(
     double peak_nvml_used_mib = 0.0;
     for (const char* key : {"peak_nvml_used_mib", "nvml_peak_used_mib"}) {
         if (run_result.contains(key) && run_result[key].is_number()) {
-            peak_nvml_used_mib = round_2(run_result[key].get<double>());
+            peak_nvml_used_mib = std::max(peak_nvml_used_mib, round_2(run_result[key].get<double>()));
             break;
+        }
+    }
+    if (run_result.contains("peak_nvml_by_rank_mib") && run_result["peak_nvml_by_rank_mib"].is_object()) {
+        for (const auto& val : run_result["peak_nvml_by_rank_mib"]) {
+            if (val.is_number()) {
+                peak_nvml_used_mib = std::max(peak_nvml_used_mib, round_2(val.get<double>()));
+            }
         }
     }
     const bool nvml_ok = (peak_nvml_used_mib <= 0.0) || (peak_nvml_used_mib <= quota_limit_mib);

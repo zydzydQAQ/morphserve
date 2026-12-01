@@ -767,10 +767,11 @@ class VmmNaiveCache:
     def invalidate_fast_ar(self) -> None:
         """Flush any deferred AR decode metadata and clear cached fast-path capacity views."""
         self.flush_fast_ar_if_dirty()
-        if self._fast_ar_active:
-            self._fast_ar_active = False
-            for lidx in range(self._num_layers):
+        self._fast_ar_active = False
+        for lidx in range(self._num_layers):
+            if self._fast_k_caps[lidx] is not None:
                 self._fast_k_caps[lidx] = None
+            if self._fast_v_caps[lidx] is not None:
                 self._fast_v_caps[lidx] = None
 
     def prepare_fast_ar_decode(self, reserve_tokens: int = 128) -> bool:
@@ -798,70 +799,74 @@ class VmmNaiveCache:
         is_sim = bool(getattr(self.vmm, "is_simulated", False))
         extra = max(16, int(reserve_tokens))
 
-        for lidx in range(self._num_layers):
-            for kind, target_map, caps_arr, lens_arr in (
-                ("k", self.key_cache, self._fast_k_caps, self._fast_k_lens),
-                ("v", self.value_cache, self._fast_v_caps, self._fast_v_lens),
-            ):
-                prev = dict.get(target_map, lidx)
-                if prev is None:
-                    self._fast_ar_active = False
-                    return False
-                if is_torch_k0 and not (_TORCH is not None and _TORCH.is_tensor(prev)):
-                    self._fast_ar_active = False
-                    return False
-                if not is_torch_k0 and not (_NP is not None and isinstance(prev, (_NP.ndarray, _SimArrayKVTensor))):
-                    self._fast_ar_active = False
-                    return False
+        try:
+            for lidx in range(self._num_layers):
+                for kind, target_map, caps_arr, lens_arr in (
+                    ("k", self.key_cache, self._fast_k_caps, self._fast_k_lens),
+                    ("v", self.value_cache, self._fast_v_caps, self._fast_v_lens),
+                ):
+                    prev = dict.get(target_map, lidx)
+                    if prev is None:
+                        self.invalidate_fast_ar()
+                        return False
+                    if is_torch_k0 and not (_TORCH is not None and _TORCH.is_tensor(prev)):
+                        self.invalidate_fast_ar()
+                        return False
+                    if not is_torch_k0 and not (_NP is not None and isinstance(prev, (_NP.ndarray, _SimArrayKVTensor))):
+                        self.invalidate_fast_ar()
+                        return False
 
-                owner_ref = getattr(prev, "_vmm_owner_ref", None)
-                if owner_ref is not None:
-                    ext_owner = owner_ref()
-                    if ext_owner is not None and ext_owner is not self and not ext_owner.is_closed and ext_owner.is_swapped:
-                        ext_owner.ensure_resident()
+                    owner_ref = getattr(prev, "_vmm_owner_ref", None)
+                    if owner_ref is not None:
+                        ext_owner = owner_ref()
+                        if ext_owner is not None and ext_owner is not self and not ext_owner.is_closed and ext_owner.is_swapped:
+                            ext_owner.ensure_resident()
 
-                old_len = int(prev.shape[0])
-                trailing = tuple(int(d) for d in prev.shape[1:])
-                row_elems = 1
-                for d in trailing:
-                    row_elems *= d
-                elem_sz = int(prev.element_size()) if hasattr(prev, "element_size") else int(prev.itemsize)
-                row_bytes = max(1, row_elems * elem_sz)
-                needed_tokens = old_len + extra
+                    old_len = int(prev.shape[0])
+                    trailing = tuple(int(d) for d in prev.shape[1:])
+                    row_elems = 1
+                    for d in trailing:
+                        row_elems *= d
+                    elem_sz = int(prev.element_size()) if hasattr(prev, "element_size") else int(prev.itemsize)
+                    row_bytes = max(1, row_elems * elem_sz)
+                    needed_tokens = old_len + extra
 
-                cap_view = self._get_or_grow_capacity_view(
-                    kind, lidx, needed_tokens, row_bytes, trailing, prev, stream_ptr
-                )
-                if cap_view is None:
-                    self._fast_ar_active = False
-                    return False
-                if is_torch_k0 and (not (_TORCH is not None and _TORCH.is_tensor(cap_view)) or cap_view.device != prev.device):
-                    self._fast_ar_active = False
-                    return False
-                if not is_torch_k0 and not isinstance(cap_view, _SimArrayKVTensor):
-                    self._fast_ar_active = False
-                    return False
+                    cap_view = self._get_or_grow_capacity_view(
+                        kind, lidx, needed_tokens, row_bytes, trailing, prev, stream_ptr
+                    )
+                    if cap_view is None:
+                        self.invalidate_fast_ar()
+                        return False
+                    if is_torch_k0 and (not (_TORCH is not None and _TORCH.is_tensor(cap_view)) or cap_view.device != prev.device):
+                        self.invalidate_fast_ar()
+                        return False
+                    if not is_torch_k0 and not isinstance(cap_view, _SimArrayKVTensor):
+                        self.invalidate_fast_ar()
+                        return False
 
-                prev_after = dict.get(target_map, lidx)
-                if prev_after is not None:
-                    prev = prev_after
-                same_base = (
-                    hasattr(prev, "data_ptr")
-                    and hasattr(cap_view, "data_ptr")
-                    and int(prev.data_ptr()) == int(cap_view.data_ptr())
-                )
-                if old_len > 0 and not same_base:
-                    self._copy_rows_into(cap_view, 0, old_len, prev[:old_len], is_sim=is_sim)
-                    dict.__setitem__(target_map, lidx, self._tag_owner(cap_view[:old_len]))
+                    prev_after = dict.get(target_map, lidx)
+                    if prev_after is not None:
+                        prev = prev_after
+                    same_base = (
+                        hasattr(prev, "data_ptr")
+                        and hasattr(cap_view, "data_ptr")
+                        and int(prev.data_ptr()) == int(cap_view.data_ptr())
+                    )
+                    if old_len > 0 and not same_base:
+                        self._copy_rows_into(cap_view, 0, old_len, prev[:old_len], is_sim=is_sim)
+                        dict.__setitem__(target_map, lidx, self._tag_owner(cap_view[:old_len]))
 
-                self._lengths[(kind, lidx)] = old_len
-                caps_arr[lidx] = cap_view
-                lens_arr[lidx] = old_len
-            # If the "v" iteration promoted a split-half shared layer to dedicated regions,
-            # refresh `_fast_k_caps[lidx]` to point to the promoted dedicated K capacity view.
-            promoted_k = self._capacity_views.get(("k", lidx))
-            if promoted_k is not None:
-                self._fast_k_caps[lidx] = promoted_k
+                    self._lengths[(kind, lidx)] = old_len
+                    caps_arr[lidx] = cap_view
+                    lens_arr[lidx] = old_len
+                # If the "v" iteration promoted a split-half shared layer to dedicated regions,
+                # refresh `_fast_k_caps[lidx]` to point to the promoted dedicated K capacity view.
+                promoted_k = self._capacity_views.get(("k", lidx))
+                if promoted_k is not None:
+                    self._fast_k_caps[lidx] = promoted_k
+        except BaseException:
+            self.invalidate_fast_ar()
+            raise
 
         self._fast_is_torch = is_torch_k0
         self._fast_ar_active = True
@@ -884,7 +889,15 @@ class VmmNaiveCache:
 
         if new_kl > int(kc.shape[0]) or new_vl > int(vc.shape[0]):
             self.flush_fast_ar()
-            if not self.prepare_fast_ar_decode(reserve_tokens=max(256, delta + 128)):
+            try:
+                prepared = self.prepare_fast_ar_decode(reserve_tokens=max(256, delta + 128))
+            except (MemoryError, RuntimeError) as exc:
+                low = str(exc).lower()
+                if isinstance(exc, MemoryError) or ("out of memory" in low) or ("cuda_error_out_of_memory" in low):
+                    self.invalidate_fast_ar()
+                    return self.append_inplace(layer_idx, k_new, v_new)
+                raise
+            if not prepared:
                 return self.append_inplace(layer_idx, k_new, v_new)
             kc = self._fast_k_caps[layer_idx]
             vc = self._fast_v_caps[layer_idx]
@@ -955,7 +968,7 @@ class VmmNaiveCache:
             return fk, fv
 
         had_k_len = ("k", lidx) in self._lengths
-        old_k_len = int(self._lengths.get(("k", lidx), 0))
+        old_k_len = int(prev_k.shape[0]) if prev_k is not None else int(self._lengths.get(("k", lidx), 0))
         had_k_region = ("k", lidx) in self._region_ids
 
         fk = self._append_single_kind_inplace("k", lidx, nk, prev_k)
@@ -965,7 +978,7 @@ class VmmNaiveCache:
             fv = self._append_single_kind_inplace("v", lidx, nv, prev_v_cur)
         except BaseException:
             # Atomic K/V rollback on V OOM/error: never leave `_lengths[("k", lidx)]` ahead of V,
-            # which would later cause swap-in/rebuild to materialize mismatched K/V sequence lengths.
+            # and never leak a newly allocated dedicated K region (empty layer or CoW fork).
             if prev_k is None and old_k_len == 0:
                 if not had_k_region:
                     try:
@@ -974,6 +987,16 @@ class VmmNaiveCache:
                         pass
                 dict.__setitem__(self.key_cache, lidx, None)
                 self._lengths.pop(("k", lidx), None)
+            elif not had_k_region:
+                try:
+                    self._release_slot("k", lidx)
+                except Exception:
+                    pass
+                dict.__setitem__(self.key_cache, lidx, prev_k)
+                if had_k_len:
+                    self._lengths[("k", lidx)] = old_k_len
+                else:
+                    self._lengths.pop(("k", lidx), None)
             else:
                 if had_k_len or old_k_len > 0:
                     self._lengths[("k", lidx)] = old_k_len
@@ -1252,6 +1275,7 @@ class VmmNaiveCache:
             old_view = dict.get(target_map, layer_idx)
             old_len = int(self._lengths.get(key, 0))
             new_cap = max(self.default_max_va_bytes, req_b * 2, cur_cap * 2)
+            saved_cap_view = self._capacity_views.get(key)
             new_rid = self._alloc_vmm_region(new_cap)
             try:
                 self._ensure_vmm_region_with_reclaim(new_rid, req_b, req_b, excl, stream_ptr)
@@ -1268,6 +1292,10 @@ class VmmNaiveCache:
                 else:
                     self._capacity_views.pop(key, None)
             except BaseException:
+                if saved_cap_view is not None:
+                    self._capacity_views[key] = saved_cap_view
+                else:
+                    self._capacity_views.pop(key, None)
                 self.vmm.kv_region_free(new_rid, stream_ptr=stream_ptr)
                 raise
             self.vmm.kv_region_free(rid, stream_ptr=stream_ptr)

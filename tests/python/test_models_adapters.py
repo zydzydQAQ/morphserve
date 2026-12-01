@@ -1782,7 +1782,7 @@ def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swap
     )
     assert ov_p["fine_kv_pool_mib"] == 1024
     assert ov_p["allow_vmm_overflow"] is False
-    assert bud_p["cuda_nccl_reserve_mib"] == 1344.0
+    assert bud_p["cuda_nccl_reserve_mib"] == 1536.0
     assert bud_p["runtime_total_nvml_budget_mib"] == 34816.0
     assert (
         abs(
@@ -1881,7 +1881,8 @@ def test_tripool_transient_scope_restores_quota_before_cloner() -> None:
 
 def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     """Verify unconstrained 40 GB BAGEL aligns `super_pool_mib` to exact `moe_gen` mirror footprint
-    (12,544 MiB), pre-warms 5,632 MiB fine KV (4,096 MiB for `prism_tetriserve_coloc`), applies
+    (12,544 MiB), reserves 5,120 MiB PT + 768 MiB NCCL (`5,888 MiB` total), pre-warms the full
+    64 MiB-aligned fine-KV headroom (`5,888 MiB` at `free_mib=24,320`, zero overflow gap), applies
     0.92/0.80 watermarks + `prefer_kv_swap_over_expert_evict=True`, and enforces NVML-honest 34 GiB
     quotas (`12,544` super + `512` fine + `1,536` CUDA/NCCL reserve for VMM; `1,408` for non-VMM)."""
     import torch
@@ -1972,15 +1973,16 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = orig_set_frac  # type: ignore[assignment]
 
-    # 1. Unconstrained 40 GB MorphServe: exact 12,544 MiB super + 5,632 MiB warm fine + 4,864 MiB PT/NCCL reserve.
+    # 1. Unconstrained 40 GB MorphServe: exact 12,544 MiB super + 5,888 MiB warm fine + 5,888 MiB PT/NCCL reserve
+    #    (zero unallocated overflow gap on 40 GB -> zero 2 MiB `cuMemCreate` overflow / super-carve thrashing).
     plan_ms, vmm_ms = _run_plan("morphserve", with_pager=True, free_mib=24320)
     assert plan_ms["quota_constrained"] is False
     assert plan_ms["super_pool_mib"] == 12544
-    assert plan_ms["fine_kv_pool_mib"] == 5632
-    assert plan_ms["vmm_physical_pool_mib"] == 18176
-    assert plan_ms["pt_reserve_mib"] == 4096
+    assert plan_ms["fine_kv_pool_mib"] == 5888
+    assert plan_ms["vmm_physical_pool_mib"] == 18432
+    assert plan_ms["pt_reserve_mib"] == 5120
     assert plan_ms["nccl_reserve_mib"] == 768
-    assert plan_ms["max_pool_mib"] == pytest.approx(24320 - (4096 + 768), abs=1.0)
+    assert plan_ms["max_pool_mib"] == pytest.approx(18432.0, abs=1.0)
     assert plan_ms["allow_overflow"] is True
     assert plan_ms["kv_swap_high_watermark"] == 0.92
     assert plan_ms["kv_swap_low_watermark"] == 0.80
@@ -1997,24 +1999,24 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     assert plan_prism["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_prism["prefer_kv_swap_over_expert_evict"] is False
 
-    # 3. Explicit 34 GiB BAGEL MorphServe quota: exact 12,544 MiB super + 512 MiB fine + 1,344 MiB CUDA/NCCL reserve.
+    # 3. Explicit 34 GiB BAGEL MorphServe quota: exact 12,544 MiB super + 512 MiB fine + 1,536 MiB CUDA/NCCL reserve.
     plan_q34, vmm_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=34.0)
     assert plan_q34["quota_constrained"] is True
     assert plan_q34["allow_overflow"] is False
     assert plan_q34["super_pool_mib"] == 12544
     assert plan_q34["fine_kv_pool_mib"] == 512
     assert plan_q34["vmm_physical_pool_mib"] == 13056
-    assert plan_q34["cuda_nccl_reserve_mib"] == 1344.0
-    assert plan_q34["pytorch_cap_mib"] == pytest.approx(34816.0 - 13056.0 - 1344.0, abs=0.1)
+    assert plan_q34["cuda_nccl_reserve_mib"] == 1536.0
+    assert plan_q34["pytorch_cap_mib"] == pytest.approx(34816.0 - 13056.0 - 1536.0, abs=0.1)
     assert plan_q34["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q34["prefer_kv_swap_over_expert_evict"] is False
 
-    # 4. Explicit 34 GiB non-VMM baseline (`monolithic_dp`): symmetric 1,280 MiB CUDA/NCCL reserve.
+    # 4. Explicit 34 GiB non-VMM baseline (`monolithic_dp`): symmetric 1,408 MiB CUDA/NCCL reserve.
     plan_mono34, vmm_mono34 = _run_plan("monolithic_dp", with_pager=False, free_mib=11800, quota_gib=34.0)
     assert plan_mono34["quota_constrained"] is True
     assert plan_mono34["vmm_physical_pool_mib"] == 0
-    assert plan_mono34["cuda_nccl_reserve_mib"] == 1280.0
-    assert plan_mono34["pytorch_cap_mib"] == pytest.approx(34816.0 - 1280.0, abs=0.1)
+    assert plan_mono34["cuda_nccl_reserve_mib"] == 1408.0
+    assert plan_mono34["pytorch_cap_mib"] == pytest.approx(34816.0 - 1408.0, abs=0.1)
     assert vmm_mono34 == {}
 
 
@@ -2153,6 +2155,76 @@ def test_tripool_transient_scope_preserves_cloner_default_pool_peak() -> None:
     assert state["recorded_hwm_mib"] == 120.0
     assert state["peak_default_mib"] == 120.0
 
+    # 4. Real PyTorch `CUDAPluggableAllocator` case where `pooled_out` keeps 48 MiB live in MemPool
+    #    during `cloner()`: exact `pool_live_b` MUST be subtracted from `max_memory_reserved` while
+    #    preserving the true 600 MiB default-pool `cloner` spike in `last_scope_default_peak_bytes`.
+    MIB_B = 1024 * 1024
+    pool_state = {
+        "default_cur": 100 * MIB_B,
+        "pool_live": 0,
+        "peak_total": 100 * MIB_B,
+        "resets": 0,
+        "recorded_hwm_b": 0,
+    }
+
+    class _FakePoolObj:
+        def __del__(self) -> None:
+            pool_state["pool_live"] = 0
+
+    class _FakeCudaWithPoolRes(_FakeCuda):
+        @staticmethod
+        def MemPool(_alloc: Any) -> object:
+            return _FakePoolObj()
+
+        @staticmethod
+        def memory_reserved(_dev: int) -> int:
+            return int(pool_state["default_cur"] + pool_state["pool_live"])
+
+        @staticmethod
+        def max_memory_reserved(_dev: int) -> int:
+            return int(pool_state["peak_total"])
+
+        @staticmethod
+        def reset_peak_memory_stats(_dev: int) -> None:
+            pool_state["resets"] += 1
+            pool_state["peak_total"] = int(pool_state["default_cur"] + pool_state["pool_live"])
+
+    class _FakeTorchPoolRes:
+        cuda = _FakeCudaWithPoolRes
+
+    vmm._last_scope_default_peak_bytes = 0
+
+    def _update_hwm_pool() -> None:
+        cur_b = _FakeCudaWithPoolRes.memory_reserved(0)
+        pk_b = _FakeCudaWithPoolRes.max_memory_reserved(0)
+        sc_b = vmm.last_scope_default_peak_bytes
+        pool_state["recorded_hwm_b"] = max(pool_state["recorded_hwm_b"], cur_b, pk_b, sc_b)
+
+    vmm._pre_scope_hwm_cb = _update_hwm_pool
+
+    def _fn_live_pooled() -> str:
+        pool_state["pool_live"] = 48 * MIB_B
+        pool_state["peak_total"] = max(pool_state["peak_total"], 3748 * MIB_B)
+        return "pooled_48m"
+
+    def _cloner_with_live_pool(x: str) -> str:
+        pool_state["default_cur"] = 600 * MIB_B
+        pool_state["peak_total"] = max(pool_state["peak_total"], pool_state["default_cur"] + pool_state["pool_live"])
+        pool_state["default_cur"] = 110 * MIB_B
+        return f"cloned:{x}"
+
+    tripool_mod._TORCH = _FakeTorchPoolRes
+    try:
+        out4 = vmm.run_in_transient_scope(_fn_live_pooled, clone_fn=_cloner_with_live_pool)
+        assert out4 == "cloned:pooled_48m"
+    finally:
+        tripool_mod._TORCH = orig_torch
+    # Exact 600 MiB default-pool spike preserved (NOT 648 MiB double-counted, NOT erased 110 MiB!).
+    assert vmm.last_scope_default_peak_bytes == 600 * MIB_B
+    assert pool_state["recorded_hwm_b"] == 600 * MIB_B
+    assert pool_state["peak_total"] == 110 * MIB_B
+    assert pool_state["resets"] == 2
+
 
 def test_worker_gpu_isolation_and_nvml_compute_app_audit(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify P0-2(a): per-worker `CUDA_VISIBLE_DEVICES` isolation, pacer topology under `dev_cnt=1`,
@@ -2191,17 +2263,44 @@ def test_worker_gpu_isolation_and_nvml_compute_app_audit(monkeypatch: pytest.Mon
     # Clean isolated GPU: single PID == worker_pid -> 0 stray contexts.
     poller.query_compute_processes = lambda: [{"pid": 4242, "used_mib": 32100.0}]  # type: ignore[method-assign]
     clean = poller.compute_apps_summary(worker_pid=4242)
+    assert clean["nvml_pid_match_mode"] == "exact_pid"
     assert clean["nvml_compute_app_count"] == 1
     assert clean["nvml_stray_pid_count"] == 0
     assert clean["nvml_stray_used_mib"] == 0.0
 
-    # Stray-context GPU-0 failure signature: 2 foreign worker PIDs holding 496 MiB each.
+    # Same app count tie-break prefers higher total MiB (never returning a stale low-MiB reset snapshot).
+    poller._peak_compute_apps = [{"pid": 4242, "used_mib": 15000.0}]
+    higher = poller.compute_apps_summary(worker_pid=4242)
+    assert higher["nvml_compute_apps"][0]["used_mib"] == 32100.0
+
+    # K8s PID-namespace fallback: NVML reports host PID 999999 while container `worker_pid=4242`.
+    poller._peak_compute_apps = []
+    poller.query_compute_processes = lambda: [{"pid": 999999, "used_mib": 32100.0}]  # type: ignore[method-assign]
+    k8s_clean = poller.compute_apps_summary(worker_pid=4242)
+    assert k8s_clean["nvml_pid_match_mode"] == "container_ns_fallback"
+    assert k8s_clean["nvml_compute_app_count"] == 1
+    assert k8s_clean["nvml_stray_pid_count"] == 0
+    assert k8s_clean["nvml_stray_used_mib"] == 0.0
+
+    poller._peak_compute_apps = [
+        {"pid": 999999, "used_mib": 32100.0},
+        {"pid": 999998, "used_mib": 496.0},
+        {"pid": 999997, "used_mib": 496.0},
+    ]
+    k8s_dirty = poller.compute_apps_summary(worker_pid=4242)
+    assert k8s_dirty["nvml_pid_match_mode"] == "container_ns_fallback"
+    assert k8s_dirty["nvml_compute_app_count"] == 3
+    assert k8s_dirty["nvml_stray_pid_count"] == 2
+    assert k8s_dirty["nvml_stray_used_mib"] == 992.0
+
+    # Stray-context GPU-0 failure signature (exact PID): 2 foreign worker PIDs holding 496 MiB each.
     poller._peak_compute_apps = [
         {"pid": 4242, "used_mib": 32100.0},
         {"pid": 4243, "used_mib": 496.0},
         {"pid": 4244, "used_mib": 496.0},
     ]
     dirty = poller.compute_apps_summary(worker_pid=4242)
+    assert dirty["nvml_pid_match_mode"] == "exact_pid"
     assert dirty["nvml_compute_app_count"] == 3
     assert dirty["nvml_stray_pid_count"] == 2
     assert dirty["nvml_stray_used_mib"] == 992.0
@@ -2335,5 +2434,138 @@ def test_vmm_naive_cache_append_inplace_atomic_rollback_on_v_oom() -> None:
         cache.truncate(4)
         assert cache._lengths[("k", 0)] == 4
         assert cache._lengths[("v", 0)] == 4
+
+        # 5. CoW-forked layer (external `prev_k`/`prev_v` with NO own region yet): K materializes,
+        #    then V OOMs -> K's new region MUST be freed without leaking and `key_cache` stays at len=4!
+        cow_child = VmmNaiveCache(num_layers=2, vmm=vmm, max_seq_len=128)
+        try:
+            dict.__setitem__(cow_child.key_cache, 0, cache.key_cache[0])
+            dict.__setitem__(cow_child.value_cache, 0, cache.value_cache[0])
+            orig_cow_single = cow_child._append_single_kind_inplace
+
+            def _cow_fail_v(kind: str, lidx: int, step_t: Any, prev_v: Any) -> Any:
+                if kind == "v":
+                    raise VmmOutOfMemoryError("injected CoW V OOM")
+                return orig_cow_single(kind, lidx, step_t, prev_v)
+
+            cow_child._append_single_kind_inplace = _cow_fail_v  # type: ignore[method-assign]
+            try:
+                with pytest.raises(VmmOutOfMemoryError, match="injected CoW V OOM"):
+                    cow_child.append_inplace(0, k_grow, v_grow)
+            finally:
+                cow_child._append_single_kind_inplace = orig_cow_single  # type: ignore[method-assign]
+
+            assert ("k", 0) not in cow_child._region_ids
+            assert int(cow_child.key_cache[0].shape[0]) == 4
+            assert int(cow_child.value_cache[0].shape[0]) == 4
+        finally:
+            cow_child.close()
+
+        # 6. `prepare_fast_ar_decode` partial OOM clears all `_fast_k_caps`/`_fast_v_caps`, and
+        #    `append_ar_token_fast` cleanly falls back to `append_inplace` if speculative grow OOMs.
+        cache.append_inplace(1, k0, v0)
+        assert cache.prepare_fast_ar_decode(reserve_tokens=16) is True
+        # Trigger speculative regrow OOM on `append_ar_token_fast` by shrinking fast cap view artificially.
+        orig_prep = cache.prepare_fast_ar_decode
+        cache._fast_k_lens[0] = int(cache._fast_k_caps[0].shape[0])
+
+        def _oom_prep(reserve_tokens: int = 128) -> bool:
+            raise VmmOutOfMemoryError("speculative reserve OOM")
+
+        cache.prepare_fast_ar_decode = _oom_prep  # type: ignore[method-assign]
+        try:
+            # Force fast length back to real length 4 before triggering regrow via `reserve` failure
+            cache._fast_k_lens[0] = 4
+            cache._fast_v_lens[0] = 4
+            cache._fast_k_caps[0] = cache._fast_k_caps[0][:4]
+            cache._fast_v_caps[0] = cache._fast_v_caps[0][:4]
+            fk_fb, fv_fb = cache.append_ar_token_fast(0, np.ones((1, 2, 4), dtype=np.float32), np.ones((1, 2, 4), dtype=np.float32))
+            assert int(fk_fb.shape[0]) == 5 and int(fv_fb.shape[0]) == 5
+            assert cache._fast_ar_active is False
+            assert all(c is None for c in cache._fast_k_caps)
+            assert all(c is None for c in cache._fast_v_caps)
+        finally:
+            cache.prepare_fast_ar_decode = orig_prep  # type: ignore[method-assign]
+
+        # 7. `prepare_fast_ar_decode` mid-loop OOM (layer 1 fails after layer 0 succeeds) clears ALL fast caps.
+        orig_grow = cache._get_or_grow_capacity_view
+
+        def _fail_layer1_grow(kind: str, lidx: int, *args: Any, **kwargs: Any) -> Any:
+            if lidx == 1:
+                raise VmmOutOfMemoryError("layer 1 fast-AR reserve OOM")
+            return orig_grow(kind, lidx, *args, **kwargs)
+
+        cache._get_or_grow_capacity_view = _fail_layer1_grow  # type: ignore[method-assign]
+        try:
+            with pytest.raises(VmmOutOfMemoryError, match="layer 1 fast-AR reserve OOM"):
+                cache.prepare_fast_ar_decode(reserve_tokens=64)
+        finally:
+            cache._get_or_grow_capacity_view = orig_grow  # type: ignore[method-assign]
+        assert cache._fast_ar_active is False
+        assert all(c is None for c in cache._fast_k_caps)
+        assert all(c is None for c in cache._fast_v_caps)
     finally:
         cache.close()
+
+
+def test_bagel_scoped_vae_headroom_super_slot_flooring_and_fast_ar_oom_fallback() -> None:
+    """Verify `_ensure_scoped_vae_vmm_headroom` floors free fine pages & growth to integer 64 MiB
+    super-slot multiples, and `_try_enable_fast_ar` cleanly falls back to `set_fast_ar_mode(False)` on OOM."""
+    from types import SimpleNamespace
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter, MIB
+    from morphserve.vmm.tripool import VmmOutOfMemoryError
+
+    evict_calls: list[dict[str, Any]] = []
+    flushed = {"n": 0}
+
+    class _MockVmm:
+        max_pool_bytes = 18_432 * MIB
+
+        def stats_dict(self) -> dict[str, int]:
+            # 1919 free 2 MiB pages = 3,838 MiB raw, but only 59 full 64 MiB bundles = 3,776 MiB!
+            # Plus 62 MiB raw growth = 0 full 64 MiB super handles!
+            return {
+                "super_handle_bytes": 64 * MIB,
+                "min_granularity_bytes": 2 * MIB,
+                "super_pool_free_handles": 0,
+                "fine_pool_free_pages": 1919,
+                "pool_total_bytes": (18_432 - 62) * MIB,
+                "pool_free_bytes": 1919 * 2 * MIB,
+            }
+
+        def flush_kv_swaps(self) -> None:
+            flushed["n"] += 1
+
+    ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad.vmm = _MockVmm()
+    ad.pager = object()
+    ad._quota_constrained = False
+    ad.policy = SimpleNamespace(use_scoped_vae=True, super_handle_mib=64, use_idle_kv_swap=True)
+    ad._should_scope_vae_fn = lambda is_dec: True
+    ad.available_kv_bytes = lambda *, for_dit=False: 4000 * MIB  # type: ignore[method-assign]
+
+    def _fake_evict(target_b: int, exclude_ctx_ids: Any = (), *, for_dit: bool = False, reclaim_delta_bytes: int | None = None) -> int:
+        evict_calls.append({"target_b": target_b, "reclaim_delta_bytes": reclaim_delta_bytes, "for_dit": for_dit})
+        return int(reclaim_delta_bytes or 0)
+
+    ad.evict_idle_kv_to_host = _fake_evict  # type: ignore[method-assign]
+    reclaimed = ad._ensure_scoped_vae_vmm_headroom(3840 * MIB, is_decode=True, exclude_ctx_ids=("s0",))
+    # Deficit MUST be exact 1 super handle (3,840 - 3,776 = 64 MiB), NOT 0!
+    assert reclaimed == 64 * MIB
+    assert len(evict_calls) == 1 and evict_calls[0]["reclaim_delta_bytes"] == 64 * MIB
+    assert flushed["n"] == 1
+
+    # `_try_enable_fast_ar`: double OOM triggers reclaim once then falls back to `set_fast_ar_mode(False)`.
+    fast_calls: list[tuple[bool, int | None]] = []
+    reclaim_calls = {"n": 0}
+
+    class _MockPkv:
+        def set_fast_ar_mode(self, enabled: bool, reserve_tokens: int | None = None) -> None:
+            fast_calls.append((bool(enabled), reserve_tokens))
+            if enabled:
+                raise VmmOutOfMemoryError("fine pool full")
+
+    ad._reclaim_for_oom = lambda **kw: (reclaim_calls.__setitem__("n", reclaim_calls["n"] + 1) or True)  # type: ignore[method-assign]
+    ad._try_enable_fast_ar(_MockPkv(), reserve_tokens=68, exclude_ctx_ids=("s0",))
+    assert reclaim_calls["n"] == 1
+    assert fast_calls == [(True, 68), (True, 68), (False, None)]

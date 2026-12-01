@@ -749,6 +749,18 @@ void test_worker_budget_planner() {
     const auto v_nvml_alias = WorkerBudgetPlanner::verify_internvlu_memory_quota(nvml_alias_breach_rep, pol_12g, 12.0);
     MS_CHECK(!v_nvml_alias.at("within_quota").get<bool>());
     MS_CHECK(!v_nvml_alias.at("nvml_within_quota").get<bool>());
+
+    const nlohmann::json nvml_per_rank_breach_rep = {
+        {"peak_pytorch_reserved_mib", 5100.0},
+        {"vmm_physical_pool_mib", 6688.0},
+        {"peak_nvml_used_mib", 12100.0},
+        {"peak_nvml_by_rank_mib", {{"0", 12100.0}, {"3", 12450.0}}},
+        {"vmm_overflow_creates", 0},
+    };
+    const auto v_nvml_rank = WorkerBudgetPlanner::verify_internvlu_memory_quota(nvml_per_rank_breach_rep, pol_12g, 12.0);
+    MS_CHECK(!v_nvml_rank.at("within_quota").get<bool>());
+    MS_CHECK(!v_nvml_rank.at("nvml_within_quota").get<bool>());
+    MS_CHECK(std::abs(v_nvml_rank.at("peak_nvml_used_mib").get<double>() - 12450.0) < 1e-6);
 }
 
 void test_morph_control_engine_transitions_slos_and_aggregation() {

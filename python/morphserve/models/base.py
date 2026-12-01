@@ -540,12 +540,30 @@ class _GpuNvmlPoller:
         cur_apps = self.query_compute_processes()
         with self._lock:
             peak_apps = list(self._peak_compute_apps)
-        apps = peak_apps if len(peak_apps) >= len(cur_apps) and peak_apps else cur_apps
+
+        def _snap_key(seq: list[dict[str, int | float]]) -> tuple[int, float]:
+            return (len(seq), sum(float(p.get("used_mib", 0.0)) for p in seq))
+
+        apps = peak_apps if (peak_apps and _snap_key(peak_apps) >= _snap_key(cur_apps)) else cur_apps
+        apps = sorted(apps, key=lambda x: (-float(x.get("used_mib", 0.0)), int(x.get("pid", 0))))
         my_pid = int(os.getpid() if worker_pid is None else worker_pid)
-        stray = [p for p in apps if int(p.get("pid", 0)) != my_pid]
+        if not apps:
+            stray: list[dict[str, int | float]] = []
+            match_mode = "empty"
+        elif any(int(p.get("pid", 0)) == my_pid for p in apps):
+            stray = [p for p in apps if int(p.get("pid", 0)) != my_pid]
+            match_mode = "exact_pid"
+        else:
+            # In PID-namespaced Kubernetes/Docker containers, NVML can report host PIDs while
+            # `os.getpid()` returns the container-local PID. Since this worker owns an active CUDA
+            # context on this physical GPU, attribute the largest resident entry to this worker and
+            # count all additional resident contexts (`apps[1:]`) as stray peers.
+            stray = apps[1:]
+            match_mode = "container_ns_fallback"
         return {
             "worker_pid": my_pid,
             "nvml_device_selector": str(self._selector_value),
+            "nvml_pid_match_mode": match_mode,
             "nvml_compute_apps": apps,
             "nvml_compute_app_count": int(len(apps)),
             "nvml_stray_pid_count": int(len(stray)),
@@ -735,6 +753,8 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         torch.cuda.synchronize(self.device)
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats(self.device)
+        if self.vmm is not None and callable(getattr(self.vmm, "reset_scope_default_peak", None)):
+            self.vmm.reset_scope_default_peak()
         poller = self._ensure_nvml_poller()
         poller_base = poller.reset() if poller is not None else 0.0
         pt_mib = float(torch.cuda.memory_reserved(self.device) / MIB)
@@ -762,7 +782,12 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
             return
         cur = float(torch.cuda.memory_reserved(self.device) / MIB)
         pk = float(torch.cuda.max_memory_reserved(self.device) / MIB)
-        pt_peak = max(cur, pk)
+        vmm_scope_pk = (
+            float(getattr(self.vmm, "last_scope_default_peak_bytes", 0) or 0) / MIB
+            if self.vmm is not None
+            else 0.0
+        )
+        pt_peak = max(cur, pk, vmm_scope_pk)
         self._max_pytorch_reserved_mib = max(self._max_pytorch_reserved_mib, pt_peak)
         poller_peak = 0.0
         poller = getattr(self, "_nvml_poller", None)

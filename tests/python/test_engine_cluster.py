@@ -1707,7 +1707,7 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
     assert ov_ms["super_pool_mib"] == 12544
     assert ov_ms["fine_kv_pool_mib"] == 512
     assert ov_ms["allow_vmm_overflow"] is False
-    assert bud_ms["cuda_nccl_reserve_mib"] == 1344.0
+    assert bud_ms["cuda_nccl_reserve_mib"] == 1536.0
     assert (
         abs(
             (bud_ms["vmm_physical_pool_mib"] + bud_ms["runtime_pytorch_budget_mib"] + bud_ms["cuda_nccl_reserve_mib"])

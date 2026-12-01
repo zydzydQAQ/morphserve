@@ -3049,6 +3049,7 @@ class MorphServeClusterEngine:
                     nvml_apps_by_rank[rk_key] = {
                         "worker_pid": int(st_d.get("worker_pid", 0) or 0),
                         "device": str(st_d.get("nvml_device_selector", "")),
+                        "pid_match_mode": str(st_d.get("nvml_pid_match_mode", "")),
                         "apps": list(st_d.get("nvml_compute_apps") or ()),
                         "stray_pid_count": stray_cnt,
                         "stray_used_mib": stray_mib,

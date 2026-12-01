@@ -325,6 +325,7 @@ class TriPoolVMM:
         self._pluggable: Any = None
         self._pt_quota_fraction: float | None = None
         self._pre_scope_hwm_cb: Callable[[], None] | None = None
+        self._last_scope_default_peak_bytes: int = 0
         self._scope_depth: int = 0
         self._raw_transient_frames: list[list[tuple[int, int]]] = []
         self._mu = threading.RLock()
@@ -861,6 +862,14 @@ class TriPoolVMM:
         self._pt_quota_fraction = None if pt_quota_fraction is None else float(pt_quota_fraction)
         self._pre_scope_hwm_cb = pre_scope_hwm_cb
 
+    @property
+    def last_scope_default_peak_bytes(self) -> int:
+        """True default-pool PyTorch reserved peak (`bytes`) captured across transient scopes (MemPool subtracted)."""
+        return int(getattr(self, "_last_scope_default_peak_bytes", 0))
+
+    def reset_scope_default_peak(self) -> None:
+        self._last_scope_default_peak_bytes = 0
+
     def run_in_transient_scope(
         self,
         fn: Callable[..., Any],
@@ -935,6 +944,19 @@ class TriPoolVMM:
         finally:
             self._scope_depth = max(0, self._scope_depth - 1)
             popped = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
+            has_res_api = (
+                mempool_peak_cleared
+                and self._pre_scope_hwm_cb is not None
+                and self._scope_depth == 0
+                and self._torch_cuda_ready()
+                and callable(getattr(_TORCH.cuda, "max_memory_reserved", None))
+                and callable(getattr(_TORCH.cuda, "memory_reserved", None))
+            )
+            peak_after_clone_b: int | None = None
+            res_before_drop_b: int | None = None
+            if has_res_api:
+                peak_after_clone_b = int(_TORCH.cuda.max_memory_reserved(self.device))
+                res_before_drop_b = int(_TORCH.cuda.memory_reserved(self.device))
             pooled_out = None
             del pool
             if lifted_frac and self._pt_quota_fraction is not None:
@@ -943,6 +965,17 @@ class TriPoolVMM:
             if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():
                 if not mempool_peak_cleared:
                     _TORCH.cuda.reset_peak_memory_stats(self.device)
+                elif peak_after_clone_b is not None and res_before_drop_b is not None:
+                    res_after_drop_b = int(_TORCH.cuda.memory_reserved(self.device))
+                    pool_live_b = max(0, res_before_drop_b - res_after_drop_b)
+                    true_default_peak_b = max(res_after_drop_b, peak_after_clone_b - pool_live_b)
+                    prev_rec = int(getattr(self, "_last_scope_default_peak_bytes", 0))
+                    self._last_scope_default_peak_bytes = max(prev_rec, true_default_peak_b)
+                    if pool_live_b > 0:
+                        # Exact untainted `true_default_peak_b` is preserved above; now scrub the freed
+                        # Arena-2 `pooled_out` bytes from PyTorch's peak counter so subsequent `_update_hwm()`
+                        # calls never double-count them on top of `vmm_physical_pool_mib`.
+                        _TORCH.cuda.reset_peak_memory_stats(self.device)
                 self._pre_scope_hwm_cb()
             end_s_ptr = explicit_stream if explicit_stream != 0 else self._current_stream_ptr()
             self._release_raw_transient_frame(popped, end_s_ptr)

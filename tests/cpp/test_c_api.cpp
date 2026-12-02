@@ -459,6 +459,40 @@ void test_router_and_control_engine_c_api() {
     MS_CHECK(agg.at("worker_oom_count").get<int>() == 1);
     MS_CHECK(std::fabs(agg.at("joint_slo_attainment_pct").get<double>() - 50.0) < 1e-6);
 
+    // Object-form `worker_stats` (with top-level NVML utilization + nested `workers` array) must be preserved.
+    const nlohmann::json agg_obj_req = {
+        {"policy", pol_j},
+        {"suite_name", "unit_suite_obj"},
+        {"offered_qps", 1.0},
+        {"wall_seconds", 10.0},
+        {"host_shmem_delta_gib", 0.0},
+        {"outcomes", outcomes},
+        {"worker_stats",
+         {{"nvml_sm_util_mean_pct", 81.25},
+          {"workers", nlohmann::json::array({{{"combined_physical_mib", 24000.0}, {"oom_count", 2}}})}}},
+    };
+    const auto agg_obj = take_json(ms_control_rpc_json("ctrl.aggregate_report", agg_obj_req.dump().c_str()));
+    MS_CHECK(agg_obj.at("worker_oom_count").get<int>() == 2);
+    MS_CHECK(std::fabs(agg_obj.at("nvml_sm_util_mean_pct").get<double>() - 81.25) < 1e-6);
+
+    // Boolean `active_dit_slo_critical` + `feasible_queue_wait_ms` forwarding on router JSON-RPC.
+    const nlohmann::json init2_req = {
+        {"num_gpus", 2},
+        {"initial_alphas", {{"0", 1.0}, {"1", 1.0}}},
+        {"kv_free_bytes", {{"0", 16LL * 1024 * kMiB}, {"1", 16LL * 1024 * kMiB}}},
+    };
+    take_json(ms_router_op_json(router, "init_workers", init2_req.dump().c_str()));
+    const auto sel_bool = take_json(ms_router_op_json(
+        router,
+        "select_initial_gpu",
+        R"({"num_gpus":2,"routing_mode":"dual_path","preemption_mode":"layer_chunk","modality_plan":"ar_only","gpu_busy":{"0":true,"1":true},"active_dit_ranks":{"0":1,"1":1},"active_preemptions":{"0":0,"1":0},"active_dit_slo_critical":{"0":true,"1":false}})"));
+    MS_CHECK(sel_bool.at("gpu_id").get<int>() == 1);
+
+    nlohmann::json par_req = trans_req;
+    par_req["feasible_queue_wait_ms"] = {{"0", 5000.0}, {"1", 0.0}};
+    const auto par_res = take_json(ms_router_op_json(router, "plan_and_reserve", par_req.dump().c_str()));
+    MS_CHECK(par_res.at("decision").at("dst_gpu").get<int>() == 1);
+
     ms_ctrl_destroy(ctrl);
     ms_router_destroy(router);
     ms_pacer_destroy(pacer);

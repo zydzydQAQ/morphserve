@@ -147,6 +147,31 @@ def test_session_clear_and_zero_kv_mutation_lifecycle():
     sess.close()
     assert sess.speculative_loopback is None
 
+    # `evict_idle_kv_to_host()` must credit cleared speculative cache bytes toward `reclaim_delta_bytes`
+    import threading
+
+    adapter = object.__new__(BagelCPTGAdapter)
+    adapter._ctx_lock = threading.RLock()
+    adapter._active_ctx_pins = {}
+    adapter._ctx_last_used_s = {"s_spec": 1.0}
+    adapter.vmm = SimpleNamespace()
+    adapter.policy = EnginePolicyConfig(policy_name="morphserve", routing_mode="dual_path")
+    adapter.available_kv_bytes = lambda *, for_dit=False: 0  # type: ignore[method-assign]
+    sess2 = BagelSessionContext({"kv_lens": [12], "ropes": [3], "past_key_values": _FallbackNaiveCache(2)}, last_img_u8=img)
+    sess2.speculative_loopback = SpeculativeLoopbackCache(
+        img_obj_id=id(img),
+        img_shape=(3, 32, 32),
+        expected_rope0=3,
+        vae_latent=_FakeTensor(np.zeros((1, 4, 4), dtype=np.float32)),
+        vit_features=_FakeTensor(np.zeros((8, 16), dtype=np.float32)),
+    )
+    expected_spec_b = sess2.speculative_loopback.approx_bytes()
+    adapter._ctx_store = {"s_spec": sess2}
+    reclaimed = adapter.evict_idle_kv_to_host(1 << 40, reclaim_delta_bytes=expected_spec_b)
+    assert reclaimed == expected_spec_b
+    assert sess2.speculative_loopback is None
+    assert sess2.is_swapped is False  # Satisfied by clearing speculative cache; real KV untouched!
+
 
 def test_worker_runtime_priority5_isolation_and_live_abort():
     execution_order: list[str] = []

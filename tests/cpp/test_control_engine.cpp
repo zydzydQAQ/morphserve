@@ -1228,8 +1228,8 @@ void test_performance_atlas_3d_and_fallbacks() {
     DualPathMorphRouter r_atlas(topo, nullptr, default_operator_profile(), std::nullopt, 11.41, 0.90, true, true, 128LL * kMiB, "atlas_3d");
     DualPathMorphRouter r_legacy(topo, nullptr, default_operator_profile(), std::nullopt, 11.41, 0.90, true, true, 128LL * kMiB, "legacy_analytical");
 
-    // 1024^2 alpha=0.0 with 2.6 GiB KV (gamma=2): legacy overestimates Path B (~1503 ms @ 8.75 GB/s)
-    // and ships via Path A (~517 ms); atlas_3d knows in-place morph is only ~480 ms and stays in-place!
+    // 1024^2 alpha=0.0 with 3.8 GiB KV (gamma=2): legacy overestimates Path B (~1503 ms @ 8.75 GB/s)
+    // and ships via Path A (~756 ms); atlas_3d (ADOPT-10b additive BW drift) predicts ~692 ms and stays in-place!
     std::map<int, WorkerState> ws_map;
     WorkerState w0;
     w0.gpu_id = 0;
@@ -1247,7 +1247,7 @@ void test_performance_atlas_3d_and_fallbacks() {
     req1024.src_gpu = 0;
     req1024.architecture = "tight_mot";
     req1024.model_family = "bagel";
-    req1024.kv_bytes = 2600LL * kMiB;
+    req1024.kv_bytes = 3800LL * kMiB;
     req1024.gen_expert_bytes = bagel_exp;
     req1024.dit_step1_ms = 1093.0;
     req1024.resolution = 1024;
@@ -1255,8 +1255,10 @@ void test_performance_atlas_3d_and_fallbacks() {
 
     const RouteDecision d_atlas = r_atlas.decide(req1024, &ws_map, 0.0);
     const RouteDecision d_legacy = r_legacy.decide(req1024, &ws_map, 0.0);
-    MS_CHECK(d_atlas.path == "in_place_morph" && d_atlas.t_morph_ms < 500.0);
-    MS_CHECK(d_legacy.path == "state_ship" && d_legacy.t_morph_ms > 2.8 * d_atlas.t_morph_ms);
+    MS_CHECK(d_atlas.path == "in_place_morph" && d_atlas.t_morph_ms < 720.0);
+    MS_CHECK(d_legacy.path == "state_ship" && d_legacy.t_morph_ms > 2.1 * d_atlas.t_morph_ms);
+    const auto a512_slow = atlas.estimate_morph_stall("bagel", 512, 0.0, false, bagel_exp, 8.89, 281.0, 11.41);
+    MS_CHECK(a512_slow.from_atlas && a512_slow.exposed_stall_ms <= a512_slow.raw_h2d_ms + 1e-6);
 
     // Hot-busy tight-MoT migration hysteresis: two hot GPUs (alpha=1.0) with a noisy 400 ms queue delta
     // must NOT ship a 400 MiB KV cache between busy peers, whereas an idle peer or a 3000 ms delta still ships.
@@ -1603,6 +1605,8 @@ void test_commit1_edf_width_router_active_dit_atlas_and_swap_telemetry() {
 }
 
 void test_innov4_session_utility_queue_scheduler() {
+    using namespace morphserve::control;
+
     GpuQueueWaiter w_json;
     w_json.waiter_id = 42;
     w_json.completed_turns = 3;
@@ -1666,6 +1670,8 @@ void test_innov4_session_utility_queue_scheduler() {
 }
 
 void test_innov5_soft_role_affinity_clustering() {
+    using namespace morphserve::control;
+
     const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
     DualPathMorphRouter router(topo);
     router.init_workers(

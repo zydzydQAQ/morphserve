@@ -2329,8 +2329,6 @@ void TriPoolVMM::extend_transient_mapped_locked(size_t add_handles, void* stream
                 if (cfg_.max_pool_bytes > cur_pool_b) {
                     avail += static_cast<size_t>((cfg_.max_pool_bytes - cur_pool_b) / super_bytes_);
                 }
-            } else {
-                return add_handles;
             }
             const size_t rem_fine = free_fine_handles_.size() % sub_pages_;
             avail += (rem_fine + total_evictable_thinking_pages_locked()) / sub_pages_;

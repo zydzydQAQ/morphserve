@@ -182,6 +182,11 @@ std::map<int, T> parse_int_map_t(const json& j, const char* key) {
         for (auto it = j[key].begin(); it != j[key].end(); ++it) {
             if constexpr (std::is_floating_point_v<T>) {
                 if (!it.value().is_number()) continue;
+            } else if constexpr (std::is_same_v<T, int>) {
+                if (it.value().is_boolean()) {
+                    out[std::stoi(it.key())] = it.value().get<bool>() ? 1 : 0;
+                    continue;
+                }
             }
             out[std::stoi(it.key())] = it.value().get<T>();
         }
@@ -380,6 +385,11 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
     }
     if (op == "ctrl.aggregate_report") {
         const auto pol = ctrl::PolicyConfig::from_json(obj_or_empty(j, "policy"));
+        static const json kEmptyWorkers = json::array();
+        const json& wstats =
+            (j.is_object() && j.contains("worker_stats") && (j["worker_stats"].is_array() || j["worker_stats"].is_object()))
+                ? j["worker_stats"]
+                : kEmptyWorkers;
         return ctrl::MorphControlEngine::aggregate_cluster_run_report(
             pol,
             j.value("suite_name", std::string("")),
@@ -387,7 +397,7 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
             j.value("wall_seconds", 0.0),
             j.value("host_shmem_delta_gib", 0.0),
             arr_or_empty(j, "outcomes"),
-            arr_or_empty(j, "worker_stats"));
+            wstats);
     }
     if (op == "atlas.estimate") {
         const auto atlas = (j.contains("atlas") && j["atlas"].is_object())
@@ -587,7 +597,8 @@ json dispatch_router_op(ctrl::DualPathMorphRouter& router, const std::string& op
             has_ext ? &ext : nullptr,
             parse_int_map_t<bool>(j, "gpu_busy"),
             j.value("use_pacer", true),
-            j.value("now_ms", 0.0));
+            j.value("now_ms", 0.0),
+            parse_int_map_t<double>(j, "feasible_queue_wait_ms"));
         json out = {{"decision", dec.to_json()}, {"ship_mode", ship_mode}};
         if (has_ext) out["workers"] = workers_to_json(ext);
         return out;

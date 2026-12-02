@@ -287,3 +287,152 @@ def test_c3_fairness_gate_blocks_work_stealing_on_frozen_baselines(monkeypatch):
 
     monkeypatch.setenv("MORPHSERVE_ENABLE_WORK_STEALING", "0")
     assert MorphServeClusterEngine._work_stealing_enabled(p_ms) is False
+
+
+def test_nccl_transfer_guard_dst_lock_held_releases_on_pack_error_and_avoids_abba_deadlock():
+    """Regression: work-stolen `_nccl_transfer_guard(..., dst_lock_held=True)` must never leak `dst_gpu`
+    lock on `PACK_CTX` failure/exception, and must never AB-BA deadlock across `_gpu_locks` or `staging_sem`.
+    """
+
+    def _make_stub_engine(*, pack_behavior, wire_bytes: int = 1024 * 1024, model_family: str = "internvl_u", pin_behavior=None):
+        eng = object.__new__(MorphServeClusterEngine)
+        eng.policy = EnginePolicyConfig(policy_name="morphserve", model_family=model_family, routing_mode="dual_path", num_gpus=2)
+        eng._nccl_stream_threshold_bytes = 64 * MIB
+        eng._nccl_stream_chunk_bytes = 64 * MIB
+        eng._gpu_locks = [
+            MemorySlackGpuLock(0, mode="session_utility", use_cpp=False),
+            MemorySlackGpuLock(1, mode="session_utility", use_cpp=False),
+        ]
+        eng._xfer_locks = [asyncio.Lock(), asyncio.Lock()]
+        eng._dst_staging_sems = [asyncio.Semaphore(1), asyncio.Semaphore(1)]
+        eng._compact_staging_sems = [asyncio.Semaphore(16), asyncio.Semaphore(16)]
+        eng._inflight_ar_on_gpu = {0: 0, 1: 0}
+        eng._ar_drained_events = [asyncio.Event(), asyncio.Event()]
+        eng._ar_drained_events[0].set()
+        eng._ar_drained_events[1].set()
+        eng._active_dit_count = {0: 0, 1: 0}
+        eng._active_dit_slo_critical = {0: 0, 1: 0}
+        eng._bg_release_tasks = {}
+
+        async def _fake_await_bg(_gpu: int, _cid: str) -> None:
+            return None
+
+        def _fake_sched_bg(_gpu: int, _cid: str) -> None:
+            return None
+
+        async def _fake_rpc(rank: int, cmd: dict):
+            await asyncio.sleep(0)
+            op = cmd["op"]
+            if op in ("PIN_STREAM_CTX", "ENSURE_CTX_RESIDENT") and pin_behavior is not None:
+                return await pin_behavior(rank, cmd)
+            if op == "PACK_CTX":
+                return await pack_behavior(rank, cmd)
+            if op == "ALLOC_RECV_BUF":
+                return {"status": "ok", "recv_id": f"r_{rank}_{cmd['nbytes']}"}
+            if op in ("SEND_NCCL", "RECV_NCCL"):
+                return {"status": "ok", "ship_ms": 0.5}
+            if op == "UNPACK_CTX":
+                return {"status": "ok", "kv_free_bytes": 16 * GIB, "telemetry_seq": 1}
+            if op in ("DROP_PACKED_CTX", "DROP_RECV_BUF"):
+                return {"status": "ok"}
+            raise AssertionError(f"unexpected op {op}")
+
+        eng._await_bg_release_ctx = _fake_await_bg  # type: ignore[method-assign]
+        eng._schedule_bg_release_ctx = _fake_sched_bg  # type: ignore[method-assign]
+        eng._rpc = _fake_rpc  # type: ignore[method-assign]
+        eng._wire_bytes = wire_bytes  # type: ignore[attr-defined]
+        return eng
+
+    async def _run():
+        # 1A. PACK_CTX returning non-ok ("oom") MUST release pre-held `dst_gpu` lock (no lock leak!).
+        async def _pack_oom(_rank: int, _cmd: dict):
+            return {"status": "oom", "error": "pack_oom"}
+
+        eng_oom = _make_stub_engine(pack_behavior=_pack_oom)
+        await eng_oom._gpu_locks[1].acquire(est_exec_ms=100.0)
+        async with eng_oom._nccl_transfer_guard(
+            0, 1, "c0", "c1", False, src_lock_held=False, dst_lock_held=True, est_state_bytes=1024
+        ) as res:
+            assert res["status"] == "oom"
+        assert not eng_oom._gpu_locks[0].locked()
+        assert not eng_oom._gpu_locks[1].locked()
+
+        # 1B. PACK_CTX raising an exception MUST also release pre-held `dst_gpu` lock!
+        async def _pack_boom(_rank: int, _cmd: dict):
+            raise RuntimeError("rpc_boom")
+
+        eng_err = _make_stub_engine(pack_behavior=_pack_boom)
+        await eng_err._gpu_locks[1].acquire(est_exec_ms=100.0)
+        with pytest.raises(RuntimeError, match="rpc_boom"):
+            async with eng_err._nccl_transfer_guard(
+                0, 1, "c0", "c1", False, src_lock_held=False, dst_lock_held=True, est_state_bytes=1024
+            ):
+                pass
+        assert not eng_err._gpu_locks[0].locked()
+        assert not eng_err._gpu_locks[1].locked()
+
+        # 2. AB-BA Deadlock #1: concurrent work-stolen cross-ships `0 -> 1` (holds lock 1) and `1 -> 0` (holds lock 0).
+        async def _pack_ok(_rank: int, cmd: dict):
+            return {"status": "ok", "packed_id": f"p_{cmd['ctx_id']}", "meta": {"total_bytes": 1024, "logical_bytes": 1024}}
+
+        eng_cross = _make_stub_engine(pack_behavior=_pack_ok)
+        await eng_cross._gpu_locks[1].acquire(est_exec_ms=100.0)
+        await eng_cross._gpu_locks[0].acquire(est_exec_ms=100.0)
+
+        async def _ship(src: int, dst: int, cid: str) -> str:
+            async with eng_cross._nccl_transfer_guard(
+                src, dst, cid, f"{cid}_dst", False, src_lock_held=False, dst_lock_held=True, est_state_bytes=1024
+            ) as out:
+                return str(out["status"])
+
+        st_a, st_b = await asyncio.wait_for(asyncio.gather(_ship(0, 1, "a"), _ship(1, 0, "b")), timeout=2.0)
+        assert (st_a, st_b) == ("ok", "ok")
+        assert not eng_cross._gpu_locks[0].locked()
+        assert not eng_cross._gpu_locks[1].locked()
+
+        # 3. AB-BA Deadlock #2: Task 1 holds `staging_sem[1]` waiting for `_gpu_locks[1]` while stolen
+        #    Task 2 holds `_gpu_locks[1]` (`dst_lock_held=True`) and enters `_nccl_transfer_guard(0 -> 1)`!
+        wire_big = 40 * MIB  # > 32 MiB => uses `_dst_staging_sems[1]` (capacity 1)
+
+        async def _pack_big(_rank: int, cmd: dict):
+            return {"status": "ok", "packed_id": f"p_{cmd['ctx_id']}", "meta": {"total_bytes": wire_big, "logical_bytes": wire_big}}
+
+        eng_sem = _make_stub_engine(pack_behavior=_pack_big, wire_bytes=wire_big)
+        await eng_sem._dst_staging_sems[1].acquire()
+        await eng_sem._gpu_locks[1].acquire(est_exec_ms=100.0)
+
+        async def _holder_of_sem() -> None:
+            # Simulates a non-stolen transfer that acquired `staging_sem[1]` and needs `_gpu_locks[1]` to unpack & release sem.
+            await eng_sem._gpu_locks[1].acquire(est_exec_ms=50.0)
+            try:
+                await asyncio.sleep(0)
+            finally:
+                eng_sem._dst_staging_sems[1].release()
+                eng_sem._gpu_locks[1].release()
+
+        async def _stolen_ship() -> str:
+            async with eng_sem._nccl_transfer_guard(
+                0, 1, "c_big", "c_big_dst", False, src_lock_held=False, dst_lock_held=True, est_state_bytes=wire_big
+            ) as out:
+                return str(out["status"])
+
+        _, st_stolen = await asyncio.wait_for(asyncio.gather(_holder_of_sem(), _stolen_ship()), timeout=2.0)
+        assert st_stolen == "ok"
+        assert not eng_sem._gpu_locks[0].locked()
+        assert not eng_sem._gpu_locks[1].locked()
+        assert not eng_sem._dst_staging_sems[1].locked()
+
+        # 4. Chunked-stream fallback to pack mode after `needs_recompute` MUST NOT double-release `dst_gpu`!
+        async def _pin_recompute(_rank: int, cmd: dict):
+            return {"status": "needs_recompute"}
+
+        eng_chk = _make_stub_engine(pack_behavior=_pack_ok, model_family="bagel", pin_behavior=_pin_recompute)
+        await eng_chk._gpu_locks[1].acquire(est_exec_ms=100.0)
+        async with eng_chk._nccl_transfer_guard(
+            0, 1, "c_chk", "c_chk_dst", False, src_lock_held=False, dst_lock_held=True, est_state_bytes=128 * MIB
+        ) as chk_res:
+            assert chk_res["status"] == "ok"
+        assert not eng_chk._gpu_locks[0].locked()
+        assert not eng_chk._gpu_locks[1].locked()
+
+    asyncio.run(_run())

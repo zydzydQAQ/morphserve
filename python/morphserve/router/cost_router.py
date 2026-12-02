@@ -445,9 +445,10 @@ class DualPathMorphRouter:
         gpu_busy: Mapping[int, bool] | None = None,
         use_pacer: bool = True,
         now_ms: float = 0.0,
+        feasible_queue_wait_ms: Mapping[int, float] | None = None,
     ) -> tuple[RouteDecision, str]:
         _ = req.effective_state_bytes()
-        payload = {
+        payload: dict[str, Any] = {
             "routing_mode": str(routing_mode),
             "static_und_ranks": [int(x) for x in static_und_ranks],
             "static_gen_ranks": [int(x) for x in static_gen_ranks],
@@ -456,6 +457,8 @@ class DualPathMorphRouter:
             "use_pacer": bool(use_pacer),
             "now_ms": float(now_ms),
         }
+        if feasible_queue_wait_ms:
+            payload["feasible_queue_wait_ms"] = {str(k): float(v) for k, v in feasible_queue_wait_ms.items()}
         out = self._op_with_workers("plan_and_reserve", payload, workers, gpu_busy or {})
         if workers is not None and "workers" in out:
             w_out = out["workers"]

@@ -653,6 +653,10 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         vmm_free_before = int(self.vmm.stats_dict().get("pool_free_bytes", 0)) if self.vmm is not None else 0
         self._clear_exc_traceback(exc)
 
+        spec_freed = 0
+        clear_spec_fn = getattr(self, "clear_all_speculative_loopback_caches", None)
+        if callable(clear_spec_fn):
+            spec_freed = int(clear_spec_fn(exclude_ctx_ids=exclude_ctx_ids) or 0)
         freed = 0
         if allow_kv_swap:
             freed = int(self.evict_idle_kv_to_host(kv_target_bytes, exclude_ctx_ids=exclude_ctx_ids, for_dit=False))
@@ -672,7 +676,8 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         pt_res_after = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
         pt_alloc_after = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
         return bool(
-            freed > 0
+            spec_freed > 0
+            or freed > 0
             or vmm_trimmed > 0
             or (vmm_free_after - vmm_free_before) >= 2 * MIB
             or (free_after - free_before) >= 32 * MIB

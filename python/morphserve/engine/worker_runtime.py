@@ -334,9 +334,10 @@ class WorkerRuntime:
 
     def _allows_m4_multimodal_batching(self) -> bool:
         """Gate M4 iteration-level multimodal AR batching strictly to MorphServe `layer_chunk` (C3 fairness)."""
+        pol = getattr(self, "policy", None)
         return (
-            getattr(self.policy, "preemption_mode", "") == "layer_chunk"
-            and getattr(self.policy, "cptg_architecture", "tight_mot") == "tight_mot"
+            getattr(pol, "preemption_mode", "") == "layer_chunk"
+            and getattr(pol, "cptg_architecture", "tight_mot") == "tight_mot"
         )
 
     @staticmethod
@@ -428,7 +429,7 @@ class WorkerRuntime:
         late = self._poll_preempt_cmds()
         if not late:
             return False
-        allow_mm_batch, mm_cap = self._allows_m4_multimodal_batching(), min(self.max_ar_batch_size, 4)
+        allow_mm_batch, mm_cap = self._allows_m4_multimodal_batching(), min(int(getattr(self, "max_ar_batch_size", 8)), 4)
         text_batch: list[dict[str, Any]] = []
         mm_batch: list[dict[str, Any]] = []
 

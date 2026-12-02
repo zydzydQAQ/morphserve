@@ -1486,6 +1486,7 @@ class MorphServeClusterEngine:
                         break
                     if holding_dst_lock:
                         holding_dst_lock = False
+                        dst_lock_held = False
                         self._gpu_locks[dst_gpu].release()
                     t_sq = time.perf_counter()
                     await self._acquire_exclusive_gpu(src_gpu, est_mem_bytes=0, est_exec_ms=default_operator_profile().prep_overhead_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=0, session_slo_intact=dst_session_slo_intact)
@@ -1561,25 +1562,44 @@ class MorphServeClusterEngine:
                         pass
                 if holding_dst_lock:
                     holding_dst_lock = False
-                    dst_lock_held = False
                     self._gpu_locks[dst_gpu].release()
+                dst_lock_held = False
             if not fallback_to_pack:
                 return
 
+        holding_dst_lock = bool(dst_lock_held)
         pack_release_flag = bool(release_src_ctx and not defer_src_release)
-        if not src_lock_held:
-            t_sq0 = time.perf_counter()
-            await self._acquire_exclusive_gpu(src_gpu, est_mem_bytes=0, est_exec_ms=default_operator_profile().prep_overhead_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=0, session_slo_intact=dst_session_slo_intact)
-            src_queue_ms = max(0.0, (time.perf_counter() - t_sq0) * 1000.0)
         try:
-            t_p0 = time.perf_counter()
-            pack_res = await self._rpc(src_gpu, {"op": "PACK_CTX", "ctx_id": ctx_id, "include_cfg_dup": include_cfg_dup, "release_after_pack": pack_release_flag})
-            pack_ms = max(0.0, (time.perf_counter() - t_p0) * 1000.0)
-        finally:
-            self._gpu_locks[src_gpu].release()
+            if not src_lock_held:
+                # Release any pre-held `dst_gpu` lock BEFORE blocking on `src_gpu` so concurrent
+                # work-stolen transfers can never form an AB-BA lock-order deadlock or stall `dst_gpu`.
+                if holding_dst_lock and (
+                    self._gpu_locks[src_gpu].locked() or self._inflight_ar_on_gpu.get(src_gpu, 0) > 0
+                ):
+                    holding_dst_lock = False
+                    self._gpu_locks[dst_gpu].release()
+                t_sq0 = time.perf_counter()
+                await self._acquire_exclusive_gpu(src_gpu, est_mem_bytes=0, est_exec_ms=default_operator_profile().prep_overhead_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=0, session_slo_intact=dst_session_slo_intact)
+                src_queue_ms = max(0.0, (time.perf_counter() - t_sq0) * 1000.0)
+            try:
+                t_p0 = time.perf_counter()
+                pack_res = await self._rpc(src_gpu, {"op": "PACK_CTX", "ctx_id": ctx_id, "include_cfg_dup": include_cfg_dup, "release_after_pack": pack_release_flag})
+                pack_ms = max(0.0, (time.perf_counter() - t_p0) * 1000.0)
+            finally:
+                self._gpu_locks[src_gpu].release()
+        except BaseException:
+            if holding_dst_lock:
+                holding_dst_lock = False
+                self._gpu_locks[dst_gpu].release()
+            raise
 
         if pack_res.get("status") != "ok":
-            yield dict(pack_res, packed_ok=False, src_ctx_preserved=True, src_ctx_released=False)
+            try:
+                yield dict(pack_res, packed_ok=False, src_ctx_preserved=True, src_ctx_released=False)
+            finally:
+                if holding_dst_lock:
+                    holding_dst_lock = False
+                    self._gpu_locks[dst_gpu].release()
             return
 
         packed_id, meta = str(pack_res["packed_id"]), pack_res["meta"]
@@ -1589,7 +1609,6 @@ class MorphServeClusterEngine:
         staging_sem = self._compact_staging_sems[dst_gpu] if is_compact else self._dst_staging_sems[dst_gpu]
         t_dst_q_acc = 0.0
         holding_sem = packed_consumed = False
-        holding_dst_lock = bool(dst_lock_held)
         recv_id = None
         try:
             if (not holding_dst_lock) and self._gpu_locks[dst_gpu].mode != "fcfs" and not is_compact:
@@ -1597,6 +1616,11 @@ class MorphServeClusterEngine:
                 await self._acquire_exclusive_gpu(dst_gpu, **dst_lock_kw)
                 t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq) * 1000.0)
                 holding_dst_lock = True
+            # Avoid `_gpu_locks[dst]` <-> `staging_sem[dst]` AB-BA deadlock when another transfer
+            # holds `staging_sem[dst]` and awaits `_gpu_locks[dst]` for `UNPACK_CTX`.
+            if holding_dst_lock and staging_sem.locked():
+                holding_dst_lock = False
+                self._gpu_locks[dst_gpu].release()
             t_sem0 = time.perf_counter()
             await staging_sem.acquire()
             t_dst_q_acc += max(0.0, (time.perf_counter() - t_sem0) * 1000.0)
@@ -2083,7 +2107,7 @@ class MorphServeClusterEngine:
                         eff_src_lock = bool(holding_src_lock and held_src_gpu == resident_gpu and (not will_yield) and (not is_copaged_vlm_hot))
                         feas_map = self._feasible_wait_map(eff_policy, session_slo_intact=session_slo_intact)
                         if eff_src_lock and feas_map and not self._gpu_locks[resident_gpu].has_waiters():
-                            feas_map = dict(feas_map, **{resident_gpu: 0.0})
+                            feas_map = {**feas_map, resident_gpu: 0.0}
                         trans = self._plan_turn_transition(
                             ctrl_handle, session_id=sess.session_id, base_ctx_id=ctx_id, turn_idx=ti, attempt=attempt,
                             src_gpu=resident_gpu, state_bytes=kv_bytes, modality_plan=plan, height=turn.height, dit_steps=turn.dit_steps,
@@ -2136,10 +2160,14 @@ class MorphServeClusterEngine:
                                     self.router.release_dit_reservation(reserved_dit_gpu, est_dit_ms)
                                     if not kv_res_released and reserved_kv_b > 0:
                                         self.router.release_kv_reservation(dst_gpu, reserved_kv_b)
-                                        self.router.reserve_kv_bytes(granted_gpu, reserved_kv_b)
+                                        if granted_gpu != resident_gpu:
+                                            self.router.reserve_kv_bytes(granted_gpu, reserved_kv_b)
+                                        else:
+                                            kv_res_released = True
                                     dst_gpu = reserved_dit_gpu = granted_gpu
                                     self.router.reserve_ar_queue(reserved_dit_gpu, est_dit_ms)
                             if pre_held_dst_lock and dst_gpu == resident_gpu:
+                                turn_is_dual_local = True
                                 try:
                                     sl, in_now, crit = _compute_dit_slo_flags(dit_dl_ms, est_dit_ms, turn.height, session_slo_intact)
                                     dit_res = await self._exec_dit_on_locked_gpu(

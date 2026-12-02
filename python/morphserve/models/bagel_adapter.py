@@ -1734,11 +1734,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             avail_before_rel = self.available_kv_bytes(for_dit=for_dit)
             if self._drain_pending_releases() > 0:
                 freed_from_releases = max(0, self.available_kv_bytes(for_dit=for_dit) - avail_before_rel)
+        spec_freed = 0
         if not (
             (reclaim_delta_bytes is not None and freed_from_releases >= int(reclaim_delta_bytes))
             or (reclaim_delta_bytes is None and freed_from_releases > 0 and self.available_kv_bytes(for_dit=for_dit) >= int(target_free_bytes))
         ):
-            self.clear_all_speculative_loopback_caches(exclude_ctx_ids=exclude_ctx_ids)
+            spec_freed = int(self.clear_all_speculative_loopback_caches(exclude_ctx_ids=exclude_ctx_ids))
         with self._ctx_lock:
             excluded = set(exclude_ctx_ids) | {cid for cid, cnt in self._active_ctx_pins.items() if cnt > 0}
             candidates = sorted(
@@ -1749,7 +1750,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 ),
                 key=lambda item: item[0],
             )
-            evicted_total, use_recompute = freed_from_releases, self._kv_recompute_enabled()
+            evicted_total, use_recompute = freed_from_releases + spec_freed, self._kv_recompute_enabled()
             for _, cid, session in candidates:
                 if (reclaim_delta_bytes is not None and evicted_total >= int(reclaim_delta_bytes)) or (
                     reclaim_delta_bytes is None and self.available_kv_bytes(for_dit=for_dit) >= int(target_free_bytes)
@@ -2515,6 +2516,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 enq_s = self.normalized_enqueue_time_s(cmd, default_s=t_prep0)
                 if not cmd.get("_skip_prepare", False):
                     self.prepare_turn(cid, cmd)
+                    if len(batch_cmds) > 1:
+                        cmd["_skip_prepare"] = True
                 else:
                     self._ensure_ctx_resident(cid, extra_needed_bytes=64 * MIB)
                 session = self._ctx_store[cid]
@@ -2523,6 +2526,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 start_inp = self.pipeline.bagel.prepare_start_tokens(ctx["kv_lens"], ctx["ropes"], self.pipeline.new_token_ids)
                 states.append({
                     "ctx_id": cid, "session": session, "ctx": ctx,
+                    "post_prep_len": session.main_seq_len(),
                     "curr_tokens": start_inp["packed_start_tokens"].to(self.device),
                     "curr_tok_id": int(start_inp["packed_start_tokens"].reshape(-1)[0].item()),
                     "pos_ids": start_inp["packed_query_position_ids"].to(self.device),
@@ -2533,6 +2537,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             for st in states:
                 self._try_enable_fast_ar(st["ctx"]["past_key_values"], reserve_tokens=st["max_tokens"] + 4, exclude_ctx_ids=cids)
 
+            decode_ok = False
             try:
                 with torch.inference_mode(), torch.autocast(device_type=dev_type, enabled=(dev_type != "cpu"), dtype=torch.bfloat16):
                     while True:
@@ -2569,8 +2574,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             st["stamps"].append(now_s)
                             if len(st["gen_ids"]) >= st["max_tokens"] or (end_id is not None and nxt_id == int(end_id)):
                                 st["done"] = True
+                decode_ok = True
             finally:
                 for st in states:
+                    if not decode_ok:
+                        st["session"].rollback_main_kv(st["post_prep_len"])
                     pkv_fin = st["ctx"].get("past_key_values")
                     if callable(getattr(pkv_fin, "set_fast_ar_mode", None)):
                         pkv_fin.set_fast_ar_mode(False)
@@ -3147,7 +3155,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 # `ADOPT-3` Direct Swapped-KV Migration (gated strictly on `!kv_vmm_only`):
                 # Stream host-swapped VMM KV directly from Host Pinned DRAM -> `dst_gpu` without swap-in.
                 allow_direct = bool(
-                    self.vmm is not None
+                    getattr(self, "vmm", None) is not None
                     and not getattr(self.policy, "kv_vmm_only", False)
                     and session._swapped_host_bundle is None
                     and session.main_ctx is not None
@@ -3183,13 +3191,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
     def finish_stream_send(self, ctx_id: str, *, release_ctx: bool = False, stream_ptr: int | None = None) -> None:
         old: BagelSessionContext | None = None
+        direct_pins = getattr(self, "_direct_swapped_stream_pins", None)
         with self._ctx_lock:
-            direct_cnt = self._direct_swapped_stream_pins.get(ctx_id, 0)
-            if direct_cnt > 0:
+            direct_cnt = direct_pins.get(ctx_id, 0) if direct_pins is not None else 0
+            if direct_cnt > 0 and direct_pins is not None:
                 if direct_cnt <= 1:
-                    self._direct_swapped_stream_pins.pop(ctx_id, None)
+                    direct_pins.pop(ctx_id, None)
                 else:
-                    self._direct_swapped_stream_pins[ctx_id] = direct_cnt - 1
+                    direct_pins[ctx_id] = direct_cnt - 1
                 rem = self._active_ctx_pins.get(ctx_id, 1) - 1
                 if rem <= 0:
                     self._active_ctx_pins.pop(ctx_id, None)
@@ -3205,7 +3214,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self._unpin_ctx_id(ctx_id)
             if release_ctx:
                 self._active_ctx_pins.pop(ctx_id, None)
-                self._direct_swapped_stream_pins.pop(ctx_id, None)
+                if direct_pins is not None:
+                    direct_pins.pop(ctx_id, None)
                 self._ctx_last_used_s.pop(ctx_id, None)
                 self._clear_pending_for_ctx(ctx_id)
                 if ctx_id in self._naive_offload_held_ctx_ids:
@@ -3303,7 +3313,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
         with self._ctx_lock:
             self._active_ctx_pins.pop(ctx_id, None)
-            self._direct_swapped_stream_pins.pop(ctx_id, None)
+            direct_pins = getattr(self, "_direct_swapped_stream_pins", None)
+            if direct_pins is not None:
+                direct_pins.pop(ctx_id, None)
             self._ctx_last_used_s.pop(ctx_id, None)
             self._clear_pending_for_ctx(ctx_id)
             if ctx_id in self._naive_offload_held_ctx_ids:

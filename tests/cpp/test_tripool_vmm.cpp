@@ -1130,6 +1130,38 @@ void test_batch_evict_single_sync_and_host_swap_view_and_swap_in_telemetry() {
         MS_EXPECT(vmm->shutdown() == 0);
     }
 
+    // 1b. Batch-evict under `allow_overflow=true, max_pool_bytes=0` must still evict unpinned experts
+    //     without creating unnecessary overflow handles when `try_grow_super_handle_locked` is inactive.
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 32;  // 4 x 8 MiB
+        cfg.fine_kv_pool_mib = 4;
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = true;
+        cfg.max_pool_bytes = 0;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const int eid = vmm->expert_register(4, 8, nullptr, 0);
+        MS_EXPECT(eid >= 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 4) == 0);
+        vmm->scope_begin();
+        void* tr = vmm->transient_alloc(24 * kMiB, nullptr);
+        MS_EXPECT(tr != nullptr);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 1);
+        UnifiedVmmStatsPod st{};
+        vmm->get_stats(&st);
+        MS_EXPECT(st.expert_auto_evictions_for_transient == 3);
+        MS_EXPECT(st.overflow_creates == 0);
+        vmm->transient_free(tr, 24 * kMiB, nullptr);
+        MS_EXPECT(vmm->scope_end(nullptr) == 0);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+
     // 2. `ADOPT-3` (`kv_region_host_swap_view`) + `ADOPT-9` (single-barrier batched swap-in + us stats).
     {
         TriPoolVMMConfig cfg;

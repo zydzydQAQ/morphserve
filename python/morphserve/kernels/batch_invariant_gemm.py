@@ -221,6 +221,7 @@ def batch_invariant_linear(
             and _HAS_TRITON
             and x_2d.is_cuda
             and weight.is_cuda
+            and (bias is None or bias.is_cuda)
             and x_2d.dtype in (_TORCH.bfloat16, _TORCH.float16, _TORCH.float32)
             and weight.dtype == x_2d.dtype
         ):

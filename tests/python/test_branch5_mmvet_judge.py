@@ -284,10 +284,10 @@ def test_module4_mmvet_report_payload_two_tier_and_batch_invariant() -> None:
     toks_b4 = [[1, 2, 3], [4, 4, 4], [5, 99], [7, 8, 9]]
 
     def _stub_judge(prompt: str) -> str:
-        last = prompt.splitlines()[-1]
-        if "orange" in last.split("|")[2]:
+        pred_line = next((ln for ln in reversed(prompt.splitlines()) if ln.startswith("Prediction:")), "")
+        if "orange" in pred_line:
             return "1.0"
-        if "-1" in last.split("|")[2] and "-5" in last.split("|")[2]:
+        if "-1" in pred_line and "-5" in pred_line:
             return "1.0"
         return "0.0"
 

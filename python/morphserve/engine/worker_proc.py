@@ -169,6 +169,7 @@ def run_worker_process(
             "kv_free_bytes": max(0, int(getattr(adapter, "reported_kv_free_bytes", adapter.available_kv_bytes)())),
             "reserved_mib": st.get("peak_reserved_mib", bind_info.get("reserved_mib", 0.0)),
             "mirror_inode": shared_mirror.inode if shared_mirror is not None else None,
+            "supports_stream_transfer": bool(adapter.supports_stream_transfer()) if callable(getattr(adapter, "supports_stream_transfer", None)) else False,
         })
         runtime.serve_forever()
     except Exception as exc:
@@ -367,6 +368,7 @@ class LocalNodeWorkerHost:
                 "rank": gr, "resident_alpha": info.get("resident_alpha", self.policy.initial_alphas.get(gr, 1.0)),
                 "kv_free_bytes": max(0, int(getattr(adapter, "reported_kv_free_bytes", adapter.available_kv_bytes)())),
                 "reserved_mib": info.get("reserved_mib", 0.0), "mirror_inode": mirror_inode,
+                "supports_stream_transfer": bool(adapter.supports_stream_transfer()) if callable(getattr(adapter, "supports_stream_transfer", None)) else False,
             }
         return {"node_rank": self.node_rank, "tcp_endpoints": tcp_eps}
 

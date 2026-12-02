@@ -18,6 +18,7 @@ from .config import (
     build_ablation_configs,
     build_static_split_configs,
 )
+from .gpu_scheduler import ClusterWorkStealPool, MemorySlackGpuLock
 from .multinode_fleet import (
     MultinodeCoordinatorHub,
     TcpMultinodeWorkerFleet,
@@ -25,6 +26,7 @@ from .multinode_fleet import (
     run_multinode_worker_daemon,
     serialize_policy_config,
 )
+from .state_transfer import ClusterStateShipper
 from .worker_proc import LocalNodeWorkerHost, MpSpawnGpuWorkerFleet
 from .worker_runtime import InProcessWorkerFleet, WorkerFleet, WorkerRuntime
 from .workload import (
@@ -39,6 +41,8 @@ from .workload import (
 
 __all__ = [
     "ClusterRunReport",
+    "ClusterStateShipper",
+    "ClusterWorkStealPool",
     "EnginePolicyConfig",
     "InMemoryByteBus",
     "InMemoryPeerMesh",
@@ -47,6 +51,7 @@ __all__ = [
     "InterleavedTurn",
     "LocalNodeWorkerHost",
     "MAIN_QPS_POLICIES",
+    "MemorySlackGpuLock",
     "MorphServeClusterEngine",
     "MpSpawnGpuWorkerFleet",
     "MultinodeCoordinatorHub",

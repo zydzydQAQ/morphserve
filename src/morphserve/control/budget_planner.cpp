@@ -278,4 +278,61 @@ nlohmann::json WorkerBudgetPlanner::verify_internvlu_memory_quota(
     };
 }
 
+double WorkerBudgetPlanner::bagel_quota_cuda_reserve_mib(int num_gpus, bool use_tripool_vmm) noexcept {
+    const int n = std::max(1, num_gpus);
+    if (n < 2) {
+        return use_tripool_vmm ? 1216.0 : 1152.0;
+    }
+    return (use_tripool_vmm ? 1408.0 : 1344.0) + 32.0 * static_cast<double>(std::max(0, n - 8));
+}
+
+nlohmann::json WorkerBudgetPlanner::compute_bagel_quota_overrides(
+    const std::string& policy_name,
+    int num_gpus,
+    double constrained_gib) {
+    const double quota_mib = round_2(constrained_gib * 1024.0);
+    nlohmann::json overrides = {
+        {"model_family", "bagel"},
+        {"gpu_memory_quota_mib", quota_mib},
+    };
+    const bool is_morphserve_vmm =
+        (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute");
+    const bool use_vmm = is_morphserve_vmm || (policy_name == "prism_tetriserve_coloc");
+    double vmm_mib = 0.0;
+    if (is_morphserve_vmm) {
+        const int super_mib = 12544;
+        const int fine_mib = (quota_mib >= 35840.0)
+                                 ? 1920
+                                 : ((quota_mib >= 34816.0) ? 1408 : ((quota_mib >= 33792.0) ? 1024 : 512));
+        vmm_mib = static_cast<double>(super_mib + fine_mib);
+        overrides["super_pool_mib"] = super_mib;
+        overrides["fine_kv_pool_mib"] = fine_mib;
+        overrides["allow_vmm_overflow"] = false;
+    } else if (policy_name == "prism_tetriserve_coloc") {
+        const int fine_mib = (quota_mib >= 32768.0) ? 1024 : 512;
+        vmm_mib = static_cast<double>(fine_mib);
+        overrides["super_pool_mib"] = 0;
+        overrides["fine_kv_pool_mib"] = fine_mib;
+        overrides["allow_vmm_overflow"] = false;
+    }
+    const double reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_vmm);
+    const double pt_budget_mib = round_2(std::max(0.0, quota_mib - vmm_mib - reserve_mib));
+    nlohmann::json budget = {
+        {"quota_limit_mib", quota_mib},
+        {"vmm_physical_pool_mib", vmm_mib},
+        {"cuda_nccl_reserve_mib", round_2(reserve_mib)},
+        {"runtime_pytorch_budget_mib", pt_budget_mib},
+        {"runtime_combined_budget_mib", round_2(pt_budget_mib + vmm_mib)},
+        {"runtime_total_nvml_budget_mib", quota_mib},
+    };
+    return {{"overrides", std::move(overrides)}, {"budget", std::move(budget)}};
+}
+
+nlohmann::json WorkerBudgetPlanner::verify_bagel_memory_quota(
+    const nlohmann::json& run_result,
+    const PolicyConfig& policy,
+    double constrained_gib) {
+    return verify_internvlu_memory_quota(run_result, policy, constrained_gib);
+}
+
 }  // namespace morphserve::control

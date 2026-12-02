@@ -589,6 +589,89 @@ void test_c_api_gpu_queue_and_atlas() {
     }
 }
 
+void test_wp1_bagel_budget_and_dit_reassign_c_api() {
+    // 1. BAGEL budget JSON RPCs (`budget.bagel_cuda_reserve`, `budget.bagel_quota_overrides`, `budget.verify_bagel_quota`).
+    const auto res_1 = take_json(
+        ms_control_rpc_json("budget.bagel_cuda_reserve", R"({"num_gpus":1,"use_tripool_vmm":true})"));
+    MS_CHECK(std::fabs(res_1.at("cuda_reserve_mib").get<double>() - 1216.0) < 1e-6);
+    const auto res_16 = take_json(
+        ms_control_rpc_json("budget.bagel_cuda_reserve", R"({"num_gpus":16,"use_tripool_vmm":true})"));
+    MS_CHECK(std::fabs(res_16.at("cuda_reserve_mib").get<double>() - 1664.0) < 1e-6);
+
+    const auto bag_ov = take_json(ms_control_rpc_json(
+        "budget.bagel_quota_overrides", R"({"policy_name":"morphserve","num_gpus":8,"constrained_gib":35.0})"));
+    MS_CHECK(bag_ov.at("overrides").at("super_pool_mib").get<int>() == 12544);
+    MS_CHECK(bag_ov.at("overrides").at("fine_kv_pool_mib").get<int>() == 1920);
+    MS_CHECK(std::fabs(bag_ov.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 19968.0) < 1e-6);
+
+    const nlohmann::json pol_req = {
+        {"policy_name", "morphserve"},
+        {"num_gpus", 8},
+        {"overrides", bag_ov.at("overrides")},
+    };
+    const auto pol_bag = take_json(ms_control_rpc_json("policy.from_preset", pol_req.dump().c_str()));
+    const nlohmann::json ver_req = {
+        {"policy", pol_bag},
+        {"constrained_gib", 35.0},
+        {"run_result",
+         {{"peak_pytorch_reserved_mib", 18000.0},
+          {"vmm_physical_pool_mib", 14464.0},
+          {"peak_nvml_used_mib", 34500.0},
+          {"vmm_overflow_creates", 0}}},
+    };
+    const auto ver_ok = take_json(ms_control_rpc_json("budget.verify_bagel_quota", ver_req.dump().c_str()));
+    MS_CHECK(ver_ok.at("within_quota").get<bool>() == true);
+
+    // 2. Router `reserve_dit_queue` & `reassign_dit_reservation` JSON RPCs.
+    const auto topo_s = take_json(ms_control_rpc_json("topology.a100_default", "{}")).dump();
+    ms_router_t* r = ms_router_create(topo_s.c_str(), nullptr, "{}");
+    MS_CHECK(r != nullptr);
+    if (!r) return;
+
+    const int64_t kv16g = 16LL * 1024 * static_cast<int64_t>(kMiB);
+    const int64_t kv400m = 400LL * static_cast<int64_t>(kMiB);
+    const nlohmann::json init_req = {
+        {"num_gpus", 3},
+        {"kv_free_bytes", {{"0", kv16g}, {"1", kv16g}, {"2", kv16g}}},
+    };
+    take_json(ms_router_op_json(r, "init_workers", init_req.dump().c_str()));
+    take_json(ms_router_op_json(r, "reserve_dit_queue", R"({"gpu_id":1,"est_dit_ms":4500.0})"));
+    const nlohmann::json rkv_req = {{"gpu_id", 1}, {"reserved_kv_bytes", kv400m}};
+    take_json(ms_router_op_json(r, "reserve_kv_bytes", rkv_req.dump().c_str()));
+
+    const nlohmann::json move_req = {
+        {"old_gpu", 1},
+        {"new_gpu", 2},
+        {"est_dit_ms", 4500.0},
+        {"kv_bytes_to_move", kv400m},
+        {"release_kv_on_new", false},
+    };
+    take_json(ms_router_op_json(r, "reassign_dit_reservation", move_req.dump().c_str()));
+    const auto w1_mid = take_json(ms_router_op_json(r, "get_worker", R"({"gpu_id":1})"));
+    const auto w2_mid = take_json(ms_router_op_json(r, "get_worker", R"({"gpu_id":2})"));
+    MS_CHECK(std::fabs(w1_mid.at("queue_wait_ms").get<double>() - 0.0) < 1e-6);
+    MS_CHECK(std::fabs(w2_mid.at("queue_wait_ms").get<double>() - 4500.0) < 1e-6);
+    MS_CHECK(w1_mid.at("kv_free_bytes").get<int64_t>() == kv16g);
+    MS_CHECK(w2_mid.at("kv_free_bytes").get<int64_t>() == kv16g - kv400m);
+
+    const nlohmann::json rel_req = {
+        {"old_gpu", 2},
+        {"new_gpu", 0},
+        {"est_dit_ms", 4500.0},
+        {"kv_bytes_to_move", kv400m},
+        {"release_kv_on_new", true},
+    };
+    take_json(ms_router_op_json(r, "reassign_dit_reservation", rel_req.dump().c_str()));
+    const auto w2_end = take_json(ms_router_op_json(r, "get_worker", R"({"gpu_id":2})"));
+    const auto w0_end = take_json(ms_router_op_json(r, "get_worker", R"({"gpu_id":0})"));
+    MS_CHECK(std::fabs(w2_end.at("queue_wait_ms").get<double>() - 0.0) < 1e-6);
+    MS_CHECK(std::fabs(w0_end.at("queue_wait_ms").get<double>() - 4500.0) < 1e-6);
+    MS_CHECK(w2_end.at("kv_free_bytes").get<int64_t>() == kv16g);
+    MS_CHECK(w0_end.at("kv_free_bytes").get<int64_t>() == kv16g);
+
+    ms_router_destroy(r);
+}
+
 }  // namespace
 
 int main() {
@@ -597,6 +680,7 @@ int main() {
     test_policy_and_sim_override_forwarding();
     test_router_and_control_engine_c_api();
     test_c_api_gpu_queue_and_atlas();
+    test_wp1_bagel_budget_and_dit_reassign_c_api();
 
     if (g_failures != 0) {
         std::cerr << "[FAIL] test_c_api (" << g_failures << " failures)\n";

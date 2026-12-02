@@ -258,10 +258,9 @@ def build_static_split_configs(num_gpus: int = 8, **overrides: Any) -> list[tupl
 
 def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:
     """Empirically grounded non-PyTorch CUDA/cuBLAS/cuDNN/NCCL + pinned-DMA/VMM reserve for BAGEL quotas."""
-    n = max(1, int(num_gpus))
-    if n < 2:
-        return 1216.0 if use_tripool_vmm else 1152.0
-    return float((1408.0 if use_tripool_vmm else 1344.0) + 32.0 * max(0, n - 8))
+    from morphserve._core import bagel_quota_cuda_reserve_mib as _core_bagel_quota_cuda_reserve_mib
+
+    return _core_bagel_quota_cuda_reserve_mib(int(num_gpus), use_tripool_vmm=bool(use_tripool_vmm))
 
 
 class WorkerBudgetPlanner:
@@ -331,35 +330,22 @@ class WorkerBudgetPlanner:
     @staticmethod
     def compute_bagel_quota_overrides(policy_name: str, num_gpus: int, *, constrained_gib: float = 32.0) -> tuple[dict[str, Any], dict[str, float]]:
         """Compute honest per-GPU quota overrides for constrained-memory BAGEL experiments."""
-        quota_mib = round(float(constrained_gib) * 1024.0, 2)
-        overrides: dict[str, Any] = {"model_family": "bagel", "gpu_memory_quota_mib": quota_mib}
-        use_vmm = policy_name in ("morphserve", "morphserve_kv_recompute", "prism_tetriserve_coloc")
-        if policy_name in ("morphserve", "morphserve_kv_recompute"):
-            super_mib = 12544
-            fine_mib = 1920 if quota_mib >= 35840.0 else (1408 if quota_mib >= 34816.0 else (1024 if quota_mib >= 33792.0 else 512))
-            vmm_mib = float(super_mib + fine_mib)
-            overrides.update(super_pool_mib=super_mib, fine_kv_pool_mib=fine_mib, allow_vmm_overflow=False)
-        elif policy_name == "prism_tetriserve_coloc":
-            fine_mib = 1024 if quota_mib >= 32768.0 else 512
-            vmm_mib = float(fine_mib)
-            overrides.update(super_pool_mib=0, fine_kv_pool_mib=fine_mib, allow_vmm_overflow=False)
-        else:
-            vmm_mib = 0.0
-        reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=use_vmm)
-        pt_budget_mib = round(max(0.0, quota_mib - vmm_mib - reserve_mib), 2)
-        budget = {
-            "quota_limit_mib": quota_mib,
-            "vmm_physical_pool_mib": vmm_mib,
-            "cuda_nccl_reserve_mib": round(reserve_mib, 2),
-            "runtime_pytorch_budget_mib": pt_budget_mib,
-            "runtime_combined_budget_mib": round(pt_budget_mib + vmm_mib, 2),
-            "runtime_total_nvml_budget_mib": quota_mib,
-        }
-        return overrides, budget
+        from morphserve._core import control_rpc
+
+        out = control_rpc(
+            "budget.bagel_quota_overrides",
+            {"policy_name": str(policy_name), "num_gpus": int(num_gpus), "constrained_gib": float(constrained_gib)},
+        )
+        return dict(out["overrides"]), {str(k): float(v) for k, v in out["budget"].items()}
 
     @staticmethod
     def verify_bagel_memory_quota(run_result: Mapping[str, Any], policy: EnginePolicyConfig, *, constrained_gib: float = 32.0) -> dict[str, Any]:
-        return WorkerBudgetPlanner.verify_internvlu_memory_quota(run_result=run_result, policy=policy, constrained_gib=float(constrained_gib))
+        from morphserve._core import control_rpc
+
+        return control_rpc(
+            "budget.verify_bagel_quota",
+            {"run_result": dict(run_result), "policy": policy.to_dict(), "constrained_gib": float(constrained_gib)},
+        )
 
 
 __all__ = [

@@ -846,6 +846,19 @@ void DualPathMorphRouter::release_kv_reservation(
     it->second.kv_free_bytes = std::max<int64_t>(0, raw_b - cur_inf);
 }
 
+void DualPathMorphRouter::reserve_dit_queue(
+    int gpu_id,
+    double est_dit_ms,
+    std::map<int, WorkerState>* ext_workers) {
+    const double delta = std::max(0.0, est_dit_ms);
+    if (delta <= 0.0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& w_map = ext_workers ? *ext_workers : worker_states_;
+    if (auto it = w_map.find(gpu_id); it != w_map.end()) {
+        it->second.queue_wait_ms += delta;
+    }
+}
+
 void DualPathMorphRouter::release_dit_reservation(
     int gpu_id,
     double est_dit_ms,
@@ -854,6 +867,49 @@ void DualPathMorphRouter::release_dit_reservation(
     auto& w_map = ext_workers ? *ext_workers : worker_states_;
     if (auto it = w_map.find(gpu_id); it != w_map.end()) {
         it->second.queue_wait_ms = std::max(0.0, it->second.queue_wait_ms - std::max(0.0, est_dit_ms));
+    }
+}
+
+void DualPathMorphRouter::reassign_dit_reservation(
+    int old_gpu,
+    int new_gpu,
+    double est_dit_ms,
+    int64_t kv_bytes_to_move,
+    bool release_kv_on_new,
+    std::map<int, WorkerState>* ext_workers) {
+    const double delta = std::max(0.0, est_dit_ms);
+    const int64_t move_kv = std::max<int64_t>(0, kv_bytes_to_move);
+    if (delta <= 0.0 && move_kv <= 0) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto& w_map = ext_workers ? *ext_workers : worker_states_;
+
+    if (delta > 0.0 && old_gpu != new_gpu) {
+        if (auto it_old = w_map.find(old_gpu); it_old != w_map.end()) {
+            it_old->second.queue_wait_ms = std::max(0.0, it_old->second.queue_wait_ms - delta);
+        }
+        if (auto it_new = w_map.find(new_gpu); it_new != w_map.end()) {
+            it_new->second.queue_wait_ms += delta;
+        }
+    }
+
+    if (move_kv > 0 && (old_gpu != new_gpu || release_kv_on_new)) {
+        if (auto it_old = w_map.find(old_gpu); it_old != w_map.end()) {
+            const int64_t cur_inf = std::max<int64_t>(0, inflight_kv_reserved_bytes_[old_gpu] - move_kv);
+            inflight_kv_reserved_bytes_[old_gpu] = cur_inf;
+            const int64_t raw_b = raw_kv_free_bytes_.count(old_gpu)
+                                      ? raw_kv_free_bytes_[old_gpu]
+                                      : (it_old->second.kv_free_bytes + move_kv);
+            it_old->second.kv_free_bytes = std::max<int64_t>(0, raw_b - cur_inf);
+        }
+        if (!release_kv_on_new) {
+            if (auto it_new = w_map.find(new_gpu); it_new != w_map.end()) {
+                if (!raw_kv_free_bytes_.count(new_gpu)) {
+                    raw_kv_free_bytes_[new_gpu] = std::max<int64_t>(0, it_new->second.kv_free_bytes);
+                }
+                inflight_kv_reserved_bytes_[new_gpu] += move_kv;
+                it_new->second.kv_free_bytes = std::max<int64_t>(0, it_new->second.kv_free_bytes - move_kv);
+            }
+        }
     }
 }
 

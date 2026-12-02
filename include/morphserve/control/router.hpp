@@ -196,9 +196,22 @@ public:
         std::optional<int64_t> telemetry_seq = std::nullopt,
         std::map<int, WorkerState>* ext_workers = nullptr);
 
+    void reserve_dit_queue(
+        int gpu_id,
+        double est_dit_ms,
+        std::map<int, WorkerState>* ext_workers = nullptr);
+
     void release_dit_reservation(
         int gpu_id,
         double est_dit_ms,
+        std::map<int, WorkerState>* ext_workers = nullptr);
+
+    void reassign_dit_reservation(
+        int old_gpu,
+        int new_gpu,
+        double est_dit_ms,
+        int64_t kv_bytes_to_move = 0,
+        bool release_kv_on_new = false,
         std::map<int, WorkerState>* ext_workers = nullptr);
 
     double analytical_crossover_kv_mib(

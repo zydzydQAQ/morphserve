@@ -483,8 +483,31 @@ class DualPathMorphRouter:
             req["telemetry_seq"] = int(telemetry_seq)
         self._op("release_kv_reservation", req)
 
+    def reserve_dit_queue(self, gpu_id: int, est_dit_ms: float) -> None:
+        self._op("reserve_dit_queue", {"gpu_id": int(gpu_id), "est_dit_ms": float(est_dit_ms)})
+
     def release_dit_reservation(self, gpu_id: int, est_dit_ms: float) -> None:
         self._op("release_dit_reservation", {"gpu_id": int(gpu_id), "est_dit_ms": float(est_dit_ms)})
+
+    def reassign_dit_reservation(
+        self,
+        old_gpu: int,
+        new_gpu: int,
+        est_dit_ms: float,
+        *,
+        kv_bytes_to_move: int = 0,
+        release_kv_on_new: bool = False,
+    ) -> None:
+        self._op(
+            "reassign_dit_reservation",
+            {
+                "old_gpu": int(old_gpu),
+                "new_gpu": int(new_gpu),
+                "est_dit_ms": float(est_dit_ms),
+                "kv_bytes_to_move": max(0, int(kv_bytes_to_move)),
+                "release_kv_on_new": bool(release_kv_on_new),
+            },
+        )
 
     def analytical_crossover_kv_mib(self, alpha: float = 0.50, gen_expert_bytes: int = 0, dit_step1_ms: float = 0.0, src_gpu: int = 0, dst_gpu: int = 1) -> float:
         return float(

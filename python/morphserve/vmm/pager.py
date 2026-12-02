@@ -1,4 +1,4 @@
-"""Unified TriPool-VMM LayerExpertPager supporting BAGEL-7B-MoT, InternVL-U, and CPU simulation."""
+"""Model-agnostic TriPool-VMM LayerExpertPager, ExpertPartitionSpec, NaiveHostOffloader, and StaticFissionDropper."""
 
 from __future__ import annotations
 
@@ -44,13 +44,16 @@ def is_generation_param_name(name: str) -> bool:
     return ("moe_gen" in name) or (".gen_exp." in name) or name.endswith(".gen_weight") or (name == "gen_weight")
 
 
-def _pack_named_params(items: Sequence[tuple[str, Any]]) -> tuple[list[ParamSlice], int]:
+def pack_named_params(items: Sequence[tuple[str, Any]]) -> tuple[list[ParamSlice], int]:
     offset, entries = 0, []
     for pname, param in items:
         nbytes = int(param.numel() * param.element_size())
         entries.append(ParamSlice(name=pname, offset=offset, nbytes=nbytes, shape=tuple(int(d) for d in param.shape), dtype_str=str(param.dtype), param_ref=param))
         offset = align_up(offset + nbytes, ALIGN_BYTES)
     return entries, offset
+
+
+_pack_named_params = pack_named_params
 
 
 def build_layer_pack_plans(layers_module: Any, role: str = "generation", super_handle_mib: int = 64) -> tuple[list[LayerPackPlan], int]:
@@ -109,217 +112,6 @@ class ExpertPartitionSpec:
     @property
     def total_mirror_bytes(self) -> int:
         return sum(self.layer_strides_bytes)
-
-    @classmethod
-    def for_bagel(
-        cls,
-        pipeline: Any,
-        role: str = "generation",
-        super_handle_mib: int = 64,
-        wrap_vae: bool = True,
-        install_module_hooks: bool = True,
-        vae_encode_restore: str = "sync",
-    ) -> "ExpertPartitionSpec":
-        layers = list(pipeline.bagel.language_model.model.layers)
-        plans, stride_bytes = build_layer_pack_plans(layers, role=role, super_handle_mib=super_handle_mib)
-        return cls(
-            name=f"bagel_{role}", plans=plans, layer_stride_bytes=stride_bytes, hook_modules=layers,
-            vae_module=pipeline.vae if wrap_vae else None, extra_hook_methods=("forward_inference", "forward_train"),
-            install_module_hooks=install_module_hooks, vae_encode_restore=vae_encode_restore,
-        )
-
-    @classmethod
-    def for_internvlu(
-        cls,
-        pipeline: Any,
-        super_handle_mib: int = 64,
-        wrap_vae: bool = True,
-        install_module_hooks: bool = True,
-        vae_encode_restore: str = "none",
-        vae_output_cloner: Callable[[Any], Any] | None = None,
-    ) -> "ExpertPartitionSpec":
-        decoder = pipeline.generation_decoder
-        dec_inner = getattr(decoder, "decoder", decoder)
-        blocks_seq = getattr(dec_inner, "transformer_blocks", None) or getattr(dec_inner, "blocks", None)
-        hook_blocks = list(blocks_seq) if blocks_seq is not None and len(blocks_seq) > 0 else []
-        num_layers = len(hook_blocks) if hook_blocks else 20
-
-        buckets: list[list[tuple[str, Any]]] = [[] for _ in range(num_layers)]
-        named_fn = getattr(decoder, "named_parameters", None)
-        for pname, param in (named_fn() if callable(named_fn) else ()):
-            lid = 0
-            for marker in ("transformer_blocks.", "blocks.", "layers."):
-                if marker in pname:
-                    tok = pname.split(marker, 1)[1].split(".", 1)[0]
-                    if tok.isdigit():
-                        lid = min(num_layers - 1, int(tok))
-                    break
-            buckets[lid].append((pname, param))
-
-        plans: list[LayerPackPlan] = []
-        max_used = 4096
-        for lid in range(num_layers):
-            entries, offset = _pack_named_params(buckets[lid])
-            used = max(offset, 4096)
-            max_used = max(max_used, used)
-            plans.append(LayerPackPlan(layer_idx=lid, used_bytes=used, params=entries))
-        super_b = int(super_handle_mib) * MIB
-        return cls(
-            name="internvlu_decoder", plans=plans, layer_stride_bytes=max(super_b, int(math.ceil(max_used / super_b)) * super_b),
-            hook_modules=hook_blocks, vae_module=pipeline.vae if wrap_vae else None,
-            install_module_hooks=install_module_hooks, vae_encode_restore=vae_encode_restore, vae_output_cloner=vae_output_cloner,
-        )
-
-    @classmethod
-    def for_internvlu_vlm(
-        cls,
-        pipeline: Any,
-        super_handle_mib: int = 16,
-        install_module_hooks: bool = False,
-        *,
-        topological_variable_stride: bool = False,
-    ) -> "ExpertPartitionSpec":
-        """Build FFD (default) or Innovation 5A topological variable-stride bins for `InternVL-U` VLM co-paging."""
-        vlm = pipeline.vlm
-        super_b = max(2 * MIB, int(super_handle_mib) * MIB)
-        if topological_variable_stride:
-            return cls._build_internvlu_vlm_topological(vlm, super_bytes=super_b)
-
-        seen_ids: set[int] = set()
-        unique_params: list[tuple[int, str, Any, int, int]] = []
-        named_fn = getattr(vlm, "named_parameters", None)
-        for idx, (pname, param) in enumerate(named_fn() if callable(named_fn) else ()):
-            if id(param) not in seen_ids:
-                seen_ids.add(id(param))
-                nb = int(param.numel() * param.element_size())
-                unique_params.append((idx, pname, param, nb, align_up(max(nb, 1), ALIGN_BYTES)))
-
-        target_min = max(max((x[4] for x in unique_params), default=4096), 256 * MIB)
-        stride_b = max(super_b, int(math.ceil(target_min / super_b)) * super_b)
-
-        bin_offsets: list[int] = []
-        bin_entries: list[list[ParamSlice]] = []
-        for _, pname, param, nb, aligned_nb in sorted(unique_params, key=lambda x: (-x[4], x[0])):
-            b_idx = next((i for i, off in enumerate(bin_offsets) if off + aligned_nb <= stride_b), -1)
-            if b_idx < 0:
-                b_idx = len(bin_offsets)
-                bin_offsets.append(0)
-                bin_entries.append([])
-            bin_entries[b_idx].append(ParamSlice(name=pname, offset=bin_offsets[b_idx], nbytes=nb, shape=tuple(int(d) for d in param.shape), dtype_str=str(param.dtype), param_ref=param))
-            bin_offsets[b_idx] += aligned_nb
-
-        plans = (
-            [LayerPackPlan(layer_idx=i, used_bytes=max(bin_offsets[i], 4096), params=bin_entries[i], stride_bytes=stride_b) for i in range(len(bin_offsets))]
-            if bin_offsets
-            else [LayerPackPlan(layer_idx=0, used_bytes=4096, params=[], stride_bytes=stride_b)]
-        )
-        return cls(name="internvlu_vlm", plans=plans, layer_stride_bytes=stride_b, hook_modules=[], install_module_hooks=install_module_hooks)
-
-    @classmethod
-    def _build_internvlu_vlm_topological(cls, vlm: Any, *, super_bytes: int) -> "ExpertPartitionSpec":
-        """Pack `InternVL-U` VLM in strict topological execution order with tight per-bucket strides."""
-        def _round_super(nbytes: int) -> int:
-            return max(super_bytes, int(math.ceil(max(4096, nbytes) / super_bytes)) * super_bytes)
-
-        def _collect_unique(mod: Any, prefix: str, seen: set[int]) -> list[tuple[str, Any, int, int]]:
-            out: list[tuple[str, Any, int, int]] = []
-            np_fn = getattr(mod, "named_parameters", None) if mod is not None else None
-            if not callable(np_fn):
-                return out
-            for pname, param in np_fn():
-                if id(param) in seen:
-                    continue
-                seen.add(id(param))
-                nb = int(param.numel() * param.element_size())
-                out.append((f"{prefix}.{pname}" if prefix else str(pname), param, nb, align_up(max(nb, 1), ALIGN_BYTES)))
-            return out
-
-        def _pack_entries(items: list[tuple[str, Any, int, int]]) -> tuple[list[ParamSlice], int]:
-            off, slices = 0, []
-            for pname, param, nb, aligned_nb in items:
-                slices.append(ParamSlice(name=pname, offset=off, nbytes=nb, shape=tuple(int(d) for d in param.shape), dtype_str=str(param.dtype), param_ref=param))
-                off += aligned_nb
-            return slices, max(off, 4096)
-
-        lm_root = getattr(vlm, "language_model", None) or vlm
-        lm_inner = getattr(lm_root, "model", None) or lm_root
-        embed_mod = getattr(lm_inner, "embed_tokens", None) or getattr(lm_inner, "tok_embeddings", None)
-        layers_seq = getattr(lm_inner, "layers", None)
-        layer_mods = list(layers_seq) if layers_seq is not None and len(layers_seq) > 0 else []
-        norm_mod = getattr(lm_inner, "norm", None)
-        lm_head_mod = getattr(lm_root, "lm_head", None) or getattr(vlm, "lm_head", None)
-
-        seen_ids: set[int] = set()
-        embed_items = _collect_unique(embed_mod, "embed_tokens", seen_ids)
-        layer_item_groups = [_collect_unique(lmod, f"layers.{i}", seen_ids) for i, lmod in enumerate(layer_mods)]
-        head_items = _collect_unique(norm_mod, "norm", seen_ids) + _collect_unique(lm_head_mod, "lm_head", seen_ids)
-        stage0_items = _collect_unique(vlm, "", seen_ids)
-
-        plans: list[LayerPackPlan] = []
-        hook_modules: list[Any] = []
-        hook_layer_indices: list[int] = []
-
-        if stage0_items or (not embed_items and not layer_item_groups and not head_items):
-            s0_slices, s0_used = _pack_entries(stage0_items)
-            plans.append(LayerPackPlan(layer_idx=len(plans), used_bytes=s0_used, params=s0_slices, stride_bytes=_round_super(s0_used)))
-
-        if embed_items:
-            emb_slices, emb_used = _pack_entries(embed_items)
-            b_idx = len(plans)
-            plans.append(LayerPackPlan(layer_idx=b_idx, used_bytes=emb_used, params=emb_slices, stride_bytes=_round_super(emb_used)))
-            if embed_mod is not None:
-                hook_modules.append(embed_mod)
-                hook_layer_indices.append(b_idx)
-
-        target_layer_bin_bytes = max(super_bytes, 2 * super_bytes)
-        cur_items: list[tuple[str, Any, int, int]] = []
-        cur_bytes = 0
-        cur_mods: list[Any] = []
-
-        def _flush_layer_bin() -> None:
-            nonlocal cur_items, cur_bytes, cur_mods
-            if not cur_items:
-                return
-            sl, used = _pack_entries(cur_items)
-            b_idx = len(plans)
-            plans.append(LayerPackPlan(layer_idx=b_idx, used_bytes=used, params=sl, stride_bytes=_round_super(used)))
-            for m in cur_mods:
-                hook_modules.append(m)
-                hook_layer_indices.append(b_idx)
-            cur_items, cur_bytes, cur_mods = [], 0, []
-
-        for lmod, items in zip(layer_mods, layer_item_groups):
-            if not items:
-                continue
-            l_bytes = sum(it[3] for it in items)
-            if cur_items and (cur_bytes + l_bytes) > target_layer_bin_bytes:
-                _flush_layer_bin()
-            cur_items.extend(items)
-            cur_bytes += l_bytes
-            cur_mods.append(lmod)
-        _flush_layer_bin()
-
-        if head_items:
-            h_slices, h_used = _pack_entries(head_items)
-            b_idx = len(plans)
-            plans.append(LayerPackPlan(layer_idx=b_idx, used_bytes=h_used, params=h_slices, stride_bytes=_round_super(h_used)))
-            for hm in (norm_mod, lm_head_mod):
-                if hm is not None:
-                    hook_modules.append(hm)
-                    hook_layer_indices.append(b_idx)
-
-        max_stride = max((p.stride_bytes for p in plans), default=super_bytes)
-        return cls(
-            name="internvlu_vlm_topological",
-            plans=plans,
-            layer_stride_bytes=max_stride,
-            hook_modules=hook_modules,
-            vae_module=None,
-            extra_hook_methods=(),
-            install_module_hooks=bool(hook_modules),
-            vae_encode_restore="none",
-            hook_layer_indices=hook_layer_indices,
-        )
 
 
 def _current_cuda_stream_ptr(device: Any) -> int:

@@ -12,7 +12,13 @@ import time
 import traceback
 from typing import Any, Callable
 
-from morphserve.models.base import CPTGModelAdapter, is_oom_exception
+from morphserve.models.base import (
+    CPTGModelAdapter,
+    NeedsMainThreadRecomputeError,
+    copy_chunk_to_views,
+    copy_views_to_chunk,
+    is_oom_exception,
+)
 from morphserve.router.topology import ClusterTopologyProfile, default_topology_for
 from morphserve.runtime.peer_transport import InMemoryByteBus, InMemoryPeerMesh
 
@@ -126,8 +132,12 @@ class WorkerRuntime:
         return tuple(cids)
 
     def _is_adapter_ctx_pinned(self, cid: str) -> bool:
-        pins = getattr(self.adapter, "_active_ctx_pins", None)
-        return isinstance(pins, dict) and int(pins.get(cid, 0)) > 0
+        fn = getattr(self.adapter, "is_context_pinned", None)
+        return bool(fn(cid)) if callable(fn) else False
+
+    def supports_stream_transfer(self) -> bool:
+        fn = getattr(self.adapter, "supports_stream_transfer", None)
+        return bool(fn()) if callable(fn) else False
 
     def _release_ctx_on_adapter(self, cid: str, *, defrag: bool = True) -> None:
         if self._adapter_release_has_defrag:
@@ -541,7 +551,6 @@ class WorkerRuntime:
 
     def _stream_send_nccl(self, cmd: dict[str, Any]) -> dict[str, Any]:
         assert self.peer_mesh is not None
-        from morphserve.models.bagel_adapter import copy_views_to_chunk
 
         dst_rank, chunk_bytes = int(cmd["dst_rank"]), max(1024, int(cmd.get("chunk_bytes", 64 * 1024 * 1024)))
         with self._xfer_store_lock:
@@ -636,7 +645,6 @@ class WorkerRuntime:
 
     def _stream_recv_nccl(self, cmd: dict[str, Any]) -> dict[str, Any]:
         assert self.peer_mesh is not None
-        from morphserve.models.bagel_adapter import copy_chunk_to_views
 
         recv_id, src_rank = str(cmd["recv_id"]), int(cmd["src_rank"])
         chunk_bytes = max(1024, int(cmd.get("chunk_bytes", 64 * 1024 * 1024)))
@@ -773,10 +781,8 @@ class WorkerRuntime:
                     return self._emit_ack({"cmd_id": cmd_id, "rank": self.rank, "status": "unsupported", "error": "stream_send_unsupported"})
                 try:
                     meta, views = prep_fn(cid, include_cfg_dup=bool(cmd.get("include_cfg_dup", False)))
-                except RuntimeError as exc:
-                    if type(exc).__name__ == "_NeedsMainThreadRecomputeError":
-                        return self._emit_ack({"cmd_id": cmd_id, "rank": self.rank, "status": "needs_recompute", "ctx_id": cid, **self._telemetry_snapshot()})
-                    raise
+                except NeedsMainThreadRecomputeError:
+                    return self._emit_ack({"cmd_id": cmd_id, "rank": self.rank, "status": "needs_recompute", "ctx_id": cid, **self._telemetry_snapshot()})
                 total_bytes = int(meta["total_bytes"])
                 adapter_dev = getattr(self.adapter, "device", None)
                 adapter_is_cuda = getattr(adapter_dev, "type", "cpu") == "cuda"
@@ -1167,10 +1173,18 @@ class InProcessWorkerFleet(WorkerFleet):
         )
         self._host.prepare_until_mesh()
         ready = self._host.finalize_mesh_and_start()
+        runtimes = getattr(self._host, "_runtimes", None) or {}
+        workers: dict[int, dict[str, Any]] = {}
+        for r, info in (ready.get("workers") or {}).items():
+            rk = int(r)
+            w_info = dict(info) if isinstance(info, dict) else {"rank": rk}
+            if "supports_stream_transfer" not in w_info and rk in runtimes:
+                w_info["supports_stream_transfer"] = runtimes[rk].supports_stream_transfer()
+            workers[rk] = w_info
         return {
             "num_gpus": n, "policy": self.policy.policy_name,
             "host_shmem_delta_gib": float(ready.get("host_shmem_delta_gib", 0.0)),
-            "workers": {int(r): info for r, info in (ready.get("workers") or {}).items()},
+            "workers": workers,
         }
 
     def send(self, rank: int, payload: dict[str, Any]) -> None:

@@ -11,14 +11,17 @@ import time
 from typing import Any, Callable
 
 from morphserve.vmm import (
-    ExpertPartitionSpec,
     LayerExpertPager,
     NumaMemfdMirror,
     TriPoolVMM,
 )
 
 from .base import GpuCPTGAdapterMixin, PackedTransferState, compute_vmm_available_kv_bytes, is_oom_exception
-from .internvl_u_loader import load_internvlu_pipeline
+from .internvl_u_loader import (
+    build_internvlu_decoder_partition,
+    build_internvlu_vlm_partition,
+    load_internvlu_pipeline,
+)
 
 MIB = 1024**2
 GIB = 1024**3
@@ -342,7 +345,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             )
 
         if getattr(self.pipe, "generation_decoder", None) is not None:
-            dec_spec = ExpertPartitionSpec.for_internvlu(
+            dec_spec = build_internvlu_decoder_partition(
                 self.pipe,
                 super_handle_mib=policy.super_handle_mib,
                 wrap_vae=bool(policy.use_scoped_vae and self._quota_constrained),
@@ -363,7 +366,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                         )
                     )
                 )
-                vlm_spec = ExpertPartitionSpec.for_internvlu_vlm(
+                vlm_spec = build_internvlu_vlm_partition(
                     self.pipe,
                     super_handle_mib=policy.super_handle_mib,
                     install_module_hooks=False,

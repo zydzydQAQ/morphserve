@@ -37,6 +37,18 @@ public:
         const nlohmann::json& run_result,
         const PolicyConfig& policy,
         double constrained_gib = 12.0);
+
+    static double bagel_quota_cuda_reserve_mib(int num_gpus, bool use_tripool_vmm = false) noexcept;
+
+    static nlohmann::json compute_bagel_quota_overrides(
+        const std::string& policy_name,
+        int num_gpus,
+        double constrained_gib = 32.0);
+
+    static nlohmann::json verify_bagel_memory_quota(
+        const nlohmann::json& run_result,
+        const PolicyConfig& policy,
+        double constrained_gib = 32.0);
 };
 
 }  // namespace morphserve::control

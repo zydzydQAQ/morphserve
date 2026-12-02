@@ -5,6 +5,7 @@
 #include "morphserve/control/performance_atlas.hpp"
 #include "morphserve/control/policy.hpp"
 #include "morphserve/control/preempt_edf.hpp"
+#include "morphserve/control/report_aggregator.hpp"
 #include "morphserve/control/router.hpp"
 #include "morphserve/control/topology.hpp"
 #include "morphserve/runtime/h2d_pacer.hpp"
@@ -1711,6 +1712,109 @@ void test_innov5_soft_role_affinity_clustering() {
     MS_CHECK(dec.path == "state_ship" && dec.dst_gpu == 1);
 }
 
+void test_wp1_bagel_budget_report_aggregator_and_dit_reassign() {
+    using namespace morphserve::control;
+
+    // 1. BAGEL budget planning parity in `WorkerBudgetPlanner`.
+    MS_CHECK(std::abs(WorkerBudgetPlanner::bagel_quota_cuda_reserve_mib(1, false) - 1152.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::bagel_quota_cuda_reserve_mib(1, true) - 1216.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::bagel_quota_cuda_reserve_mib(8, false) - 1344.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::bagel_quota_cuda_reserve_mib(8, true) - 1408.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::bagel_quota_cuda_reserve_mib(16, true) - 1664.0) < 1e-9);
+
+    const auto bag32 = WorkerBudgetPlanner::compute_bagel_quota_overrides("morphserve", 8, 32.0);
+    MS_CHECK(bag32.at("overrides").at("super_pool_mib").get<int>() == 12544);
+    MS_CHECK(bag32.at("overrides").at("fine_kv_pool_mib").get<int>() == 512);
+    MS_CHECK(bag32.at("overrides").at("allow_vmm_overflow").get<bool>() == false);
+    MS_CHECK(std::abs(bag32.at("budget").at("cuda_nccl_reserve_mib").get<double>() - 1408.0) < 1e-6);
+    MS_CHECK(std::abs(bag32.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 18304.0) < 1e-6);
+
+    const auto bag35 = WorkerBudgetPlanner::compute_bagel_quota_overrides("morphserve", 8, 35.0);
+    MS_CHECK(bag35.at("overrides").at("fine_kv_pool_mib").get<int>() == 1920);
+    MS_CHECK(std::abs(bag35.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 19968.0) < 1e-6);
+
+    const auto bag_prism = WorkerBudgetPlanner::compute_bagel_quota_overrides("prism_tetriserve_coloc", 8, 34.0);
+    MS_CHECK(bag_prism.at("overrides").at("super_pool_mib").get<int>() == 0);
+    MS_CHECK(bag_prism.at("overrides").at("fine_kv_pool_mib").get<int>() == 1024);
+    MS_CHECK(std::abs(bag_prism.at("budget").at("runtime_total_nvml_budget_mib").get<double>() - 34816.0) < 1e-6);
+
+    const auto bag_mono = WorkerBudgetPlanner::compute_bagel_quota_overrides("monolithic_dp", 8, 35.0);
+    MS_CHECK(std::abs(bag_mono.at("budget").at("vmm_physical_pool_mib").get<double>() - 0.0) < 1e-6);
+    MS_CHECK(std::abs(bag_mono.at("budget").at("cuda_nccl_reserve_mib").get<double>() - 1344.0) < 1e-6);
+    MS_CHECK(std::abs(bag_mono.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 34496.0) < 1e-6);
+
+    const PolicyConfig pol_bag32 = PolicyConfig::from_preset("morphserve", 8, bag32.at("overrides"));
+    const auto v_bag_ok = WorkerBudgetPlanner::verify_bagel_memory_quota(
+        {{"peak_pytorch_reserved_mib", 16500.0},
+         {"vmm_physical_pool_mib", 13056.0},
+         {"peak_nvml_used_mib", 31900.0},
+         {"vmm_overflow_creates", 0}},
+        pol_bag32,
+        32.0);
+    MS_CHECK(v_bag_ok.at("within_quota").get<bool>() == true);
+    const auto v_bag_bad = WorkerBudgetPlanner::verify_bagel_memory_quota(
+        {{"peak_pytorch_reserved_mib", 16500.0},
+         {"vmm_physical_pool_mib", 13056.0},
+         {"peak_nvml_used_mib", 34000.0},
+         {"vmm_overflow_creates", 0}},
+        pol_bag32,
+        32.0);
+    MS_CHECK(v_bag_bad.at("within_quota").get<bool>() == false);
+
+    // 2. `ReportAggregator` direct vs `MorphControlEngine` forwarding parity.
+    const PolicyConfig pol = PolicyConfig::from_preset("morphserve", 2);
+    const auto slo_direct = ReportAggregator::evaluate_session_slos(pol, {150.0}, {50.0, 55.0}, {6000.0}, {512}, {20});
+    const auto slo_fwd = MorphControlEngine::evaluate_session_slos(pol, {150.0}, {50.0, 55.0}, {6000.0}, {512}, {20});
+    MS_CHECK(slo_direct == slo_fwd);
+    MS_CHECK(slo_direct.at("joint_slo_met").get<bool>() == true);
+
+    const nlohmann::json outs = nlohmann::json::array({
+        {{"status", "ok"},
+         {"arrival_offset_s", 1.0},
+         {"e2e_ms", 6500.0},
+         {"active_jct_ms", 6500.0},
+         {"planned_turns", 1},
+         {"ar_ttfts_ms", nlohmann::json::array({150.0})},
+         {"ar_tpots_ms", nlohmann::json::array({50.0, 55.0})},
+         {"dit_turns_ms", nlohmann::json::array({6000.0})},
+         {"dit_turn_heights", nlohmann::json::array({512})},
+         {"dit_turn_steps", nlohmann::json::array({20})}},
+    });
+    const auto rep_direct = ReportAggregator::aggregate_cluster_run_report(
+        pol, "wp1_parity", 1.0, 10.0, 0.0, outs, nlohmann::json::array());
+    const auto rep_fwd = MorphControlEngine::aggregate_cluster_run_report(
+        pol, "wp1_parity", 1.0, 10.0, 0.0, outs, nlohmann::json::array());
+    MS_CHECK(rep_direct == rep_fwd);
+
+    // 3. Explicit `reserve_dit_queue` & atomic `reassign_dit_reservation`.
+    const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
+    DualPathMorphRouter router(topo);
+    router.init_workers(
+        3,
+        [](int) { return "hybrid"; },
+        {{0, 1.0}, {1, 1.0}, {2, 1.0}},
+        {{0, 16 * kGiB}, {1, 16 * kGiB}, {2, 16 * kGiB}});
+
+    router.reserve_dit_queue(1, 5000.0);
+    router.reserve_kv_bytes(1, 400 * kMiB);
+    MS_CHECK(std::abs(router.get_worker_state(1).queue_wait_ms - 5000.0) < 1e-6);
+    MS_CHECK(router.get_worker_state(1).kv_free_bytes == 16 * kGiB - 400 * kMiB);
+
+    router.reassign_dit_reservation(1, 2, 5000.0, 400 * kMiB, false);
+    MS_CHECK(std::abs(router.get_worker_state(1).queue_wait_ms - 0.0) < 1e-6);
+    MS_CHECK(std::abs(router.get_worker_state(2).queue_wait_ms - 5000.0) < 1e-6);
+    MS_CHECK(router.get_worker_state(1).kv_free_bytes == 16 * kGiB);
+    MS_CHECK(router.get_worker_state(2).kv_free_bytes == 16 * kGiB - 400 * kMiB);
+
+    router.reassign_dit_reservation(2, 0, 5000.0, 400 * kMiB, true);
+    MS_CHECK(std::abs(router.get_worker_state(2).queue_wait_ms - 0.0) < 1e-6);
+    MS_CHECK(std::abs(router.get_worker_state(0).queue_wait_ms - 5000.0) < 1e-6);
+    MS_CHECK(router.get_worker_state(2).kv_free_bytes == 16 * kGiB);
+    MS_CHECK(router.get_worker_state(0).kv_free_bytes == 16 * kGiB);
+    router.release_dit_reservation(0, 5000.0);
+    MS_CHECK(std::abs(router.get_worker_state(0).queue_wait_ms - 0.0) < 1e-6);
+}
+
 }  // namespace
 
 int main() {
@@ -1726,6 +1830,7 @@ int main() {
     test_commit1_edf_width_router_active_dit_atlas_and_swap_telemetry();
     test_innov4_session_utility_queue_scheduler();
     test_innov5_soft_role_affinity_clustering();
+    test_wp1_bagel_budget_report_aggregator_and_dit_reassign();
 
     if (g_failures > 0) {
         std::cerr << "[FAILED] test_control_engine (" << g_failures << " checks failed)\n";

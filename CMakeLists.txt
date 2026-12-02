@@ -30,6 +30,7 @@ add_library(morphserve_core SHARED
     src/morphserve/control/performance_atlas.cpp
     src/morphserve/control/preempt_edf.cpp
     src/morphserve/control/router.cpp
+    src/morphserve/control/report_aggregator.cpp
     src/morphserve/control/morph_controller.cpp
     src/morphserve/c_api.cpp
 )

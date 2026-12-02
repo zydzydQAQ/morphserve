@@ -427,6 +427,7 @@ def test_nccl_transfer_guard_dst_lock_held_releases_on_pack_error_and_avoids_abb
             return {"status": "needs_recompute"}
 
         eng_chk = _make_stub_engine(pack_behavior=_pack_ok, model_family="bagel", pin_behavior=_pin_recompute)
+        eng_chk._rank_supports_stream_transfer = {0: True, 1: True}
         await eng_chk._gpu_locks[1].acquire(est_exec_ms=100.0)
         async with eng_chk._nccl_transfer_guard(
             0, 1, "c_chk", "c_chk_dst", False, src_lock_held=False, dst_lock_held=True, est_state_bytes=128 * MIB

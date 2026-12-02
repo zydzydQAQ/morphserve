@@ -13,8 +13,8 @@ from typing import Any
 
 from morphserve.bench.exactness import MIB, gpu_mem_info_mib, pil_sha256, tensor_sha256
 from morphserve.bench.harness import bagel_prepare_text_ctx, bagel_run_dit_generate, write_json_report
-from morphserve.models import load_bagel_pipeline
-from morphserve.vmm import ExpertPartitionSpec, LayerExpertPager, TriPoolVMM, VmmNaiveCache
+from morphserve.models import build_bagel_expert_partition, load_bagel_pipeline
+from morphserve.vmm import LayerExpertPager, TriPoolVMM, VmmNaiveCache
 
 
 def _snap_alloc_stats(device: Any) -> dict[str, int]:
@@ -138,7 +138,7 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict:
 
     # ==================== 1. Offload Gen Expert -> NUMA memfd & Verify HBM Drop ====================
     pager = LayerExpertPager(
-        ExpertPartitionSpec.for_bagel(pipeline, role="generation", super_handle_mib=64, wrap_vae=True),
+        build_bagel_expert_partition(pipeline, role="generation", super_handle_mib=64, wrap_vae=True),
         numa_node=0,
     )
     report["offload_info"] = pager.offload_to_host_mirror()

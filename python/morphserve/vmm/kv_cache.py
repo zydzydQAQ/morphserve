@@ -785,7 +785,9 @@ class VmmNaiveCache:
                     if not cap_ok:
                         self.invalidate_fast_ar()
                         return False
-                    prev = dict.get(target_map, lidx) or prev
+                    cur_prev = dict.get(target_map, lidx)
+                    if cur_prev is not None:
+                        prev = cur_prev
                     same_base = hasattr(prev, "data_ptr") and hasattr(cap_view, "data_ptr") and int(prev.data_ptr()) == int(cap_view.data_ptr())
                     if old_len > 0 and not same_base:
                         self._copy_rows_into(cap_view, 0, old_len, prev[:old_len], is_sim=is_sim)
@@ -990,7 +992,9 @@ class VmmNaiveCache:
 
     def _promote_shared_layer(self, layer_idx: int, trigger_kind: str, trigger_req_b: int, trigger_row_bytes: int, stream_ptr: int) -> int:
         excl, old_half_b = self._exclude_session_ids(), self._shared_layers[layer_idx]
-        old_rid = self._region_ids.get(("k", layer_idx)) or self._region_ids.get(("v", layer_idx))
+        old_rid = self._region_ids.get(("k", layer_idx))
+        if old_rid is None:
+            old_rid = self._region_ids.get(("v", layer_idx))
         kinds = [k for k in ("k", "v") if k == trigger_kind or (k, layer_idx) in self._region_ids]
         old_views = {k: dict.get(self.key_cache if k == "k" else self.value_cache, layer_idx) for k in kinds}
         old_lens = {k: int(self._lengths.get((k, layer_idx), 0)) for k in kinds}

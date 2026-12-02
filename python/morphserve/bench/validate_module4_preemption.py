@@ -25,8 +25,8 @@ from morphserve.bench.harness import (
     write_json_report,
 )
 from morphserve.kernels import GpuInPlaceLoopback, SharedPrefixCache, cow_fork_context, rebind_cow_prefix
-from morphserve.models import load_bagel_pipeline
-from morphserve.vmm import ExpertPartitionSpec, LayerExpertPager, TriPoolVMM, VmmNaiveCache
+from morphserve.models import build_bagel_expert_partition, load_bagel_pipeline
+from morphserve.vmm import LayerExpertPager, TriPoolVMM, VmmNaiveCache
 from morphserve.worker import ArDecodeTask, BagelExecutionInterceptor, UnifiedPreemptiveScheduler
 
 
@@ -475,7 +475,7 @@ def run_validation(
     SharedPrefixCache.clear_memo()
 
     pager = LayerExpertPager(
-        ExpertPartitionSpec.for_bagel(pipeline, role="generation", super_handle_mib=64, wrap_vae=True), numa_node=0
+        build_bagel_expert_partition(pipeline, role="generation", super_handle_mib=64, wrap_vae=True), numa_node=0
     )
     pager.offload_to_host_mirror()
     vmm = TriPoolVMM(

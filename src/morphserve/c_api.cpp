@@ -6,6 +6,7 @@
 #include "morphserve/control/performance_atlas.hpp"
 #include "morphserve/control/policy.hpp"
 #include "morphserve/control/preempt_edf.hpp"
+#include "morphserve/control/report_aggregator.hpp"
 #include "morphserve/control/router.hpp"
 #include "morphserve/control/topology.hpp"
 #include "morphserve/runtime/cuda_driver.hpp"
@@ -350,6 +351,23 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
         return ctrl::WorkerBudgetPlanner::verify_internvlu_memory_quota(
             obj_or_empty(j, "run_result"), pol, j.value("constrained_gib", 12.0));
     }
+    if (op == "budget.bagel_cuda_reserve") {
+        const double res_mib = ctrl::WorkerBudgetPlanner::bagel_quota_cuda_reserve_mib(
+            j.value("num_gpus", 1),
+            j.value("use_tripool_vmm", false));
+        return {{"cuda_reserve_mib", res_mib}};
+    }
+    if (op == "budget.bagel_quota_overrides") {
+        return ctrl::WorkerBudgetPlanner::compute_bagel_quota_overrides(
+            j.value("policy_name", std::string("morphserve")),
+            j.value("num_gpus", 8),
+            j.value("constrained_gib", 32.0));
+    }
+    if (op == "budget.verify_bagel_quota") {
+        const auto pol = ctrl::PolicyConfig::from_json(obj_or_empty(j, "policy"));
+        return ctrl::WorkerBudgetPlanner::verify_bagel_memory_quota(
+            obj_or_empty(j, "run_result"), pol, j.value("constrained_gib", 32.0));
+    }
     if (op == "ctrl.evaluate_session_slos") {
         const auto pol = ctrl::PolicyConfig::from_json(obj_or_empty(j, "policy"));
         const json& body = (j.contains("req") && j["req"].is_object()) ? j["req"] : j;
@@ -359,7 +377,7 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
         const auto steps = body.contains("dit_steps")
                                ? parse_int_vec(body, "dit_steps")
                                : parse_int_vec(body, "dit_turn_steps");
-        return ctrl::MorphControlEngine::evaluate_session_slos(
+        return ctrl::ReportAggregator::evaluate_session_slos(
             pol,
             parse_double_vec(body, "ar_ttfts_ms"),
             parse_double_vec(body, "ar_tpots_ms"),
@@ -390,7 +408,7 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
             (j.is_object() && j.contains("worker_stats") && (j["worker_stats"].is_array() || j["worker_stats"].is_object()))
                 ? j["worker_stats"]
                 : kEmptyWorkers;
-        return ctrl::MorphControlEngine::aggregate_cluster_run_report(
+        return ctrl::ReportAggregator::aggregate_cluster_run_report(
             pol,
             j.value("suite_name", std::string("")),
             j.value("offered_qps", 0.0),
@@ -515,8 +533,22 @@ json dispatch_router_op(ctrl::DualPathMorphRouter& router, const std::string& op
             nullptr);
         return {{"ok", true}};
     }
+    if (op == "reserve_dit_queue") {
+        router.reserve_dit_queue(j.at("gpu_id").get<int>(), j.value("est_dit_ms", 0.0), nullptr);
+        return {{"ok", true}};
+    }
     if (op == "release_dit_reservation") {
         router.release_dit_reservation(j.at("gpu_id").get<int>(), j.value("est_dit_ms", 0.0), nullptr);
+        return {{"ok", true}};
+    }
+    if (op == "reassign_dit_reservation") {
+        router.reassign_dit_reservation(
+            j.at("old_gpu").get<int>(),
+            j.at("new_gpu").get<int>(),
+            j.value("est_dit_ms", 0.0),
+            j.value("kv_bytes_to_move", int64_t{0}),
+            j.value("release_kv_on_new", false),
+            nullptr);
         return {{"ok", true}};
     }
     if (op == "crossover_kv_mib") {

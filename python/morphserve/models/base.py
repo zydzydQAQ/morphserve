@@ -36,6 +36,42 @@ class SyntheticOutOfMemoryError(MemoryError):
     """Deterministic CPU test exception treated identically to CUDA/VMM OOM."""
 
 
+class NeedsMainThreadRecomputeError(RuntimeError):
+    """Raised by streaming send preparation when a dropped/host-bundled context must be restored on the main GPU thread."""
+
+
+def _copy_views_chunk(views: Sequence[Any], byte_offset: int, chunk: Any, *, to_chunk: bool) -> int:
+    total = int(chunk.numel())
+    if total <= 0:
+        return 0
+    cur_pos, done, end_off = 0, 0, int(byte_offset) + total
+    for v in views:
+        v_len = int(v.numel())
+        v_end = cur_pos + v_len
+        if v_end > byte_offset and cur_pos < end_off:
+            lo, hi = max(0, int(byte_offset) - cur_pos), min(v_len, end_off - cur_pos)
+            take = hi - lo
+            if to_chunk:
+                chunk[done : done + take].copy_(v[lo:hi], non_blocking=True)
+            else:
+                v[lo:hi].copy_(chunk[done : done + take], non_blocking=True)
+            done += take
+        cur_pos = v_end
+        if cur_pos >= end_off:
+            break
+    return done
+
+
+def copy_views_to_chunk(views: Sequence[Any], byte_offset: int, dst_chunk: Any) -> int:
+    """Copy `dst_chunk.numel()` bytes starting at `byte_offset` across ordered flat uint8 `views` into `dst_chunk`."""
+    return _copy_views_chunk(views, byte_offset, dst_chunk, to_chunk=True)
+
+
+def copy_chunk_to_views(views: Sequence[Any], byte_offset: int, src_chunk: Any) -> int:
+    """Scatter `src_chunk.numel()` bytes from `src_chunk` into ordered flat uint8 `views` starting at `byte_offset`."""
+    return _copy_views_chunk(views, byte_offset, src_chunk, to_chunk=False)
+
+
 def is_oom_exception(exc: BaseException) -> bool:
     """Classify VMM/Python MemoryError, PyTorch CUDA OutOfMemoryError, and allocator OOM messages."""
     if isinstance(exc, (MemoryError, VmmOutOfMemoryError)) or type(exc).__name__ == "OutOfMemoryError":
@@ -211,6 +247,14 @@ class CPTGModelAdapter(ABC):
     ) -> dict[str, Any]:
         """Optional think-time read-only speculative VAE/ViT feature prewarm (Innovation 3; never mutates KV)."""
         return {"status": "unsupported"}
+
+    def is_context_pinned(self, ctx_id: str) -> bool:
+        """Return True while `ctx_id` is actively pinned by in-flight compute or streaming transfer."""
+        return False
+
+    def supports_stream_transfer(self) -> bool:
+        """Return True if this adapter supports zero-copy chunked streaming transfer."""
+        return False
 
     @abstractmethod
     def release_context(self, ctx_id: str) -> None: ...
@@ -1112,6 +1156,9 @@ class SyntheticCPTGAdapter(CPTGModelAdapter):
                 ent = self._contexts.get(cid)
                 if ent is not None:
                     ent.last_used_s = now_s
+
+    def is_context_pinned(self, ctx_id: str) -> bool:
+        return int(self._active_pins.get(ctx_id, 0)) > 0
 
     def available_kv_bytes(self, *, for_dit: bool = False, include_reclaimable_experts: bool = True) -> int:
         if self._vmm is not None:

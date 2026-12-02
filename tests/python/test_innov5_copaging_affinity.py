@@ -6,9 +6,10 @@ from types import SimpleNamespace
 
 from morphserve.engine.cluster_engine import MorphServeClusterEngine
 from morphserve.engine.config import EnginePolicyConfig
+from morphserve.models.internvl_u_loader import build_internvlu_vlm_partition
 from morphserve.router.cost_router import SoftRoleAffinityController, WorkerState
 from morphserve.router.topology import ClusterTopologyProfile, PcieHalfGroup
-from morphserve.vmm.pager import ExpertPartitionSpec, LayerExpertPager
+from morphserve.vmm.pager import LayerExpertPager
 
 MIB = 1024**2
 
@@ -100,7 +101,7 @@ def test_topological_variable_stride_decouples_embed_and_lm_head_and_eliminates_
     pipe = SimpleNamespace(vlm=vlm)
 
     # Uniform FFD baseline (`topological_variable_stride=False`): every bin inflated to 640 MiB!
-    spec_uniform = ExpertPartitionSpec.for_internvlu_vlm(
+    spec_uniform = build_internvlu_vlm_partition(
         pipe, super_handle_mib=64, install_module_hooks=False, topological_variable_stride=False
     )
     assert spec_uniform.uses_variable_stride is False
@@ -108,7 +109,7 @@ def test_topological_variable_stride_decouples_embed_and_lm_head_and_eliminates_
     assert spec_uniform.install_module_hooks is False
 
     # Innovation 5A (`topological_variable_stride=True`):
-    spec_topo = ExpertPartitionSpec.for_internvlu_vlm(
+    spec_topo = build_internvlu_vlm_partition(
         pipe, super_handle_mib=64, install_module_hooks=False, topological_variable_stride=True
     )
     assert spec_topo.uses_variable_stride is True
@@ -130,7 +131,7 @@ def test_topological_variable_stride_decouples_embed_and_lm_head_and_eliminates_
 
     # Tied `embed_tokens`/`lm_head` deduplication test (zero duplicate packing!)
     vlm_tied = _make_fake_internvlu_vlm(tied_head=True)
-    spec_tied = ExpertPartitionSpec.for_internvlu_vlm(
+    spec_tied = build_internvlu_vlm_partition(
         SimpleNamespace(vlm=vlm_tied), super_handle_mib=64, topological_variable_stride=True
     )
     tied_packed_ids = [id(ps.param_ref) for plan in spec_tied.plans for ps in plan.params]
@@ -142,7 +143,7 @@ def test_topological_variable_stride_decouples_embed_and_lm_head_and_eliminates_
 
 def test_variable_stride_pager_binds_offsets_fitting_and_topological_hooks():
     vlm = _make_fake_internvlu_vlm(tied_head=False)
-    spec = ExpertPartitionSpec.for_internvlu_vlm(
+    spec = build_internvlu_vlm_partition(
         SimpleNamespace(vlm=vlm), super_handle_mib=64, topological_variable_stride=True
     )
     pager = LayerExpertPager(spec, numa_node=0)

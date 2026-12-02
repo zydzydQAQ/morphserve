@@ -20,7 +20,13 @@ from morphserve.bench.harness import (
     destroy_dist_if_initialized,
     write_json_report,
 )
-from morphserve.models import bagel_ctx_nbytes, load_bagel_pipeline, pack_bagel_kv_context, unpack_bagel_kv_context
+from morphserve.models import (
+    bagel_ctx_nbytes,
+    build_bagel_expert_partition,
+    load_bagel_pipeline,
+    pack_bagel_kv_context,
+    unpack_bagel_kv_context,
+)
 from morphserve.router import (
     CPTGRequestSpec,
     ClusterTopologyProfile,
@@ -30,7 +36,7 @@ from morphserve.router import (
     probe_live_topology,
 )
 from morphserve.runtime.peer_transport import DirectNcclMesh, find_free_tcp_port
-from morphserve.vmm import ExpertPartitionSpec, LayerExpertPager, NumaMemfdMirror, TriPoolVMM
+from morphserve.vmm import LayerExpertPager, NumaMemfdMirror, TriPoolVMM
 
 GIB = 1024**3
 
@@ -267,7 +273,7 @@ def _test2_dualpath_worker(rank: int, world_size: int, master_port: int, model_d
         r0_results: dict[str, Any] = {}
         if rank == 0:
             pager = LayerExpertPager(
-                ExpertPartitionSpec.for_bagel(pipeline, role="generation", super_handle_mib=64, wrap_vae=True),
+                build_bagel_expert_partition(pipeline, role="generation", super_handle_mib=64, wrap_vae=True),
                 numa_node=0,
             )
             pager.offload_to_host_mirror()

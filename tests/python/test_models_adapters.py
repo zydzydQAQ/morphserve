@@ -16,6 +16,7 @@ from morphserve.models import (
     InternVLUCPTGAdapter,
     SyntheticCPTGAdapter,
     SyntheticOutOfMemoryError,
+    build_bagel_expert_partition,
     is_oom_exception,
 )
 from morphserve.vmm import (
@@ -816,7 +817,7 @@ def test_naive_host_offloader_and_static_fission_dropper_lifecycle() -> None:
     torch = pytest.importorskip("torch")
 
     pipe, _ = _build_bagel_stub(torch, num_layers=2, hidden=8)
-    spec = ExpertPartitionSpec.for_bagel(pipe, role="generation", super_handle_mib=2, wrap_vae=False)
+    spec = build_bagel_expert_partition(pipe, role="generation", super_handle_mib=2, wrap_vae=False)
     gen_params = [ps.param_ref for plan in spec.plans for ps in plan.params]
     und_params = [p for n, p in pipe.bagel.language_model.model.layers.named_parameters() if "moe_gen" not in n]
     assert len(gen_params) > 0 and len(und_params) > 0

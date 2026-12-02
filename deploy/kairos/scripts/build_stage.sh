@@ -44,6 +44,7 @@ CORE_SRCS=(
   "control/performance_atlas.cpp"
   "control/preempt_edf.cpp"
   "control/router.cpp"
+  "control/report_aggregator.cpp"
   "control/morph_controller.cpp"
   "c_api.cpp"
 )

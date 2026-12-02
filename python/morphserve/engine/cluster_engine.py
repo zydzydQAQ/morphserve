@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 import ctypes
 from dataclasses import asdict, dataclass, field, fields
@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
-from morphserve._core import control_rpc, ctrl_op, encode_json, get_core_lib, gpu_queue_op, last_error
+from morphserve._core import control_rpc, ctrl_op, encode_json, get_core_lib, last_error
 from morphserve.router import (
     ClusterTopologyProfile,
     DualPathMorphRouter,
@@ -27,6 +27,8 @@ from morphserve.router import (
 )
 
 from .config import EnginePolicyConfig, RunWindowOptions
+from .gpu_scheduler import ClusterWorkStealPool, MemorySlackGpuLock, _select_waiter_python_fallback
+from .state_transfer import ClusterStateShipper
 from .worker_proc import MpSpawnGpuWorkerFleet
 from .worker_runtime import WorkerFleet
 from .workload import InterleavedSession, InterleavedTurn, WorkloadSuite, assign_dual_trace_arrivals
@@ -337,421 +339,6 @@ class ClusterRunReport:
         return cls(**{k: v for k, v in data.items() if k in known})
 
 
-def _select_waiter_python_fallback(
-    waiters: list[dict[str, Any]],
-    *,
-    mode: str,
-    now_ms: float,
-    live_free_mem_bytes: int,
-    max_wait_aging_ms: float,
-    max_bypasses: int,
-) -> int:
-    """Offline pure-Python mirror of C++ `GpuWaitQueueScheduler` used ONLY when `use_cpp=False` in unit tests."""
-    if len(waiters) <= 1 or mode == "fcfs":
-        return int(min(waiters, key=lambda w: (float(w["enqueue_ms"]), int(w["waiter_id"])))["waiter_id"])
-
-    def _slack(w: dict[str, Any]) -> float:
-        dl = float(w.get("slo_deadline_ms", 0.0))
-        return float("inf") if dl <= 0.0 else (dl - now_ms - max(0.0, float(w.get("est_exec_ms", 0.0))))
-
-    def _fits(w: dict[str, Any]) -> bool:
-        m = int(w.get("est_mem_bytes", 0))
-        return m <= 0 or m <= live_free_mem_bytes
-
-    def _bucket(w: dict[str, Any]) -> int:
-        feasible = float(w.get("slo_deadline_ms", 0.0)) <= 0.0 or _slack(w) >= 0.0
-        if not feasible:
-            return 2
-        return 0 if bool(w.get("session_slo_intact", True)) else 1
-
-    fitting = [w for w in waiters if _fits(w)]
-    if not fitting:
-        return int(min(waiters, key=lambda w: (int(w["est_mem_bytes"]), float(w["enqueue_ms"]), int(w["waiter_id"])))["waiter_id"])
-
-    best_key = min((int(w.get("op_priority", 1)), _bucket(w)) for w in fitting)
-    top = [w for w in fitting if (int(w.get("op_priority", 1)), _bucket(w)) == best_key]
-    if best_key[1] == 0:
-        edf = sorted(
-            top,
-            key=lambda w: (
-                float(w["slo_deadline_ms"]) if float(w.get("slo_deadline_ms", 0.0)) > 0.0 else float("inf"),
-                _slack(w),
-                max(0.0, float(w.get("est_exec_ms", 0.0))),
-                float(w["enqueue_ms"]),
-                int(w["waiter_id"]),
-            ),
-        )
-        t_cur, all_ok = now_ms, True
-        for w in edf:
-            t_cur += max(0.0, float(w.get("est_exec_ms", 0.0)))
-            dl = float(w.get("slo_deadline_ms", 0.0))
-            if dl > 0.0 and t_cur > dl:
-                all_ok = False
-                break
-        if all_ok:
-            return int(edf[0]["waiter_id"])
-        if mode == "session_utility":
-            def _ukey(w: dict[str, Any]) -> tuple[float, float, float, int]:
-                ex = max(1.0, float(w.get("est_exec_ms", 1.0)))
-                sunk_b = min(3.0, max(0.0, float(w.get("sunk_compute_ms", 0.0))) / 15000.0)
-                util = 1.0 + 1.5 * float(max(0, int(w.get("completed_turns", 0)))) + sunk_b
-                return (-(util / ex), _slack(w), float(w["enqueue_ms"]), int(w["waiter_id"]))
-
-            return int(min(top, key=_ukey)["waiter_id"])
-        return int(
-            min(
-                top,
-                key=lambda w: (max(1.0, float(w.get("est_exec_ms", 1.0))), _slack(w), float(w["enqueue_ms"]), int(w["waiter_id"])),
-            )["waiter_id"]
-        )
-    return int(
-        min(
-            top,
-            key=lambda w: (
-                _slack(w) if best_key[1] == 1 else max(0.0, float(w.get("est_exec_ms", 0.0))),
-                float(w["enqueue_ms"]),
-                int(w["waiter_id"]),
-            ),
-        )["waiter_id"]
-    )
-
-
-class MemorySlackGpuLock:
-    """Async per-GPU exclusive lock delegating waiter selection to C++ `GpuWaitQueueScheduler`."""
-
-    def __init__(
-        self,
-        gpu_id: int,
-        *,
-        mode: str = "memory_slack",
-        max_wait_aging_ms: float = 45000.0,
-        max_bypasses: int = 5,
-        free_mem_provider: Callable[[int], int] | None = None,
-        on_idle_cb: Callable[[int], None] | None = None,
-        peer_locks_provider: Callable[[], list["MemorySlackGpuLock"]] | None = None,
-        use_cpp: bool = True,
-    ) -> None:
-        self.gpu_id, self.mode = int(gpu_id), str(mode)
-        self._max_wait_aging_ms, self._max_bypasses = float(max_wait_aging_ms), int(max_bypasses)
-        self._free_mem_provider, self._on_idle_cb, self._peer_locks_provider = free_mem_provider, on_idle_cb, peer_locks_provider
-        self._lib: Any = None
-        self._handle = 0
-        if use_cpp:
-            self._lib = get_core_lib()
-            h = int(self._lib.ms_gpu_queue_create(encode_json({"mode": self.mode, "max_wait_aging_ms": self._max_wait_aging_ms, "max_bypasses": self._max_bypasses})) or 0)
-            if h == 0:
-                raise RuntimeError(f"ms_gpu_queue_create failed: {last_error(self._lib)}")
-            self._handle = h
-        self._locked, self._holder_start_ms, self._holder_est_exec_ms, self._seq = False, 0.0, 0.0, 0
-        self._waiters: list[tuple[dict[str, Any], asyncio.Future[int]]] = []
-
-    def __del__(self) -> None:
-        self.close()
-
-    def close(self) -> None:
-        h = getattr(self, "_handle", 0)
-        if h and self._lib is not None:
-            self._handle = 0
-            try:
-                self._lib.ms_gpu_queue_destroy(ctypes.c_void_p(h))
-            except Exception:
-                pass
-
-    def set_on_idle_cb(self, cb: Callable[[int], None] | None) -> None:
-        self._on_idle_cb = cb
-
-    def locked(self) -> bool:
-        return self._locked
-
-    def has_waiters(self) -> bool:
-        return any(not f.done() for _, f in self._waiters)
-
-    def try_claim_for_steal(self, est_exec_ms: float = 0.0) -> bool:
-        """Atomically claim this idle GPU lock on behalf of a stolen waiter from a busy peer."""
-        if self._locked or self.has_waiters():
-            return False
-        self._locked = True
-        self._holder_start_ms = float(time.perf_counter() * 1000.0)
-        self._holder_est_exec_ms = float(max(0.0, est_exec_ms))
-        return True
-
-    def stealable_waiters(self) -> list[dict[str, Any]]:
-        """Snapshot of currently queued waiters eligible for late-binding peer work-stealing."""
-        return [s for (s, f) in self._waiters if (not f.done()) and bool(s.get("stealable", False))]
-
-    def try_steal_waiter(self, waiter_id: int, dst_gpu: int) -> bool:
-        """Atomically remove `waiter_id` from this GPU's wait queue and resolve it to `dst_gpu`."""
-        target_wid = int(waiter_id)
-        for idx, (s, f) in enumerate(self._waiters):
-            if int(s["waiter_id"]) == target_wid:
-                if f.done():
-                    return False
-                self._waiters.pop(idx)
-                f.set_result(int(dst_gpu))
-                return True
-        return False
-
-    def update_holder_exec_ms(self, est_exec_ms: float) -> None:
-        if self._locked:
-            self._holder_start_ms = time.perf_counter() * 1000.0
-            self._holder_est_exec_ms = max(0.0, float(est_exec_ms))
-
-    def feasible_wait_ms(self, now_ms: float | None = None) -> float:
-        t_now = (time.perf_counter() * 1000.0) if now_ms is None else float(now_ms)
-        rem_active = (max(250.0, self._holder_est_exec_ms - max(0.0, t_now - self._holder_start_ms)) if self._holder_est_exec_ms > 0.0 else 250.0) if self._locked else 0.0
-        queued_feasible = 0.0
-        hard_age_ms = 1.85 * self._max_wait_aging_ms if self._max_wait_aging_ms > 0.0 else 0.0
-        for spec, fut in self._waiters:
-            if fut.done():
-                continue
-            ex = max(0.0, float(spec.get("est_exec_ms", 0.0)))
-            if hard_age_ms > 0.0 and (t_now - float(spec.get("enqueue_ms", t_now)) + rem_active) >= hard_age_ms:
-                queued_feasible += ex
-            elif bool(spec.get("session_slo_intact", True)):
-                dl = float(spec.get("slo_deadline_ms", 0.0))
-                if dl <= 0.0 or (dl - t_now - ex) >= 0.0:
-                    queued_feasible += ex
-        return rem_active + queued_feasible
-
-    def wait_ahead_of_ms(self, waiter_id: int, now_ms: float | None = None) -> float:
-        """Estimated wait time strictly AHEAD of `waiter_id` (excludes `waiter_id`'s own `est_exec_ms`)."""
-        t_now = (time.perf_counter() * 1000.0) if now_ms is None else float(now_ms)
-        rem_active = (max(250.0, self._holder_est_exec_ms - max(0.0, t_now - self._holder_start_ms)) if self._holder_est_exec_ms > 0.0 else 250.0) if self._locked else 0.0
-        target_wid = int(waiter_id)
-        target_spec = next((s for s, f in self._waiters if (not f.done()) and int(s["waiter_id"]) == target_wid), None)
-        if target_spec is None:
-            return rem_active
-        target_prio, target_enq = int(target_spec.get("op_priority", 1)), float(target_spec.get("enqueue_ms", t_now))
-        ahead_ms = 0.0
-        for s, f in self._waiters:
-            if f.done() or int(s["waiter_id"]) == target_wid:
-                continue
-            sp, se = int(s.get("op_priority", 1)), float(s.get("enqueue_ms", t_now))
-            if sp < target_prio or (sp == target_prio and (se, int(s["waiter_id"])) < (target_enq, target_wid)):
-                if not bool(s.get("session_slo_intact", True)):
-                    continue
-                ex = max(0.0, float(s.get("est_exec_ms", 0.0)))
-                dl = float(s.get("slo_deadline_ms", 0.0))
-                if dl <= 0.0 or (dl - t_now - ex) >= 0.0:
-                    ahead_ms += ex
-        return rem_active + ahead_ms
-
-    def stats(self) -> dict[str, int]:
-        if not self._handle or self._lib is None:
-            return {"dispatches_total": 0, "reorders_total": 0, "memory_bypasses_total": 0, "starvation_promotions_total": 0}
-        return {k: int(v) for k, v in gpu_queue_op(self._handle, "stats", lib=self._lib).items()}
-
-    async def acquire_with_steal(
-        self,
-        *,
-        est_mem_bytes: int = 0,
-        est_exec_ms: float = 0.0,
-        slo_deadline_ms: float = 0.0,
-        op_priority: int = 1,
-        session_slo_intact: bool = True,
-        completed_turns: int = 0,
-        sunk_compute_ms: float = 0.0,
-        state_bytes: int = 0,
-        src_gpu: int = -1,
-        stealable: bool = False,
-        op_kind: str = "dit",
-    ) -> int:
-        """Acquire this GPU lock or be atomically stolen onto an idle peer GPU; returns the granted GPU ID."""
-        if not self._locked and not self._waiters:
-            self._locked, self._holder_start_ms, self._holder_est_exec_ms = True, time.perf_counter() * 1000.0, max(0.0, float(est_exec_ms))
-            return self.gpu_id
-        fut: asyncio.Future[int] = asyncio.get_running_loop().create_future()
-        self._seq += 1
-        entry = (
-            {
-                "waiter_id": self._seq, "enqueue_ms": time.perf_counter() * 1000.0, "est_mem_bytes": max(0, int(est_mem_bytes)),
-                "est_exec_ms": max(0.0, float(est_exec_ms)), "slo_deadline_ms": max(0.0, float(slo_deadline_ms)),
-                "op_priority": int(op_priority), "bypass_count": 0, "session_slo_intact": bool(session_slo_intact),
-                "completed_turns": int(max(0, completed_turns)), "sunk_compute_ms": float(max(0.0, sunk_compute_ms)),
-                "state_bytes": int(max(0, state_bytes)), "src_gpu": int(src_gpu if src_gpu >= 0 else self.gpu_id),
-                "stealable": bool(stealable), "op_kind": str(op_kind),
-            },
-            fut,
-        )
-        self._waiters.append(entry)
-        try:
-            granted_gpu = await fut
-        except BaseException:
-            if not fut.done():
-                try:
-                    self._waiters.remove(entry)
-                except ValueError:
-                    pass
-            elif not fut.cancelled():
-                granted = int(fut.result())
-                if granted == self.gpu_id:
-                    self.release()
-                elif self._peer_locks_provider is not None:
-                    peers = self._peer_locks_provider()
-                    if 0 <= granted < len(peers):
-                        peers[granted].release()
-            raise
-        return int(granted_gpu)
-
-    async def acquire(
-        self,
-        *,
-        est_mem_bytes: int = 0,
-        est_exec_ms: float = 0.0,
-        slo_deadline_ms: float = 0.0,
-        op_priority: int = 1,
-        session_slo_intact: bool = True,
-        completed_turns: int = 0,
-        sunk_compute_ms: float = 0.0,
-        state_bytes: int = 0,
-        src_gpu: int = -1,
-    ) -> bool:
-        await self.acquire_with_steal(
-            est_mem_bytes=est_mem_bytes, est_exec_ms=est_exec_ms, slo_deadline_ms=slo_deadline_ms,
-            op_priority=op_priority, session_slo_intact=session_slo_intact, completed_turns=completed_turns,
-            sunk_compute_ms=sunk_compute_ms, state_bytes=state_bytes, src_gpu=src_gpu, stealable=False,
-        )
-        return True
-
-    def release(self) -> None:
-        if not self._locked:
-            raise RuntimeError("MemorySlackGpuLock.release() called on unlocked lock")
-        self._waiters = [(s, f) for s, f in self._waiters if not f.done()]
-        if not self._waiters:
-            self._locked, self._holder_start_ms, self._holder_est_exec_ms = False, 0.0, 0.0
-            if self._on_idle_cb is not None:
-                self._on_idle_cb(self.gpu_id)
-            return
-        live_free = 0
-        if self._free_mem_provider is not None:
-            try:
-                live_free = max(0, int(self._free_mem_provider(self.gpu_id)))
-            except Exception:
-                live_free = 0
-        now_ms = float(time.perf_counter() * 1000.0)
-        rem_by_id: dict[int, dict[str, Any]] = {}
-        if self._handle and self._lib is not None:
-            resp = gpu_queue_op(self._handle, "select", {"waiters": [s for s, _ in self._waiters], "now_ms": now_ms, "live_free_mem_bytes": live_free}, lib=self._lib)
-            sel = resp.get("selected")
-            rem_by_id = {int(w["waiter_id"]): w for w in resp.get("remaining_waiters", [])}
-            chosen_wid = int(sel["waiter_id"]) if isinstance(sel, Mapping) else int(self._waiters[0][0]["waiter_id"])
-        else:
-            chosen_wid = _select_waiter_python_fallback(
-                [s for s, _ in self._waiters],
-                mode=self.mode, now_ms=now_ms, live_free_mem_bytes=live_free,
-                max_wait_aging_ms=self._max_wait_aging_ms, max_bypasses=self._max_bypasses,
-            )
-        chosen_fut: asyncio.Future[int] | None = None
-        chosen_est = 0.0
-        next_waiters: list[tuple[dict[str, Any], asyncio.Future[int]]] = []
-        for s, f in self._waiters:
-            wid = int(s["waiter_id"])
-            if wid == chosen_wid and chosen_fut is None:
-                chosen_fut, chosen_est = f, max(0.0, float(s.get("est_exec_ms", 0.0)))
-            else:
-                if wid in rem_by_id:
-                    s["bypass_count"] = int(rem_by_id[wid].get("bypass_count", s.get("bypass_count", 0)))
-                next_waiters.append((s, f))
-        self._waiters = next_waiters
-        if chosen_fut is not None and not chosen_fut.done():
-            self._holder_start_ms, self._holder_est_exec_ms = time.perf_counter() * 1000.0, chosen_est
-            chosen_fut.set_result(self.gpu_id)
-        else:
-            self._locked, self._holder_start_ms, self._holder_est_exec_ms = False, 0.0, 0.0
-            if self._on_idle_cb is not None:
-                self._on_idle_cb(self.gpu_id)
-
-    async def __aenter__(self) -> None:
-        await self.acquire()
-
-    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.release()
-
-
-class ClusterWorkStealPool:
-    """Innovation 4: Strictly causal, state-cost-aware late-binding work-stealing across peer GPUs."""
-
-    def __init__(
-        self,
-        locks: list[MemorySlackGpuLock],
-        topo: ClusterTopologyProfile,
-        *,
-        free_mem_provider: Callable[[int], int],
-        morph_cost_provider: Callable[[int, Mapping[str, Any]], float] | None = None,
-        can_steal_to_gpu: Callable[[int, Mapping[str, Any]], bool] | None = None,
-        max_inter_node_state_bytes: int = 128 * MIB,
-        hysteresis_ms: float = 300.0,
-        enabled: bool = True,
-    ) -> None:
-        self.locks, self.topo, self.free_mem_provider = locks, topo, free_mem_provider
-        self.morph_cost_provider = morph_cost_provider or (lambda _g, _s: 0.0)
-        self.can_steal_to_gpu = can_steal_to_gpu or (lambda _g, _s: True)
-        self.max_inter_node_state_bytes = int(max(0, max_inter_node_state_bytes))
-        self.hysteresis_ms = float(max(0.0, hysteresis_ms))
-        self.enabled = bool(enabled)
-        self.work_steals_total: int = 0
-        self._in_steal: bool = False
-
-    def estimate_ship_ms(self, src_gpu: int, dst_gpu: int, state_bytes: int) -> float:
-        if src_gpu < 0 or src_gpu == dst_gpu or state_bytes <= 0:
-            return 0.0
-        bw_gbps = max(0.5, float(self.topo.effective_p2p_gbps(src_gpu, dst_gpu)))
-        handoff_ms = float(self.topo.intra_node_handoff_ms if self.topo.same_node(src_gpu, dst_gpu) else self.topo.inter_node_handoff_ms)
-        return (float(state_bytes) / (bw_gbps * 1e9)) * 1000.0 + handoff_ms
-
-    def on_gpu_idle(self, idle_gpu: int, *, now_ms: float | None = None) -> int | None:
-        """Attempt to atomically steal one qualifying waiter onto `idle_gpu`. Returns stolen `waiter_id` or `None`."""
-        if (not self.enabled) or self._in_steal or idle_gpu < 0 or idle_gpu >= len(self.locks):
-            return None
-        idle_lock = self.locks[idle_gpu]
-        if idle_lock.locked() or idle_lock.has_waiters():
-            return None
-        self._in_steal = True
-        try:
-            t_now = float(time.perf_counter() * 1000.0) if now_ms is None else float(now_ms)
-            idle_free_b = max(0, int(self.free_mem_provider(idle_gpu)))
-            best_score: tuple[int, float, float] | None = None
-            best_src_lock: MemorySlackGpuLock | None = None
-            best_spec: dict[str, Any] | None = None
-            for src_gpu, src_lock in enumerate(self.locks):
-                if src_gpu == idle_gpu:
-                    continue
-                for spec in src_lock.stealable_waiters():
-                    t_wait_src = float(src_lock.wait_ahead_of_ms(int(spec["waiter_id"]), t_now))
-                    if t_wait_src <= self.hysteresis_ms or not self.can_steal_to_gpu(idle_gpu, spec):
-                        continue
-                    est_mem = int(spec.get("est_mem_bytes", 0))
-                    if est_mem > 0 and est_mem > idle_free_b:
-                        continue
-                    state_b = max(0, int(spec.get("state_bytes", 0)))
-                    origin_gpu = int(spec.get("src_gpu", src_gpu))
-                    if origin_gpu >= 0 and origin_gpu != idle_gpu and (not self.topo.same_node(origin_gpu, idle_gpu)) and state_b > self.max_inter_node_state_bytes:
-                        continue
-                    t_ship = self.estimate_ship_ms(origin_gpu, idle_gpu, state_b)
-                    t_morph = max(0.0, float(self.morph_cost_provider(idle_gpu, spec)))
-                    net_gain_ms = t_wait_src - (t_ship + t_morph + self.hysteresis_ms)
-                    if net_gain_ms <= 0.0:
-                        continue
-                    intact_flag = 1 if bool(spec.get("session_slo_intact", True)) else 0
-                    sunk_b = min(3.0, max(0.0, float(spec.get("sunk_compute_ms", 0.0))) / 15000.0)
-                    util = 1.0 + 1.5 * float(max(0, int(spec.get("completed_turns", 0)))) + sunk_b
-                    score = (intact_flag, util, net_gain_ms)
-                    if best_score is None or score > best_score:
-                        best_score, best_src_lock, best_spec = score, src_lock, spec
-            if best_src_lock is None or best_spec is None:
-                return None
-            if not idle_lock.try_claim_for_steal(est_exec_ms=float(best_spec.get("est_exec_ms", 0.0))):
-                return None
-            wid = int(best_spec["waiter_id"])
-            if best_src_lock.try_steal_waiter(wid, idle_gpu):
-                self.work_steals_total += 1
-                return wid
-            idle_lock.release()
-            return None
-        finally:
-            self._in_steal = False
-
-
 class MorphServeClusterEngine:
     """Central async coordinator driving `WorkerFleet` + C++17 `MorphControlEngine` + `DualPathMorphRouter`."""
 
@@ -795,6 +382,8 @@ class MorphServeClusterEngine:
         self._pending_bg_releases: dict[tuple[int, str], asyncio.Task[Any]] = {}
         self._nccl_stream_threshold_bytes = 64 * MIB
         self._nccl_stream_chunk_bytes = 64 * MIB
+        self._rank_supports_stream_transfer: dict[int, bool] = {}
+        self._state_shipper: ClusterStateShipper = self._build_state_shipper()
 
     def _probe_image_max_edge(self, rel_path: str, fallback: int = 512) -> int:
         key = str(rel_path)
@@ -880,14 +469,65 @@ class MorphServeClusterEngine:
         if alpha is not None or kv_free is not None:
             self.router.update_worker_telemetry(int(rank), expert_alpha=alpha, kv_free_bytes=kv_free, telemetry_seq=t_seq)
 
-    def _init_router_workers_from_acks(self, workers_info: Mapping[Any, Mapping[str, Any]]) -> None:
+    def _init_router_workers_from_acks(
+        self,
+        workers_info: Mapping[Any, Mapping[str, Any]],
+        *,
+        reset_capabilities: bool = False,
+    ) -> None:
         n, free_est = int(self.policy.num_gpus), 22 * GIB if self.policy.use_tripool_vmm else 10 * GIB
         alphas, kv_frees = {}, {}
+        if reset_capabilities:
+            self._rank_supports_stream_transfer = {}
         for rank in range(n):
             info = workers_info.get(rank) or workers_info.get(str(rank)) or {}
             alphas[rank] = float(info.get("resident_alpha", self.policy.initial_alphas.get(rank, 1.0)))
             kv_frees[rank] = int(info.get("kv_free_bytes", free_est))
+            if "supports_stream_transfer" in info:
+                self._rank_supports_stream_transfer[rank] = bool(info["supports_stream_transfer"])
+            elif reset_capabilities:
+                self._rank_supports_stream_transfer[rank] = False
         self.router.init_workers(num_gpus=n, role_of=self.policy.role_of, initial_alphas=alphas, kv_free_bytes=kv_frees)
+
+    def _supports_stream_transfer(self, src_gpu: int, dst_gpu: int) -> bool:
+        if bool(getattr(self, "_force_chunked_stream_for_test", False)):
+            return True
+        caps = getattr(self, "_rank_supports_stream_transfer", None)
+        if not caps:
+            return False
+        return bool(caps.get(int(src_gpu), False) and caps.get(int(dst_gpu), False))
+
+    def _build_state_shipper(self) -> ClusterStateShipper:
+        return ClusterStateShipper(
+            rpc=lambda rank, payload: self._rpc(rank, payload),
+            acquire_exclusive_gpu=lambda gpu, **kw: self._acquire_exclusive_gpu(gpu, **kw),
+            gpu_locks=lambda: self._gpu_locks,
+            xfer_locks=lambda: self._xfer_locks,
+            staging_sems=lambda: self._dst_staging_sems,
+            compact_staging_sems=lambda: self._compact_staging_sems,
+            await_bg_release_ctx=lambda rank, cid: self._await_bg_release_ctx(rank, cid),
+            schedule_bg_release_ctx=lambda rank, cid: self._schedule_bg_release_ctx(rank, cid),
+            schedule_bg_unpin_stream_ctx=lambda rank, cid, **kw: self._schedule_bg_unpin_stream_ctx(rank, cid, **kw),
+            supports_stream_transfer_fn=self._supports_stream_transfer,
+            inflight_ar_on_gpu=lambda: self._inflight_ar_on_gpu,
+            topo=lambda: getattr(self, "topo", None),
+            next_cmd_id=lambda: self._next_cmd_id(),
+            cptg_architecture=str(self.policy.cptg_architecture),
+            routing_mode=str(self.policy.routing_mode),
+            stream_threshold_bytes=int(getattr(self, "_nccl_stream_threshold_bytes", 64 * MIB)),
+            stream_chunk_bytes=int(getattr(self, "_nccl_stream_chunk_bytes", 64 * MIB)),
+        )
+
+    def _get_state_shipper(self) -> ClusterStateShipper:
+        shipper = getattr(self, "_state_shipper", None)
+        if shipper is None:
+            shipper = self._build_state_shipper()
+            self._state_shipper = shipper
+        shipper.cptg_architecture = str(self.policy.cptg_architecture)
+        shipper.routing_mode = str(self.policy.routing_mode)
+        shipper.stream_threshold_bytes = int(getattr(self, "_nccl_stream_threshold_bytes", 64 * MIB))
+        shipper.stream_chunk_bytes = int(getattr(self, "_nccl_stream_chunk_bytes", 64 * MIB))
+        return shipper
 
     def _free_mem_bytes_for_gpu(self, gpu: int) -> int:
         try:
@@ -1101,7 +741,7 @@ class MorphServeClusterEngine:
             self._faulted_ranks.clear()
         init_summary = self.fleet.start(on_ack=self._handle_worker_ack, on_worker_fault=self._handle_worker_fault)
         self.host_shmem_delta_gib = float(init_summary.get("host_shmem_delta_gib", 0.0))
-        self._init_router_workers_from_acks(init_summary.get("workers") or {})
+        self._init_router_workers_from_acks(init_summary.get("workers") or {}, reset_capabilities=True)
         self._reset_rank_runtime_state(self.policy.num_gpus)
         self._started = True
         return init_summary
@@ -1437,257 +1077,29 @@ class MorphServeClusterEngine:
         dst_session_slo_intact: bool = True,
         dst_completed_turns: int = 0,
         dst_sunk_compute_ms: float = 0.0,
-    ):
-        """Async context manager executing decoupled NCCL transfer (chunked streaming for large tight_mot KV, pipelined single-shot for compact bridges)."""
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Delegate decoupled NCCL transfer to `ClusterStateShipper`."""
         self._ensure_async_primitives()
-        dst_lock_kw = dict(
-            est_mem_bytes=dst_est_mem_bytes, est_exec_ms=dst_est_exec_ms, slo_deadline_ms=dst_slo_deadline_ms,
-            op_priority=dst_op_priority, session_slo_intact=dst_session_slo_intact,
-            completed_turns=dst_completed_turns, sunk_compute_ms=dst_sunk_compute_ms,
-            state_bytes=est_state_bytes, src_gpu=src_gpu,
-        )
-        lo, hi = (src_gpu, dst_gpu) if src_gpu < dst_gpu else (dst_gpu, src_gpu)
-        src_queue_ms = 0.0
-
-        use_chunked = bool(
-            int(est_state_bytes) > int(self._nccl_stream_threshold_bytes)
-            and self.policy.cptg_architecture == "tight_mot"
-            and (self.policy.model_family == "bagel" or bool(getattr(self, "_force_chunked_stream_for_test", False)))
-        )
-        if use_chunked:
-            chunk_b = (
-                min(int(self._nccl_stream_chunk_bytes), 32 * MIB)
-                if self.policy.routing_mode == "dual_path"
-                else int(self._nccl_stream_chunk_bytes)
-            )
-            if src_lock_held:
-                src_lock_held = False
-                self._gpu_locks[src_gpu].release()
-            holding_dst_lock = bool(dst_lock_held)
-            stream_consumed = stream_unpinned = fallback_to_pack = False
-            stream_id: str | None = None
-            recv_id: str | None = None
-            try:
-                t_dst_q_acc = 0.0
-                if not holding_dst_lock:
-                    t_dq0 = time.perf_counter()
-                    await self._acquire_exclusive_gpu(dst_gpu, **dst_lock_kw)
-                    t_dst_q_acc = max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
-                    holding_dst_lock = True
-                await self._await_bg_release_ctx(dst_gpu, new_ctx_id)
-
-                pin_res: dict[str, Any] = {}
-                pack_ms = 0.0
-                for _ in range(3):
-                    t_p0 = time.perf_counter()
-                    pin_res = await self._rpc(src_gpu, {"op": "PIN_STREAM_CTX", "ctx_id": ctx_id, "include_cfg_dup": include_cfg_dup, "chunk_bytes": chunk_b})
-                    pack_ms += max(0.0, (time.perf_counter() - t_p0) * 1000.0)
-                    if pin_res.get("status") != "needs_recompute":
-                        break
-                    if holding_dst_lock:
-                        holding_dst_lock = False
-                        dst_lock_held = False
-                        self._gpu_locks[dst_gpu].release()
-                    t_sq = time.perf_counter()
-                    await self._acquire_exclusive_gpu(src_gpu, est_mem_bytes=0, est_exec_ms=default_operator_profile().prep_overhead_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=0, session_slo_intact=dst_session_slo_intact)
-                    src_queue_ms += max(0.0, (time.perf_counter() - t_sq) * 1000.0)
-                    try:
-                        ens_res = await self._rpc(src_gpu, {"op": "ENSURE_CTX_RESIDENT", "ctx_id": ctx_id})
-                    finally:
-                        self._gpu_locks[src_gpu].release()
-                    if ens_res.get("status") != "ok":
-                        pin_res = ens_res
-                        break
-                    t_dq = time.perf_counter()
-                    await self._acquire_exclusive_gpu(dst_gpu, **dst_lock_kw)
-                    t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq) * 1000.0)
-                    holding_dst_lock = True
-
-                if pin_res.get("status") in ("unsupported", "needs_recompute") or pin_res.get("error") == "stream_send_unsupported":
-                    fallback_to_pack = True
-                elif pin_res.get("status") != "ok":
-                    yield dict(pin_res, packed_ok=False, src_ctx_preserved=True, src_ctx_released=False)
-                    return
-                else:
-                    stream_id, meta = str(pin_res["stream_id"]), pin_res["meta"]
-                    logical_bytes = int(meta.get("logical_bytes", int(meta["total_bytes"])))
-                    t_prep0 = time.perf_counter()
-                    prep_cmd = {"op": "PREP_STREAM_RECV", "new_ctx_id": new_ctx_id, "meta": meta, "chunk_bytes": chunk_b}
-                    prep_res = await self._rpc(dst_gpu, prep_cmd)
-                    if prep_res.get("status") == "oom":
-                        await self._rpc(dst_gpu, {"op": "RECLAIM_HEADROOM", "needed_bytes": logical_bytes + 512 * MIB})
-                        prep_res = await self._rpc(dst_gpu, prep_cmd)
-                    if prep_res.get("status") != "ok":
-                        yield {"status": "oom", "packed_ok": False, "src_ctx_preserved": True, "src_ctx_released": False, "error": prep_res.get("error", "prep_stream_recv_oom"), "kv_free_bytes": prep_res.get("kv_free_bytes"), "telemetry_seq": prep_res.get("telemetry_seq")}
-                        return
-                    recv_id = str(prep_res["recv_id"])
-                    t_xf0 = time.perf_counter()
-                    async with self._xfer_locks[lo], self._xfer_locks[hi]:
-                        s_res, r_res = await asyncio.gather(
-                            self._rpc(src_gpu, {"op": "STREAM_SEND_NCCL", "stream_id": stream_id, "dst_rank": dst_gpu, "chunk_bytes": chunk_b}),
-                            self._rpc(dst_gpu, {"op": "STREAM_RECV_NCCL", "src_rank": src_gpu, "recv_id": recv_id, "chunk_bytes": chunk_b}),
-                        )
-                        stream_consumed = True
-                    xfer_wall_ms = max(0.0, (time.perf_counter() - t_xf0) * 1000.0)
-                    if s_res.get("status") != "ok" or r_res.get("status") != "ok":
-                        yield {"status": "oom", "packed_ok": True, "src_ctx_preserved": True, "src_ctx_released": False, "error": "nccl_stream_xfer_oom"}
-                        return
-                    ship_ms = max(float(s_res.get("ship_ms", 0.0)), float(r_res.get("ship_ms", 0.0)))
-                    t_com0 = time.perf_counter()
-                    c_res = await self._rpc(dst_gpu, {"op": "COMMIT_STREAM_RECV", "recv_id": recv_id})
-                    commit_ms = max(0.0, (time.perf_counter() - t_com0) * 1000.0) + max(0.0, (t_xf0 - t_prep0) * 1000.0)
-                    recv_id = None
-                    if c_res.get("status") != "ok":
-                        yield {"status": "oom", "packed_ok": True, "src_ctx_preserved": True, "src_ctx_released": False, "error": c_res.get("error", "commit_stream_recv_oom"), "kv_free_bytes": c_res.get("kv_free_bytes"), "telemetry_seq": c_res.get("telemetry_seq")}
-                        return
-                    self._schedule_bg_unpin_stream_ctx(src_gpu, ctx_id, stream_id=None, release_ctx=bool(release_src_ctx))
-                    stream_unpinned = True
-                    yield {
-                        "status": "ok", "packed_ok": True, "src_ctx_preserved": False, "src_ctx_released": bool(release_src_ctx),
-                        "ship_ms": ship_ms, "kv_transfer_ms": round(pack_ms + max(ship_ms, xfer_wall_ms) + commit_ms, 2),
-                        "queue_ms": round(src_queue_ms + t_dst_q_acc, 2), "bytes": logical_bytes,
-                        "kv_free_bytes": c_res.get("kv_free_bytes"), "telemetry_seq": c_res.get("telemetry_seq"),
-                    }
-                    return
-            finally:
-                if recv_id is not None:
-                    try:
-                        await self._rpc(dst_gpu, {"op": "DROP_STREAM_RECV", "recv_id": recv_id})
-                    except Exception:
-                        pass
-                if stream_id is not None and not stream_unpinned:
-                    try:
-                        await self._rpc(src_gpu, {"op": "UNPIN_STREAM_CTX", "ctx_id": ctx_id, "stream_id": (None if stream_consumed else stream_id), "release_ctx": False})
-                    except Exception:
-                        pass
-                if holding_dst_lock:
-                    holding_dst_lock = False
-                    self._gpu_locks[dst_gpu].release()
-                dst_lock_held = False
-            if not fallback_to_pack:
-                return
-
-        holding_dst_lock = bool(dst_lock_held)
-        pack_release_flag = bool(release_src_ctx and not defer_src_release)
-        try:
-            if not src_lock_held:
-                # Release any pre-held `dst_gpu` lock BEFORE blocking on `src_gpu` so concurrent
-                # work-stolen transfers can never form an AB-BA lock-order deadlock or stall `dst_gpu`.
-                if holding_dst_lock and (
-                    self._gpu_locks[src_gpu].locked() or self._inflight_ar_on_gpu.get(src_gpu, 0) > 0
-                ):
-                    holding_dst_lock = False
-                    self._gpu_locks[dst_gpu].release()
-                t_sq0 = time.perf_counter()
-                await self._acquire_exclusive_gpu(src_gpu, est_mem_bytes=0, est_exec_ms=default_operator_profile().prep_overhead_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=0, session_slo_intact=dst_session_slo_intact)
-                src_queue_ms = max(0.0, (time.perf_counter() - t_sq0) * 1000.0)
-            try:
-                t_p0 = time.perf_counter()
-                pack_res = await self._rpc(src_gpu, {"op": "PACK_CTX", "ctx_id": ctx_id, "include_cfg_dup": include_cfg_dup, "release_after_pack": pack_release_flag})
-                pack_ms = max(0.0, (time.perf_counter() - t_p0) * 1000.0)
-            finally:
-                self._gpu_locks[src_gpu].release()
-        except BaseException:
-            if holding_dst_lock:
-                holding_dst_lock = False
-                self._gpu_locks[dst_gpu].release()
-            raise
-
-        if pack_res.get("status") != "ok":
-            try:
-                yield dict(pack_res, packed_ok=False, src_ctx_preserved=True, src_ctx_released=False)
-            finally:
-                if holding_dst_lock:
-                    holding_dst_lock = False
-                    self._gpu_locks[dst_gpu].release()
-            return
-
-        packed_id, meta = str(pack_res["packed_id"]), pack_res["meta"]
-        wire_bytes = int(meta["total_bytes"])
-        logical_bytes = int(meta.get("logical_bytes", wire_bytes))
-        is_compact = wire_bytes <= (32 * MIB)
-        staging_sem = self._compact_staging_sems[dst_gpu] if is_compact else self._dst_staging_sems[dst_gpu]
-        t_dst_q_acc = 0.0
-        holding_sem = packed_consumed = False
-        recv_id = None
-        try:
-            if (not holding_dst_lock) and self._gpu_locks[dst_gpu].mode != "fcfs" and not is_compact:
-                t_dq = time.perf_counter()
-                await self._acquire_exclusive_gpu(dst_gpu, **dst_lock_kw)
-                t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq) * 1000.0)
-                holding_dst_lock = True
-            # Avoid `_gpu_locks[dst]` <-> `staging_sem[dst]` AB-BA deadlock when another transfer
-            # holds `staging_sem[dst]` and awaits `_gpu_locks[dst]` for `UNPACK_CTX`.
-            if holding_dst_lock and staging_sem.locked():
-                holding_dst_lock = False
-                self._gpu_locks[dst_gpu].release()
-            t_sem0 = time.perf_counter()
-            await staging_sem.acquire()
-            t_dst_q_acc += max(0.0, (time.perf_counter() - t_sem0) * 1000.0)
-            holding_sem = True
-            alloc_res = await self._rpc(dst_gpu, {"op": "ALLOC_RECV_BUF", "nbytes": wire_bytes, "probe_only": True})
-            if alloc_res.get("status") != "ok":
-                if not holding_dst_lock:
-                    t_dq = time.perf_counter()
-                    await self._acquire_exclusive_gpu(dst_gpu, **dst_lock_kw)
-                    t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq) * 1000.0)
-                    holding_dst_lock = True
-                await self._rpc(dst_gpu, {"op": "RECLAIM_HEADROOM", "needed_bytes": wire_bytes + 512 * MIB})
-                alloc_res = await self._rpc(dst_gpu, {"op": "ALLOC_RECV_BUF", "nbytes": wire_bytes, "probe_only": False})
-                if alloc_res.get("status") != "ok":
-                    yield {"status": "oom", "packed_ok": True, "src_ctx_preserved": (not pack_release_flag), "src_ctx_released": pack_release_flag, "error": alloc_res.get("error", "alloc_recv_oom")}
-                    return
-            recv_id = str(alloc_res["recv_id"])
-            t_xf0 = time.perf_counter()
-            async with self._xfer_locks[lo], self._xfer_locks[hi]:
-                s_res, r_res = await asyncio.gather(
-                    self._rpc(src_gpu, {"op": "SEND_NCCL", "packed_id": packed_id, "dst_rank": dst_gpu}),
-                    self._rpc(dst_gpu, {"op": "RECV_NCCL", "src_rank": src_gpu, "recv_id": recv_id, "meta": meta}),
-                )
-                packed_consumed = True
-            xfer_wall_ms = max(0.0, (time.perf_counter() - t_xf0) * 1000.0)
-            if s_res.get("status") != "ok" or r_res.get("status") != "ok":
-                yield {"status": "oom", "packed_ok": True, "src_ctx_preserved": (not pack_release_flag), "src_ctx_released": pack_release_flag, "error": "nccl_xfer_oom"}
-                return
-            ship_ms = max(float(s_res.get("ship_ms", 0.0)), float(r_res.get("ship_ms", 0.0)))
-            if not holding_dst_lock:
-                t_dq = time.perf_counter()
-                await self._acquire_exclusive_gpu(dst_gpu, **dst_lock_kw)
-                t_dst_q_acc += max(0.0, (time.perf_counter() - t_dq) * 1000.0)
-                holding_dst_lock = True
-            await self._await_bg_release_ctx(dst_gpu, new_ctx_id)
-            t_unp0 = time.perf_counter()
-            u_res = await self._rpc(dst_gpu, {"op": "UNPACK_CTX", "recv_id": recv_id, "new_ctx_id": new_ctx_id, "meta": meta})
-            unpack_ms = max(0.0, (time.perf_counter() - t_unp0) * 1000.0)
-            recv_id = None
-            staging_sem.release()
-            holding_sem = False
-            if u_res.get("status") != "ok":
-                yield {"status": "oom", "packed_ok": True, "src_ctx_preserved": (not pack_release_flag), "src_ctx_released": pack_release_flag, "error": u_res.get("error", "unpack_oom"), "kv_free_bytes": u_res.get("kv_free_bytes"), "telemetry_seq": u_res.get("telemetry_seq")}
-                return
-            if release_src_ctx and defer_src_release:
-                self._schedule_bg_release_ctx(src_gpu, ctx_id)
-            yield {
-                "status": "ok", "packed_ok": True, "src_ctx_preserved": False, "src_ctx_released": bool(release_src_ctx),
-                "ship_ms": ship_ms, "kv_transfer_ms": round(pack_ms + max(ship_ms, xfer_wall_ms) + unpack_ms, 2),
-                "queue_ms": round(src_queue_ms + t_dst_q_acc, 2), "bytes": logical_bytes,
-                "kv_free_bytes": u_res.get("kv_free_bytes"), "telemetry_seq": u_res.get("telemetry_seq"),
-            }
-        finally:
-            if not packed_consumed:
-                try:
-                    await self._rpc(src_gpu, {"op": "DROP_PACKED_CTX", "packed_id": packed_id})
-                except Exception:
-                    pass
-            if recv_id is not None:
-                try:
-                    await self._rpc(dst_gpu, {"op": "DROP_RECV_BUF", "recv_id": recv_id})
-                except Exception:
-                    pass
-            if holding_dst_lock:
-                self._gpu_locks[dst_gpu].release()
-            if holding_sem:
-                staging_sem.release()
+        async with self._get_state_shipper().nccl_transfer_guard(
+            src_gpu,
+            dst_gpu,
+            ctx_id,
+            new_ctx_id,
+            include_cfg_dup,
+            release_src_ctx=release_src_ctx,
+            defer_src_release=defer_src_release,
+            src_lock_held=src_lock_held,
+            dst_lock_held=dst_lock_held,
+            est_state_bytes=est_state_bytes,
+            dst_est_mem_bytes=dst_est_mem_bytes,
+            dst_est_exec_ms=dst_est_exec_ms,
+            dst_slo_deadline_ms=dst_slo_deadline_ms,
+            dst_op_priority=dst_op_priority,
+            dst_session_slo_intact=dst_session_slo_intact,
+            dst_completed_turns=dst_completed_turns,
+            dst_sunk_compute_ms=dst_sunk_compute_ms,
+        ) as ship:
+            yield ship
 
     async def _ship_shm(
         self,
@@ -1704,36 +1116,21 @@ class MorphServeClusterEngine:
         dst_slo_deadline_ms: float = 0.0,
         dst_op_priority: int = 1,
     ) -> dict[str, Any]:
-        src_q_ms = 0.0
-        if not self.topo.same_node(src_gpu, dst_gpu):
-            if src_lock_held:
-                self._gpu_locks[src_gpu].release()
-            raise ValueError(f"SHM state shipping requires same-node GPUs, got cross-node transfer {src_gpu}->{dst_gpu} (node {self.topo.node_of(src_gpu)} -> node {self.topo.node_of(dst_gpu)})")
+        """Delegate same-node SHM fallback state transfer to `ClusterStateShipper`."""
         self._ensure_async_primitives()
-        shm_name = f"ms_shm_{os.getpid()}_{src_gpu}_{dst_gpu}_{self._next_cmd_id()}"
-        if not src_lock_held:
-            t_sq0 = time.perf_counter()
-            await self._acquire_exclusive_gpu(src_gpu, est_mem_bytes=0, est_exec_ms=default_operator_profile().prep_overhead_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=0)
-            src_q_ms = max(0.0, (time.perf_counter() - t_sq0) * 1000.0)
-        try:
-            t_s0 = time.perf_counter()
-            s_res = await self._rpc(src_gpu, {"op": "SEND_SHM", "ctx_id": ctx_id, "shm_name": shm_name, "include_cfg_dup": include_cfg_dup, "release_after_send": release_src_ctx})
-            send_ms = max(0.0, (time.perf_counter() - t_s0) * 1000.0)
-            if s_res.get("status") != "ok":
-                return dict(s_res, sent_ok=False)
-        finally:
-            self._gpu_locks[src_gpu].release()
-
-        t_dq0 = time.perf_counter()
-        await self._acquire_exclusive_gpu(dst_gpu, est_mem_bytes=dst_est_mem_bytes, est_exec_ms=dst_est_exec_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=dst_op_priority)
-        dst_q_ms = max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
-        try:
-            t_r0 = time.perf_counter()
-            r_res = await self._rpc(dst_gpu, {"op": "RECV_SHM", "shm_name": shm_name, "new_ctx_id": new_ctx_id, "meta": s_res["meta"]})
-            r_res.update(bytes=int(s_res.get("bytes", 0)), sent_ok=True, kv_transfer_ms=round(send_ms + max(0.0, (time.perf_counter() - t_r0) * 1000.0), 2), queue_ms=round(src_q_ms + dst_q_ms, 2))
-            return r_res
-        finally:
-            self._gpu_locks[dst_gpu].release()
+        return await self._get_state_shipper().ship_shm(
+            src_gpu,
+            dst_gpu,
+            ctx_id,
+            new_ctx_id,
+            include_cfg_dup=include_cfg_dup,
+            release_src_ctx=release_src_ctx,
+            src_lock_held=src_lock_held,
+            dst_est_mem_bytes=dst_est_mem_bytes,
+            dst_est_exec_ms=dst_est_exec_ms,
+            dst_slo_deadline_ms=dst_slo_deadline_ms,
+            dst_op_priority=dst_op_priority,
+        )
 
     async def _exec_dit_on_locked_gpu(
         self,
@@ -2157,15 +1554,18 @@ class MorphServeClusterEngine:
                                 turn_q_ms += max(0.0, (time.perf_counter() - t_lb0) * 1000.0)
                                 pre_held_dst_lock = True
                                 if granted_gpu != dst_gpu:
-                                    self.router.release_dit_reservation(reserved_dit_gpu, est_dit_ms)
-                                    if not kv_res_released and reserved_kv_b > 0:
-                                        self.router.release_kv_reservation(dst_gpu, reserved_kv_b)
-                                        if granted_gpu != resident_gpu:
-                                            self.router.reserve_kv_bytes(granted_gpu, reserved_kv_b)
-                                        else:
-                                            kv_res_released = True
+                                    move_kv = reserved_kv_b if (not kv_res_released and reserved_kv_b > 0) else 0
+                                    release_kv_on_new = bool(move_kv > 0 and granted_gpu == resident_gpu)
+                                    self.router.reassign_dit_reservation(
+                                        reserved_dit_gpu,
+                                        granted_gpu,
+                                        est_dit_ms,
+                                        kv_bytes_to_move=move_kv,
+                                        release_kv_on_new=release_kv_on_new,
+                                    )
+                                    if release_kv_on_new:
+                                        kv_res_released = True
                                     dst_gpu = reserved_dit_gpu = granted_gpu
-                                    self.router.reserve_ar_queue(reserved_dit_gpu, est_dit_ms)
                             if pre_held_dst_lock and dst_gpu == resident_gpu:
                                 turn_is_dual_local = True
                                 try:
@@ -2217,9 +1617,8 @@ class MorphServeClusterEngine:
                                             dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms,
                                         )
                             if fallback_in_place:
-                                self.router.release_dit_reservation(reserved_dit_gpu, est_dit_ms)
+                                self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
                                 dst_gpu = reserved_dit_gpu = resident_gpu
-                                self.router.reserve_ar_queue(reserved_dit_gpu, est_dit_ms)
                                 dit_ctx_id, ephemeral_gen_ctx, needs_return_ship, turn_is_dual_local = ctx_id, False, False, True
                                 t_dq_fb = time.perf_counter()
                                 await self._acquire_exclusive_gpu(
@@ -2291,9 +1690,8 @@ class MorphServeClusterEngine:
                                     )
                                     turn_q_ms += max(0.0, (time.perf_counter() - t_dq_dit) * 1000.0)
                                 if granted_dit_gpu != dst_gpu:
-                                    self.router.release_dit_reservation(reserved_dit_gpu, est_dit_ms)
+                                    self.router.reassign_dit_reservation(reserved_dit_gpu, granted_dit_gpu, est_dit_ms)
                                     dst_gpu = reserved_dit_gpu = granted_dit_gpu
-                                    self.router.reserve_ar_queue(reserved_dit_gpu, est_dit_ms)
                                     turn_is_dual_local = False
                                     stolen_ctx_id = f"{ctx_id}_stl_t{ti}_a{attempt}_g{granted_dit_gpu}"
                                     dit_ctx_id = stolen_ctx_id
@@ -2640,4 +2038,11 @@ class MorphServeClusterEngine:
         self._started = False
 
 
-__all__ = ["ClusterRunReport", "ClusterWorkStealPool", "MemorySlackGpuLock", "MorphServeClusterEngine", "SessionOutcome"]
+__all__ = [
+    "ClusterRunReport",
+    "ClusterStateShipper",
+    "ClusterWorkStealPool",
+    "MemorySlackGpuLock",
+    "MorphServeClusterEngine",
+    "SessionOutcome",
+]

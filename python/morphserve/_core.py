@@ -408,6 +408,16 @@ def control_rpc(op: str, req: Mapping[str, Any] | None = None, *, lib: ctypes.CD
     return call_json(L, L.ms_control_rpc_json, op.encode("utf-8"), encode_json(req or {}))
 
 
+def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:
+    """Empirically grounded non-PyTorch CUDA/cuBLAS/cuDNN/NCCL + pinned-DMA/VMM reserve for BAGEL quotas."""
+    return float(
+        control_rpc(
+            "budget.bagel_cuda_reserve",
+            {"num_gpus": int(num_gpus), "use_tripool_vmm": bool(use_tripool_vmm)},
+        )["cuda_reserve_mib"]
+    )
+
+
 def router_op(handle: int, op: str, req: Mapping[str, Any] | None = None, *, lib: ctypes.CDLL | None = None) -> Any:
     L = lib if lib is not None else get_core_lib()
     return call_json(L, L.ms_router_op_json, ctypes.c_void_p(int(handle)), op.encode("utf-8"), encode_json(req or {}))

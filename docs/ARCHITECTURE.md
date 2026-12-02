@@ -1,31 +1,40 @@
-# MorphServe Architecture & Confirmed Design Decisions
+# MorphServe Architecture
 
-> Locked on 2026-11-20 through full design-tree review against `jjjkairos` cluster constraints and `kairos-toolkit`.
+MorphServe is an exact (zero-accuracy-loss), paradigm-aware serving system for unified multimodal models (`BAGEL-7B-MoT` `tight_mot` and `InternVL-U` `bridge_mllm_dit`) on commodity multi-GPU PCIe servers (`8×A100-PCIE-40GB` and `2×8` multi-node clusters).
 
-## 1. Confirmed Design Decisions (1–10)
+## 1. Two-Plane Deep-Module Architecture
 
-| # | Design Branch | Locked Decision |
-| :---: | :--- | :--- |
-| 1 | **Project Isolation & Repo** | New independent Git repo `morphserve/` (remote `<PROJECT>=MORPHSERVE`). Keep `mllmserve/` (`DualFlow`) completely untouched. Reuse registered Kairos image `192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2` and borrow BAGEL adapters / `GenTD26` + `mse-bench` traces as needed. |
-| 2 | **Toolchain & Zero-Build Policy** | Run 1-GPU Phase-0 capability probe first. Compile `TriPool-VMM` via C++17 + `dlopen("libcuda.so.1")` (no hard `nvcc` dependency) using `deploy_build.sh --mode stage` lazy in-container `/tmp` builds. Implement `cfg_attn` in **Triton** first (optional FlashInfer/CUDA if present). Put lightweight missing Python deps in `/shared/code/MORPHSERVE/venv`; only pause to request a prebuilt `.tar` image if a hard dependency is missing. |
-| 3 | **Model Acquisition & `/data` Budget** | Staged in-cluster download + per-file SHA256 verification. Phase-0 downloads `ByteDance-Seed/BAGEL-7B-MoT` (~30 GiB) first; `InternVL-U/InternVL-U` (~10 GiB) later when implementing CPTG generality. Override `HOME`, `HF_HOME`, `TRITON_CACHE_DIR`, and `TORCHINDUCTOR_CACHE_DIR` to container `/tmp` in `morphserve_common.sh`. |
-| 4 | **Unified Execution Engine** | Build a single-process, fully controllable `MorphServe Unified Worker` directly reusing `vllm-omni`'s BAGEL model layers/operators for exact equivalence. Preserve unmodified stock `vllm-omni` (Single-Stage & Two-Stage) as external baselines, and toggle MorphServe's 4 modules via flags for clean ablations. |
-| 5 | **`TriPool-VMM` PyTorch Integration** | Three disjoint CUDA VA ranges backed by one 2MB physical-page pool (`CUmemGenericAllocationHandle`): (1) 2MB paged Persistent KV tensors, (2) 2MB layer-aligned Opportunistic Secondary Expert Cache with drop-clean eviction & async H2D streaming, (3) scoped `torch.cuda.MemPool` + `CUDAPluggableAllocator` wrapping only VAE/DiT transient execution scopes so NCCL & PyTorch default allocators are undisturbed. |
-| 6 | **Multi-GPU Transport & NUMA Pool** | Primary real-cluster testbed: single-node `8×A100-PCIE-40GB` (+ 64-GPU calibrated simulator). Path A (State-Shipping) uses NCCL P2P on a dedicated transfer stream (retaining multi-node extensibility). Host Expert Weight Pool uses **1 shared read-only Pinned DRAM mirror per NUMA socket** (`shm_open` + NUMA `mbind` + `cudaHostRegister`, ~60 GiB total on dual-socket instead of ~240 GiB). Auto-probe P2P/H2D bandwidth matrix at startup. |
-| 7 | **Exactness Red Line (Tiered)** | Zero approximation (no token pruning, no step dropping, no approximate CFG caching). **Bit-Exact SHA256** required for `TriPool-VMM`, Dual-Path Morphing, and Preemptive Scheduling. **Zero-Approximation Mathematical Equivalence** required for custom Triton Shared-Prefix CFG Attention & GPU In-Place Loopback (within `bf16` associative reduction tolerance matching FA2 vs. SDPA, exact `uint8` + PIL-equivalent resize, ~100% AR greedy token match, image `SSIM >= 0.999`, zero GenEval/MMVet degradation). |
-| 8 | **Preemption Quantum, SLO & Baselines** | Calibrate preemption granularity from Phase-0 A100 measurements: because 20-step 3-way CFG BAGEL-7B-MoT takes ~8s (~200–400ms/step on A100), upgrade Module 4 to **CFG-branch or layer-chunk lossless preemption (~30–80ms quantum)** whenever a full DiT step exceeds the AR TPOT budget. Anchor SLOs at `1.5×/2.0×` unloaded measured latency and plot multi-SLO curves. Run stock `vllm-omni` externally and faithfully reproduce `Cornserve-Style Static Fission` and `Naive Host Offloading` on the same runtime. |
-| 9 | **`Interleaved-Bench` Datasets** | Staged lightweight construction (< 2 GiB total on `/data`). Phase-0 reuses local `mse-bench` + `GenTD26` to build the minimal 4-class interleaved suite (30% Visual-CoT, 30% multi-turn edit, 20% T2I, 20% multi-image VQA). Main evaluation adds curated MagicBrush/SeedEdit subsets, BurstGPT trace, and standard GenEval / MMVet accuracy suites. |
-| 10 | **Phase-0 Rollout Gate** | Execute Milestones 1 + 2 first: local repo scaffold + C++ `cuMemMap` / `CUDAPluggableAllocator` prototype + Job 0a (`1×1 GPU` toolchain/MemPool/VMM live probe on `jjjkairos`). Review Job 0a measurements before launching Job 0b (30 GiB BAGEL download), Job 0c (`8×A100` PCIe/NUMA bandwidth matrix), and Job 0d (`vllm-omni` Motivation Profiling). |
+MorphServe separates stateful scheduling, virtual memory management, and transport into a zero-`nvcc`/zero-`pybind11` **C++17 Core (`libmorphserve_core.so`)**, while keeping PyTorch/Triton tensor execution and model adapters inside a cohesive **Python Data & Model Engine (`python/morphserve/`)**.
 
-## 2. Phase-0 Verification Gates (Job 0a)
+### Plane A — C++17 Core (`include/morphserve/` + `src/morphserve/`, `12,395` LOC)
 
-Job 0a (`1×1 GPU`) must establish hard ground truth on `192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2` before heavier investments:
-1. **Build & Runtime Toolchain**: `g++`, `cmake`, `nvcc`, `cuda.h`, `libcuda.so.1`, `triton`, `flashinfer`, `nsys`, `numactl`, `/dev/shm`, host RAM & NUMA layout.
-2. **PyTorch VMM Hooks**: `torch.cuda.CUDAPluggableAllocator`, `torch.cuda.MemPool`, `torch.cuda.use_mem_pool`.
-3. **`vllm-omni` Introspection**: Exact BAGEL model class definitions, parameter partition (Understanding vs. Generation vs. ViT vs. VAE), and `InternVL-U` support status.
-4. **Live A100 `TriPool-VMM` Microbenchmark**:
-   - Granularity check (`2 MiB` expected on A100-PCIE-40GB).
-   - Single 2MB page `cuMemUnmap -> cuMemMap -> cuMemSetAccess` latency (P50 / P95 / P99 µs).
-   - Single-layer (512 MiB) & full VAE-spike (4 GiB) drop-clean + transient map + unmap latency.
-   - Async H2D streaming bandwidth from pinned host DRAM into freshly mapped 2MB VA pages.
-   - End-to-end PyTorch `MemPool` + `libtripool_pluggable.so` live GPU Conv2d/VAE-like spike test verifying **bit-exact output** and **100% physical page reclamation** upon scope exit.
+| Subsystem | Files | LOC | Core Responsibility & Key Deep Modules |
+| --- | ---: | ---: | --- |
+| `vmm/` | 2 `.cpp` + 2 `.hpp` | 3,392 | **`TriPoolVMM` & `PageBackend`**: Dual-tier (`64 MiB` super-handle ↔ `2 MiB` fine-page) CUDA VMM pool (`dlopen("libcuda.so.1")` `cuMemMap`) unifying Persistent KV (`Arena-1`), Scoped-VAE `CUDAPluggableAllocator` Transient Scratchpads (`Arena-2`), and Opportunistic Secondary Expert slices (`Arena-3`) with drop-clean eviction, bidirectional 32×2 MiB super-bundling, `try_coalesce_fine_to_super_locked`, `kv_regions_free_batch`, `reset_suite_stats`, and `HostMmapPageAdapter` CPU test backend. |
+| `runtime/` | 4 `.cpp` + 4 `.hpp` | 1,758 | **`CudaDriver`, `NumaMemfdMirror`, `HalfNodeH2DPacer`, `PeerByteTransport`**: RAII Linux `memfd_create` + `/proc/<pid>/fd/<fd>` shared per-NUMA-socket read-only expert mirrors (`4×` host RAM reduction on 8-GPU nodes), cross-process `flock` + PCIe half-node H2D pacing, and unified P2P transport (`NcclPeerAdapter`, `TcpPeerAdapter`, `InMemoryPeerAdapter`). |
+| `control/` | 9 `.cpp` + 9 `.hpp` | 5,636 | **`ClusterTopologyProfile`, `PolicyConfig`, `WorkerBudgetPlanner`, `PreemptEdfController`, `GpuWaitQueueScheduler`, `PerformanceAtlas`, `DualPathMorphRouter`, `MorphControlEngine`**: Authoritative control plane, 3D roofline `PerformanceAtlas`, topology-aware dual-path router (`state_ship` vs `in_place_morph` with `+512 MiB` guard), causal `GpuWaitQueueScheduler`, $k$-layer EDF preemption math, and canonical SLO/goodput report aggregation. |
+| `c_api` | 1 `.cpp` + 1 `.h` | 1,609 | **Orthogonal Pure-C ABI (`109` symbols)**: Thin binary fast paths for VMM/mirror/transport hot loops plus 4 orthogonal JSON RPC dispatchers (`ms_control_rpc_json`, `ms_router_op_json`, `ms_ctrl_op_json`, `ms_gpu_queue_op_json`) eliminating per-field C shims. |
+
+### Plane B — Python Data & Model Engine (`python/morphserve/`, `25,144` LOC)
+
+| Subsystem | Files | LOC | Core Responsibility & Key Deep Modules |
+| --- | ---: | ---: | --- |
+| `models/` | 5 | 5,732 | **`CPTGModelAdapter` + `GpuCPTGAdapterMixin` (`base.py`)**, **`BagelCPTGAdapter` (`bagel_adapter.py`)**, **`InternVLUCPTGAdapter` (`internvl_u_adapter.py`)**, **`SyntheticCPTGAdapter` (`synthetic_adapter.py`)**: Shared GPU runtime machinery (quota binding, OOM reclaim/retry, Scoped-VAE `MemPool` headroom & `cloner_ok` HWM guard, KV eviction/swap/recompute, non-blocking `UNPIN_STREAM_CTX` batch free, preemption deferral hooks, `reset_for_new_suite()` barrier + coalesce) lifted into `GpuCPTGAdapterMixin`, leaving model adapters focused on architecture-specific forward/weight/cache logic. |
+| `engine/` | 7 | 4,493 | **`MorphServeClusterEngine` (`cluster_engine.py`)**, **`UnifiedWorkerRuntime` (`worker_runtime.py`)**, **`LocalNodeWorkerHost` / `TcpMultinodeWorkerFleet` (`worker_proc.py`)**, **`EnginePolicyConfig` (`config.py`)**, **`WorkloadSuite` (`workload.py`)**: Per-worker `CUDA_VISIBLE_DEVICES` isolation, K8s-aware `_GpuNvmlPoller` (`exact_pid`), per-rank `nvml_within_quota` enforcement, and single/multi-node orchestration. |
+| `vmm/` | 4 | 2,796 | **`TriPoolVMM` (`tripool.py`)**, **`VmmNaiveCache` (`kv_cache.py`)**, **`LayerExpertPager` (`pager.py`)**: 2 MiB paged VA-stable KV cache with atomic K/V OOM rollback, fast-AR pre-reserve, partial-swap zombie reclaim, and asynchronous layer-pipelined expert paging. |
+| `worker/` | 3 | 1,445 | **`BagelExecutionInterceptor` (`bagel_hooks.py`)**, **`UnifiedPreemptiveScheduler` (`preemptive_scheduler.py`)**: $k$-layer EDF preemption, mid-DiT strict-quota VMM admission gate & deferral, and `[B, D]` packed AR microbatching. |
+| `kernels/` | 4 | 1,161 | **`cfg_prefix_attn.py`**, **`gpu_loopback.py`**, **`lecp_cache.py`**: Zero-copy LECP CoW CFG KV prefix sharing, two-pass FlashPrefix/Cascade-CFG online-softmax attention, and bit-exact `float64` Pillow 22-bit fixed-point bicubic GPU in-place loopback (`SSIM = 1.0000`). |
+| `router/` & `runtime/` | 5 | 1,296 | **`DualPathMorphRouter` (`dual_path.py`)**, **`ClusterTopologyProfile` (`topology.py`)**, **`DirectNcclMesh` (`peer_transport.py`)**: Python facades over C++17 router/topology/NCCL primitives. |
+| `bench/` & `tools/` & root | 18 | 8,211 | **`BenchmarkRunner` + shared BAGEL validation helpers (`harness.py`)**, **`ExactnessEvaluator` (`exactness.py`)**, **`Interleaved-Bench v2` (`interleaved_bench.py`)**, OSDI '27 runners (`run_phase2_bagel_main.py`, `run_vllm_omni_baseline_8gpu.py`, `validate_phase2_internvl_u.py`, `validate_phase2_multinode_2x8.py`, `validate_module{1..4}_*.py`), `_core.py`, `telemetry.py`, and HF staging tools. |
+
+## 2. Verified Architectural Invariants
+
+1. **Module 1 (TriPool-VMM)**: `2 MiB` fine / `64 MiB` super dual-tier pool (`12,544 MiB` BAGEL Gen Expert; `35.0 GiB` constrained quota `fine=1,920, vmm=14,464, reserve=1,408(8G)/1,216(1G), pt_cap=19,968(8G)/20,160(1G)`), Drop-Clean eviction, Scoped-VAE `MemPool` (`memory_fraction = 1.0` across `cloner`, exact `pool_live_b` subtraction, `cloner_ok` HWM guard), atomic K/V OOM rollback, partial-swap zombie reclaim, and `reset_for_new_suite()` (`sync_expert_h2d` + `flush_kv_swaps` + `coalesce_fine_to_super(0)` + `reset_suite_stats()`).
+2. **Module 2 (Dual-Path Routing & NUMA Transport)**: Topology-aware `state_ship` vs `in_place_morph` (`+512 MiB` headroom guard), NUMA `memfd` shared mirrors, half-node paced H2D, and non-blocking `_xfer_send_stream` `UNPIN_STREAM_CTX` `kv_regions_free_batch`.
+3. **Module 3 (Cross-Paradigm State De-Redundancy)**: Zero-copy LECP CoW CFG KV prefix sharing and bit-exact `float64` GPU loopback (`B=1` `SSIM = 1.0000`).
+4. **Module 4 (Preemptive Scheduling)**: Adaptive $k$-layer EDF preemption, mid-DiT strict-quota VMM admission gate + deferral, `[B, D]` packed AR microbatching, and causal `GpuWaitQueueScheduler`.
+
+## 3. Native CTest & Python Test Suites
+
+- **C++17 CTest (`tests/cpp/`, 4 binaries)**: `test_tripool_vmm`, `test_runtime_transport`, `test_control_engine`, `test_c_api` (all compiled via `CMakeLists.txt` and `deploy/kairos/scripts/build_stage.sh` in Kairos container `/tmp`).
+- **Python pytest (`tests/python/`, 8 test modules)**: `test_deploy_contracts`, `test_vmm_and_pager`, `test_kernels_cfg_loopback`, `test_models_adapters`, `test_worker_preemption`, `test_engine_cluster`, `test_flashgen_resonator_upgrades`, `test_sim_and_bench` (workload/harness/exactness/runner tests).

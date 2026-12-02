@@ -1,4 +1,4 @@
-"""Shared benchmark harness, `BenchmarkRunner` lifecycle coordinator, and canonical telemetry aggregation."""
+"""Shared benchmark harness, `BenchmarkRunner` lifecycle coordinator, BAGEL validation helpers, and canonical telemetry."""
 
 from __future__ import annotations
 
@@ -6,6 +6,8 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gc
+import io
+import json
 import os
 from pathlib import Path
 import time
@@ -37,8 +39,7 @@ def resolve_default_main_suite_path(bench_root: str | Path) -> Path:
     """Resolve the default Interleaved-Bench main mix JSON (preferring v2 over v1)."""
     root = Path(bench_root)
     for rel in ("suites/main_mix_v2_80.json", "suites/main_mix_80.json"):
-        cand = root / rel
-        if cand.is_file():
+        if (cand := root / rel).is_file():
             return cand
     return root / "suites/main_mix_v2_80.json"
 
@@ -49,9 +50,7 @@ def load_main_mix_suite(path: str | Path) -> WorkloadSuite:
     if target.is_dir():
         resolved = resolve_default_main_suite_path(target)
         if not resolved.is_file():
-            raise FileNotFoundError(
-                f"Missing main_mix_v2_80.json / main_mix_80.json under {target / 'suites'}"
-            )
+            raise FileNotFoundError(f"Missing main_mix_v2_80.json / main_mix_80.json under {target / 'suites'}")
         return WorkloadSuite.load_json(resolved)
     if not target.is_file():
         raise FileNotFoundError(f"Missing WorkloadSuite JSON: {target}")
@@ -67,17 +66,27 @@ def effective_steady_window_s(suite: WorkloadSuite) -> float:
 
 
 def parse_csv_floats(raw: str | None) -> list[float]:
-    """Parse a comma-separated list of floats (returns `[]` when empty or `None`)."""
-    if not raw:
-        return []
-    return [float(tok.strip()) for tok in str(raw).split(",") if tok.strip()]
+    return [float(tok.strip()) for tok in str(raw).split(",") if tok.strip()] if raw else []
 
 
 def parse_csv_strings(raw: str | None) -> list[str]:
-    """Parse a comma-separated list of non-empty strings (returns `[]` when empty or `None`)."""
-    if not raw:
-        return []
-    return [tok.strip() for tok in str(raw).split(",") if tok.strip()]
+    return [tok.strip() for tok in str(raw).split(",") if tok.strip()] if raw else []
+
+
+def write_json_report(path: Path, data: dict[str, Any]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return path
+
+
+def destroy_dist_if_initialized() -> None:
+    try:
+        import torch.distributed as dist
+
+        if dist.is_initialized():
+            dist.destroy_process_group()
+    except Exception:
+        pass
 
 
 def compact_report_dict(
@@ -96,8 +105,7 @@ def compact_report_dict(
     sessions_list = list(raw_sessions or ())
 
     limit = max(0, int(max_error_samples))
-    err_samples = [str(s.get("error", ""))[:240] for s in sessions_list if s.get("status") == "error"][:limit]
-    if err_samples:
+    if err_samples := [str(s.get("error", ""))[:240] for s in sessions_list if s.get("status") == "error"][:limit]:
         d["error_samples"] = err_samples
 
     if include_failed_sessions:
@@ -159,25 +167,21 @@ def compute_phase_breakdown(
         rows = grouped.get(pl, [])
         n_tot = len(rows)
         ok = [r for r in rows if r.get("status") == "ok"]
-        oom = [r for r in rows if r.get("status") == "oom"]
-        err = [r for r in rows if r.get("status") == "error"]
-        joint_ok = [r for r in ok if r.get("joint_slo_met")]
-        ar_ok = [r for r in ok if r.get("ar_slo_met")]
-        dit_ok = [r for r in ok if r.get("dit_slo_met")]
         e2es = [float(r.get("e2e_ms", 0.0)) for r in ok]
         act_jcts = [float(r.get("active_jct_ms", r.get("e2e_ms", 0.0))) for r in ok]
         ttfts = [float(v) for r in ok for v in r.get("ar_ttfts_ms", [])]
         tpots = [float(v) for r in ok for v in r.get("ar_tpots_ms", [])]
         dits = [float(v) for r in ok for v in r.get("dit_turns_ms", [])]
+        denom = max(1, n_tot)
         breakdown[pl] = {
             "total_sessions": n_tot,
             "completed_sessions": len(ok),
-            "oom_sessions": len(oom),
-            "error_sessions": len(err),
-            "survival_rate_pct": round(100.0 * len(ok) / max(1, n_tot), 1),
-            "joint_slo_attainment_pct": round(100.0 * len(joint_ok) / max(1, n_tot), 1),
-            "ar_slo_attainment_pct": round(100.0 * len(ar_ok) / max(1, n_tot), 1),
-            "dit_slo_attainment_pct": round(100.0 * len(dit_ok) / max(1, n_tot), 1),
+            "oom_sessions": sum(1 for r in rows if r.get("status") == "oom"),
+            "error_sessions": sum(1 for r in rows if r.get("status") == "error"),
+            "survival_rate_pct": round(100.0 * len(ok) / denom, 1),
+            "joint_slo_attainment_pct": round(100.0 * sum(1 for r in ok if r.get("joint_slo_met")) / denom, 1),
+            "ar_slo_attainment_pct": round(100.0 * sum(1 for r in ok if r.get("ar_slo_met")) / denom, 1),
+            "dit_slo_attainment_pct": round(100.0 * sum(1 for r in ok if r.get("dit_slo_met")) / denom, 1),
             "active_jct_p50_ms": _pct(act_jcts, 50),
             "active_jct_p95_ms": _pct(act_jcts, 95),
             "e2e_p95_ms": _pct(e2es, 95),
@@ -204,7 +208,6 @@ def compute_quadrant_breakdown(sessions: Sequence[dict[str, Any]]) -> dict[str, 
     out: dict[str, dict[str, Any]] = {}
     for q, items in sorted(by_q.items()):
         ok = [x for x in items if x.get("status") == "ok"]
-        joint = [x for x in ok if x.get("joint_slo_met")]
         e2es = [float(x.get("e2e_ms", 0.0)) for x in ok]
         act_jcts = [float(x.get("active_jct_ms", x.get("e2e_ms", 0.0))) for x in ok]
         tpots = [float(v) for x in ok for v in x.get("ar_tpots_ms", [])]
@@ -212,7 +215,7 @@ def compute_quadrant_breakdown(sessions: Sequence[dict[str, Any]]) -> dict[str, 
         out[q] = {
             "count": len(items),
             "completed_sessions": len(ok),
-            "joint_slo_pct": round(100.0 * len(joint) / max(1, len(items)), 1),
+            "joint_slo_pct": round(100.0 * sum(1 for x in ok if x.get("joint_slo_met")) / max(1, len(items)), 1),
             "oom_count": sum(1 for x in items if x.get("status") == "oom"),
             "error_count": sum(1 for x in items if x.get("status") == "error"),
             "e2e_p50_ms": _pct(e2es, 50),
@@ -230,22 +233,13 @@ def interpolate_slo_threshold_qps(
     threshold_pct: float = 90.0,
     require_zero_oom: bool = False,
 ) -> float:
-    """Compute highest sustainable QPS where piecewise-linear SLO attainment >= `threshold_pct`.
-
-    Accepts `(qps, attainment_pct)` pairs or `(qps, attainment_pct, oom_sessions)` triples.
-    When `require_zero_oom=True`, only zero-OOM points qualify and interpolation never enters an OOM point.
-    """
+    """Compute highest sustainable QPS where piecewise-linear SLO attainment >= `threshold_pct`."""
     if not points:
         return 0.0
-
-    normalized: list[tuple[float, float, int]] = []
-    for pt in points:
-        q = float(pt[0])
-        att = float(pt[1])
-        oom = int(pt[2]) if len(pt) >= 3 else 0
-        normalized.append((q, att, oom))
-    normalized.sort(key=lambda x: x[0])
-
+    normalized = sorted(
+        ((float(pt[0]), float(pt[1]), int(pt[2]) if len(pt) >= 3 else 0) for pt in points),
+        key=lambda x: x[0],
+    )
     best_q = 0.0
     for idx, (q_cur, att_cur, oom_cur) in enumerate(normalized):
         if require_zero_oom and oom_cur != 0:
@@ -254,10 +248,8 @@ def interpolate_slo_threshold_qps(
             best_q = max(best_q, q_cur)
             if idx + 1 < len(normalized):
                 q_nxt, att_nxt, oom_nxt = normalized[idx + 1]
-                nxt_ok = (not require_zero_oom) or (oom_nxt == 0)
-                if nxt_ok and att_nxt < threshold_pct and att_cur > att_nxt and q_nxt > q_cur:
-                    frac = (att_cur - threshold_pct) / (att_cur - att_nxt)
-                    best_q = max(best_q, q_cur + frac * (q_nxt - q_cur))
+                if ((not require_zero_oom) or oom_nxt == 0) and att_nxt < threshold_pct and att_cur > att_nxt and q_nxt > q_cur:
+                    best_q = max(best_q, q_cur + ((att_cur - threshold_pct) / (att_cur - att_nxt)) * (q_nxt - q_cur))
     return round(best_q, 4)
 
 
@@ -270,103 +262,74 @@ def compute_sustainable_qps_summary(sweep_results: Sequence[dict[str, Any]]) -> 
     summary: dict[str, dict[str, Any]] = {}
     for pol, rows in sorted(by_pol.items()):
         rows_sorted = sorted(rows, key=lambda r: float(r["offered_qps"]))
-
         steady_pts = [(float(r["offered_qps"]), float(r["joint_slo_attainment_pct"])) for r in rows_sorted]
-        steady_turn_pts = [
-            (float(r["offered_qps"]), float(r["steady_turn_slo_attainment_pct"])) for r in rows_sorted
-        ]
-        steady_zero_oom_pts = [
-            (float(r["offered_qps"]), float(r["joint_slo_attainment_pct"]), int(r["steady_oom_sessions"]))
-            for r in rows_sorted
-        ]
-        steady_turn_zero_oom_pts = [
-            (
-                float(r["offered_qps"]),
-                float(r["steady_turn_slo_attainment_pct"]),
-                int(r["steady_oom_sessions"]),
-            )
-            for r in rows_sorted
-        ]
+        steady_turn_pts = [(float(r["offered_qps"]), float(r["steady_turn_slo_attainment_pct"])) for r in rows_sorted]
+        steady_zoom = [(q, a, int(r["steady_oom_sessions"])) for (q, a), r in zip(steady_pts, rows_sorted)]
+        turn_zoom = [(q, a, int(r["steady_oom_sessions"])) for (q, a), r in zip(steady_turn_pts, rows_sorted)]
         full_pts = [
-            (
-                float(r["offered_qps"]),
-                float(r.get("full_trace_joint_slo_attainment_pct", r["joint_slo_attainment_pct"])),
-            )
+            (float(r["offered_qps"]), float(r.get("full_trace_joint_slo_attainment_pct", r["joint_slo_attainment_pct"])))
             for r in rows_sorted
         ]
-
-        grid_80 = max((q for q, a in steady_pts if a >= 80.0), default=0.0)
-        grid_90 = max((q for q, a in steady_pts if a >= 90.0), default=0.0)
-        turn_grid_80 = max((q for q, a in steady_turn_pts if a >= 80.0), default=0.0)
-        turn_grid_90 = max((q for q, a in steady_turn_pts if a >= 90.0), default=0.0)
-
-        curve: list[dict[str, Any]] = []
-        for r in rows_sorted:
-            curve.append(
-                {
-                    "offered_qps": float(r["offered_qps"]),
-                    "steady_turn_slo_attainment_pct": float(r["steady_turn_slo_attainment_pct"]),
-                    "steady_turn_slo_goodput_rps": float(r["steady_turn_slo_goodput_rps"]),
-                    "steady_turn_survival_pct": float(r.get("steady_turn_survival_pct", r["steady_state_survival_pct"])),
-                    "steady_planned_turns": int(r.get("steady_planned_turns", 0)),
-                    "joint_slo_attainment_pct": float(r["joint_slo_attainment_pct"]),
-                    "joint_slo_goodput_rps": float(r["joint_slo_goodput_rps"]),
-                    "full_trace_joint_slo_attainment_pct": float(
-                        r.get("full_trace_joint_slo_attainment_pct", r["joint_slo_attainment_pct"])
-                    ),
-                    "full_trace_goodput_rps": float(r.get("full_trace_goodput_rps", r["joint_slo_goodput_rps"])),
-                    "steady_state_survival_pct": float(r["steady_state_survival_pct"]),
-                    "survival_rate_pct": float(r["survival_rate_pct"]),
-                    "steady_oom_sessions": int(r["steady_oom_sessions"]),
-                    "oom_sessions": int(r["oom_sessions"]),
-                    "steady_state_sessions": int(r.get("steady_state_sessions", r["total_sessions"])),
-                    "total_sessions": int(r["total_sessions"]),
-                    "ar_ttft_p95_ms": float(r.get("ar_ttft_p95_ms", 0.0)),
-                    "ar_tpot_p95_ms": float(r.get("ar_tpot_p95_ms", 0.0)),
-                    "survivor_dit_turn_p95_ms": float(r.get("dit_turn_p95_ms", 0.0)),
-                    "all_session_dit_p95_ms": r.get("all_session_dit_p95_ms"),
-                    "active_jct_p95_ms": r.get("active_jct_p95_ms"),
-                    "all_session_active_jct_p95_ms": r.get("all_session_active_jct_p95_ms"),
-                    "all_session_e2e_p95_ms": r.get("all_session_e2e_p95_ms"),
-                    "kv_host_swap_outs": int(r.get("kv_host_swap_outs", 0)),
-                    "kv_host_swap_ins": int(r.get("kv_host_swap_ins", 0)),
-                    "vmm_physical_pool_mib": float(r.get("vmm_physical_pool_mib", 0.0)),
-                    "peak_nvml_used_mib": float(r.get("peak_nvml_used_mib", 0.0)),
-                    "nvml_max_stray_pid_count": int(r.get("nvml_max_stray_pid_count", 0)),
-                    "nvml_max_stray_used_mib": float(r.get("nvml_max_stray_used_mib", 0.0)),
-                }
-            )
-
-        max_q_80 = interpolate_slo_threshold_qps(steady_pts, threshold_pct=80.0)
-        max_q_90 = interpolate_slo_threshold_qps(steady_pts, threshold_pct=90.0)
-        turn_max_q_80 = interpolate_slo_threshold_qps(steady_turn_pts, threshold_pct=80.0)
-        turn_max_q_90 = interpolate_slo_threshold_qps(steady_turn_pts, threshold_pct=90.0)
-
+        curve = [
+            {
+                "offered_qps": float(r["offered_qps"]),
+                "steady_turn_slo_attainment_pct": float(r["steady_turn_slo_attainment_pct"]),
+                "steady_turn_slo_goodput_rps": float(r["steady_turn_slo_goodput_rps"]),
+                "steady_turn_survival_pct": float(r.get("steady_turn_survival_pct", r["steady_state_survival_pct"])),
+                "steady_planned_turns": int(r.get("steady_planned_turns", 0)),
+                "joint_slo_attainment_pct": float(r["joint_slo_attainment_pct"]),
+                "joint_slo_goodput_rps": float(r["joint_slo_goodput_rps"]),
+                "full_trace_joint_slo_attainment_pct": float(
+                    r.get("full_trace_joint_slo_attainment_pct", r["joint_slo_attainment_pct"])
+                ),
+                "full_trace_goodput_rps": float(r.get("full_trace_goodput_rps", r["joint_slo_goodput_rps"])),
+                "steady_state_survival_pct": float(r["steady_state_survival_pct"]),
+                "survival_rate_pct": float(r["survival_rate_pct"]),
+                "steady_oom_sessions": int(r["steady_oom_sessions"]),
+                "oom_sessions": int(r["oom_sessions"]),
+                "steady_state_sessions": int(r.get("steady_state_sessions", r["total_sessions"])),
+                "total_sessions": int(r["total_sessions"]),
+                "ar_ttft_p95_ms": float(r.get("ar_ttft_p95_ms", 0.0)),
+                "ar_tpot_p95_ms": float(r.get("ar_tpot_p95_ms", 0.0)),
+                "survivor_dit_turn_p95_ms": float(r.get("dit_turn_p95_ms", 0.0)),
+                "all_session_dit_p95_ms": r.get("all_session_dit_p95_ms"),
+                "active_jct_p95_ms": r.get("active_jct_p95_ms"),
+                "all_session_active_jct_p95_ms": r.get("all_session_active_jct_p95_ms"),
+                "all_session_e2e_p95_ms": r.get("all_session_e2e_p95_ms"),
+                "kv_host_swap_outs": int(r.get("kv_host_swap_outs", 0)),
+                "kv_host_swap_ins": int(r.get("kv_host_swap_ins", 0)),
+                "vmm_physical_pool_mib": float(r.get("vmm_physical_pool_mib", 0.0)),
+                "peak_nvml_used_mib": float(r.get("peak_nvml_used_mib", 0.0)),
+                "nvml_max_stray_pid_count": int(r.get("nvml_max_stray_pid_count", 0)),
+                "nvml_max_stray_used_mib": float(r.get("nvml_max_stray_used_mib", 0.0)),
+            }
+            for r in rows_sorted
+        ]
         summary[pol] = {
             "primary_metric": "steady_turn_slo_attainment_pct_vs_offered_qps",
             "secondary_session_metric": "joint_slo_attainment_pct_vs_offered_qps",
-            "turn_max_sustainable_qps_80pct": turn_max_q_80,
-            "turn_max_sustainable_qps_90pct": turn_max_q_90,
+            "turn_max_sustainable_qps_80pct": interpolate_slo_threshold_qps(steady_turn_pts, threshold_pct=80.0),
+            "turn_max_sustainable_qps_90pct": interpolate_slo_threshold_qps(steady_turn_pts, threshold_pct=90.0),
             "turn_max_sustainable_qps_zero_oom_80pct": interpolate_slo_threshold_qps(
-                steady_turn_zero_oom_pts, threshold_pct=80.0, require_zero_oom=True
+                turn_zoom, threshold_pct=80.0, require_zero_oom=True
             ),
             "turn_max_sustainable_qps_zero_oom_90pct": interpolate_slo_threshold_qps(
-                steady_turn_zero_oom_pts, threshold_pct=90.0, require_zero_oom=True
+                turn_zoom, threshold_pct=90.0, require_zero_oom=True
             ),
-            "turn_max_grid_qps_80pct": round(turn_grid_80, 3),
-            "turn_max_grid_qps_90pct": round(turn_grid_90, 3),
-            "max_sustainable_qps_80pct": max_q_80,
-            "max_sustainable_qps_90pct": max_q_90,
+            "turn_max_grid_qps_80pct": round(max((q for q, a in steady_turn_pts if a >= 80.0), default=0.0), 3),
+            "turn_max_grid_qps_90pct": round(max((q for q, a in steady_turn_pts if a >= 90.0), default=0.0), 3),
+            "max_sustainable_qps_80pct": interpolate_slo_threshold_qps(steady_pts, threshold_pct=80.0),
+            "max_sustainable_qps_90pct": interpolate_slo_threshold_qps(steady_pts, threshold_pct=90.0),
             "max_sustainable_qps_zero_oom_80pct": interpolate_slo_threshold_qps(
-                steady_zero_oom_pts, threshold_pct=80.0, require_zero_oom=True
+                steady_zoom, threshold_pct=80.0, require_zero_oom=True
             ),
             "max_sustainable_qps_zero_oom_90pct": interpolate_slo_threshold_qps(
-                steady_zero_oom_pts, threshold_pct=90.0, require_zero_oom=True
+                steady_zoom, threshold_pct=90.0, require_zero_oom=True
             ),
             "full_window_max_sustainable_qps_80pct": interpolate_slo_threshold_qps(full_pts, threshold_pct=80.0),
             "full_window_max_sustainable_qps_90pct": interpolate_slo_threshold_qps(full_pts, threshold_pct=90.0),
-            "max_grid_qps_80pct": round(grid_80, 3),
-            "max_grid_qps_90pct": round(grid_90, 3),
+            "max_grid_qps_80pct": round(max((q for q, a in steady_pts if a >= 80.0), default=0.0), 3),
+            "max_grid_qps_90pct": round(max((q for q, a in steady_pts if a >= 90.0), default=0.0), 3),
             "min_steady_survival_rate_pct": min((c["steady_state_survival_pct"] for c in curve), default=100.0),
             "min_survival_rate_pct": min((c["survival_rate_pct"] for c in curve), default=100.0),
             "total_steady_oom_sessions": sum(c["steady_oom_sessions"] for c in curve),
@@ -377,6 +340,238 @@ def compute_sustainable_qps_summary(sweep_results: Sequence[dict[str, Any]]) -> 
             "slo_attainment_curve": curve,
         }
     return summary
+
+
+# ==================== Shared BAGEL Validation Helpers (Modules 1-4) ====================
+
+
+def bagel_strip_chat_markers(text: str) -> str:
+    clean = text.split("<|im_end|>")[0].split("<|im_start|>")[-1].strip()
+    return clean if clean else text.strip()
+
+
+def bagel_update_text_ctx(pipeline: Any, ctx: dict[str, Any], prompt: str, *, strip_markers: bool = False) -> None:
+    import torch
+
+    text = (bagel_strip_chat_markers(prompt) or prompt) if strip_markers else prompt
+    inp, new_lens, new_rope = pipeline.bagel.prepare_prompts(
+        curr_kvlens=ctx["kv_lens"],
+        curr_rope=ctx["ropes"],
+        prompts=[text],
+        tokenizer=pipeline.tokenizer,
+        new_token_ids=pipeline.new_token_ids,
+    )
+    inp = {k: (v.to(pipeline.device) if torch.is_tensor(v) else v) for k, v in inp.items()}
+    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        ctx["past_key_values"] = pipeline.bagel.forward_cache_update_text(ctx["past_key_values"], **inp)
+    ctx["kv_lens"], ctx["ropes"] = new_lens, new_rope
+
+
+def bagel_prepare_text_ctx(pipeline: Any, prompt: str, *, strip_markers: bool = False) -> dict[str, Any]:
+    from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
+
+    num_layers = pipeline.bagel.config.llm_config.num_hidden_layers
+    ctx: dict[str, Any] = {"kv_lens": [0], "ropes": [0], "past_key_values": NaiveCache(num_layers)}
+    bagel_update_text_ctx(pipeline, ctx, prompt, strip_markers=strip_markers)
+    return ctx
+
+
+def bagel_update_image_ctx_cpu_pil(
+    pipeline: Any,
+    ctx: dict[str, Any],
+    pil_img: Any,
+    *,
+    update_vae: bool = True,
+    update_vit: bool = True,
+    png_roundtrip: bool = False,
+    seed_vae: bool = False,
+) -> float:
+    """CPU PIL (optionally PNG round-trip) + VAE/ViT KV update; returns CPU prep overhead ms."""
+    import numpy as np
+    from PIL import Image
+    import torch
+
+    t0 = time.perf_counter()
+    if png_roundtrip:
+        buf = io.BytesIO()
+        pil_img.save(buf, format="PNG")
+        buf.seek(0)
+        reloaded = Image.open(buf).convert("RGB")
+    else:
+        reloaded = pil_img
+
+    def _vae_tf(img: Any) -> Any:
+        return (torch.from_numpy(np.array(img, copy=True)).float() / 127.5 - 1.0).permute(2, 0, 1)
+
+    def _vit_tf(img: Any) -> Any:
+        return pipeline.image_processor(images=img, return_tensors="pt").pixel_values[0]
+
+    curr_lens, curr_rope = ctx["kv_lens"], ctx["ropes"]
+    vae_inp = vit_inp = None
+    nl_vae, nr_vae = curr_lens, curr_rope
+    if update_vae:
+        vae_inp, nl_vae, nr_vae = pipeline.bagel.prepare_vae_images(
+            curr_kvlens=curr_lens, curr_rope=curr_rope, images=[reloaded], transforms=_vae_tf, new_token_ids=pipeline.new_token_ids
+        )
+        vae_inp = {k: (v.to(pipeline.device) if torch.is_tensor(v) else v) for k, v in vae_inp.items()}
+        curr_lens, curr_rope = nl_vae, nr_vae
+
+    nl_vit, nr_vit = curr_lens, curr_rope
+    if update_vit:
+        vit_inp, nl_vit, nr_vit = pipeline.bagel.prepare_vit_images(
+            curr_kvlens=curr_lens, curr_rope=curr_rope, images=[reloaded], transforms=_vit_tf, new_token_ids=pipeline.new_token_ids
+        )
+        vit_inp = {k: (v.to(pipeline.device) if torch.is_tensor(v) else v) for k, v in vit_inp.items()}
+    cpu_prep_ms = (time.perf_counter() - t0) * 1000.0
+
+    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        if update_vae and vae_inp is not None:
+            if seed_vae:
+                vae_seed = 10007 + (int(ctx["ropes"][0]) if ctx.get("ropes") else 0)
+                torch.manual_seed(vae_seed)
+                if torch.cuda.is_available():
+                    torch.cuda.manual_seed_all(vae_seed)
+            ctx["past_key_values"] = pipeline.bagel.forward_cache_update_vae(pipeline.vae, ctx["past_key_values"], **vae_inp)
+            ctx["kv_lens"], ctx["ropes"] = nl_vae, nr_vae
+        if update_vit and vit_inp is not None:
+            ctx["past_key_values"] = pipeline.bagel.forward_cache_update_vit(ctx["past_key_values"], **vit_inp)
+            ctx["kv_lens"], ctx["ropes"] = nl_vit, nr_vit
+    return cpu_prep_ms
+
+
+def bagel_run_dit_generate(
+    pipeline: Any,
+    main_ctx: dict[str, Any],
+    cfg_text_ctx: dict[str, Any] | None,
+    cfg_img_ctx: dict[str, Any] | None,
+    prompt: str,
+    *,
+    steps: int = 20,
+    seed: int = 52,
+    height: int = 512,
+    width: int = 512,
+    sync_before: bool = True,
+    sync_after: bool = True,
+    pager: Any | None = None,
+    prefetch_all: bool = True,
+    decode_gpu_u8: bool = False,
+) -> tuple[Any, float, Any]:
+    """Run BAGEL DiT generation with optional TriPool pager or GPU u8 loopback decode."""
+    from PIL import Image
+    import torch
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    sampling = OmniDiffusionSamplingParams(
+        height=height,
+        width=width,
+        num_inference_steps=steps,
+        seed=seed,
+        extra_args={
+            "cfg_text_scale": 4.0,
+            "cfg_img_scale": 1.5,
+            "cfg_interval": [0.4, 1.0],
+            "cfg_renorm_type": "global",
+            "cfg_renorm_min": 0.0,
+            "timestep_shift": 3.0,
+        },
+    )
+    sampling.past_key_values = main_ctx["past_key_values"]
+    sampling.kv_metadata = {"ropes": main_ctx["ropes"], "image_shape": [height, width]}
+    if cfg_text_ctx is not None and cfg_text_ctx["past_key_values"].key_cache[0] is not None:
+        sampling.cfg_text_past_key_values = cfg_text_ctx["past_key_values"]
+        sampling.cfg_text_kv_metadata = {"ropes": cfg_text_ctx["ropes"], "image_shape": [height, width]}
+    if cfg_img_ctx is not None and cfg_img_ctx["past_key_values"].key_cache[0] is not None:
+        sampling.cfg_img_past_key_values = cfg_img_ctx["past_key_values"]
+        sampling.cfg_img_kv_metadata = {"ropes": cfg_img_ctx["ropes"], "image_shape": [height, width]}
+
+    if sync_before:
+        torch.cuda.synchronize(pipeline.device)
+
+    with torch.inference_mode():
+        if pager is not None or decode_gpu_u8:
+            if pager is None:
+                t0 = time.perf_counter()
+            prep = pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling, prepare_only=True)
+            gp, img_shape = prep["gen_params"], prep["image_shape"]
+            if pager is not None:
+                torch.cuda.synchronize(pipeline.device)
+                t0 = time.perf_counter()
+
+            def _exec_dit() -> Any:
+                with torch.autocast(
+                    device_type=pipeline.device.type,
+                    enabled=pipeline.device.type != "cpu",
+                    dtype=pipeline.od_config.dtype,
+                ):
+                    latents, *_ = pipeline.bagel.generate_image(
+                        past_key_values=prep["gen_context"]["past_key_values"],
+                        cfg_text_past_key_values=prep["cfg_text_context"]["past_key_values"],
+                        cfg_img_past_key_values=prep["cfg_img_context"]["past_key_values"],
+                        num_timesteps=gp.num_timesteps,
+                        timestep_shift=gp.timestep_shift,
+                        cfg_text_scale=gp.cfg_text_scale,
+                        cfg_img_scale=gp.cfg_img_scale,
+                        cfg_interval=gp.cfg_interval,
+                        cfg_renorm_min=gp.cfg_renorm_min,
+                        cfg_renorm_type=gp.cfg_renorm_type,
+                        **prep["generation_input"],
+                        cfg_text_packed_position_ids=prep["cfg_text_packed_position_ids"],
+                        cfg_img_packed_position_ids=prep["cfg_img_packed_position_ids"],
+                        return_trajectory_latents=False,
+                        scheduler=pipeline.scheduler,
+                        scheduler_kwargs=pipeline.scheduler_kwargs,
+                    )
+                return latents[0]
+
+            if pager is not None:
+                with pager.generation_mode(prefetch_all=prefetch_all):
+                    lat0 = _exec_dit()
+            else:
+                lat0 = _exec_dit()
+
+            if decode_gpu_u8:
+                from morphserve.kernels import decode_latent_to_u8_gpu
+
+                img_u8 = decode_latent_to_u8_gpu(pipeline.bagel, pipeline.vae, lat0, img_shape)
+                if sync_after:
+                    torch.cuda.synchronize(pipeline.device)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                pil_img = Image.fromarray(img_u8.permute(1, 2, 0).contiguous().cpu().numpy())
+                return pil_img, elapsed_ms, img_u8
+
+            out = pipeline._build_image_output(lat0, img_shape)
+            if sync_after:
+                torch.cuda.synchronize(pipeline.device)
+            return out.output["payload"]["image"], (time.perf_counter() - t0) * 1000.0, None
+
+        t0 = time.perf_counter()
+        out = pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling)
+    if sync_after:
+        torch.cuda.synchronize(pipeline.device)
+    return out.output["payload"]["image"], (time.perf_counter() - t0) * 1000.0, None
+
+
+def bagel_generate_ar_text(pipeline: Any, ctx: dict[str, Any], max_tokens: int = 32) -> str:
+    import torch
+
+    from morphserve.kernels import cow_fork_context
+
+    ctx_copy = cow_fork_context(ctx)
+    start_inp = pipeline.bagel.prepare_start_tokens(ctx_copy["kv_lens"], ctx_copy["ropes"], pipeline.new_token_ids)
+    start_inp = {k: (v.to(pipeline.device) if torch.is_tensor(v) else v) for k, v in start_inp.items()}
+    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+        tok_ids = pipeline.bagel.generate_text(
+            past_key_values=ctx_copy["past_key_values"],
+            max_length=max_tokens,
+            do_sample=False,
+            temperature=0.0,
+            end_token_id=pipeline.new_token_ids["eos_token_id"],
+            **start_inp,
+        )
+    return pipeline.tokenizer.decode(tok_ids[:, 0].tolist())
+
+
+# ==================== BenchmarkRunner Lifecycle Coordinator ====================
 
 
 @dataclass
@@ -445,14 +640,13 @@ class ActiveBenchmarkSession:
             save_outputs_dir=save_outputs_dir,
             run_options=run_options,
         )
-        compact = compact_report_dict(
+        return rep, compact_report_dict(
             rep,
             max_error_samples=max_error_samples,
             include_cdf_outcomes=include_cdf_outcomes,
             include_failed_sessions=include_failed_sessions,
             init_info=self.init_info if attach_init_shmem else None,
         )
-        return rep, compact
 
 
 class BenchmarkRunner:
@@ -479,17 +673,12 @@ class BenchmarkRunner:
         tmp_root = self.tmp_root_base / tmp_tag
         fleet = self.fleet_factory(policy) if self.fleet_factory is not None else None
         if self.engine_factory is not None:
-            return self.engine_factory(
-                policy=policy,
-                model_dir=self.model_dir,
-                bench_root=self.bench_root,
-                tmp_root=tmp_root,
-                fleet=fleet,
-                topology=self.topology,
-            )
-        from morphserve.engine import MorphServeClusterEngine
+            factory = self.engine_factory
+        else:
+            from morphserve.engine import MorphServeClusterEngine
 
-        return MorphServeClusterEngine(
+            factory = MorphServeClusterEngine
+        return factory(
             policy=policy,
             model_dir=self.model_dir,
             bench_root=self.bench_root,
@@ -499,19 +688,15 @@ class BenchmarkRunner:
         )
 
     @contextmanager
-    def session(
-        self,
-        policy: EnginePolicyConfig,
-        *,
-        tmp_tag: str,
-    ) -> Iterator[ActiveBenchmarkSession]:
+    def session(self, policy: EnginePolicyConfig, *, tmp_tag: str) -> Iterator[ActiveBenchmarkSession]:
         """Start one `MorphServeClusterEngine`, yield an `ActiveBenchmarkSession`, and guarantee teardown + GC."""
         engine = self._create_engine(policy, tmp_tag=tmp_tag)
         t0 = time.perf_counter()
         try:
             init_info = engine.start() or {}
-            startup_s = round(time.perf_counter() - t0, 2)
-            yield ActiveBenchmarkSession(engine=engine, init_info=dict(init_info), startup_seconds=startup_s)
+            yield ActiveBenchmarkSession(
+                engine=engine, init_info=dict(init_info), startup_seconds=round(time.perf_counter() - t0, 2)
+            )
         finally:
             engine.shutdown()
             gc.collect()
@@ -556,10 +741,17 @@ __all__ = [
     "ActiveBenchmarkSession",
     "BenchmarkRunner",
     "SuiteRunSpec",
+    "bagel_generate_ar_text",
+    "bagel_prepare_text_ctx",
+    "bagel_run_dit_generate",
+    "bagel_strip_chat_markers",
+    "bagel_update_image_ctx_cpu_pil",
+    "bagel_update_text_ctx",
     "compact_report_dict",
     "compute_phase_breakdown",
     "compute_quadrant_breakdown",
     "compute_sustainable_qps_summary",
+    "destroy_dist_if_initialized",
     "effective_steady_window_s",
     "interpolate_slo_threshold_qps",
     "load_main_mix_suite",
@@ -568,4 +760,5 @@ __all__ = [
     "parse_csv_strings",
     "resolve_default_main_suite_path",
     "resolve_sources_dir",
+    "write_json_report",
 ]

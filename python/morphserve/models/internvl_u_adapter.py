@@ -551,16 +551,18 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
 
     @contextmanager
     def _vlm_execution_scope(self):
-        if self.vlm_naive_offloader is not None:
-            if self.naive_offloader is not None and self.naive_offloader.is_resident:
-                self.naive_offloader.drop_from_gpu(force=True)
-            if not self.vlm_naive_offloader.is_resident:
+        vlm_off = getattr(self, "vlm_naive_offloader", None)
+        if vlm_off is not None:
+            dit_off = getattr(self, "naive_offloader", None)
+            if dit_off is not None and dit_off.is_resident:
+                dit_off.drop_from_gpu(force=True)
+            if not vlm_off.is_resident:
                 if self._is_cuda_device():
                     import torch
 
                     gc.collect()
                     torch.cuda.empty_cache()
-                self.vlm_naive_offloader.swap_in_sync()
+                vlm_off.swap_in_sync()
                 self._update_hwm()
             yield
             return

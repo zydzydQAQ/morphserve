@@ -1263,8 +1263,8 @@ void test_performance_atlas_3d_and_fallbacks() {
     // Hot-busy tight-MoT migration hysteresis: two hot GPUs (alpha=1.0) with a noisy 400 ms queue delta
     // must NOT ship a 400 MiB KV cache between busy peers, whereas an idle peer or a 3000 ms delta still ships.
     std::map<int, WorkerState> ws_hyst;
-    WorkerState wh0{0, "hybrid", 1.0, 5400.0, 0, 8LL * kGiB, 1, false, 0, ""};
-    WorkerState wh1{1, "hybrid", 1.0, 5000.0, 0, 8LL * kGiB, 1, false, 0, ""};
+    WorkerState wh0{0, "hybrid", 1.0, 5400.0, 0, 8LL * kGiB, 1, false, 0, 0, 0.0, ""};
+    WorkerState wh1{1, "hybrid", 1.0, 5000.0, 0, 8LL * kGiB, 1, false, 0, 0, 0.0, ""};
     ws_hyst[0] = wh0;
     ws_hyst[1] = wh1;
     CPTGRequestSpec req_hyst;

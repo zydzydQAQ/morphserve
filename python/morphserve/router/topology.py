@@ -145,10 +145,9 @@ class OperatorLatencyProfile:
 @lru_cache(maxsize=1)
 def default_operator_profile() -> OperatorLatencyProfile:
     """Return the cached C++ authoritative default `OperatorLatencyProfile`."""
-    from morphserve._core import call_json, get_core_lib
+    from morphserve._core import control_rpc
 
-    L = get_core_lib()
-    return OperatorLatencyProfile.from_dict(call_json(L, L.ms_topology_default_operator_profile_json))
+    return OperatorLatencyProfile.from_dict(control_rpc("topology.default_op_profile"))
 
 
 @dataclass(frozen=True)
@@ -304,10 +303,9 @@ class ClusterTopologyProfile:
     @classmethod
     def a100_pcie_8gpu_default(cls) -> "ClusterTopologyProfile":
         """Measured Job-0c ground-truth profile for 8x NVIDIA A100-PCIE-40GB fetched from C++."""
-        from morphserve._core import call_json, get_core_lib
+        from morphserve._core import control_rpc
 
-        L = get_core_lib()
-        return cls.from_dict(call_json(L, L.ms_topology_a100_default_json))
+        return cls.from_dict(control_rpc("topology.a100_default"))
 
     @classmethod
     def from_multinode_measurements(
@@ -324,7 +322,7 @@ class ClusterTopologyProfile:
         inter_handoff_ms: float | None = None,
     ) -> "ClusterTopologyProfile":
         """Construct a 3-tier multi-node topology profile via C++ `ClusterTopologyProfile`."""
-        from morphserve._core import call_json, get_core_lib
+        from morphserve._core import control_rpc
 
         if solo_h2d_bw is None or agg_h2d_bw is None or intra_handoff_ms is None or inter_handoff_ms is None:
             base = cls.a100_pcie_8gpu_default()
@@ -334,31 +332,30 @@ class ClusterTopologyProfile:
             intra_handoff_ms = base.intra_node_handoff_ms if intra_handoff_ms is None else intra_handoff_ms
             inter_handoff_ms = base.inter_node_handoff_ms if inter_handoff_ms is None else inter_handoff_ms
 
-        L = get_core_lib()
         return cls.from_dict(
-            call_json(
-                L,
-                L.ms_topology_multinode_json,
-                int(world_size),
-                int(gpus_per_node),
-                float(intra_bw),
-                float(socket_bw),
-                float(inter_bw),
-                float(solo_h2d_bw),
-                float(agg_h2d_bw),
-                gpu_name.encode("utf-8"),
-                float(intra_handoff_ms),
-                float(inter_handoff_ms),
+            control_rpc(
+                "topology.multinode",
+                {
+                    "world_size": int(world_size),
+                    "gpus_per_node": int(gpus_per_node),
+                    "intra_bw": float(intra_bw),
+                    "socket_bw": float(socket_bw),
+                    "inter_bw": float(inter_bw),
+                    "solo_h2d_bw": float(solo_h2d_bw),
+                    "agg_h2d_bw": float(agg_h2d_bw),
+                    "gpu_name": str(gpu_name),
+                    "intra_handoff_ms": float(intra_handoff_ms),
+                    "inter_handoff_ms": float(inter_handoff_ms),
+                },
             )
         )
 
     @classmethod
     def from_job0c_report(cls, path: Path) -> "ClusterTopologyProfile":
         """Construct a topology profile from a Phase-0 Job-0c `topo-8gpu-report.json` via C++."""
-        from morphserve._core import call_json, get_core_lib
+        from morphserve._core import control_rpc
 
-        L = get_core_lib()
-        return cls.from_dict(call_json(L, L.ms_topology_from_job0c_json, str(Path(path)).encode("utf-8")))
+        return cls.from_dict(control_rpc("topology.from_job0c", {"path": str(Path(path))}))
 
 
 def default_topology_for(num_gpus: int, gpus_per_node: int = 8) -> ClusterTopologyProfile:

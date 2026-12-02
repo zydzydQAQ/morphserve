@@ -19,67 +19,67 @@ inline int pos_mod(int x, int m) noexcept {
     return (r < 0) ? (r + m) : r;
 }
 
+template <typename MapT, typename ValT>
+ValT map_get(const MapT& m, int key, ValT def) {
+    auto it = m.find(key);
+    return (it != m.end()) ? it->second : def;
+}
+
+std::string infer_model_family(const CPTGRequestSpec& req) {
+    return !req.model_family.empty()
+               ? req.model_family
+               : (req.architecture == "bridge_mllm_dit" ? "internvl_u" : "bagel");
+}
+
+double stretched_queue_wait_ms(
+    const CPTGRequestSpec& req,
+    const WorkerState& w,
+    const std::string& cost_model_mode,
+    const PerformanceAtlas& atlas) {
+    const double stretch =
+        (cost_model_mode == "atlas_3d" && w.colocated_ar_b > 0)
+            ? atlas.dit_step_stretch_factor(infer_model_family(req), req.resolution, w.colocated_ar_b)
+            : 1.0;
+    const double one_dit_ms = std::max(0.0, req.dit_step1_ms * static_cast<double>(std::max(1, req.dit_total_steps)));
+    const double active_dit_ms = std::min(w.queue_wait_ms, one_dit_ms);
+    return w.queue_wait_ms + active_dit_ms * std::max(0.0, stretch - 1.0);
+}
+
+int tier_rank_for(const ClusterTopologyProfile& topo, int src_gpu, int dst_gpu) {
+    const std::string t = topo.fabric_tier(src_gpu, dst_gpu);
+    if (t == "intra_half") return 0;
+    if (t == "inter_socket") return 1;
+    if (t == "inter_node") return 2;
+    return 3;
+}
+
 int select_static_gen_gpu_unlocked(
     const ClusterTopologyProfile& topo,
     const std::string& routing_mode,
-    const std::vector<int>& static_und_ranks,
     const std::vector<int>& static_gen_ranks,
     int src_und_gpu,
     const std::map<int, WorkerState>& w_map,
     const std::map<int, bool>& gpu_busy,
     int64_t required_kv_bytes) {
-    (void)static_und_ranks;
-    if (static_gen_ranks.empty()) {
-        return src_und_gpu;
-    }
-
+    if (static_gen_ranks.empty()) return src_und_gpu;
     const int64_t need_b = std::max<int64_t>(64LL * kMiB, required_kv_bytes);
     const double state_b = static_cast<double>(std::max<int64_t>(1LL * kMiB, required_kv_bytes));
-    auto tier_rank = [&](int g) -> int {
-        const std::string t = topo.fabric_tier(src_und_gpu, g);
-        if (t == "intra_half") return 0;
-        if (t == "inter_socket") return 1;
-        if (t == "inter_node") return 2;
-        return 3;
-    };
-    auto is_busy = [&](int g) -> bool {
-        auto bit = gpu_busy.find(g);
-        return (bit != gpu_busy.end()) ? bit->second : false;
-    };
+    const bool is_shm = (routing_mode == "twostage_shm");
 
     std::vector<int> cands = static_gen_ranks;
-    if (routing_mode == "twostage_shm") {
-        // Fair baseline: load-balance across ALL static_gen_ranks (preferring same-node SHM,
-        // sufficient free KV, lowest queue wait, and idle ranks) instead of hardcoded 2k->2k+1 pairing.
-        std::sort(cands.begin(), cands.end(), [&](int a, int b) {
-            auto key_of = [&](int g) {
-                const auto& wg = w_map.at(g);
-                return std::make_tuple(
-                    topo.same_node(src_und_gpu, g) ? 0 : 1,
-                    wg.kv_free_bytes >= need_b ? 0 : 1,
-                    round_3(wg.queue_wait_ms),
-                    is_busy(g),
-                    tier_rank(g),
-                    g);
-            };
-            return key_of(a) < key_of(b);
-        });
-        return cands.front();
-    }
-
     std::sort(cands.begin(), cands.end(), [&](int a, int b) {
         auto key_of = [&](int g) {
+            const auto& wg = w_map.at(g);
+            const int same_n = topo.same_node(src_und_gpu, g) ? 0 : 1;
+            const int kv_ok = wg.kv_free_bytes >= need_b ? 0 : 1;
+            const bool busy = map_get(gpu_busy, g, false);
+            const int tr = tier_rank_for(topo, src_und_gpu, g);
+            if (is_shm) {
+                return std::make_tuple(same_n, kv_ok, round_3(wg.queue_wait_ms), busy ? 1 : 0, tr, g);
+            }
             const double bw = std::max(0.5, topo.effective_p2p_gbps(src_und_gpu, g));
             const double t_ship = (state_b / 1e9) / bw * 1000.0 + topo.handoff_ms(src_und_gpu, g);
-            const auto& wg = w_map.at(g);
-            const double tot_wait = round_3(t_ship + wg.queue_wait_ms);
-            return std::make_tuple(
-                topo.same_node(src_und_gpu, g) ? 0 : 1,
-                wg.kv_free_bytes >= need_b ? 0 : 1,
-                tot_wait,
-                tier_rank(g),
-                is_busy(g),
-                g);
+            return std::make_tuple(same_n, kv_ok, round_3(t_ship + wg.queue_wait_ms), tr, busy ? 1 : 0, g);
         };
         return key_of(a) < key_of(b);
     });
@@ -95,9 +95,6 @@ RouteDecision decide_unlocked(
     const auto& src_w = w_map.at(req.src_gpu);
     const auto [t_morph_ms, h2d_bw] = router.evaluate_path_b_morph_ms(req, src_w, now_ms);
 
-    // When the caller already exclusively holds `src_gpu`'s lock and can start locally with
-    // 0 ms wait, compute the zero-wait local morph cost so we NEVER discard a 0 ms held lock
-    // to jump into a busy peer's queue, while still offloading to truly idle peers (<= 1 ms).
     double t_morph_zero_wait_ms = t_morph_ms;
     if (req.src_lock_held) {
         WorkerState src_zero = src_w;
@@ -109,41 +106,32 @@ RouteDecision decide_unlocked(
     double best_ship_ms = std::numeric_limits<double>::infinity();
     double best_p2p_bw = 0.0;
     bool best_ship_wins = false;
-    int best_any_dst = req.src_gpu;
     double best_any_ship_ms = std::numeric_limits<double>::infinity();
 
     for (int cand_id : topo.peer_candidates(req.src_gpu, true)) {
         auto it = w_map.find(cand_id);
         if (it == w_map.end()) continue;
         const auto [t_ship, bw_p2p] = router.evaluate_path_a_ship_ms(req, src_w, it->second, now_ms);
-        if (t_ship < best_any_ship_ms) {
-            best_any_ship_ms = t_ship;
-            best_any_dst = cand_id;
-        }
+        if (t_ship < best_any_ship_ms) best_any_ship_ms = t_ship;
+
         const bool peer_idle = (it->second.queue_wait_ms <= 1.0);
-        const bool src_has_real_backlog = (src_w.queue_wait_ms > 500.0);
+        const bool src_has_backlog = (src_w.queue_wait_ms > 500.0);
         const double local_threshold_ms =
-            (req.src_lock_held && !(peer_idle && src_has_real_backlog)) ? t_morph_zero_wait_ms : t_morph_ms;
-        // Hysteresis for large tight-MoT KV migration between two already-hot busy GPUs:
-        // avoid thrashing NCCL pack/unpack and staging memory for small queue-estimate noise when
-        // neither GPU saves an expert morph (`src_alpha >= 0.99`), while keeping zero hysteresis for
-        // idle peers, cold-expert morph avoidance (`src_alpha < 0.99`), and compact bridge shipping.
+            (req.src_lock_held && !(peer_idle && src_has_backlog)) ? t_morph_zero_wait_ms : t_morph_ms;
         const bool hot_busy_large_kv =
-            (req.architecture == "tight_mot") &&
-            (src_w.expert_alpha >= 0.99) &&
-            (!peer_idle) &&
-            (req.effective_state_bytes() > 64LL * kMiB);
-        const double migration_hysteresis_ms = hot_busy_large_kv ? 2000.0 : 0.0;
-        if (t_ship + migration_hysteresis_ms < local_threshold_ms && t_ship < best_ship_ms) {
+            (req.architecture == "tight_mot") && (src_w.expert_alpha >= 0.99) &&
+            (!peer_idle) && (req.effective_state_bytes() > 64LL * kMiB);
+        const double hysteresis_ms = hot_busy_large_kv ? 2000.0 : 0.0;
+        if (t_ship + hysteresis_ms < local_threshold_ms && t_ship < best_ship_ms) {
             best_ship_ms = t_ship;
             best_dst = cand_id;
             best_p2p_bw = bw_p2p;
             best_ship_wins = true;
         }
     }
-    (void)best_any_dst;
 
     const double state_mib = round_2(static_cast<double>(req.effective_state_bytes()) / static_cast<double>(kMiB));
+    const double reported_morph_ms = req.src_lock_held ? t_morph_zero_wait_ms : t_morph_ms;
     char reason_buf[256];
     if (best_ship_wins) {
         const std::string tier = topo.fabric_tier(req.src_gpu, best_dst);
@@ -156,22 +144,12 @@ RouteDecision decide_unlocked(
             hop_label.c_str(),
             state_mib,
             best_ship_ms,
-            req.src_lock_held ? t_morph_zero_wait_ms : t_morph_ms);
+            reported_morph_ms);
         return RouteDecision{
-            req.req_id,
-            "state_ship",
-            req.src_gpu,
-            best_dst,
-            best_ship_ms,
-            req.src_lock_held ? t_morph_zero_wait_ms : t_morph_ms,
-            best_ship_ms,
-            best_p2p_bw,
-            state_mib,
-            reason_buf,
-            tier};
+            req.req_id, "state_ship", req.src_gpu, best_dst, best_ship_ms, reported_morph_ms,
+            best_ship_ms, best_p2p_bw, state_mib, reason_buf, tier};
     }
 
-    const double reported_morph_ms = req.src_lock_held ? t_morph_zero_wait_ms : t_morph_ms;
     std::snprintf(
         reason_buf,
         sizeof(reason_buf),
@@ -181,24 +159,15 @@ RouteDecision decide_unlocked(
         reported_morph_ms,
         best_any_ship_ms);
     return RouteDecision{
-        req.req_id,
-        "in_place_morph",
-        req.src_gpu,
-        req.src_gpu,
+        req.req_id, "in_place_morph", req.src_gpu, req.src_gpu,
         (best_any_ship_ms < 1e12) ? best_any_ship_ms : -1.0,
-        reported_morph_ms,
-        reported_morph_ms,
-        h2d_bw,
-        state_mib,
-        reason_buf,
-        "in_place"};
+        reported_morph_ms, reported_morph_ms, h2d_bw, state_mib, reason_buf, "in_place"};
 }
 
 std::pair<RouteDecision, std::string> plan_transition_unlocked(
     const DualPathMorphRouter& router,
     const ClusterTopologyProfile& topo,
     const std::string& routing_mode,
-    const std::vector<int>& static_und_ranks,
     const std::vector<int>& static_gen_ranks,
     const CPTGRequestSpec& req,
     const std::map<int, WorkerState>& w_map,
@@ -213,28 +182,15 @@ std::pair<RouteDecision, std::string> plan_transition_unlocked(
 
     if (routing_mode == "static_nccl_fission" || routing_mode == "twostage_shm") {
         const int dst_gpu = select_static_gen_gpu_unlocked(
-            topo,
-            routing_mode,
-            static_und_ranks,
-            static_gen_ranks,
-            req.src_gpu,
-            w_map,
-            gpu_busy,
-            req.effective_state_bytes());
+            topo, routing_mode, static_gen_ranks, req.src_gpu, w_map, gpu_busy, req.effective_state_bytes());
         const std::string ship_mode = (routing_mode == "static_nccl_fission") ? "nccl_static" : "shm_static";
         const double bw = topo.effective_p2p_gbps(req.src_gpu, dst_gpu);
         const double t_ship =
             (static_cast<double>(req.effective_state_bytes()) / 1e9) / std::max(0.5, bw) * 1000.0 +
             topo.handoff_ms(req.src_gpu, dst_gpu);
         RouteDecision dec{
-            req.req_id,
-            "state_ship",
-            req.src_gpu,
-            dst_gpu,
-            round_3(t_ship),
-            std::numeric_limits<double>::infinity(),
-            round_3(t_ship),
-            round_3(bw),
+            req.req_id, "state_ship", req.src_gpu, dst_gpu, round_3(t_ship),
+            std::numeric_limits<double>::infinity(), round_3(t_ship), round_3(bw),
             round_2(static_cast<double>(req.effective_state_bytes()) / static_cast<double>(kMiB)),
             "static " + routing_mode + " " + std::to_string(req.src_gpu) + "->" + std::to_string(dst_gpu),
             topo.fabric_tier(req.src_gpu, dst_gpu)};
@@ -244,29 +200,18 @@ std::pair<RouteDecision, std::string> plan_transition_unlocked(
     const int dst_gpu = req.src_gpu;
     const double q_ms = round_3(w_map.at(dst_gpu).queue_wait_ms);
     RouteDecision dec{
-        req.req_id,
-        "in_place_morph",
-        req.src_gpu,
-        dst_gpu,
-        -1.0,
-        q_ms,
-        q_ms,
+        req.req_id, "in_place_morph", req.src_gpu, dst_gpu, -1.0, q_ms, q_ms,
         topo.solo_h2d_gbps(dst_gpu),
         round_2(static_cast<double>(req.effective_state_bytes()) / static_cast<double>(kMiB)),
-        "sticky " + routing_mode + " on gpu " + std::to_string(dst_gpu),
-        "in_place"};
+        "sticky " + routing_mode + " on gpu " + std::to_string(dst_gpu), "in_place"};
     return {std::move(dec), "none"};
 }
 
 }  // namespace
 
 int64_t CPTGRequestSpec::effective_state_bytes() const {
-    if (architecture == "bridge_mllm_dit") {
-        return (bridge_bytes > 0) ? bridge_bytes : kv_bytes;
-    }
-    if (architecture == "tight_mot") {
-        return kv_bytes;
-    }
+    if (architecture == "bridge_mllm_dit") return (bridge_bytes > 0) ? bridge_bytes : kv_bytes;
+    if (architecture == "tight_mot") return kv_bytes;
     throw std::invalid_argument("unsupported CPTG architecture: " + architecture);
 }
 
@@ -396,18 +341,14 @@ std::map<int, WorkerState> DualPathMorphRouter::init_workers(
     last_telemetry_seq_.clear();
     worker_states_.clear();
     for (int g = 0; g < num_gpus; ++g) {
-        auto kit = kv_free_bytes.find(g);
-        const int64_t raw_b = (kit != kv_free_bytes.end()) ? std::max<int64_t>(0, kit->second) : (16LL * kGiB);
-        auto ait = initial_alphas.find(g);
-        const double alpha = (ait != initial_alphas.end()) ? ait->second : 1.0;
+        const int64_t raw_b = std::max<int64_t>(0, map_get(kv_free_bytes, g, 16LL * kGiB));
         raw_kv_free_bytes_[g] = raw_b;
         inflight_kv_reserved_bytes_[g] = 0;
         last_telemetry_seq_[g] = -1;
         WorkerState ws;
         ws.gpu_id = g;
         ws.role = role_of ? role_of(g) : "hybrid";
-        ws.expert_alpha = alpha;
-        ws.queue_wait_ms = 0.0;
+        ws.expert_alpha = map_get(initial_alphas, g, 1.0);
         ws.kv_free_bytes = raw_b;
         worker_states_[g] = std::move(ws);
     }
@@ -459,62 +400,43 @@ void DualPathMorphRouter::update_worker_telemetry(
     std::lock_guard<std::mutex> lock(mu_);
     auto& w_map = ext_workers ? *ext_workers : worker_states_;
     auto it = w_map.find(gpu_id);
-    if (it == w_map.end()) {
-        return;
-    }
+    if (it == w_map.end()) return;
     if (telemetry_seq.has_value()) {
-        const int64_t prev_seq = last_telemetry_seq_.count(gpu_id) ? last_telemetry_seq_[gpu_id] : -1;
-        if (*telemetry_seq < prev_seq) {
-            return;
-        }
+        if (*telemetry_seq < map_get(last_telemetry_seq_, gpu_id, int64_t{-1})) return;
         last_telemetry_seq_[gpu_id] = *telemetry_seq;
     }
     if (expert_alpha.has_value()) {
-        const double prev_a = it->second.expert_alpha;
         const double new_a = *expert_alpha;
-        if (new_a < prev_a - 1e-4) {
-            it->second.post_evict = true;
-        } else if (new_a >= 0.999) {
-            it->second.post_evict = false;
-        }
+        if (new_a < it->second.expert_alpha - 1e-4) it->second.post_evict = true;
+        else if (new_a >= 0.999) it->second.post_evict = false;
         it->second.expert_alpha = new_a;
     }
     if (kv_free_bytes.has_value()) {
         const int64_t raw_b = std::max<int64_t>(0, *kv_free_bytes);
         raw_kv_free_bytes_[gpu_id] = raw_b;
-        const int64_t inf = inflight_kv_reserved_bytes_.count(gpu_id) ? inflight_kv_reserved_bytes_[gpu_id] : 0;
-        it->second.kv_free_bytes = std::max<int64_t>(0, raw_b - inf);
+        it->second.kv_free_bytes = std::max<int64_t>(0, raw_b - map_get(inflight_kv_reserved_bytes_, gpu_id, int64_t{0}));
     }
 }
 
 void DualPathMorphRouter::reserve_ar_queue(int gpu_id, double est_ar_ms) {
     const double delta = std::max(0.0, est_ar_ms);
-    if (delta <= 0.0) {
-        return;
-    }
+    if (delta <= 0.0) return;
     std::lock_guard<std::mutex> lock(mu_);
-    auto it = worker_states_.find(gpu_id);
-    if (it != worker_states_.end()) {
-        it->second.queue_wait_ms += delta;
-    }
+    if (auto it = worker_states_.find(gpu_id); it != worker_states_.end()) it->second.queue_wait_ms += delta;
 }
 
 void DualPathMorphRouter::release_ar_queue(int gpu_id, double est_ar_ms) {
     const double delta = std::max(0.0, est_ar_ms);
-    if (delta <= 0.0) {
-        return;
-    }
+    if (delta <= 0.0) return;
     std::lock_guard<std::mutex> lock(mu_);
-    auto it = worker_states_.find(gpu_id);
-    if (it != worker_states_.end()) {
+    if (auto it = worker_states_.find(gpu_id); it != worker_states_.end()) {
         it->second.queue_wait_ms = std::max(0.0, it->second.queue_wait_ms - delta);
     }
 }
 
 void DualPathMorphRouter::set_colocated_ar_count(int gpu_id, int count) {
     std::lock_guard<std::mutex> lock(mu_);
-    auto it = worker_states_.find(gpu_id);
-    if (it != worker_states_.end()) {
+    if (auto it = worker_states_.find(gpu_id); it != worker_states_.end()) {
         it->second.colocated_ar_b = std::max(0, count);
     }
 }
@@ -539,188 +461,90 @@ int DualPathMorphRouter::select_initial_gpu(
     const int64_t min_kv_b = 128LL * kMiB;
     const int cur = rr_cursor_;
 
-    auto is_busy = [&](int g) -> bool {
-        auto it = gpu_busy.find(g);
-        return (it != gpu_busy.end()) ? it->second : false;
+    auto finish = [&](int chosen) -> int {
+        rr_cursor_ = (chosen + 1) % n;
+        return chosen;
     };
-    auto dit_cnt = [&](int g) -> int {
-        auto it = active_dit_ranks.find(g);
-        return (it != active_dit_ranks.end()) ? it->second : 0;
-    };
-    auto pre_cnt = [&](int g) -> int {
-        auto it = active_preemptions.find(g);
-        return (it != active_preemptions.end()) ? it->second : 0;
-    };
-    auto dit_crit = [&](int g) -> int {
-        auto it = active_dit_slo_critical.find(g);
-        return (it != active_dit_slo_critical.end() && it->second > 0) ? 1 : 0;
-    };
-    auto eff_queue_ms = [&](int g) -> double {
+    auto is_busy = [&](int g) { return map_get(gpu_busy, g, false); };
+    auto dit_cnt = [&](int g) { return map_get(active_dit_ranks, g, 0); };
+    auto pre_cnt = [&](int g) { return map_get(active_preemptions, g, 0); };
+    auto dit_crit = [&](int g) { return map_get(active_dit_slo_critical, g, 0) > 0 ? 1 : 0; };
+    auto eff_queue_ms = [&](int g) {
         const double raw_q = w_map.at(g).queue_wait_ms;
-        if (!feasible_queue_wait_ms.empty()) {
-            auto fit = feasible_queue_wait_ms.find(g);
-            if (fit != feasible_queue_wait_ms.end()) {
-                return std::max(0.0, fit->second) + 0.02 * std::max(0.0, raw_q);
-            }
+        if (auto fit = feasible_queue_wait_ms.find(g); fit != feasible_queue_wait_ms.end()) {
+            return std::max(0.0, fit->second) + 0.02 * std::max(0.0, raw_q);
         }
         return raw_q;
     };
-    auto ar_alpha_tier = [&](int g) -> int {
+    auto ar_alpha_tier = [&](int g) {
         const double alpha = w_map.at(g).expert_alpha;
-        if (architecture == "bridge_mllm_dit") {
-            // On co-paged InternVL-U (Regime B), post-VAE Decoder-hot ranks retain `dec_alpha ~ 0.25`
-            // while VLM weights are evicted (`vlm_alpha = 0.0`); only genuine VLM-hot ranks (`alpha <= 0.01`)
-            // belong in tier 0 so `ar_only` never triggers unnecessary 6 GiB VLM<->Decoder thrashing.
-            return (alpha <= 0.01) ? 0 : 1;
-        }
-        // On tight_mot (BAGEL), Und is always resident on every GPU; only genuinely KV-heavy
-        // GPUs (alpha <= 0.50) are specialized, while partial post-VAE dips (e.g. 0.75 vs 1.0)
-        // share tier 1 so idle ar_only arrivals spread uniformly via round-robin.
-        return (alpha <= 0.50) ? 0 : 1;
+        return (architecture == "bridge_mllm_dit") ? (alpha <= 0.01 ? 0 : 1) : (alpha <= 0.50 ? 0 : 1);
     };
-    auto dit_alpha_tier = [&](int g) -> int {
-        const double alpha = w_map.at(g).expert_alpha;
-        // Symmetric to `ar_alpha_tier`: on tight_mot (BAGEL), minor post-VAE alpha dips
-        // (e.g. 0.75-0.96 vs 1.0) incur near-zero exposed stall (<2 ms via layer-pipelined H2D);
-        // bucket alpha > 0.50 into tier 0 so idle dit_t2i / cot_then_dit arrivals spread uniformly
-        // via round-robin instead of piling onto 1-2 untouched alpha=1.0 GPUs.
-        return (alpha > 0.50) ? 0 : 1;
-    };
+    auto dit_alpha_tier = [&](int g) { return (w_map.at(g).expert_alpha > 0.50) ? 0 : 1; };
 
     if ((routing_mode == "twostage_shm" || routing_mode == "static_nccl_fission") && !static_und_ranks.empty()) {
         std::vector<int> cands = static_und_ranks;
         std::sort(cands.begin(), cands.end(), [&](int a, int b) {
-            const auto& wa = w_map.at(a);
-            const auto& wb = w_map.at(b);
-            auto ka = std::make_tuple(wa.kv_free_bytes >= min_kv_b ? 0 : 1, wa.queue_wait_ms, is_busy(a), pos_mod(a - cur, n));
-            auto kb = std::make_tuple(wb.kv_free_bytes >= min_kv_b ? 0 : 1, wb.queue_wait_ms, is_busy(b), pos_mod(b - cur, n));
-            return ka < kb;
+            auto key = [&](int g) {
+                const auto& w = w_map.at(g);
+                return std::make_tuple(w.kv_free_bytes >= min_kv_b ? 0 : 1, w.queue_wait_ms, is_busy(g), pos_mod(g - cur, n));
+            };
+            return key(a) < key(b);
         });
-        const int chosen = cands.front();
-        rr_cursor_ = (chosen + 1) % n;
-        return chosen;
+        return finish(cands.front());
     }
 
-    if (modality_plan == "ar_only") {
+    if (modality_plan == "ar_only" || modality_plan == "cot_then_dit") {
+        const bool is_ar_only = (modality_plan == "ar_only");
         std::vector<int> idle;
         for (int g = 0; g < n; ++g) {
             const auto& wg = w_map.at(g);
-            if (!is_busy(g) && wg.queue_wait_ms <= 1.0 && wg.kv_free_bytes >= min_kv_b) {
-                idle.push_back(g);
-            }
+            if (!is_busy(g) && wg.queue_wait_ms <= 1.0 && wg.kv_free_bytes >= min_kv_b) idle.push_back(g);
         }
         if (!idle.empty()) {
+            const bool prefer_high_alpha = (!is_ar_only && routing_mode == "dual_path" && architecture != "bridge_mllm_dit");
             std::sort(idle.begin(), idle.end(), [&](int a, int b) {
-                return std::make_tuple(ar_alpha_tier(a), pos_mod(a - cur, n)) <
-                       std::make_tuple(ar_alpha_tier(b), pos_mod(b - cur, n));
+                auto key = [&](int g) {
+                    const double prio = is_ar_only ? static_cast<double>(ar_alpha_tier(g))
+                                                   : (prefer_high_alpha ? static_cast<double>(dit_alpha_tier(g))
+                                                                        : w_map.at(g).expert_alpha);
+                    return std::make_tuple(prio, pos_mod(g - cur, n));
+                };
+                return key(a) < key(b);
             });
-            const int chosen = idle.front();
-            rr_cursor_ = (chosen + 1) % n;
-            return chosen;
+            return finish(idle.front());
         }
         if (preemption_mode != "non_preemptive") {
             std::vector<int> elig;
             for (int g = 0; g < n; ++g) {
-                if (pre_cnt(g) < max_preemptions_per_gpu && w_map.at(g).kv_free_bytes >= min_kv_b) {
-                    elig.push_back(g);
-                }
+                if (pre_cnt(g) < max_preemptions_per_gpu && w_map.at(g).kv_free_bytes >= min_kv_b) elig.push_back(g);
             }
             if (!elig.empty()) {
-                auto eff_ar_load = [&](int g) -> int {
+                auto eff_ar_load = [&](int g) {
                     const int q_depth = (dit_cnt(g) == 0)
                                             ? static_cast<int>(std::floor(std::max(0.0, w_map.at(g).queue_wait_ms) / 1800.0))
                                             : 0;
                     return pre_cnt(g) + q_depth;
                 };
-                auto crit_tier = [&](int g) -> int {
-                    const int ld = eff_ar_load(g);
-                    return (dit_crit(g) > 0 || ld >= 2) ? 1 : 0;
-                };
-                auto ar_q_tie = [&](int g) -> double {
-                    return (dit_cnt(g) == 0) ? round_3(w_map.at(g).queue_wait_ms) : 0.0;
-                };
                 std::sort(elig.begin(), elig.end(), [&](int a, int b) {
-                    return std::make_tuple(
-                               crit_tier(a),
-                               eff_ar_load(a),
-                               dit_cnt(a) > 0 ? 1 : 0,
-                               dit_crit(a),
-                               ar_alpha_tier(a),
-                               ar_q_tie(a),
-                               pos_mod(a - cur, n)) <
-                           std::make_tuple(
-                               crit_tier(b),
-                               eff_ar_load(b),
-                               dit_cnt(b) > 0 ? 1 : 0,
-                               dit_crit(b),
-                               ar_alpha_tier(b),
-                               ar_q_tie(b),
-                               pos_mod(b - cur, n));
+                    auto key = [&](int g) {
+                        const int ld = eff_ar_load(g);
+                        const int crit = (dit_crit(g) > 0 || ld >= 2) ? 1 : 0;
+                        const double q_tie = is_ar_only
+                                                 ? ((dit_cnt(g) == 0) ? round_3(w_map.at(g).queue_wait_ms) : 0.0)
+                                                 : eff_queue_ms(g);
+                        return std::make_tuple(
+                            crit,
+                            ld,
+                            dit_cnt(g) > 0 ? 1 : 0,
+                            dit_crit(g),
+                            is_ar_only ? ar_alpha_tier(g) : 0,
+                            q_tie,
+                            pos_mod(g - cur, n));
+                    };
+                    return key(a) < key(b);
                 });
-                const int chosen = elig.front();
-                rr_cursor_ = (chosen + 1) % n;
-                return chosen;
-            }
-        }
-    }
-
-    if (modality_plan == "cot_then_dit") {
-        std::vector<int> idle;
-        for (int g = 0; g < n; ++g) {
-            const auto& wg = w_map.at(g);
-            if (!is_busy(g) && wg.queue_wait_ms <= 1.0 && wg.kv_free_bytes >= min_kv_b) {
-                idle.push_back(g);
-            }
-        }
-        if (!idle.empty()) {
-            const bool prefer_high_alpha = (routing_mode == "dual_path" && architecture != "bridge_mllm_dit");
-            std::sort(idle.begin(), idle.end(), [&](int a, int b) {
-                const double aa = prefer_high_alpha ? static_cast<double>(dit_alpha_tier(a)) : w_map.at(a).expert_alpha;
-                const double ab = prefer_high_alpha ? static_cast<double>(dit_alpha_tier(b)) : w_map.at(b).expert_alpha;
-                return std::make_tuple(aa, pos_mod(a - cur, n)) <
-                       std::make_tuple(ab, pos_mod(b - cur, n));
-            });
-            const int chosen = idle.front();
-            rr_cursor_ = (chosen + 1) % n;
-            return chosen;
-        }
-        if (preemption_mode != "non_preemptive") {
-            std::vector<int> elig;
-            for (int g = 0; g < n; ++g) {
-                if (pre_cnt(g) < max_preemptions_per_gpu && w_map.at(g).kv_free_bytes >= min_kv_b) {
-                    elig.push_back(g);
-                }
-            }
-            if (!elig.empty()) {
-                auto eff_ar_load = [&](int g) -> int {
-                    const int q_depth = (dit_cnt(g) == 0)
-                                            ? static_cast<int>(std::floor(std::max(0.0, w_map.at(g).queue_wait_ms) / 1800.0))
-                                            : 0;
-                    return pre_cnt(g) + q_depth;
-                };
-                auto crit_tier = [&](int g) -> int {
-                    const int ld = eff_ar_load(g);
-                    return (dit_crit(g) > 0 || ld >= 2) ? 1 : 0;
-                };
-                std::sort(elig.begin(), elig.end(), [&](int a, int b) {
-                    return std::make_tuple(
-                               crit_tier(a),
-                               eff_ar_load(a),
-                               dit_cnt(a) > 0 ? 1 : 0,
-                               dit_crit(a),
-                               eff_queue_ms(a),
-                               pos_mod(a - cur, n)) <
-                           std::make_tuple(
-                               crit_tier(b),
-                               eff_ar_load(b),
-                               dit_cnt(b) > 0 ? 1 : 0,
-                               dit_crit(b),
-                               eff_queue_ms(b),
-                               pos_mod(b - cur, n));
-                });
-                const int chosen = elig.front();
-                rr_cursor_ = (chosen + 1) % n;
-                return chosen;
+                return finish(elig.front());
             }
         }
     }
@@ -728,38 +552,28 @@ int DualPathMorphRouter::select_initial_gpu(
     std::vector<int> cands(static_cast<size_t>(n));
     for (int g = 0; g < n; ++g) cands[static_cast<size_t>(g)] = g;
     std::sort(cands.begin(), cands.end(), [&](int a, int b) {
-        const auto& wa = w_map.at(a);
-        const auto& wb = w_map.at(b);
-        double aa = 0.0;
-        double ab = 0.0;
-        double eff_qa = eff_queue_ms(a);
-        double eff_qb = eff_queue_ms(b);
-        if (routing_mode == "dual_path") {
-            // For `bridge_mllm_dit` (InternVL-U), `PREP_DIT` runs VLM first and ships a compact
-            // bridge via Path A to hot Decoder GPUs: prefer VLM-hot ranks (`alpha <= 0.01`) unless
-            // their queue wait exceeds the ~1.2s VLM<->Decoder morph cost (cancels identically on
-            // unconstrained Regime A where all GPUs have `alpha = 1.0`).
-            if (architecture == "bridge_mllm_dit") {
-                aa = wa.expert_alpha;
-                ab = wb.expert_alpha;
-                if (wa.expert_alpha > 0.01) eff_qa += 1200.0;
-                if (wb.expert_alpha > 0.01) eff_qb += 1200.0;
-            } else {
-                aa = static_cast<double>(dit_alpha_tier(a));
-                ab = static_cast<double>(dit_alpha_tier(b));
+        auto key = [&](int g) {
+            const auto& w = w_map.at(g);
+            double alpha_key = 0.0;
+            double eff_q = eff_queue_ms(g);
+            if (routing_mode == "dual_path") {
+                if (architecture == "bridge_mllm_dit") {
+                    alpha_key = w.expert_alpha;
+                    if (w.expert_alpha > 0.01) eff_q += 1200.0;
+                } else {
+                    alpha_key = static_cast<double>(dit_alpha_tier(g));
+                }
             }
-        }
-        return std::make_tuple(wa.kv_free_bytes >= min_kv_b ? 0 : 1, eff_qa, is_busy(a), aa, pos_mod(a - cur, n)) <
-               std::make_tuple(wb.kv_free_bytes >= min_kv_b ? 0 : 1, eff_qb, is_busy(b), ab, pos_mod(b - cur, n));
+            return std::make_tuple(w.kv_free_bytes >= min_kv_b ? 0 : 1, eff_q, is_busy(g), alpha_key, pos_mod(g - cur, n));
+        };
+        return key(a) < key(b);
     });
-    const int chosen = cands.front();
-    rr_cursor_ = (chosen + 1) % n;
-    return chosen;
+    return finish(cands.front());
 }
 
 int DualPathMorphRouter::select_static_gen_gpu(
     const std::string& routing_mode,
-    const std::vector<int>& static_und_ranks,
+    const std::vector<int>& /*static_und_ranks*/,
     const std::vector<int>& static_gen_ranks,
     int src_und_gpu,
     const std::map<int, WorkerState>* ext_workers,
@@ -768,7 +582,7 @@ int DualPathMorphRouter::select_static_gen_gpu(
     std::lock_guard<std::mutex> lock(mu_);
     const auto& w_map = ext_workers ? *ext_workers : worker_states_;
     return select_static_gen_gpu_unlocked(
-        topology_, routing_mode, static_und_ranks, static_gen_ranks, src_und_gpu, w_map, gpu_busy, required_kv_bytes);
+        topology_, routing_mode, static_gen_ranks, src_und_gpu, w_map, gpu_busy, required_kv_bytes);
 }
 
 int DualPathMorphRouter::select_oom_retry_gpu(
@@ -782,29 +596,18 @@ int DualPathMorphRouter::select_oom_retry_gpu(
     const auto& w_map = ext_workers ? *ext_workers : worker_states_;
     std::vector<int> cands;
     if ((routing_mode == "twostage_shm" || routing_mode == "static_nccl_fission") && !static_und_ranks.empty()) {
-        for (int g : static_und_ranks) {
-            if (g != failed_gpu) cands.push_back(g);
-        }
-        if (cands.empty()) {
-            return static_und_ranks.front();
-        }
+        for (int g : static_und_ranks) if (g != failed_gpu) cands.push_back(g);
+        if (cands.empty()) return static_und_ranks.front();
     } else {
-        for (int g = 0; g < num_gpus; ++g) {
-            if (g != failed_gpu) cands.push_back(g);
-        }
-        if (cands.empty()) {
-            return failed_gpu;
-        }
+        for (int g = 0; g < num_gpus; ++g) if (g != failed_gpu) cands.push_back(g);
+        if (cands.empty()) return failed_gpu;
     }
-    auto is_busy = [&](int g) -> bool {
-        auto bit = gpu_busy.find(g);
-        return (bit != gpu_busy.end()) ? bit->second : false;
-    };
     std::sort(cands.begin(), cands.end(), [&](int a, int b) {
-        const auto& wa = w_map.at(a);
-        const auto& wb = w_map.at(b);
-        return std::make_tuple(wa.kv_free_bytes >= 128LL * kMiB ? 0 : 1, wa.queue_wait_ms, is_busy(a), a) <
-               std::make_tuple(wb.kv_free_bytes >= 128LL * kMiB ? 0 : 1, wb.queue_wait_ms, is_busy(b), b);
+        auto key = [&](int g) {
+            const auto& w = w_map.at(g);
+            return std::make_tuple(w.kv_free_bytes >= 128LL * kMiB ? 0 : 1, w.queue_wait_ms, map_get(gpu_busy, g, false), g);
+        };
+        return key(a) < key(b);
     });
     return cands.front();
 }
@@ -813,37 +616,21 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_b_morph_ms(
     const CPTGRequestSpec& req,
     const WorkerState& src_worker,
     double now_ms) const {
-    const std::string eff_fam = !req.model_family.empty()
-                                    ? req.model_family
-                                    : (req.architecture == "bridge_mllm_dit" ? "internvl_u" : "bagel");
-    const double coloc_stretch =
-        (cost_model_mode_ == "atlas_3d" && src_worker.colocated_ar_b > 0)
-            ? atlas_.dit_step_stretch_factor(eff_fam, req.resolution, src_worker.colocated_ar_b)
-            : 1.0;
-    // Active colocated AR microbatches only stretch the currently executing DiT turn on `src_worker`,
-    // not future turns queued tens of seconds later after the short AR turn has finished.
-    const double one_dit_turn_ms = std::max(0.0, req.dit_step1_ms * static_cast<double>(std::max(1, req.dit_total_steps)));
-    const double active_src_dit_ms = std::min(src_worker.queue_wait_ms, one_dit_turn_ms);
-    const double eff_q_wait_ms = src_worker.queue_wait_ms + active_src_dit_ms * std::max(0.0, coloc_stretch - 1.0);
-
-    const double alpha = std::max(0.0, std::min(1.0, src_worker.expert_alpha));
-    const double missing_bytes = (1.0 - alpha) * static_cast<double>(req.gen_expert_bytes);
-    if (missing_bytes <= 0.0) {
-        const double eff_local_ms = std::max(0.0, eff_q_wait_ms - std::max(0.0, req.src_hold_credit_ms));
-        return {round_3(eff_local_ms), topology_.solo_h2d_gbps(src_worker.gpu_id)};
+    const std::string eff_fam = infer_model_family(req);
+    const double eff_q_wait_ms = stretched_queue_wait_ms(req, src_worker, cost_model_mode_, atlas_);
+    const double eff_local_q_ms = std::max(0.0, eff_q_wait_ms - std::max(0.0, req.src_hold_credit_ms));
+    const double alpha = std::clamp(src_worker.expert_alpha, 0.0, 1.0);
+    if ((1.0 - alpha) * static_cast<double>(req.gen_expert_bytes) <= 0.0) {
+        return {round_3(eff_local_q_ms), topology_.solo_h2d_gbps(src_worker.gpu_id)};
     }
+
     const double h2d_wait_ms = pacer_ ? pacer_->predicted_wait_ms(src_worker.gpu_id, now_ms) : 0.0;
     const int active = (!pacer_ || pacer_->max_concurrent_per_half() == 1)
                            ? 1
                            : std::max(1, src_worker.active_h2d_transfers + 1);
     const double bw_h2d_gbps = topology_.effective_h2d_gbps(src_worker.gpu_id, active);
     const int num_layers = (eff_fam == "internvl_u") ? 20 : atlas_.ref_num_layers();
-
-    // On co-paged bridge_mllm_dit (e.g., InternVL-U Regime B), an alpha <= 0.01 GPU holds
-    // resident VLM weights in super_pool that must be synchronously evicted to materialize
-    // Decoder, incurring full remap/H2D serialization (never cheaper than a warm Decoder peer).
-    const bool eff_post_evict =
-        src_worker.post_evict || (req.architecture == "bridge_mllm_dit" && alpha <= 0.01);
+    const bool eff_post_evict = src_worker.post_evict || (req.architecture == "bridge_mllm_dit" && alpha <= 0.01);
 
     MorphStallEstimate stall_est{};
     if (cost_model_mode_ == "legacy_analytical") {
@@ -851,31 +638,14 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_b_morph_ms(
             alpha, req.gen_expert_bytes, bw_h2d_gbps, req.dit_step1_ms, map_overhead_ms_full_, overlap_efficiency_);
     } else if (cost_model_mode_ == "pipeline_analytical") {
         stall_est = PerformanceAtlas::estimate_pipeline_analytical(
-            alpha,
-            eff_post_evict,
-            req.gen_expert_bytes,
-            bw_h2d_gbps,
-            req.dit_step1_ms,
-            map_overhead_ms_full_,
-            overlap_efficiency_,
-            num_layers);
+            alpha, eff_post_evict, req.gen_expert_bytes, bw_h2d_gbps, req.dit_step1_ms,
+            map_overhead_ms_full_, overlap_efficiency_, num_layers);
     } else {
-        // Default `atlas_3d`: calibrated hardware lookup + O(1) interpolation with pipeline fallback.
         stall_est = atlas_.estimate_morph_stall(
-            eff_fam,
-            req.resolution,
-            alpha,
-            eff_post_evict,
-            req.gen_expert_bytes,
-            bw_h2d_gbps,
-            req.dit_step1_ms,
-            map_overhead_ms_full_,
-            overlap_efficiency_,
-            num_layers);
+            eff_fam, req.resolution, alpha, eff_post_evict, req.gen_expert_bytes, bw_h2d_gbps,
+            req.dit_step1_ms, map_overhead_ms_full_, overlap_efficiency_, num_layers);
     }
-    const double eff_local_q_ms = std::max(0.0, eff_q_wait_ms - std::max(0.0, req.src_hold_credit_ms));
-    const double t_morph = eff_local_q_ms + h2d_wait_ms + stall_est.map_ms + stall_est.exposed_stall_ms;
-    return {round_3(t_morph), round_3(bw_h2d_gbps)};
+    return {round_3(eff_local_q_ms + h2d_wait_ms + stall_est.map_ms + stall_est.exposed_stall_ms), round_3(bw_h2d_gbps)};
 }
 
 std::pair<double, double> DualPathMorphRouter::evaluate_path_a_ship_ms(
@@ -885,51 +655,33 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_a_ship_ms(
     double now_ms) const {
     const double state_bytes = static_cast<double>(req.effective_state_bytes());
     const double inf = std::numeric_limits<double>::infinity();
-    if (dst_worker.gpu_id == src_worker.gpu_id) {
-        return {inf, 0.0};
-    }
+    if (dst_worker.gpu_id == src_worker.gpu_id) return {inf, 0.0};
+    // +512 MiB busy-destination guard prevents racing a busy peer's KV/VAE spike headroom.
     const double busy_dst_headroom_bytes =
-        (req.architecture == "tight_mot" && dst_worker.queue_wait_ms > 1.0 && state_bytes > static_cast<double>(64LL * kMiB))
+        (req.architecture == "tight_mot" && dst_worker.queue_wait_ms > 1.0 &&
+         state_bytes > static_cast<double>(64LL * kMiB))
             ? static_cast<double>(512LL * kMiB)
             : 0.0;
-    if (static_cast<double>(dst_worker.kv_free_bytes) < state_bytes + busy_dst_headroom_bytes) {
-        return {inf, 0.0};
-    }
+    if (static_cast<double>(dst_worker.kv_free_bytes) < state_bytes + busy_dst_headroom_bytes) return {inf, 0.0};
+
     const std::string tier = topology_.fabric_tier(src_worker.gpu_id, dst_worker.gpu_id);
-    if (tier == "inter_socket" && !allow_cross_half_state_ship_) {
+    if (tier == "inter_socket" && !allow_cross_half_state_ship_) return {inf, 0.0};
+    if (tier == "inter_node" &&
+        (!allow_inter_node_state_ship_ || state_bytes > static_cast<double>(max_inter_node_state_bytes_))) {
         return {inf, 0.0};
     }
-    if (tier == "inter_node") {
-        if (!allow_inter_node_state_ship_) {
-            return {inf, 0.0};
-        }
-        if (state_bytes > static_cast<double>(max_inter_node_state_bytes_)) {
-            return {inf, 0.0};
-        }
-    }
-    const int concurrent = std::max(1, std::min(src_worker.p2p_concurrent_links, dst_worker.p2p_concurrent_links));
+
+    const int conc = std::max(1, std::min(src_worker.p2p_concurrent_links, dst_worker.p2p_concurrent_links));
     const double bw_p2p = topology_.effective_p2p_gbps(
         src_worker.gpu_id,
         dst_worker.gpu_id,
-        (tier == "intra_half") ? concurrent : 1,
-        (tier == "inter_socket") ? concurrent : 1,
-        (tier == "inter_node") ? concurrent : 1);
-    const double gamma = std::max(1.0, req.interleaved_roundtrip_gamma);
-    const double handoff = state_handoff_ms_.has_value()
-                               ? *state_handoff_ms_
-                               : topology_.handoff_ms(src_worker.gpu_id, dst_worker.gpu_id);
-    const double ship_xfer_ms = (gamma * state_bytes / 1e9) / bw_p2p * 1000.0 + handoff;
-
-    const std::string eff_fam = !req.model_family.empty()
-                                    ? req.model_family
-                                    : (req.architecture == "bridge_mllm_dit" ? "internvl_u" : "bagel");
-    const double dst_stretch =
-        (cost_model_mode_ == "atlas_3d" && dst_worker.colocated_ar_b > 0)
-            ? atlas_.dit_step_stretch_factor(eff_fam, req.resolution, dst_worker.colocated_ar_b)
-            : 1.0;
-    const double one_dit_turn_ms = std::max(0.0, req.dit_step1_ms * static_cast<double>(std::max(1, req.dit_total_steps)));
-    const double active_dst_dit_ms = std::min(dst_worker.queue_wait_ms, one_dit_turn_ms);
-    const double eff_dst_q_ms = dst_worker.queue_wait_ms + active_dst_dit_ms * std::max(0.0, dst_stretch - 1.0);
+        (tier == "intra_half") ? conc : 1,
+        (tier == "inter_socket") ? conc : 1,
+        (tier == "inter_node") ? conc : 1);
+    const double handoff = state_handoff_ms_.value_or(topology_.handoff_ms(src_worker.gpu_id, dst_worker.gpu_id));
+    const double ship_xfer_ms =
+        (std::max(1.0, req.interleaved_roundtrip_gamma) * state_bytes / 1e9) / bw_p2p * 1000.0 + handoff;
+    const double eff_dst_q_ms = stretched_queue_wait_ms(req, dst_worker, cost_model_mode_, atlas_);
 
     double dst_morph_ms = 0.0;
     if (dst_worker.expert_alpha < 1.0) {
@@ -937,8 +689,7 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_a_ship_ms(
         probe.queue_wait_ms = 0.0;
         dst_morph_ms = evaluate_path_b_morph_ms(req, probe, now_ms).first;
     }
-    const double t_ship = ship_xfer_ms + eff_dst_q_ms + dst_morph_ms;
-    return {round_3(t_ship), round_3(bw_p2p)};
+    return {round_3(ship_xfer_ms + eff_dst_q_ms + dst_morph_ms), round_3(bw_p2p)};
 }
 
 RouteDecision DualPathMorphRouter::decide(
@@ -946,29 +697,27 @@ RouteDecision DualPathMorphRouter::decide(
     const std::map<int, WorkerState>* ext_workers,
     double now_ms) const {
     std::lock_guard<std::mutex> lock(mu_);
-    const auto& w_map = ext_workers ? *ext_workers : worker_states_;
-    return decide_unlocked(*this, topology_, req, w_map, now_ms);
+    return decide_unlocked(*this, topology_, req, ext_workers ? *ext_workers : worker_states_, now_ms);
 }
 
 std::pair<RouteDecision, std::string> DualPathMorphRouter::plan_transition_readonly(
     const std::string& routing_mode,
-    const std::vector<int>& static_und_ranks,
+    const std::vector<int>& /*static_und_ranks*/,
     const std::vector<int>& static_gen_ranks,
     const CPTGRequestSpec& req,
-    double est_dit_ms,
+    double /*est_dit_ms*/,
     const std::map<int, WorkerState>* ext_workers,
     const std::map<int, bool>& gpu_busy,
     double now_ms) const {
-    (void)est_dit_ms;
     std::lock_guard<std::mutex> lock(mu_);
-    const auto& w_map = ext_workers ? *ext_workers : worker_states_;
     return plan_transition_unlocked(
-        *this, topology_, routing_mode, static_und_ranks, static_gen_ranks, req, w_map, gpu_busy, now_ms);
+        *this, topology_, routing_mode, static_gen_ranks, req,
+        ext_workers ? *ext_workers : worker_states_, gpu_busy, now_ms);
 }
 
 std::pair<RouteDecision, std::string> DualPathMorphRouter::plan_and_reserve_transition(
     const std::string& routing_mode,
-    const std::vector<int>& static_und_ranks,
+    const std::vector<int>& /*static_und_ranks*/,
     const std::vector<int>& static_gen_ranks,
     const CPTGRequestSpec& req,
     double est_dit_ms,
@@ -985,8 +734,7 @@ std::pair<RouteDecision, std::string> DualPathMorphRouter::plan_and_reserve_tran
     if (!feasible_queue_wait_ms.empty()) {
         eval_map = w_map;
         for (auto& [gid, ws] : eval_map) {
-            auto fit = feasible_queue_wait_ms.find(gid);
-            if (fit != feasible_queue_wait_ms.end()) {
+            if (auto fit = feasible_queue_wait_ms.find(gid); fit != feasible_queue_wait_ms.end()) {
                 ws.queue_wait_ms = std::max(0.0, fit->second) + 0.02 * std::max(0.0, ws.queue_wait_ms);
             }
         }
@@ -994,19 +742,16 @@ std::pair<RouteDecision, std::string> DualPathMorphRouter::plan_and_reserve_tran
     }
 
     auto [dec, ship_mode] = plan_transition_unlocked(
-        *this, topology_, routing_mode, static_und_ranks, static_gen_ranks, req, *eval_ptr, gpu_busy, now_ms);
+        *this, topology_, routing_mode, static_gen_ranks, req, *eval_ptr, gpu_busy, now_ms);
     const int dst_gpu = dec.dst_gpu;
 
     if (routing_mode == "dual_path" && dec.path == "in_place_morph" && use_pacer && pacer_) {
-        const double alpha = w_map.at(dst_gpu).expert_alpha;
-        const double missing = (1.0 - alpha) * static_cast<double>(req.gen_expert_bytes);
+        const double missing = (1.0 - w_map.at(dst_gpu).expert_alpha) * static_cast<double>(req.gen_expert_bytes);
         if (missing > 0.0) {
-            const double bw = std::max(1.0, dec.selected_bw_gbps);
-            const double dma_ms = (missing / 1e9) / bw * 1000.0;
+            const double dma_ms = (missing / 1e9) / std::max(1.0, dec.selected_bw_gbps) * 1000.0;
             pacer_->reserve_slot(dst_gpu, dma_ms, now_ms + w_map.at(dst_gpu).queue_wait_ms);
         }
     }
-
     if (ship_mode != "none" && dst_gpu != req.src_gpu) {
         const int64_t res_kv = std::max<int64_t>(0, req.effective_state_bytes());
         if (!raw_kv_free_bytes_.count(dst_gpu)) {
@@ -1029,9 +774,7 @@ void DualPathMorphRouter::reserve_kv_bytes(
     auto& w_map = ext_workers ? *ext_workers : worker_states_;
     auto it = w_map.find(gpu_id);
     if (it == w_map.end()) return;
-    if (!raw_kv_free_bytes_.count(gpu_id)) {
-        raw_kv_free_bytes_[gpu_id] = std::max<int64_t>(0, it->second.kv_free_bytes);
-    }
+    if (!raw_kv_free_bytes_.count(gpu_id)) raw_kv_free_bytes_[gpu_id] = std::max<int64_t>(0, it->second.kv_free_bytes);
     inflight_kv_reserved_bytes_[gpu_id] += res_kv;
     it->second.kv_free_bytes = std::max<int64_t>(0, it->second.kv_free_bytes - res_kv);
 }
@@ -1052,19 +795,11 @@ void DualPathMorphRouter::release_kv_reservation(
     inflight_kv_reserved_bytes_[gpu_id] = cur_inf;
     bool accept_latest = latest_kv_free_bytes.has_value();
     if (accept_latest && telemetry_seq.has_value()) {
-        const int64_t prev_seq = last_telemetry_seq_.count(gpu_id) ? last_telemetry_seq_[gpu_id] : -1;
-        if (*telemetry_seq < prev_seq) {
-            accept_latest = false;
-        } else {
-            last_telemetry_seq_[gpu_id] = *telemetry_seq;
-        }
+        if (*telemetry_seq < map_get(last_telemetry_seq_, gpu_id, int64_t{-1})) accept_latest = false;
+        else last_telemetry_seq_[gpu_id] = *telemetry_seq;
     }
-    if (accept_latest && latest_kv_free_bytes.has_value()) {
-        raw_kv_free_bytes_[gpu_id] = std::max<int64_t>(0, *latest_kv_free_bytes);
-    }
-    const int64_t raw_b = raw_kv_free_bytes_.count(gpu_id)
-                              ? raw_kv_free_bytes_[gpu_id]
-                              : (it->second.kv_free_bytes + rel);
+    if (accept_latest) raw_kv_free_bytes_[gpu_id] = std::max<int64_t>(0, *latest_kv_free_bytes);
+    const int64_t raw_b = raw_kv_free_bytes_.count(gpu_id) ? raw_kv_free_bytes_[gpu_id] : (it->second.kv_free_bytes + rel);
     it->second.kv_free_bytes = std::max<int64_t>(0, raw_b - cur_inf);
 }
 
@@ -1074,8 +809,7 @@ void DualPathMorphRouter::release_dit_reservation(
     std::map<int, WorkerState>* ext_workers) {
     std::lock_guard<std::mutex> lock(mu_);
     auto& w_map = ext_workers ? *ext_workers : worker_states_;
-    auto it = w_map.find(gpu_id);
-    if (it != w_map.end()) {
+    if (auto it = w_map.find(gpu_id); it != w_map.end()) {
         it->second.queue_wait_ms = std::max(0.0, it->second.queue_wait_ms - std::max(0.0, est_dit_ms));
     }
 }
@@ -1088,25 +822,17 @@ double DualPathMorphRouter::analytical_crossover_kv_mib(
     int dst_gpu) const {
     WorkerState w_src;
     w_src.gpu_id = src_gpu;
-    w_src.role = "hybrid";
     w_src.expert_alpha = alpha;
-    w_src.queue_wait_ms = 0.0;
 
     CPTGRequestSpec req_probe;
     req_probe.req_id = "crossover_probe";
     req_probe.src_gpu = src_gpu;
-    req_probe.architecture = "tight_mot";
-    req_probe.kv_bytes = 0;
     req_probe.gen_expert_bytes = (gen_expert_bytes > 0) ? gen_expert_bytes : operator_profile_.bagel_expert_bytes;
     req_probe.dit_step1_ms = (dit_step1_ms > 0.0) ? dit_step1_ms : operator_profile_.bagel_dit_512_step_ms;
 
     const double t_morph_ms = evaluate_path_b_morph_ms(req_probe, w_src, 0.0).first;
-    const double handoff = state_handoff_ms_.has_value()
-                               ? *state_handoff_ms_
-                               : topology_.handoff_ms(src_gpu, dst_gpu);
-    const double net_budget_ms = std::max(0.0, t_morph_ms - handoff);
-    const double bw_p2p = topology_.effective_p2p_gbps(src_gpu, dst_gpu);
-    const double kv_bytes = (net_budget_ms / 1000.0) * bw_p2p * 1e9;
+    const double handoff = state_handoff_ms_.value_or(topology_.handoff_ms(src_gpu, dst_gpu));
+    const double kv_bytes = (std::max(0.0, t_morph_ms - handoff) / 1000.0) * topology_.effective_p2p_gbps(src_gpu, dst_gpu) * 1e9;
     return round_1(kv_bytes / static_cast<double>(kMiB));
 }
 
@@ -1122,19 +848,16 @@ std::vector<RouteDecision> DualPathMorphRouter::route_batch(
         decisions.push_back(dec);
         auto& dst_w = state_copy.at(dec.dst_gpu);
         if (dec.path == "in_place_morph") {
-            const double alpha = dst_w.expert_alpha;
-            const double missing = (1.0 - alpha) * static_cast<double>(req.gen_expert_bytes);
+            const double missing = (1.0 - dst_w.expert_alpha) * static_cast<double>(req.gen_expert_bytes);
             if (missing > 0.0 && pacer_) {
-                const double bw = std::max(1.0, dec.selected_bw_gbps);
-                const double dma_ms = (missing / 1e9) / bw * 1000.0;
+                const double dma_ms = (missing / 1e9) / std::max(1.0, dec.selected_bw_gbps) * 1000.0;
                 pacer_->reserve_slot(dec.dst_gpu, dma_ms, now_ms + dst_w.queue_wait_ms);
             }
             dst_w.expert_alpha = 1.0;
         } else {
             dst_w.kv_free_bytes = std::max<int64_t>(0, dst_w.kv_free_bytes - req.effective_state_bytes());
         }
-        const double dit_dur_ms = req.dit_step1_ms * static_cast<double>(std::max(1, req.dit_total_steps)) * 0.85;
-        dst_w.queue_wait_ms += dit_dur_ms;
+        dst_w.queue_wait_ms += req.dit_step1_ms * static_cast<double>(std::max(1, req.dit_total_steps)) * 0.85;
     }
     return decisions;
 }

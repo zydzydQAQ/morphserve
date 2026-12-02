@@ -20,8 +20,6 @@
 
 namespace morphserve::vmm {
 
-// Typed out-of-memory error raised whenever physical pool or driver OOM prevents KV growth,
-// transient scratchpad allocation, expert layer load/wait, or KV swap-in.
 class VmmOutOfMemoryError : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
@@ -95,13 +93,10 @@ struct TriPoolVMMConfig {
     double kv_swap_high_watermark = 0.85;
     double kv_swap_low_watermark = 0.65;
     double kv_swap_min_idle_s = 1.0;
-    uint64_t max_pool_bytes = 0;  // 0 = unbounded by soft pool cap
-    bool prefer_kv_swap_over_expert_evict = false;  // Swap idle thinking KV before evicting resident experts
+    uint64_t max_pool_bytes = 0;
+    bool prefer_kv_swap_over_expert_evict = false;
 };
 
-// Instance-owned three-arena Virtual Memory Manager over `PageBackend` (`CudaPageAdapter` / `HostMmapPageAdapter`).
-// Owns bidirectional 64MiB <-> 32x2MiB handle conversion, session-level thinking KV watermark LRU swap,
-// and single authoritative `kv_free_bytes` / `kv_dit_headroom_bytes` accounting.
 class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
 public:
     static std::shared_ptr<TriPoolVMM> create(const TriPoolVMMConfig& cfg);
@@ -127,7 +122,7 @@ public:
     void* transient_alloc(ssize_t req_size, void* stream);
     void transient_free(void* ptr, ssize_t req_size, void* stream);
 
-    // Arena 1: 2 MiB Paged Pool, Contiguous-VA Growable Regions & Session Watermark LRU Swap
+    // Arena 1: 2 MiB Paged Pool, Growable KV Regions & Session Watermark LRU Swap
     uint64_t kv_va_base();
     int32_t kv_alloc_page();
     int kv_free_page(int32_t slot_idx, void* stream);
@@ -145,33 +140,13 @@ public:
         bool trigger_watermark,
         void* stream);
 
-    size_t reclaim_thinking_kv_bytes(
-        size_t target_reclaim_bytes,
-        bool sync,
-        uint64_t exclude_session_id,
-        void* stream);
-
+    size_t reclaim_thinking_kv_bytes(size_t target_reclaim_bytes, bool sync, uint64_t exclude_session_id, void* stream);
     size_t reclaim_thinking_kv_bytes_multi(
-        size_t target_reclaim_bytes,
-        bool sync,
-        const uint64_t* exclude_session_ids,
-        size_t num_excludes,
-        void* stream);
-
+        size_t target_reclaim_bytes, bool sync, const uint64_t* exclude_session_ids, size_t num_excludes, void* stream);
     size_t maybe_evict_thinking_kv_on_high_watermark(
-        bool sync,
-        uint64_t exclude_session_id,
-        size_t extra_needed_bytes,
-        bool for_dit,
-        void* stream);
-
+        bool sync, uint64_t exclude_session_id, size_t extra_needed_bytes, bool for_dit, void* stream);
     size_t maybe_evict_thinking_kv_on_high_watermark_multi(
-        bool sync,
-        const uint64_t* exclude_session_ids,
-        size_t num_excludes,
-        size_t extra_needed_bytes,
-        bool for_dit,
-        void* stream);
+        bool sync, const uint64_t* exclude_session_ids, size_t num_excludes, size_t extra_needed_bytes, bool for_dit, void* stream);
 
     int32_t kv_region_alloc(size_t max_va_bytes, uint64_t session_id = 0);
     uint64_t kv_region_ensure(int32_t region_id, size_t needed_bytes, void* stream);
@@ -205,31 +180,15 @@ public:
     int expert_is_resident(int expert_id, int layer_idx);
     int expert_resident_count(int expert_id);
     size_t ensure_expert_headroom(
-        int expert_id,
-        size_t needed_bytes,
-        const uint64_t* exclude_session_ids,
-        size_t num_excludes,
-        void* stream);
+        int expert_id, size_t needed_bytes, const uint64_t* exclude_session_ids, size_t num_excludes, void* stream);
 
-    // Active CUDA device registry for `CUDAPluggableAllocator` (`tripool_alloc` / `tripool_free`)
     static void register_active_device_instance(int device, const std::shared_ptr<TriPoolVMM>& inst);
     static void unregister_active_device_instance(int device, const TriPoolVMM* inst);
     static std::shared_ptr<TriPoolVMM> active_device_instance(int device);
 
 private:
-    enum class LayerState : int {
-        EVICTED = 0,
-        QUEUED = 1,
-        STREAMING = 2,
-        RESIDENT = 3,
-    };
-
-    enum class KvRegionState : int {
-        RESIDENT = 0,
-        SWAP_OUT_QUEUED = 1,
-        SWAP_OUT_FINISHING = 2,
-        SWAPPED = 3,
-    };
+    enum class LayerState : int { EVICTED = 0, QUEUED = 1, STREAMING = 2, RESIDENT = 3 };
+    enum class KvRegionState : int { RESIDENT = 0, SWAP_OUT_QUEUED = 1, SWAP_OUT_FINISHING = 2, SWAPPED = 3 };
 
     struct SuperSlot {
         uint64_t super_h = 0;
@@ -246,6 +205,7 @@ private:
         size_t used_bytes = 0;
         std::vector<SuperSlot> slots;
         void* ready_event = nullptr;
+        void clear_error() { failed = false; failed_oom = false; failed_msg.clear(); }
     };
 
     struct ExpertBank {
@@ -264,17 +224,11 @@ private:
         std::string last_async_error_msg;
         void* last_h2d_event = nullptr;
         std::vector<ExpertLayer> layers;
+        void clear_error() { last_async_error = false; last_async_error_oom = false; last_async_error_msg.clear(); }
     };
 
-    struct PrefetchJob {
-        int expert_id = -1;
-        int layer_idx = -1;
-    };
-
-    struct SwapReapJob {
-        int32_t region_id = -1;
-        uint64_t generation = 0;
-    };
+    struct PrefetchJob { int expert_id = -1; int layer_idx = -1; };
+    struct SwapReapJob { int32_t region_id = -1; uint64_t generation = 0; };
 
     struct KvRegion {
         uint64_t va_base = 0;
@@ -322,8 +276,37 @@ private:
         uint64_t kv_dit_headroom_bytes = 0;
     };
 
+    // Cumulative/peak suite telemetry counters reset by `reset_suite_stats()`.
+    struct SuiteCounters {
+        uint64_t kv_mapped_pages_peak = 0;
+        uint64_t super_to_fine_carves = 0;
+        uint64_t fine_to_super_bundles = 0;
+        uint64_t transient_mapped_handles_peak = 0;
+        uint64_t transient_alloc_calls = 0;
+        uint64_t transient_free_calls = 0;
+        uint64_t transient_scope_flushes = 0;
+        double transient_map_us = 0.0;
+        double transient_unmap_us = 0.0;
+        uint64_t expert_prefetch_layers_completed = 0;
+        uint64_t expert_wait_calls = 0;
+        uint64_t expert_wait_stalls = 0;
+        uint64_t expert_manual_evictions = 0;
+        uint64_t expert_auto_evictions_for_transient = 0;
+        uint64_t expert_auto_evictions_for_kv = 0;
+        uint64_t expert_h2d_bytes_total = 0;
+        double expert_map_us = 0.0;
+        double expert_unmap_us = 0.0;
+        double expert_h2d_submit_us = 0.0;
+        uint64_t overflow_creates = 0;
+        uint64_t kv_swap_outs_total = 0;
+        uint64_t kv_swap_ins_total = 0;
+        uint64_t kv_swap_d2h_bytes_total = 0;
+        uint64_t kv_swap_h2d_bytes_total = 0;
+    };
+
     explicit TriPoolVMM(const TriPoolVMMConfig& cfg);
     void init_pools();
+    void release_backend_primitives_locked() noexcept;
     void cleanup_failed_init_locked() noexcept;
     void reset_counters_locked();
 
@@ -331,18 +314,13 @@ private:
     uint64_t clamp_by_max_pool_locked(uint64_t raw_free, const KvBudgetSnapshot& snap) const;
     size_t compute_watermark_reclaim_target_locked(bool for_dit, size_t extra_needed_bytes) const;
 
-    uint64_t pop_fine_handle_locked(
-        void* stream,
-        std::unique_lock<std::mutex>* opt_lock = nullptr,
-        int32_t exclude_region_id = -1);
+    uint64_t pop_fine_handle_locked(void* stream, std::unique_lock<std::mutex>* opt_lock = nullptr, int32_t exclude_region_id = -1);
     size_t missing_expert_handles_locked() const noexcept;
     SuperSlot pop_fine_bundle_locked();
+    bool try_grow_super_handle_locked(SuperSlot& out);
     SuperSlot acquire_super_slot_locked(
-        void* stream,
-        bool for_kv,
-        int exclude_expert_id = -1,
-        std::unique_lock<std::mutex>* opt_lock = nullptr,
-        bool for_transient = false);
+        void* stream, bool for_kv, int exclude_expert_id = -1,
+        std::unique_lock<std::mutex>* opt_lock = nullptr, bool for_transient = false);
     void release_super_slot_to_pool_locked(SuperSlot& slot);
     size_t try_coalesce_fine_to_super_locked(size_t max_super = SIZE_MAX);
     void map_super_slot_locked(uint64_t slot_va, const SuperSlot& slot, bool host_access);
@@ -350,6 +328,9 @@ private:
     void trim_idle_host_pinned_locked(size_t max_idle_bytes);
     void* acquire_host_pinned_locked(size_t min_bytes, size_t& out_cap);
     void release_host_pinned_locked(void* p, size_t cap);
+    void prepare_swap_host_buffer_locked(KvRegion& reg, size_t copy_bytes);
+    void finalize_region_swap_out_locked(KvRegion& reg, size_t n_pages, size_t copy_bytes);
+    void flush_swaps_locked(std::unique_lock<std::mutex>& lock);
 
     size_t total_evictable_thinking_pages_locked(int32_t exclude_region_id = -1) const;
     bool evict_one_thinking_kv_region_locked(void* caller_stream, int32_t exclude_region_id = -1);
@@ -357,37 +338,16 @@ private:
     bool drain_one_queued_swap_out_locked();
     void cancel_queued_swap_out_locked(KvRegion& reg, void* target_stream);
     int submit_region_swap_out_locked(int32_t region_id, KvRegion& reg, size_t valid_bytes, void* compute_stream);
-    void swap_in_region_locked(
-        int32_t region_id,
-        KvRegion& reg,
-        void* target_stream,
-        std::unique_lock<std::mutex>* opt_lock);
-
+    void swap_in_region_locked(int32_t region_id, KvRegion& reg, void* target_stream, std::unique_lock<std::mutex>* opt_lock);
     size_t reclaim_thinking_kv_locked(
-        size_t target_reclaim_bytes,
-        bool sync,
-        const uint64_t* exclude_session_ids,
-        size_t num_excludes,
-        void* stream,
-        std::unique_lock<std::mutex>& lock);
+        size_t target_reclaim_bytes, bool sync, const uint64_t* exclude_session_ids, size_t num_excludes,
+        void* stream, std::unique_lock<std::mutex>& lock);
 
-    bool evict_layer_locked(
-        ExpertBank& bank,
-        int layer_idx,
-        void* stream,
-        bool is_auto,
-        bool for_kv,
-        bool already_synced = false);
+    bool evict_layer_locked(ExpertBank& bank, int layer_idx, void* stream, bool is_auto, bool for_kv, bool already_synced = false);
     bool evict_one_tail_expert_layer_locked(void* stream, bool for_kv, int exclude_expert_id = -1);
-    void map_and_submit_contiguous_locked(
-        ExpertBank& bank,
-        int start_layer,
-        int end_layer,
-        std::unique_lock<std::mutex>* opt_lock = nullptr);
-    void extend_transient_mapped_locked(
-        size_t add_handles,
-        void* stream,
-        std::unique_lock<std::mutex>* opt_lock = nullptr);
+    void map_and_submit_contiguous_locked(ExpertBank& bank, int start_layer, int end_layer, std::unique_lock<std::mutex>* opt_lock = nullptr);
+    void* alloc_transient_from_iter_locked(std::map<size_t, size_t>::iterator it, size_t aligned);
+    void extend_transient_mapped_locked(size_t add_handles, void* stream, std::unique_lock<std::mutex>* opt_lock = nullptr);
     void insert_coalesce_transient_locked(size_t off, size_t sz);
     void bulk_unmap_transient_locked(void* stream);
     void streamer_loop();
@@ -420,7 +380,6 @@ private:
     uint64_t fine_pool_total_ = 0;
     size_t init_super_handles_ = 0;
     size_t base_fine_pages_ = 0;
-    uint64_t fine_to_super_bundles_ = 0;
     uint64_t transient_fine_bundles_current_ = 0;
     uint64_t expert_fine_bundles_current_ = 0;
 
@@ -437,14 +396,8 @@ private:
     uint64_t free_host_pinned_bytes_ = 0;
     uint64_t evictable_clock_ = 0;
     uint64_t kv_mapped_pages_ = 0;
-    uint64_t kv_mapped_pages_peak_ = 0;
-    uint64_t super_to_fine_carves_ = 0;
     uint64_t kv_swapped_pages_ = 0;
     uint64_t kv_swapped_bytes_current_ = 0;
-    uint64_t kv_swap_outs_total_ = 0;
-    uint64_t kv_swap_ins_total_ = 0;
-    uint64_t kv_swap_d2h_bytes_total_ = 0;
-    uint64_t kv_swap_h2d_bytes_total_ = 0;
     uint64_t kv_host_pinned_pool_bytes_ = 0;
 
     uint64_t transient_va_ = 0;
@@ -452,30 +405,14 @@ private:
     std::vector<SuperSlot> transient_mapped_slots_;
     std::map<size_t, size_t> transient_free_blocks_;
     std::unordered_map<size_t, size_t> transient_live_allocs_;
-    uint64_t transient_mapped_handles_peak_ = 0;
-    uint64_t transient_alloc_calls_ = 0;
-    uint64_t transient_free_calls_ = 0;
-    uint64_t transient_scope_flushes_ = 0;
-    double transient_map_us_ = 0.0;
-    double transient_unmap_us_ = 0.0;
 
     std::deque<ExpertBank> experts_;
     std::deque<PrefetchJob> prefetch_queue_;
     uint64_t expert_use_clock_ = 0;
     uint64_t expert_mapped_handles_ = 0;
     uint64_t expert_resident_layers_ = 0;
-    uint64_t expert_prefetch_layers_completed_ = 0;
-    uint64_t expert_wait_calls_ = 0;
-    uint64_t expert_wait_stalls_ = 0;
-    uint64_t expert_manual_evictions_ = 0;
-    uint64_t expert_auto_evictions_for_transient_ = 0;
-    uint64_t expert_auto_evictions_for_kv_ = 0;
-    uint64_t expert_h2d_bytes_total_ = 0;
-    double expert_map_us_ = 0.0;
-    double expert_unmap_us_ = 0.0;
-    double expert_h2d_submit_us_ = 0.0;
 
-    uint64_t overflow_creates_ = 0;
+    SuiteCounters sc_{};
 };
 
 }  // namespace morphserve::vmm

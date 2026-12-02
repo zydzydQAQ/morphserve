@@ -195,22 +195,27 @@ void test_vmm_coalesce_oom_pinning_multi_exclude_and_headroom() {
 
 void test_policy_and_sim_override_forwarding() {
     // 1. `static_2und_6gen` preset + invalid preset error code
-    const auto split26 = take_json(ms_policy_from_preset_json("static_2und_6gen", 8, nullptr));
+    const auto split26 = take_json(ms_control_rpc_json(
+        "policy.from_preset", R"({"policy_name":"static_2und_6gen","num_gpus":8})"));
     MS_CHECK(split26.at("policy_name").get<std::string>() == "static_2und_6gen");
     MS_CHECK(split26.at("static_und_ranks").get<std::vector<int>>() == (std::vector<int>{0, 4}));
     MS_CHECK(split26.at("static_gen_ranks").get<std::vector<int>>() == (std::vector<int>{1, 2, 3, 5, 6, 7}));
 
-    MS_CHECK(ms_policy_from_preset_json("nonexistent_policy_xyz", 8, nullptr) == nullptr);
+    MS_CHECK(ms_control_rpc_json("policy.from_preset", R"({"policy_name":"nonexistent_policy_xyz","num_gpus":8})") == nullptr);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+    MS_CHECK(ms_control_rpc_json("unknown.op", "{}") == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
 
     // 1b. `monolithic_kv_swap` preset exposes `use_idle_kv_swap=true` & `cooldown_s=30.0`
-    const auto mono_swap = take_json(ms_policy_from_preset_json("monolithic_kv_swap", 8, nullptr));
+    const auto mono_swap = take_json(ms_control_rpc_json(
+        "policy.from_preset", R"({"policy_name":"monolithic_kv_swap","num_gpus":8})"));
     MS_CHECK(mono_swap.at("policy_name").get<std::string>() == "monolithic_kv_swap");
     MS_CHECK(mono_swap.at("use_idle_kv_swap").get<bool>() == true);
     MS_CHECK(std::fabs(mono_swap.at("cooldown_s").get<double>() - 30.0) < 1e-6);
 
-    // 2. `ms_policy_build_ablation_configs_json` (full + 7 decoupled single-mechanism LOO ablations)
-    const auto ablations = take_json(ms_policy_build_ablation_configs_json(8, "{\"slo_scale_k\":2.5}"));
+    // 2. `policy.ablations` (full + 7 decoupled single-mechanism LOO ablations)
+    const auto ablations = take_json(ms_control_rpc_json(
+        "policy.ablations", R"({"num_gpus":8,"overrides":{"slo_scale_k":2.5}})"));
     MS_CHECK(ablations.is_array() && ablations.size() == 8);
     if (ablations.size() == 8) {
         MS_CHECK(ablations[0].at("label").get<std::string>() == "full_morphserve");
@@ -234,8 +239,8 @@ void test_policy_and_sim_override_forwarding() {
         MS_CHECK(ablations[7].at("config").at("gpu_queue_mode").get<std::string>() == "fcfs");
     }
 
-    // 3. `ms_policy_build_static_split_configs_json`
-    const auto splits = take_json(ms_policy_build_static_split_configs_json(8, nullptr));
+    // 3. `policy.static_splits`
+    const auto splits = take_json(ms_control_rpc_json("policy.static_splits", R"({"num_gpus":8})"));
     MS_CHECK(splits.is_array() && splits.size() == 4);
     if (splits.size() == 4) {
         MS_CHECK(splits[0].at("label").get<std::string>() == "morphserve_elastic");
@@ -243,17 +248,32 @@ void test_policy_and_sim_override_forwarding() {
         MS_CHECK(splits[2].at("label").get<std::string>() == "static_4und_4gen");
         MS_CHECK(splits[3].at("label").get<std::string>() == "static_6und_2gen");
     }
-    MS_CHECK(ms_policy_build_static_split_configs_json(3, nullptr) == nullptr);
+    MS_CHECK(ms_control_rpc_json("policy.static_splits", R"({"num_gpus":3})") == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+
+    // 4. `ms_mirror_info` POD query + null guards
+    MsMirrorInfoC minfo{};
+    MS_CHECK(ms_mirror_info(nullptr, &minfo) < 0);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+    ms_mirror_t* mr = ms_mirror_create(4096, 0, "test_c_api_mr", nullptr, 0);
+    MS_CHECK(mr != nullptr);
+    if (mr) {
+        MS_CHECK(ms_mirror_info(mr, &minfo) == 0);
+        MS_CHECK(minfo.ptr != 0 && minfo.nbytes == 4096 && minfo.fd >= 0 && minfo.is_pinned == 0);
+        MS_CHECK(ms_mirror_pin_cuda_ex(mr, 1) == 0);
+        MS_CHECK(ms_mirror_info(mr, &minfo) == 0 && minfo.is_pinned == 1);
+        ms_mirror_unpin_cuda(mr);
+        ms_mirror_destroy(mr);
+    }
 }
 
 void test_router_and_control_engine_c_api() {
     // 1. Default operator profile JSON
-    const auto op_def = take_json(ms_topology_default_operator_profile_json());
+    const auto op_def = take_json(ms_control_rpc_json("topology.default_op_profile", "{}"));
     MS_CHECK(op_def.at("bagel_dit_512_step_ms").get<double>() > 0.0);
     MS_CHECK(op_def.at("internvlu_expert_bytes").get<int64_t>() > 0);
 
-    const auto topo_j = take_json(ms_topology_a100_default_json());
+    const auto topo_j = take_json(ms_control_rpc_json("topology.a100_default", "{}"));
     const std::string topo_s = topo_j.dump();
 
     // Custom operator profile forwarded through `ms_router_create`
@@ -280,20 +300,20 @@ void test_router_and_control_engine_c_api() {
         {"initial_alphas", {{"0", 0.25}, {"1", 1.0}, {"2", 1.0}, {"3", 1.0}, {"4", 1.0}, {"5", 1.0}, {"6", 1.0}, {"7", 1.0}}},
         {"kv_free_bytes", {{"0", 16LL * 1024 * kMiB}, {"1", 16LL * 1024 * kMiB}}},
     };
-    const auto init_ws = take_json(ms_router_init_workers_json(router, init_req.dump().c_str()));
+    const auto init_ws = take_json(ms_router_op_json(router, "init_workers", init_req.dump().c_str()));
     MS_CHECK(init_ws.size() == 8);
 
-    // 2. `ms_router_reserve_ar_queue` / `ms_router_release_ar_queue`
-    const auto before_ar = take_json(ms_router_get_workers_json(router));
+    // 2. `reserve_ar_queue` / `release_ar_queue`
+    const auto before_ar = take_json(ms_router_op_json(router, "get_workers", "{}"));
     const double q0_before = before_ar.at("0").at("queue_wait_ms").get<double>();
-    ms_router_reserve_ar_queue(router, 0, 275.0);
-    const auto mid_ar = take_json(ms_router_get_workers_json(router));
+    take_json(ms_router_op_json(router, "reserve_ar_queue", R"({"gpu_id":0,"est_ar_ms":275.0})"));
+    const auto mid_ar = take_json(ms_router_op_json(router, "get_workers", "{}"));
     MS_CHECK(std::fabs(mid_ar.at("0").at("queue_wait_ms").get<double>() - (q0_before + 275.0)) < 1e-6);
-    ms_router_release_ar_queue(router, 0, 275.0);
-    const auto after_ar = take_json(ms_router_get_workers_json(router));
+    take_json(ms_router_op_json(router, "release_ar_queue", R"({"gpu_id":0,"est_ar_ms":275.0})"));
+    const auto after_ar = take_json(ms_router_op_json(router, "get_workers", "{}"));
     MS_CHECK(std::fabs(after_ar.at("0").at("queue_wait_ms").get<double>() - q0_before) < 1e-6);
 
-    // 3. `ms_router_plan_transition_readonly_json` has ZERO worker or pacer side effects
+    // 3. `plan_transition_readonly` has ZERO worker or pacer side effects
     const nlohmann::json trans_req = {
         {"routing_mode", "dual_path"},
         {"est_dit_ms", 4200.0},
@@ -309,14 +329,14 @@ void test_router_and_control_engine_c_api() {
           {"resolution", 512}}},
     };
     const double pacer_wait_before = ms_pacer_predicted_wait_ms(pacer, 0, 100.0);
-    const auto ro_plan = take_json(ms_router_plan_transition_readonly_json(router, trans_req.dump().c_str()));
+    const auto ro_plan = take_json(ms_router_op_json(router, "plan_transition_readonly", trans_req.dump().c_str()));
     MS_CHECK(ro_plan.contains("decision") && ro_plan.contains("ship_mode"));
-    const auto after_ro_ws = take_json(ms_router_get_workers_json(router));
+    const auto after_ro_ws = take_json(ms_router_op_json(router, "get_workers", "{}"));
     MS_CHECK(after_ro_ws == after_ar);
     MS_CHECK(std::fabs(ms_pacer_predicted_wait_ms(pacer, 0, 100.0) - pacer_wait_before) < 1e-9);
 
-    // 4. `ms_ctrl_create`, `ms_ctrl_plan_turn_transition_readonly_json`, `ms_ctrl_plan_turn_transition_json`
-    const auto pol_j = take_json(ms_policy_from_preset_json("morphserve", 8, nullptr));
+    // 4. `ms_ctrl_create`, `ms_ctrl_op_json`
+    const auto pol_j = take_json(ms_control_rpc_json("policy.from_preset", R"({"policy_name":"morphserve","num_gpus":8})"));
     const std::string pol_s = pol_j.dump();
     ms_ctrl_t* ctrl = ms_ctrl_create(pol_s.c_str(), topo_s.c_str(), router);
     MS_CHECK(ctrl != nullptr);
@@ -338,29 +358,30 @@ void test_router_and_control_engine_c_api() {
         {"dit_steps", 10},
         {"now_ms", 200.0},
     };
-    const auto ctrl_ro = take_json(ms_ctrl_plan_turn_transition_readonly_json(ctrl, turn_req.dump().c_str()));
+    const auto ctrl_ro = take_json(ms_ctrl_op_json(ctrl, "plan_turn_transition_readonly", turn_req.dump().c_str()));
     // Custom operator profile: 10 * 500 + 300 + 100 = 5400 ms (proves `ms_router_create` parsed `operator_profile`!)
     MS_CHECK(std::fabs(ctrl_ro.at("est_dit_ms").get<double>() - 5400.0) < 1e-6);
     MS_CHECK(std::fabs(ctrl_ro.at("interleaved_roundtrip_gamma").get<double>() - 1.5) < 1e-6);
-    const auto ws_after_ctrl_ro = take_json(ms_router_get_workers_json(router));
+    const auto ws_after_ctrl_ro = take_json(ms_router_op_json(router, "get_workers", "{}"));
     MS_CHECK(ws_after_ctrl_ro == after_ar);
 
-    const auto ctrl_res = take_json(ms_ctrl_plan_turn_transition_json(ctrl, turn_req.dump().c_str()));
+    const auto ctrl_res = take_json(ms_ctrl_op_json(ctrl, "plan_turn_transition", turn_req.dump().c_str()));
     MS_CHECK(std::fabs(ctrl_res.at("est_dit_ms").get<double>() - 5400.0) < 1e-6);
-    ms_ctrl_observe_session_end(ctrl, "sess_42");
-    MS_CHECK(ms_ctrl_causal_roundtrip_gamma(ctrl) < 1.5);
+    take_json(ms_ctrl_op_json(ctrl, "observe_session_end", R"({"session_id":"sess_42"})"));
+    MS_CHECK(take_json(ms_ctrl_op_json(ctrl, "causal_roundtrip_gamma", "{}")).at("gamma").get<double>() < 1.5);
     const int dst_gpu = ctrl_res.at("dst_gpu").get<int>();
-    const auto ws_after_ctrl_res = take_json(ms_router_get_workers_json(router));
+    const auto ws_after_ctrl_res = take_json(ms_router_op_json(router, "get_workers", "{}"));
     MS_CHECK(ws_after_ctrl_res.at(std::to_string(dst_gpu)).at("queue_wait_ms").get<double>() >= 5400.0 - 1e-6);
 
-    // Null-handle guard on `ms_ctrl_*`
-    MS_CHECK(ms_ctrl_plan_turn_transition_json(nullptr, "{}") == nullptr);
+    // Null-handle guard on `ms_ctrl_op_json`
+    MS_CHECK(ms_ctrl_op_json(nullptr, "plan_turn_transition", "{}") == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
-    MS_CHECK(ms_ctrl_plan_turn_transition_readonly_json(nullptr, "{}") == nullptr);
+    MS_CHECK(ms_ctrl_op_json(nullptr, "plan_turn_transition_readonly", "{}") == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
 
-    // 5. `ms_ctrl_evaluate_session_slos_json`
+    // 5. `ctrl.evaluate_session_slos`
     const nlohmann::json slo_ok_req = {
+        {"policy", pol_j},
         {"ar_ttfts_ms", nlohmann::json::array({200.0})},
         {"ar_tpots_ms", nlohmann::json::array({55.0, 60.0, 58.0})},
         {"dit_turns_ms", nlohmann::json::array({6000.0})},
@@ -368,12 +389,13 @@ void test_router_and_control_engine_c_api() {
         {"dit_steps", nlohmann::json::array({20})},
         {"slo_time_scale", 1.0},
     };
-    const auto slo_ok = take_json(ms_ctrl_evaluate_session_slos_json(pol_s.c_str(), slo_ok_req.dump().c_str()));
+    const auto slo_ok = take_json(ms_control_rpc_json("ctrl.evaluate_session_slos", slo_ok_req.dump().c_str()));
     MS_CHECK(slo_ok.at("ar_slo_met").get<bool>() == true);
     MS_CHECK(slo_ok.at("dit_slo_met").get<bool>() == true);
     MS_CHECK(slo_ok.at("joint_slo_met").get<bool>() == true);
 
     const nlohmann::json slo_fail_req = {
+        {"policy", pol_j},
         {"ar_ttfts_ms", nlohmann::json::array({200.0})},
         {"ar_tpots_ms", nlohmann::json::array({55.0, 60.0})},
         {"dit_turns_ms", nlohmann::json::array({999999.0})},
@@ -381,13 +403,14 @@ void test_router_and_control_engine_c_api() {
         {"dit_steps", nlohmann::json::array({20})},
         {"slo_time_scale", 1.0},
     };
-    const auto slo_fail = take_json(ms_ctrl_evaluate_session_slos_json(pol_s.c_str(), slo_fail_req.dump().c_str()));
+    const auto slo_fail = take_json(ms_control_rpc_json("ctrl.evaluate_session_slos", slo_fail_req.dump().c_str()));
     MS_CHECK(slo_fail.at("ar_slo_met").get<bool>() == true);
     MS_CHECK(slo_fail.at("dit_slo_met").get<bool>() == false);
     MS_CHECK(slo_fail.at("joint_slo_met").get<bool>() == false);
 
     // Modality-normalized AR TTFT through C API (`ar_turn_has_image` / `ar_turn_num_images` / `ar_turn_image_res`)
     const nlohmann::json slo_text_ttft_fail = {
+        {"policy", pol_j},
         {"ar_ttfts_ms", nlohmann::json::array({320.0})},
         {"ar_tpots_ms", nlohmann::json::array({55.0})},
         {"ar_turn_has_image", nlohmann::json::array({false})},
@@ -395,10 +418,10 @@ void test_router_and_control_engine_c_api() {
         {"ar_turn_image_res", nlohmann::json::array({512})},
     };
     const auto slo_mod_fail =
-        take_json(ms_ctrl_evaluate_session_slos_json(pol_s.c_str(), slo_text_ttft_fail.dump().c_str()));
+        take_json(ms_control_rpc_json("ctrl.evaluate_session_slos", slo_text_ttft_fail.dump().c_str()));
     MS_CHECK(slo_mod_fail.at("ar_slo_met").get<bool>() == false);
 
-    // 6. `ms_ctrl_aggregate_report_json`
+    // 6. `ctrl.aggregate_report`
     const nlohmann::json outcomes = nlohmann::json::array({
         {{"status", "ok"},
          {"phase_label", "steady"},
@@ -420,14 +443,16 @@ void test_router_and_control_engine_c_api() {
         {{"combined_physical_mib", 24000.0}, {"oom_count", 0}},
         {{"combined_physical_mib", 39000.0}, {"oom_count", 1}},
     });
-    const auto agg = take_json(ms_ctrl_aggregate_report_json(
-        pol_s.c_str(),
-        "unit_suite",
-        1.0,
-        10.0,
-        0.5,
-        outcomes.dump().c_str(),
-        wstats.dump().c_str()));
+    const nlohmann::json agg_req = {
+        {"policy", pol_j},
+        {"suite_name", "unit_suite"},
+        {"offered_qps", 1.0},
+        {"wall_seconds", 10.0},
+        {"host_shmem_delta_gib", 0.5},
+        {"outcomes", outcomes},
+        {"worker_stats", wstats},
+    };
+    const auto agg = take_json(ms_control_rpc_json("ctrl.aggregate_report", agg_req.dump().c_str()));
     MS_CHECK(agg.at("total_sessions").get<int>() == 2);
     MS_CHECK(agg.at("completed_sessions").get<int>() == 1);
     MS_CHECK(agg.at("oom_sessions").get<int>() == 1);
@@ -441,9 +466,9 @@ void test_router_and_control_engine_c_api() {
 
 void test_c_api_gpu_queue_and_atlas() {
     // Null guards
-    MS_CHECK(ms_gpu_queue_select_json(nullptr, "{}") == nullptr);
+    MS_CHECK(ms_gpu_queue_op_json(nullptr, "select", "{}") == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
-    MS_CHECK(ms_gpu_queue_stats_json(nullptr) == nullptr);
+    MS_CHECK(ms_gpu_queue_op_json(nullptr, "stats", "{}") == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
 
     ms_gpu_queue_t* q = ms_gpu_queue_create(R"({"mode":"memory_slack","max_wait_aging_ms":5000.0,"max_bypasses":2})");
@@ -458,19 +483,21 @@ void test_c_api_gpu_queue_and_atlas() {
             {"waiter_id": 2, "enqueue_ms": 120.0, "est_mem_bytes": 1073741824, "est_exec_ms": 2000.0, "slo_deadline_ms": 6000.0, "op_priority": 1, "bypass_count": 0}
         ]
     })";
-    const auto resp = take_json(ms_gpu_queue_select_json(q, req.c_str()));
+    const auto resp = take_json(ms_gpu_queue_op_json(q, "select", req.c_str()));
     MS_CHECK(resp.at("selected").at("waiter_id").get<uint64_t>() == 2);
     MS_CHECK(resp.at("selected").at("memory_bypass").get<bool>() == true);
     MS_CHECK(resp.at("remaining_waiters").size() == 1);
     MS_CHECK(resp.at("remaining_waiters")[0].at("bypass_count").get<int>() == 1);
-    const auto st = take_json(ms_gpu_queue_stats_json(q));
+    const auto st = take_json(ms_gpu_queue_op_json(q, "stats", "{}"));
     MS_CHECK(st.at("memory_bypasses_total").get<int64_t>() == 1);
     ms_gpu_queue_destroy(q);
 
     // 3D Performance Atlas C ABI estimate across all 3 modes.
-    const auto est_atlas = take_json(ms_atlas_estimate_json(
+    const auto est_atlas = take_json(ms_control_rpc_json(
+        "atlas.estimate",
         R"({"cost_model_mode":"atlas_3d","model_family":"bagel","resolution":1024,"alpha_g":0.0,"is_post_evict":false,"colocated_ar_b":2})"));
-    const auto est_legacy = take_json(ms_atlas_estimate_json(
+    const auto est_legacy = take_json(ms_control_rpc_json(
+        "atlas.estimate",
         R"({"cost_model_mode":"legacy_analytical","model_family":"bagel","resolution":1024,"alpha_g":0.0,"is_post_evict":false,"colocated_ar_b":2})"));
     MS_CHECK(est_atlas.at("from_atlas").get<bool>() == true);
     MS_CHECK(std::fabs(est_atlas.at("exposed_stall_ms").get<double>() - 371.46) < 0.1);

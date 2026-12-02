@@ -15,7 +15,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
-from morphserve._core import call_json, encode_json, get_core_lib, last_error
+from morphserve._core import control_rpc, ctrl_op, encode_json, get_core_lib, gpu_queue_op, last_error
 from morphserve.router import (
     ClusterTopologyProfile,
     DualPathMorphRouter,
@@ -78,17 +78,19 @@ def _deterministic_think_s(
     if hi_s <= lo_s:
         return max(0.0, lo_s)
 
-    L = get_core_lib()
     return float(
-        L.ms_ctrl_deterministic_think_dist_s(
-            str(session_id).encode("utf-8"),
-            int(turn_idx),
-            lo_s,
-            hi_s,
-            eff_dist.encode("utf-8"),
-            eff_median,
-            eff_sigma,
-        )
+        control_rpc(
+            "ctrl.deterministic_think_dist_s",
+            {
+                "session_id": str(session_id),
+                "turn_idx": int(turn_idx),
+                "lo_s": lo_s,
+                "hi_s": hi_s,
+                "dist": eff_dist,
+                "median_s": eff_median,
+                "sigma": eff_sigma,
+            },
+        )["think_s"]
     )
 
 
@@ -393,7 +395,7 @@ class MemorySlackGpuLock:
                 "memory_bypasses_total": 0,
                 "starvation_promotions_total": 0,
             }
-        raw = call_json(self._lib, self._lib.ms_gpu_queue_stats_json, ctypes.c_void_p(self._handle))
+        raw = gpu_queue_op(self._handle, "stats", lib=self._lib)
         return {k: int(v) for k, v in raw.items()}
 
     async def acquire(
@@ -459,12 +461,7 @@ class MemorySlackGpuLock:
             "now_ms": float(time.perf_counter() * 1000.0),
             "live_free_mem_bytes": int(live_free),
         }
-        resp = call_json(
-            self._lib,
-            self._lib.ms_gpu_queue_select_json,
-            ctypes.c_void_p(self._handle),
-            encode_json(req),
-        )
+        resp = gpu_queue_op(self._handle, "select", req, lib=self._lib)
         sel = resp.get("selected")
         rem_by_id = {int(w["waiter_id"]): w for w in resp.get("remaining_waiters", [])}
         chosen_wid = int(sel["waiter_id"]) if isinstance(sel, Mapping) else int(self._waiters[0][0]["waiter_id"])
@@ -942,12 +939,7 @@ class MorphServeClusterEngine:
         }
         if feasible_queue_wait_ms:
             req["feasible_queue_wait_ms"] = {str(k): float(v) for k, v in feasible_queue_wait_ms.items()}
-        return call_json(
-            self._lib,
-            self._lib.ms_ctrl_plan_turn_transition_json,
-            ctypes.c_void_p(ctrl_handle),
-            encode_json(req),
-        )
+        return ctrl_op(ctrl_handle, "plan_turn_transition", req, lib=self._lib)
 
     def _evaluate_session_slos(
         self,
@@ -983,11 +975,10 @@ class MorphServeClusterEngine:
             req["ar_turn_image_res"] = [int(x) for x in ar_turn_image_res]
         if turn_records is not None:
             req["turn_records"] = turn_records
-        return call_json(
-            self._lib,
-            self._lib.ms_ctrl_evaluate_session_slos_json,
-            encode_json(eff_policy.to_dict()),
-            encode_json(req),
+        return control_rpc(
+            "ctrl.evaluate_session_slos",
+            {"policy": eff_policy.to_dict(), "req": req},
+            lib=self._lib,
         )
 
     async def _execute_ar_phase(
@@ -2894,9 +2885,7 @@ class MorphServeClusterEngine:
             return _make_outcome("error", error=f"{type(exc).__name__}: {exc}")
         finally:
             try:
-                self._lib.ms_ctrl_observe_session_end(
-                    ctypes.c_void_p(ctrl_handle), sess.session_id.encode("utf-8")
-                )
+                ctrl_op(ctrl_handle, "observe_session_end", {"session_id": sess.session_id}, lib=self._lib)
             except Exception:
                 pass
             if resident_gpu is not None and src_ctx_alive:
@@ -3109,16 +3098,18 @@ class MorphServeClusterEngine:
                 entry["effective_hbm_util_mean_pct"] = cluster_hbm_util_pct
             stat_res.append(entry)
 
-        agg = call_json(
-            self._lib,
-            self._lib.ms_ctrl_aggregate_report_json,
-            encode_json(eff_policy.to_dict()),
-            str(suite.name).encode("utf-8"),
-            float(eff_qps),
-            float(wall_s),
-            float(self.host_shmem_delta_gib),
-            encode_json([asdict(o) for o in outcomes]),
-            encode_json(stat_res),
+        agg = control_rpc(
+            "ctrl.aggregate_report",
+            {
+                "policy": eff_policy.to_dict(),
+                "suite_name": str(suite.name),
+                "offered_qps": float(eff_qps),
+                "wall_seconds": float(wall_s),
+                "host_shmem_delta_gib": float(self.host_shmem_delta_gib),
+                "outcomes": [asdict(o) for o in outcomes],
+                "worker_stats": stat_res,
+            },
+            lib=self._lib,
         )
         if "nvml_sm_util_mean_pct" not in agg or (
             agg.get("nvml_sm_util_mean_pct") is None and cluster_sm_util_pct is not None

@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from morphserve._core import call_json, encode_json, get_core_lib, last_error
+from morphserve._core import encode_json, get_core_lib, last_error, router_op
 
 from .topology import ClusterTopologyProfile, OperatorLatencyProfile, default_operator_profile
 
@@ -312,11 +312,13 @@ class DualPathMorphRouter:
         items = obj.values() if isinstance(obj, Mapping) else obj
         return {int(item["gpu_id"]): WorkerState.from_dict(item) for item in items}
 
+    def _op(self, op: str, req: Mapping[str, Any] | None = None) -> Any:
+        return router_op(self._handle, op, req, lib=self._lib)
+
     def worker_states_snapshot(self) -> dict[int, WorkerState]:
         """Return a fresh snapshot of the C++ router's authoritative worker state ledger."""
         with self._mu:
-            obj = call_json(self._lib, self._lib.ms_router_get_workers_json, ctypes.c_void_p(self._handle))
-            return self._parse_workers_obj(obj)
+            return self._parse_workers_obj(self._op("get_workers"))
 
     @property
     def worker_states(self) -> dict[int, WorkerState]:
@@ -342,21 +344,19 @@ class DualPathMorphRouter:
         p2p_concurrent_links: int | None = None,
     ) -> None:
         """Explicit write-through mutation of worker state fields directly in C++."""
+        req: dict[str, Any] = {"gpu_id": int(gpu_id)}
+        if expert_alpha is not None:
+            req["expert_alpha"] = float(expert_alpha)
+        if queue_wait_ms is not None:
+            req["queue_wait_ms"] = float(queue_wait_ms)
+        if active_h2d_transfers is not None:
+            req["active_h2d_transfers"] = int(active_h2d_transfers)
+        if kv_free_bytes is not None:
+            req["kv_free_bytes"] = int(kv_free_bytes)
+        if p2p_concurrent_links is not None:
+            req["p2p_concurrent_links"] = int(p2p_concurrent_links)
         with self._mu:
-            self._lib.ms_router_set_worker_fields(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_int(int(gpu_id)),
-                1 if expert_alpha is not None else 0,
-                ctypes.c_double(0.0 if expert_alpha is None else float(expert_alpha)),
-                1 if queue_wait_ms is not None else 0,
-                ctypes.c_double(0.0 if queue_wait_ms is None else float(queue_wait_ms)),
-                1 if active_h2d_transfers is not None else 0,
-                ctypes.c_int(0 if active_h2d_transfers is None else int(active_h2d_transfers)),
-                1 if kv_free_bytes is not None else 0,
-                ctypes.c_int64(0 if kv_free_bytes is None else int(kv_free_bytes)),
-                1 if p2p_concurrent_links is not None else 0,
-                ctypes.c_int(0 if p2p_concurrent_links is None else int(p2p_concurrent_links)),
-            )
+            self._op("set_worker_fields", req)
 
     def init_workers(
         self,
@@ -378,13 +378,7 @@ class DualPathMorphRouter:
                     for g in range(n)
                 },
             }
-            obj = call_json(
-                self._lib,
-                self._lib.ms_router_init_workers_json,
-                ctypes.c_void_p(self._handle),
-                encode_json(payload),
-            )
-            return self._parse_workers_obj(obj)
+            return self._parse_workers_obj(self._op("init_workers", payload))
 
     def update_worker_telemetry(
         self,
@@ -395,44 +389,30 @@ class DualPathMorphRouter:
         telemetry_seq: int | None = None,
     ) -> None:
         """Apply worker telemetry directly to C++ with monotonic `telemetry_seq` and inflight KV reconciliation."""
+        req: dict[str, Any] = {"gpu_id": int(gpu_id)}
+        if expert_alpha is not None:
+            req["expert_alpha"] = float(expert_alpha)
+        if kv_free_bytes is not None:
+            req["kv_free_bytes"] = int(kv_free_bytes)
+        if telemetry_seq is not None:
+            req["telemetry_seq"] = int(telemetry_seq)
         with self._mu:
-            self._lib.ms_router_update_telemetry(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_int(int(gpu_id)),
-                1 if expert_alpha is not None else 0,
-                ctypes.c_double(0.0 if expert_alpha is None else float(expert_alpha)),
-                1 if kv_free_bytes is not None else 0,
-                ctypes.c_int64(0 if kv_free_bytes is None else int(kv_free_bytes)),
-                1 if telemetry_seq is not None else 0,
-                ctypes.c_int64(0 if telemetry_seq is None else int(telemetry_seq)),
-            )
+            self._op("update_telemetry", req)
 
     def reserve_ar_queue(self, gpu_id: int, est_ar_ms: float) -> None:
         """Reserve estimated AR/prep queue latency on `gpu_id` directly in C++."""
         with self._mu:
-            self._lib.ms_router_reserve_ar_queue(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_int(int(gpu_id)),
-                ctypes.c_double(float(est_ar_ms)),
-            )
+            self._op("reserve_ar_queue", {"gpu_id": int(gpu_id), "est_ar_ms": float(est_ar_ms)})
 
     def release_ar_queue(self, gpu_id: int, est_ar_ms: float) -> None:
         """Release estimated AR/prep queue latency on `gpu_id` directly in C++."""
         with self._mu:
-            self._lib.ms_router_release_ar_queue(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_int(int(gpu_id)),
-                ctypes.c_double(float(est_ar_ms)),
-            )
+            self._op("release_ar_queue", {"gpu_id": int(gpu_id), "est_ar_ms": float(est_ar_ms)})
 
     def set_colocated_ar_count(self, gpu_id: int, count: int) -> None:
         """Update active mid-DiT colocated AR count (3rd Performance Atlas axis) on `gpu_id`."""
         with self._mu:
-            self._lib.ms_router_set_colocated_ar(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_int(int(gpu_id)),
-                ctypes.c_int(max(0, int(count))),
-            )
+            self._op("set_colocated_ar", {"gpu_id": int(gpu_id), "count": max(0, int(count))})
 
     def select_initial_gpu(
         self,
@@ -470,9 +450,9 @@ class DualPathMorphRouter:
                 req["active_dit_slo_critical"] = {str(k): int(v) for k, v in active_dit_slo_critical.items()}
             if workers is not None:
                 req["workers"] = {str(g): w.to_dict() for g, w in workers.items()}
-            chosen = int(self._lib.ms_router_select_initial_gpu(ctypes.c_void_p(self._handle), encode_json(req)))
+            chosen = int(self._op("select_initial_gpu", req)["gpu_id"])
             if chosen < 0:
-                raise RuntimeError(f"ms_router_select_initial_gpu failed: {last_error(self._lib)}")
+                raise RuntimeError("select_initial_gpu returned negative gpu_id")
             return chosen
 
     def select_static_gen_gpu(
@@ -497,9 +477,9 @@ class DualPathMorphRouter:
             }
             if workers is not None:
                 req["workers"] = {str(g): w.to_dict() for g, w in workers.items()}
-            chosen = int(self._lib.ms_router_select_static_gen_gpu(ctypes.c_void_p(self._handle), encode_json(req)))
+            chosen = int(self._op("select_static_gen_gpu", req)["gpu_id"])
             if chosen < 0:
-                raise RuntimeError(f"ms_router_select_static_gen_gpu failed: {last_error(self._lib)}")
+                raise RuntimeError("select_static_gen_gpu returned negative gpu_id")
             return chosen
 
     def select_oom_retry_gpu(
@@ -522,7 +502,7 @@ class DualPathMorphRouter:
             }
             if workers is not None:
                 req["workers"] = {str(g): w.to_dict() for g, w in workers.items()}
-            chosen = int(self._lib.ms_router_select_oom_retry_gpu(ctypes.c_void_p(self._handle), encode_json(req)))
+            chosen = int(self._op("select_oom_retry_gpu", req)["gpu_id"])
             return int(failed_gpu) if chosen < 0 else chosen
 
     def plan_transition_readonly(
@@ -551,12 +531,7 @@ class DualPathMorphRouter:
             }
             if workers is not None:
                 payload["workers"] = {str(g): w.to_dict() for g, w in workers.items()}
-            out = call_json(
-                self._lib,
-                self._lib.ms_router_plan_transition_readonly_json,
-                ctypes.c_void_p(self._handle),
-                encode_json(payload),
-            )
+            out = self._op("plan_transition_readonly", payload)
             return RouteDecision.from_dict(out["decision"]), str(out["ship_mode"])
 
     def plan_and_reserve_transition(
@@ -586,12 +561,7 @@ class DualPathMorphRouter:
             }
             if workers is not None:
                 payload["workers"] = {str(g): w.to_dict() for g, w in workers.items()}
-            out = call_json(
-                self._lib,
-                self._lib.ms_router_plan_and_reserve_json,
-                ctypes.c_void_p(self._handle),
-                encode_json(payload),
-            )
+            out = self._op("plan_and_reserve", payload)
             dec = RouteDecision.from_dict(out["decision"])
             ship_mode = str(out["ship_mode"])
             if workers is not None and "workers" in out:
@@ -610,11 +580,7 @@ class DualPathMorphRouter:
         if res_kv <= 0:
             return
         with self._mu:
-            self._lib.ms_router_reserve_kv_bytes(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_int(int(gpu_id)),
-                ctypes.c_int64(res_kv),
-            )
+            self._op("reserve_kv_bytes", {"gpu_id": int(gpu_id), "reserved_kv_bytes": res_kv})
 
     def release_kv_reservation(
         self,
@@ -624,25 +590,17 @@ class DualPathMorphRouter:
         latest_kv_free_bytes: int | None = None,
         telemetry_seq: int | None = None,
     ) -> None:
-        rel = max(0, int(reserved_kv_bytes))
+        req: dict[str, Any] = {"gpu_id": int(gpu_id), "reserved_kv_bytes": max(0, int(reserved_kv_bytes))}
+        if latest_kv_free_bytes is not None:
+            req["latest_kv_free_bytes"] = int(latest_kv_free_bytes)
+        if telemetry_seq is not None:
+            req["telemetry_seq"] = int(telemetry_seq)
         with self._mu:
-            self._lib.ms_router_release_kv_reservation(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_int(int(gpu_id)),
-                ctypes.c_int64(rel),
-                1 if latest_kv_free_bytes is not None else 0,
-                ctypes.c_int64(0 if latest_kv_free_bytes is None else int(latest_kv_free_bytes)),
-                1 if telemetry_seq is not None else 0,
-                ctypes.c_int64(0 if telemetry_seq is None else int(telemetry_seq)),
-            )
+            self._op("release_kv_reservation", req)
 
     def release_dit_reservation(self, gpu_id: int, est_dit_ms: float) -> None:
         with self._mu:
-            self._lib.ms_router_release_dit_reservation(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_int(int(gpu_id)),
-                ctypes.c_double(float(est_dit_ms)),
-            )
+            self._op("release_dit_reservation", {"gpu_id": int(gpu_id), "est_dit_ms": float(est_dit_ms)})
 
     def analytical_crossover_kv_mib(
         self,
@@ -653,14 +611,16 @@ class DualPathMorphRouter:
         dst_gpu: int = 1,
     ) -> float:
         return float(
-            self._lib.ms_router_crossover_kv_mib(
-                ctypes.c_void_p(self._handle),
-                ctypes.c_double(float(alpha)),
-                ctypes.c_int64(int(gen_expert_bytes)),
-                ctypes.c_double(float(dit_step1_ms)),
-                ctypes.c_int(int(src_gpu)),
-                ctypes.c_int(int(dst_gpu)),
-            )
+            self._op(
+                "crossover_kv_mib",
+                {
+                    "alpha": float(alpha),
+                    "gen_expert_bytes": int(gen_expert_bytes),
+                    "dit_step1_ms": float(dit_step1_ms),
+                    "src_gpu": int(src_gpu),
+                    "dst_gpu": int(dst_gpu),
+                },
+            )["crossover_kv_mib"]
         )
 
     def decide(
@@ -674,13 +634,7 @@ class DualPathMorphRouter:
             payload: dict[str, Any] = {"req": req.to_dict(), "now_ms": float(now_ms)}
             if workers is not None:
                 payload["workers"] = {str(g): w.to_dict() for g, w in workers.items()}
-            out = call_json(
-                self._lib,
-                self._lib.ms_router_decide_json,
-                ctypes.c_void_p(self._handle),
-                encode_json(payload),
-            )
-            return RouteDecision.from_dict(out)
+            return RouteDecision.from_dict(self._op("decide", payload))
 
     def route_batch(
         self,
@@ -696,10 +650,4 @@ class DualPathMorphRouter:
             "workers": {str(g): w.to_dict() for g, w in eff_workers.items()},
             "now_ms": float(now_ms),
         }
-        arr = call_json(
-            self._lib,
-            self._lib.ms_router_route_batch_json,
-            ctypes.c_void_p(self._handle),
-            encode_json(payload),
-        )
-        return [RouteDecision.from_dict(d) for d in arr]
+        return [RouteDecision.from_dict(d) for d in self._op("route_batch", payload)]

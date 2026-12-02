@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-import ctypes
 from dataclasses import asdict
 import gc
 import hashlib
@@ -31,7 +30,7 @@ import time
 import traceback
 from typing import Any
 
-from morphserve._core import call_json, encode_json, get_core_lib
+from morphserve._core import control_rpc, get_core_lib
 from morphserve.bench.harness import (
     effective_steady_window_s,
     resolve_sources_dir,
@@ -221,17 +220,19 @@ def _sample_think_s(
     if hi <= lo:
         return max(0.0, float(lo))
     try:
-        L = get_core_lib()
         return float(
-            L.ms_ctrl_deterministic_think_dist_s(
-                str(session_id).encode("utf-8"),
-                ctypes.c_int(int(turn_idx)),
-                ctypes.c_double(float(lo)),
-                ctypes.c_double(float(hi)),
-                str(dist).encode("utf-8"),
-                ctypes.c_double(float(median_s)),
-                ctypes.c_double(float(sigma)),
-            )
+            control_rpc(
+                "ctrl.deterministic_think_dist_s",
+                {
+                    "session_id": str(session_id),
+                    "turn_idx": int(turn_idx),
+                    "lo_s": float(lo),
+                    "hi_s": float(hi),
+                    "dist": str(dist),
+                    "median_s": float(median_s),
+                    "sigma": float(sigma),
+                },
+            )["think_s"]
         )
     except Exception:
         eff_lo = max(0.0, float(lo))
@@ -744,7 +745,7 @@ def _stock_vllm_omni_worker_main(
 
 def _build_canonical_outcome(
     lib: Any,
-    policy_json: bytes,
+    policy_json: bytes | dict[str, Any],
     sess: InterleavedSession,
     *,
     status: str,
@@ -764,12 +765,12 @@ def _build_canonical_outcome(
     oom_retries: int = 0,
     error: str = "",
 ) -> dict[str, Any]:
-    slo_eval = call_json(
-        lib,
-        lib.ms_ctrl_evaluate_session_slos_json,
-        policy_json,
-        encode_json(
-            {
+    pol_obj = policy_json if isinstance(policy_json, dict) else json.loads(policy_json.decode("utf-8"))
+    slo_eval = control_rpc(
+        "ctrl.evaluate_session_slos",
+        {
+            "policy": pol_obj,
+            "req": {
                 "ar_ttfts_ms": ar_ttfts_ms,
                 "ar_tpots_ms": ar_tpots_ms,
                 "ar_turn_tpots_ms": ar_turn_tpots_ms,
@@ -780,8 +781,9 @@ def _build_canonical_outcome(
                 "ar_turn_num_images": ar_turn_num_images,
                 "ar_turn_image_res": ar_turn_image_res,
                 "turn_records": turn_records,
-            }
-        ),
+            },
+        },
+        lib=lib,
     )
     ok = status == "ok"
     out = SessionOutcome(
@@ -1118,7 +1120,7 @@ def run_vllm_omni_baseline(
     policy_dict = policy.to_dict()
     policy_dict["policy_name"] = policy_name
     policy_dict["gpu_queue_mode"] = "fcfs"
-    policy_json = encode_json(policy_dict)
+    policy_json = policy_dict
 
     peak_by_rank = [0.0 for _ in range(num_gpus)]
     oom_events_by_rank = [0 for _ in range(num_gpus)]
@@ -1462,16 +1464,18 @@ def run_vllm_omni_baseline(
         }
         for r in range(num_gpus)
     ]
-    agg = call_json(
-        lib,
-        lib.ms_ctrl_aggregate_report_json,
-        policy_json,
-        str(scaled_suite.name).encode("utf-8"),
-        float(offered_qps),
-        float(wall_s),
-        0.0,
-        encode_json(outcomes),
-        encode_json(worker_stats),
+    agg = control_rpc(
+        "ctrl.aggregate_report",
+        {
+            "policy": policy_dict,
+            "suite_name": str(scaled_suite.name),
+            "offered_qps": float(offered_qps),
+            "wall_seconds": float(wall_s),
+            "host_shmem_delta_gib": 0.0,
+            "outcomes": outcomes,
+            "worker_stats": worker_stats,
+        },
+        lib=lib,
     )
     agg["backend"] = eff_backend
     agg["morphserve_hooks_enabled"] = False

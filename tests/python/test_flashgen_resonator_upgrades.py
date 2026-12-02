@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import time
 
-from morphserve._core import call_json, encode_json, get_core_lib
+from morphserve._core import control_rpc
 from morphserve.engine.cluster_engine import MemorySlackGpuLock
 from morphserve.engine.config import EnginePolicyConfig
 from morphserve.router import (
@@ -117,20 +117,16 @@ def test_router_3d_atlas_vs_legacy_and_colocated_ar_stretch():
     assert c_busy > c_idle * 1.4
 
     # Direct C ABI atlas estimator sanity.
-    L = get_core_lib()
-    est = call_json(
-        L,
-        L.ms_atlas_estimate_json,
-        encode_json(
-            {
-                "cost_model_mode": "atlas_3d",
-                "model_family": "bagel",
-                "resolution": 1024,
-                "alpha_g": 0.5,
-                "is_post_evict": False,
-                "colocated_ar_b": 8,
-            }
-        ),
+    est = control_rpc(
+        "atlas.estimate",
+        {
+            "cost_model_mode": "atlas_3d",
+            "model_family": "bagel",
+            "resolution": 1024,
+            "alpha_g": 0.5,
+            "is_post_evict": False,
+            "colocated_ar_b": 8,
+        },
     )
     assert est["from_atlas"] is True
     assert abs(est["exposed_stall_ms"] - 0.00) < 0.1

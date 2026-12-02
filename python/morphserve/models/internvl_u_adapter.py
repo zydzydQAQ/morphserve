@@ -107,9 +107,8 @@ def compute_internvlu_memory_plan(
     gpu_memory_quota_mib: float | None = None,
 ) -> dict[str, Any]:
     """Compute physical `TriPoolVMM` + PyTorch budget plan via C++17 `WorkerBudgetPlanner`."""
-    from morphserve._core import call_json, encode_json, get_core_lib
+    from morphserve._core import control_rpc
 
-    L = get_core_lib()
     req = {
         "total_dev_mib": float(total_dev_mib),
         "free_dev_mib": float(free_dev_mib),
@@ -122,7 +121,7 @@ def compute_internvlu_memory_plan(
         "gpu_memory_fraction": None if gpu_memory_fraction is None else float(gpu_memory_fraction),
         "gpu_memory_quota_mib": None if gpu_memory_quota_mib is None else float(gpu_memory_quota_mib),
     }
-    return call_json(L, L.ms_budget_internvlu_plan_json, encode_json(req))
+    return control_rpc("budget.internvlu_plan", req)
 
 
 def _clone_diffusers_output(obj: Any) -> Any:

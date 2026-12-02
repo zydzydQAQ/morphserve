@@ -14,6 +14,7 @@ import weakref
 from morphserve._core import (
     MS_ERR_INVALID_ARG,
     MS_ERR_OOM,
+    MsMirrorInfoC,
     MsVmmConfigC,
     UnifiedVmmStatsC,
     VmmOutOfMemoryError,
@@ -145,12 +146,16 @@ class NumaMemfdMirror:
                 raise OSError(err)
 
         self._handle = h
-        self.ptr = int(self._lib.ms_mirror_ptr(ctypes.c_void_p(h)))
-        self.nbytes = int(self._lib.ms_mirror_nbytes(ctypes.c_void_p(h)))
-        self.fd = int(self._lib.ms_mirror_fd(ctypes.c_void_p(h)))
-        self.numa_node = int(self._lib.ms_mirror_numa_node(ctypes.c_void_p(h)))
-        self.inode = int(self._lib.ms_mirror_inode(ctypes.c_void_p(h)))
-        self.numa_bound = bool(self._lib.ms_mirror_numa_bound(ctypes.c_void_p(h)))
+        info = MsMirrorInfoC()
+        if int(self._lib.ms_mirror_info(ctypes.c_void_p(h), ctypes.byref(info))) != 0:
+            raise_last_error(self._lib, "ms_mirror_info failed")
+        self.ptr = int(info.ptr)
+        self.nbytes = int(info.nbytes)
+        self.fd = int(info.fd)
+        self.numa_node = int(info.numa_node)
+        self.inode = int(info.inode)
+        self.numa_bound = bool(info.numa_bound)
+        self.pinned = bool(info.is_pinned)
         self._c_buf = (ctypes.c_uint8 * self.nbytes).from_address(self.ptr)
         self.mm = memoryview(self._c_buf).cast("B")
 

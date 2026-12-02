@@ -276,15 +276,15 @@ class EnginePolicyConfig:
         num_gpus: int = 8,
         **overrides: Any,
     ) -> "EnginePolicyConfig":
-        from morphserve._core import call_json, encode_json, get_core_lib
+        from morphserve._core import control_rpc
 
-        L = get_core_lib()
-        out = call_json(
-            L,
-            L.ms_policy_from_preset_json,
-            str(policy_name).encode("utf-8"),
-            int(num_gpus),
-            encode_json(_serialize_overrides(overrides)),
+        out = control_rpc(
+            "policy.from_preset",
+            {
+                "policy_name": str(policy_name),
+                "num_gpus": int(num_gpus),
+                "overrides": _serialize_overrides(overrides),
+            },
         )
         return cls.from_dict(out)
 
@@ -352,29 +352,17 @@ class RunWindowOptions:
 
 def build_ablation_configs(num_gpus: int = 8, **overrides: Any) -> list[tuple[str, EnginePolicyConfig]]:
     """Build Leave-One-Out M1-M4 ablation configs via C++17 `build_ablation_configs`."""
-    from morphserve._core import call_json, encode_json, get_core_lib
+    from morphserve._core import control_rpc
 
-    L = get_core_lib()
-    raw = call_json(
-        L,
-        L.ms_policy_build_ablation_configs_json,
-        int(num_gpus),
-        encode_json(_serialize_overrides(overrides)),
-    )
+    raw = control_rpc("policy.ablations", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)})
     return _parse_named_policy_list(raw)
 
 
 def build_static_split_configs(num_gpus: int = 8, **overrides: Any) -> list[tuple[str, EnginePolicyConfig]]:
     """Build elastic + static split-ratio sensitivity configs (`2:6`, `4:4`, `6:2`) via C++17."""
-    from morphserve._core import call_json, encode_json, get_core_lib
+    from morphserve._core import control_rpc
 
-    L = get_core_lib()
-    raw = call_json(
-        L,
-        L.ms_policy_build_static_split_configs_json,
-        int(num_gpus),
-        encode_json(_serialize_overrides(overrides)),
-    )
+    raw = control_rpc("policy.static_splits", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)})
     return _parse_named_policy_list(raw)
 
 
@@ -416,22 +404,23 @@ class WorkerBudgetPlanner:
         gpu_memory_fraction: float | None = None,
         gpu_memory_quota_mib: float | None = None,
     ) -> dict[str, Any]:
-        from morphserve._core import call_json, encode_json, get_core_lib
+        from morphserve._core import control_rpc
 
-        L = get_core_lib()
-        req = {
-            "total_dev_mib": float(total_dev_mib),
-            "free_dev_mib": float(free_dev_mib),
-            "base_pytorch_alloc_mib": float(base_pytorch_alloc_mib),
-            "mirror_bytes": int(mirror_bytes),
-            "policy_super_pool_mib": int(policy_super_pool_mib),
-            "policy_fine_kv_pool_mib": int(policy_fine_kv_pool_mib),
-            "super_handle_mib": int(super_handle_mib),
-            "allow_vmm_overflow": bool(allow_vmm_overflow),
-            "gpu_memory_fraction": None if gpu_memory_fraction is None else float(gpu_memory_fraction),
-            "gpu_memory_quota_mib": None if gpu_memory_quota_mib is None else float(gpu_memory_quota_mib),
-        }
-        return call_json(L, L.ms_budget_internvlu_plan_json, encode_json(req))
+        return control_rpc(
+            "budget.internvlu_plan",
+            {
+                "total_dev_mib": float(total_dev_mib),
+                "free_dev_mib": float(free_dev_mib),
+                "base_pytorch_alloc_mib": float(base_pytorch_alloc_mib),
+                "mirror_bytes": int(mirror_bytes),
+                "policy_super_pool_mib": int(policy_super_pool_mib),
+                "policy_fine_kv_pool_mib": int(policy_fine_kv_pool_mib),
+                "super_handle_mib": int(super_handle_mib),
+                "allow_vmm_overflow": bool(allow_vmm_overflow),
+                "gpu_memory_fraction": None if gpu_memory_fraction is None else float(gpu_memory_fraction),
+                "gpu_memory_quota_mib": None if gpu_memory_quota_mib is None else float(gpu_memory_quota_mib),
+            },
+        )
 
     @staticmethod
     def compute_internvlu_quota_overrides(
@@ -442,17 +431,17 @@ class WorkerBudgetPlanner:
         constrained_gib: float = 12.0,
         total_gpu_gib: float = 40.0,
     ) -> tuple[dict[str, Any], dict[str, float]]:
-        from morphserve._core import call_json, get_core_lib
+        from morphserve._core import control_rpc
 
-        L = get_core_lib()
-        out = call_json(
-            L,
-            L.ms_budget_internvlu_quota_overrides_json,
-            str(policy_name).encode("utf-8"),
-            int(num_gpus),
-            str(vendor_dir).encode("utf-8"),
-            float(constrained_gib),
-            float(total_gpu_gib),
+        out = control_rpc(
+            "budget.internvlu_quota_overrides",
+            {
+                "policy_name": str(policy_name),
+                "num_gpus": int(num_gpus),
+                "vendor_dir": str(vendor_dir),
+                "constrained_gib": float(constrained_gib),
+                "total_gpu_gib": float(total_gpu_gib),
+            },
         )
         ov = dict(out["overrides"])
         tr = ov.get("inter_turn_think_s_range")
@@ -470,15 +459,15 @@ class WorkerBudgetPlanner:
         *,
         constrained_gib: float = 12.0,
     ) -> dict[str, Any]:
-        from morphserve._core import call_json, encode_json, get_core_lib
+        from morphserve._core import control_rpc
 
-        L = get_core_lib()
-        return call_json(
-            L,
-            L.ms_budget_verify_internvlu_quota_json,
-            encode_json(dict(run_result)),
-            encode_json(policy.to_dict()),
-            float(constrained_gib),
+        return control_rpc(
+            "budget.verify_internvlu_quota",
+            {
+                "run_result": dict(run_result),
+                "policy": policy.to_dict(),
+                "constrained_gib": float(constrained_gib),
+            },
         )
 
     @staticmethod

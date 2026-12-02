@@ -1514,17 +1514,15 @@ def test_memory_slack_gpu_lock_feasible_wait_floor_and_hard_starvation() -> None
 
 def test_causal_roundtrip_gamma_online_adaptation(tmp_path: Path) -> None:
     """Verify causal online sliding-window edit-continuation estimator adapts `gamma = 1 + p_edit` without future peeks."""
-    import ctypes
-    from morphserve._core import get_core_lib
+    from morphserve._core import ctrl_op
 
     pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, model_family="synthetic")
     fleet = InProcessWorkerFleet(pol)
     eng = MorphServeClusterEngine(policy=pol, fleet=fleet, tmp_root=tmp_path / "causal_gamma")
     eng.start()
-    lib = get_core_lib()
     try:
         # Cold start Laplace prior: (1 + 0) / (2 + 0) = 0.5 -> gamma = 1.5
-        g0 = float(lib.ms_ctrl_causal_roundtrip_gamma(ctypes.c_void_p(eng._ctrl_handle)))
+        g0 = float(ctrl_op(eng._ctrl_handle, "causal_roundtrip_gamma")["gamma"])
         assert abs(g0 - 1.5) < 1e-6
 
         # Observe 10 single-turn DiT sessions (no follow-up edit -> gamma drops below 1.3)
@@ -1542,8 +1540,8 @@ def test_causal_roundtrip_gamma_online_adaptation(tmp_path: Path) -> None:
                 dit_steps=20,
                 now_ms=float(i * 100),
             )
-            lib.ms_ctrl_observe_session_end(ctypes.c_void_p(eng._ctrl_handle), f"s_noedit_{i}".encode("utf-8"))
-        g_low = float(lib.ms_ctrl_causal_roundtrip_gamma(ctypes.c_void_p(eng._ctrl_handle)))
+            ctrl_op(eng._ctrl_handle, "observe_session_end", {"session_id": f"s_noedit_{i}"})
+        g_low = float(ctrl_op(eng._ctrl_handle, "causal_roundtrip_gamma")["gamma"])
         assert 1.0 < g_low < 1.3
 
         # Now observe 20 4-turn chained editing sessions (3 edit continuations + 1 end per session -> gamma > 1.5)
@@ -1562,8 +1560,8 @@ def test_causal_roundtrip_gamma_online_adaptation(tmp_path: Path) -> None:
                     dit_steps=20,
                     now_ms=float(2000 + i * 100 + ti * 10),
                 )
-            lib.ms_ctrl_observe_session_end(ctypes.c_void_p(eng._ctrl_handle), f"s_edit_{i}".encode("utf-8"))
-        g_hi = float(lib.ms_ctrl_causal_roundtrip_gamma(ctypes.c_void_p(eng._ctrl_handle)))
+            ctrl_op(eng._ctrl_handle, "observe_session_end", {"session_id": f"s_edit_{i}"})
+        g_hi = float(ctrl_op(eng._ctrl_handle, "causal_roundtrip_gamma")["gamma"])
         assert g_hi > g_low and g_hi > 1.5
     finally:
         eng.shutdown()

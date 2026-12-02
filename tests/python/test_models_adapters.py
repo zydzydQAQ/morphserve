@@ -5331,7 +5331,9 @@ def test_prism_kv_vmm_only_pre_vae_1024px_releases_overflow_and_defrags(tmp_path
             "Event",
             lambda enable_timing=True: SimpleNamespace(record=lambda _s=None: None, elapsed_time=lambda _o: 1.0),
         )
-        monkeypatch.setattr(torch, "autocast", lambda *a, **kw: SimpleNamespace(__enter__=lambda s: None, __exit__=lambda s, *e: None))
+        from contextlib import nullcontext
+
+        monkeypatch.setattr(torch, "autocast", lambda *a, **kw: nullcontext())
 
         res = adapter.generate_dit("p0", {"height": 1024, "width": 1024, "dit_steps": 1, "prompt": "hi res scene"})
         assert res["status"] == "ok"

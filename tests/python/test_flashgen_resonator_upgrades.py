@@ -24,7 +24,7 @@ def test_policy_preset_defaults_and_roundtrip_new_modes():
     ms = EnginePolicyConfig.from_preset("morphserve", num_gpus=8)
     mono = EnginePolicyConfig.from_preset("monolithic_dp", num_gpus=8)
     prism = EnginePolicyConfig.from_preset("prism_tetriserve_coloc", num_gpus=8)
-    assert ms.cost_model_mode == "pipeline_analytical"
+    assert ms.cost_model_mode == "atlas_3d"
     assert ms.gpu_queue_mode == "memory_slack"
     assert ms.gpu_queue_max_aging_ms == 45000.0
     assert ms.gpu_queue_max_bypasses == 5

@@ -607,6 +607,22 @@ WorkerStatsInput WorkerStatsInput::from_json(const nlohmann::json& st) {
     w.kv_host_swap_ins = (st.contains("kv_host_swap_ins") && st["kv_host_swap_ins"].is_number())
                              ? st["kv_host_swap_ins"].get<int>()
                              : (has_vs ? st["vmm_stats"].value("kv_swap_ins_total", 0) : 0);
+    w.kv_host_swap_sessions = st.value("kv_host_swap_sessions", 0);
+    w.kv_host_swap_regions = st.value("kv_host_swap_regions", 0);
+    w.kv_swap_in_sessions_total =
+        (st.contains("kv_swap_in_sessions_total") && st["kv_swap_in_sessions_total"].is_number())
+            ? st["kv_swap_in_sessions_total"].get<int64_t>()
+            : (has_vs ? st["vmm_stats"].value("kv_swap_in_sessions_total", int64_t{0}) : int64_t{0});
+    w.kv_swap_in_us_total =
+        (st.contains("kv_swap_in_us_total") && st["kv_swap_in_us_total"].is_number())
+            ? st["kv_swap_in_us_total"].get<double>()
+            : (has_vs ? st["vmm_stats"].value("kv_swap_in_us_total", 0.0) : 0.0);
+    w.kv_swap_in_p95_us =
+        (st.contains("kv_swap_in_p95_us") && st["kv_swap_in_p95_us"].is_number())
+            ? st["kv_swap_in_p95_us"].get<double>()
+            : (has_vs ? st["vmm_stats"].value("kv_swap_in_p95_us", 0.0) : 0.0);
+    w.kv_swap_in_mean_ms = st.value("kv_swap_in_mean_ms", 0.0);
+    w.kv_swap_in_p95_ms = st.value("kv_swap_in_p95_ms", 0.0);
     w.kv_recompute_evictions = st.value("kv_recompute_evictions", 0);
     w.kv_recompute_restores = st.value("kv_recompute_restores", 0);
     w.kv_recompute_total_ms = st.value("kv_recompute_total_ms", 0.0);
@@ -798,6 +814,9 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
 
     double peak_res_mib = 0.0, peak_nvml_mib = 0.0, peak_pytorch_res_mib = 0.0, max_vmm_pool_mib = 0.0;
     int worker_ooms = 0, kv_host_swap_outs = 0, kv_host_swap_ins = 0;
+    int kv_host_swap_sessions = 0, kv_host_swap_regions = 0;
+    int64_t kv_swap_in_sessions_total = 0, kv_swap_in_fallback_weight = 0;
+    double kv_swap_in_us_total = 0.0, kv_swap_in_p95_ms_max = 0.0, kv_swap_in_fallback_ms_weighted = 0.0;
     int kv_recompute_evictions = 0, kv_recompute_restores = 0;
     double kv_recompute_total_ms = 0.0;
     int overflow_creates = 0, carves = 0, evict_kv = 0, evict_tr = 0;
@@ -829,6 +848,18 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         worker_ooms += ws.oom_count;
         kv_host_swap_outs += ws.kv_host_swap_outs;
         kv_host_swap_ins += ws.kv_host_swap_ins;
+        kv_host_swap_sessions += ws.kv_host_swap_sessions;
+        kv_host_swap_regions += ws.kv_host_swap_regions;
+        kv_swap_in_sessions_total += ws.kv_swap_in_sessions_total;
+        kv_swap_in_us_total += ws.kv_swap_in_us_total;
+        const double w_p95_ms =
+            (ws.kv_swap_in_p95_ms > 0.0) ? ws.kv_swap_in_p95_ms : (ws.kv_swap_in_p95_us / 1000.0);
+        if (w_p95_ms > kv_swap_in_p95_ms_max) kv_swap_in_p95_ms_max = w_p95_ms;
+        if (ws.kv_swap_in_sessions_total <= 0 && ws.kv_swap_in_mean_ms > 0.0) {
+            const int64_t wt = std::max<int64_t>(1, ws.kv_host_swap_ins);
+            kv_swap_in_fallback_ms_weighted += ws.kv_swap_in_mean_ms * static_cast<double>(wt);
+            kv_swap_in_fallback_weight += wt;
+        }
         kv_recompute_evictions += ws.kv_recompute_evictions;
         kv_recompute_restores += ws.kv_recompute_restores;
         kv_recompute_total_ms += ws.kv_recompute_total_ms;
@@ -1234,6 +1265,13 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         (kv_total_restores > 0)
             ? round_1(100.0 * static_cast<double>(kv_host_swap_ins) / static_cast<double>(kv_total_restores))
             : (policy.kv_eviction_mode == "recompute" ? 0.0 : 100.0);
+    const double kv_swap_in_mean_ms =
+        (kv_swap_in_sessions_total > 0)
+            ? round_2((kv_swap_in_us_total / 1000.0) / static_cast<double>(kv_swap_in_sessions_total))
+            : ((kv_swap_in_fallback_weight > 0)
+                   ? round_2(kv_swap_in_fallback_ms_weighted / static_cast<double>(kv_swap_in_fallback_weight))
+                   : 0.0);
+    const double kv_swap_in_p95_ms = round_2(kv_swap_in_p95_ms_max);
 
     nlohmann::json report = {
         {"policy_name", policy.policy_name},
@@ -1311,11 +1349,13 @@ nlohmann::json MorphControlEngine::aggregate_cluster_run_report(
         {"host_shmem_delta_gib", host_shmem_delta_gib},
         {"kv_host_swap_outs", kv_host_swap_outs},
         {"kv_host_swap_ins", kv_host_swap_ins},
+        {"kv_host_swap_sessions", kv_host_swap_sessions},
+        {"kv_host_swap_regions", kv_host_swap_regions},
         {"kv_recompute_events", kv_recompute_restores},
         {"kv_recompute_evictions", kv_recompute_evictions},
         {"kv_swap_hit_rate_pct", kv_swap_hit_rate_pct},
-        {"kv_swap_in_mean_ms", 0.0},
-        {"kv_swap_in_p95_ms", 0.0},
+        {"kv_swap_in_mean_ms", kv_swap_in_mean_ms},
+        {"kv_swap_in_p95_ms", kv_swap_in_p95_ms},
         {"kv_recompute_total_ms", round_2(kv_recompute_total_ms)},
         {"kv_saved_recompute_ms", 0.0},
         {"vmm_overflow_creates", overflow_creates},

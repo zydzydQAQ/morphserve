@@ -41,6 +41,10 @@ nlohmann::json GpuQueueWaiter::to_json() const {
         {"op_priority", op_priority},
         {"bypass_count", bypass_count},
         {"session_slo_intact", session_slo_intact},
+        {"completed_turns", completed_turns},
+        {"sunk_compute_ms", sunk_compute_ms},
+        {"state_bytes", state_bytes},
+        {"src_gpu", src_gpu},
     };
 }
 
@@ -54,6 +58,10 @@ GpuQueueWaiter GpuQueueWaiter::from_json(const nlohmann::json& j) {
     w.op_priority = j.value("op_priority", 1);
     w.bypass_count = j.value("bypass_count", 0);
     w.session_slo_intact = j.value("session_slo_intact", true);
+    w.completed_turns = j.value("completed_turns", 0);
+    w.sunk_compute_ms = j.value("sunk_compute_ms", 0.0);
+    w.state_bytes = j.value("state_bytes", static_cast<int64_t>(0));
+    w.src_gpu = j.value("src_gpu", -1);
     return w;
 }
 
@@ -248,6 +256,23 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
             }
             if (all_edf_feasible) {
                 chosen = edf_order.front();
+            } else if (policy_.mode == "session_utility") {
+                // Innovation 4 (MorphServe-only): under Bucket-0 overload, rank intact waiters by
+                // strictly causal Session-Utility Density `utility(completed_turns, sunk_compute_ms) / est_exec_ms`.
+                auto utility_key = [&](const GpuQueueWaiter& w) noexcept {
+                    const double exec_ms = std::max(1.0, w.est_exec_ms);
+                    const double sunk_bonus = std::min(3.0, std::max(0.0, w.sunk_compute_ms) / 15000.0);
+                    const double utility =
+                        1.0 + 1.5 * static_cast<double>(std::max(0, w.completed_turns)) + sunk_bonus;
+                    return std::make_tuple(-(utility / exec_ms), effective_slack_ms(w, now_ms), w.enqueue_ms, w.waiter_id);
+                };
+                size_t best_util = top_group.front();
+                for (size_t idx : top_group) {
+                    if (utility_key(waiters[idx]) < utility_key(waiters[best_util])) {
+                        best_util = idx;
+                    }
+                }
+                chosen = best_util;
             } else {
                 // Under true overload, prioritize shortest current-turn `est_exec_ms` (e.g., 512px before
                 // 1024px), then tightest feasible slack, then FIFO arrival (`enqueue_ms`, `waiter_id`).

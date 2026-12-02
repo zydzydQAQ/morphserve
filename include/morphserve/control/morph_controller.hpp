@@ -121,6 +121,13 @@ struct WorkerStatsInput {
     int oom_count = 0;
     int kv_host_swap_outs = 0;
     int kv_host_swap_ins = 0;
+    int kv_host_swap_sessions = 0;
+    int kv_host_swap_regions = 0;
+    int64_t kv_swap_in_sessions_total = 0;
+    double kv_swap_in_us_total = 0.0;
+    double kv_swap_in_p95_us = 0.0;
+    double kv_swap_in_mean_ms = 0.0;
+    double kv_swap_in_p95_ms = 0.0;
     int kv_recompute_evictions = 0;
     int kv_recompute_restores = 0;
     double kv_recompute_total_ms = 0.0;

@@ -41,6 +41,22 @@ public:
         void* cuda_stream = nullptr,
         bool sync_stream = true) = 0;
 
+    // GPU-side stream-event synchronization hooks for double-buffered async chunked NCCL transfers.
+    virtual int wait_cuda_event(void* cu_event, void* cuda_stream = nullptr) {
+        (void)cu_event;
+        (void)cuda_stream;
+        return 0;
+    }
+    virtual int record_cuda_event(void* cu_event, void* cuda_stream = nullptr) {
+        (void)cu_event;
+        (void)cuda_stream;
+        return 0;
+    }
+    virtual int sync_transfer_stream(void* cuda_stream = nullptr) {
+        (void)cuda_stream;
+        return 0;
+    }
+
     virtual void close() noexcept = 0;
 };
 
@@ -75,6 +91,10 @@ public:
         int src_rank,
         void* cuda_stream = nullptr,
         bool sync_stream = true) override;
+
+    int wait_cuda_event(void* cu_event, void* cuda_stream = nullptr) override;
+    int record_cuda_event(void* cu_event, void* cuda_stream = nullptr) override;
+    int sync_transfer_stream(void* cuda_stream = nullptr) override;
 
     void close() noexcept override;
 

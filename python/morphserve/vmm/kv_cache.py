@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
 import math
 import time
 from typing import Any
@@ -251,6 +252,80 @@ class VmmNaiveCache:
         self._is_pinned_active = bool(pinned)
         if self._session_id > 0 and self._vmm_live() and hasattr(self.vmm, "kv_session_set_pinned"):
             self.vmm.kv_session_set_pinned(self._session_id, bool(pinned))
+
+    def pin_without_swap_in(self, pinned: bool) -> None:
+        """Pin or unpin the VMM session without triggering host-to-GPU swap-in (`ADOPT-3` direct migration)."""
+        self._sync_vmm_pinned(bool(pinned))
+
+    def collect_direct_stream_views(self, target_dev: Any) -> tuple[list[list[Any] | None], list[Any], int] | None:
+        """Collect flat uint8 views directly from host-swapped VMM slabs + resident VRAM without swap-in.
+
+        Handles dedicated per-(layer, K/V) regions AND split-half `_shared_layers` (`[0:k_bytes]` for K,
+        `[half_b:half_b+v_bytes]` for V). Caller MUST hold `pin_without_swap_in(True)` until streaming ends.
+        """
+        if not self._vmm_live() or not callable(getattr(self.vmm, "kv_region_host_swap_view", None)) or _TORCH is None:
+            return None
+        self.flush_fast_ar_if_dirty()
+        layer_specs: list[list[Any] | None] = []
+        views: list[Any] = []
+        total_bytes = 0
+
+        def _host_u8(addr: int, nbytes: int) -> Any:
+            if nbytes <= 0:
+                return _TORCH.empty((0,), dtype=_TORCH.uint8)
+            return _TORCH.frombuffer((ctypes.c_uint8 * nbytes).from_address(int(addr)), dtype=_TORCH.uint8)
+
+        def _dev_u8(t: Any) -> Any:
+            src = t.detach()
+            if target_dev is not None and src.device != target_dev:
+                src = src.to(target_dev)
+            return (src if src.is_contiguous() else src.contiguous()).view(_TORCH.uint8).reshape(-1)
+
+        for lidx in range(self._num_layers):
+            k, v = dict.get(self.key_cache, lidx), dict.get(self.value_cache, lidx)
+            if k is None or v is None:
+                layer_specs.append(None)
+                continue
+            k_bytes, v_bytes = int(k.numel() * k.element_size()), int(v.numel() * v.element_size())
+            layer_specs.append([list(k.shape), list(v.shape), str(k.dtype).replace("torch.", "")])
+
+            half_b = self._shared_layers.get(lidx)
+            if half_b is not None:
+                rid = self._region_ids.get(("k", lidx))
+                if rid is None:
+                    rid = self._region_ids.get(("v", lidx))
+                hv = self.vmm.kv_region_host_swap_view(rid) if rid is not None else None
+                if hv is not None:
+                    host_ptr, valid_b = hv
+                    if k_bytes > half_b or (v_bytes > 0 and half_b + v_bytes > valid_b) or (v_bytes == 0 and k_bytes > valid_b):
+                        return None
+                    views.extend((_host_u8(host_ptr, k_bytes), _host_u8(host_ptr + half_b, v_bytes)))
+                    total_bytes += k_bytes + v_bytes
+                    continue
+                if rid is not None and self.vmm.kv_region_is_swapped(rid):
+                    return None
+                for t in (k, v):
+                    u8 = _dev_u8(t)
+                    views.append(u8)
+                    total_bytes += int(u8.numel())
+                continue
+
+            for kind, t, nb in (("k", k, k_bytes), ("v", v, v_bytes)):
+                rid = self._region_ids.get((kind, lidx))
+                hv = self.vmm.kv_region_host_swap_view(rid) if rid is not None else None
+                if hv is not None:
+                    host_ptr, valid_b = hv
+                    if nb > valid_b:
+                        return None
+                    views.append(_host_u8(host_ptr, nb))
+                    total_bytes += nb
+                else:
+                    if rid is not None and self.vmm.kv_region_is_swapped(rid):
+                        return None
+                    u8 = _dev_u8(t)
+                    views.append(u8)
+                    total_bytes += int(u8.numel())
+        return layer_specs, views, int(total_bytes)
 
     def _touch_access(self) -> None:
         self._last_access_mono = time.monotonic()

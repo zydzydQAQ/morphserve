@@ -227,7 +227,7 @@ class TriPoolVMM:
         "expert_wait_calls", "expert_wait_stalls", "expert_manual_evictions", "expert_auto_evictions_for_transient",
         "expert_auto_evictions_for_kv", "expert_h2d_bytes_total", "expert_map_us", "expert_unmap_us",
         "expert_h2d_submit_us", "overflow_creates", "kv_swap_outs_total", "kv_swap_ins_total",
-        "kv_swap_d2h_bytes_total", "kv_swap_h2d_bytes_total",
+        "kv_swap_d2h_bytes_total", "kv_swap_h2d_bytes_total", "kv_swap_in_sessions_total", "kv_swap_in_us_total",
     )
 
     def __init__(
@@ -248,6 +248,7 @@ class TriPoolVMM:
         kv_swap_min_idle_s: float = 1.0,
         max_pool_bytes: int | None = None,
         prefer_kv_swap_over_expert_evict: bool = False,
+        kv_vmm_only: bool = False,
         init_torch_cuda: bool = True,
     ) -> None:
         self._closed, self._handle, self._has_torch_cuda, self._pluggable = True, 0, False, None
@@ -269,6 +270,7 @@ class TriPoolVMM:
         self.kv_swap_min_idle_s = max(0.0, float(kv_swap_min_idle_s))
         self.max_pool_bytes = int(max_pool_bytes) if max_pool_bytes is not None else None
         self.prefer_kv_swap_over_expert_evict = bool(prefer_kv_swap_over_expert_evict)
+        self.kv_vmm_only = bool(kv_vmm_only)
 
         self.lib, self.so_path = load_core_lib(so_path, prefer_vmm_alias=(not self.is_simulated))
         has_torch_cuda = bool((not self.is_simulated) and init_torch_cuda and _TORCH is not None and _TORCH.cuda.is_available())
@@ -285,6 +287,7 @@ class TriPoolVMM:
             allow_overflow=int(self.allow_overflow), simulated=int(self.is_simulated), materialize_sim_va=int(self.materialize_va_bytes),
             kv_swap_high_watermark=hi, kv_swap_low_watermark=lo, kv_swap_min_idle_s=self.kv_swap_min_idle_s,
             max_pool_bytes=int(self.max_pool_bytes or 0), prefer_kv_swap_over_expert_evict=int(self.prefer_kv_swap_over_expert_evict),
+            kv_vmm_only=int(self.kv_vmm_only),
         )
         h = int(self.lib.ms_vmm_create(ctypes.byref(cfg)) or 0)
         if h == 0:
@@ -489,6 +492,18 @@ class TriPoolVMM:
     def kv_region_swapped_bytes(self, region_id: int) -> int:
         return int(self.lib.ms_vmm_kv_region_swapped_bytes(self._hp, ctypes.c_int32(int(region_id)))) if self._active() else 0
 
+    def kv_region_host_swap_view(self, region_id: int) -> tuple[int, int] | None:
+        """Return `(host_pinned_ptr, valid_bytes)` if `region_id` is swapped in host RAM, else `None`."""
+        if not self._active() or not hasattr(self.lib, "ms_vmm_kv_region_host_swap_view"):
+            return None
+        out_ptr, out_bytes = ctypes.c_uint64(0), ctypes.c_size_t(0)
+        rc = int(self.lib.ms_vmm_kv_region_host_swap_view(self._hp, ctypes.c_int32(int(region_id)), ctypes.byref(out_ptr), ctypes.byref(out_bytes)))
+        if rc == 0 and int(out_ptr.value) != 0:
+            return int(out_ptr.value), int(out_bytes.value)
+        if rc < 0:
+            raise_last_error(self.lib, f"ms_vmm_kv_region_host_swap_view({region_id}) failed (rc={rc})")
+        return None
+
     def flush_kv_swaps(self) -> None:
         if self._active():
             self._check_rc(int(self.lib.ms_vmm_kv_flush_swaps(self._hp)), "ms_vmm_kv_flush_swaps")
@@ -633,7 +648,11 @@ class TriPoolVMM:
             res_before_drop_b = int(_TORCH.cuda.memory_reserved(self.device)) if has_res_api else None
             pooled_out = None
             del pool
-            gc.collect()
+            try:
+                if int(self._raw_stats().transient_live_allocs) > 0:
+                    gc.collect()
+            except Exception:
+                gc.collect()
             if lifted_frac and self._pt_quota_fraction is not None:
                 _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
             if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():
@@ -660,16 +679,44 @@ class TriPoolVMM:
         base_ptr = (int(mirror.ptr) + off) if int(mirror.ptr) != 0 else 0
         return self._check_nonneg(int(self.lib.ms_vmm_expert_register(self._hp, int(num_layers), ctypes.c_size_t(int(layer_stride_mib)), ctypes.c_void_p(base_ptr), ctypes.c_size_t(eff))), "ms_vmm_expert_register")
 
+    def register_expert_variable(
+        self,
+        layer_strides_mib: Sequence[int],
+        mirror: NumaMemfdMirror,
+        *,
+        mirror_offset: int = 0,
+        mirror_nbytes: int | None = None,
+    ) -> int:
+        """Innovation 5A: Register a variable-stride expert bank with per-layer super-aligned VA strides."""
+        strides = [max(1, int(s)) for s in layer_strides_mib]
+        if not strides:
+            raise ValueError("layer_strides_mib must be non-empty")
+        mirror.pin_cuda(self)
+        off = max(0, int(mirror_offset))
+        rem = max(0, int(mirror.nbytes) - off)
+        eff = rem if mirror_nbytes is None else min(rem, max(0, int(mirror_nbytes)))
+        base_ptr = (int(mirror.ptr) + off) if int(mirror.ptr) != 0 else 0
+        arr = (ctypes.c_size_t * len(strides))(*strides)
+        return self._check_nonneg(
+            int(self.lib.ms_vmm_expert_register_variable(self._hp, int(len(strides)), arr, ctypes.c_void_p(base_ptr), ctypes.c_size_t(eff))),
+            "ms_vmm_expert_register_variable",
+        )
+
     def expert_layer_va(self, expert_id: int, layer_idx: int) -> int:
         return int(self.lib.ms_vmm_expert_layer_va(self._hp, int(expert_id), int(layer_idx)))
 
     def expert_layer_stride_bytes(self, expert_id: int) -> int:
         return int(self.lib.ms_vmm_expert_layer_stride_bytes(self._hp, int(expert_id)))
 
+    def expert_layer_stride_bytes_at(self, expert_id: int, layer_idx: int) -> int:
+        if hasattr(self.lib, "ms_vmm_expert_layer_stride_bytes_at"):
+            return int(self.lib.ms_vmm_expert_layer_stride_bytes_at(self._hp, int(expert_id), int(layer_idx)))
+        return self.expert_layer_stride_bytes(expert_id)
+
     def expert_layer_uint8_view(self, expert_id: int, layer_idx: int) -> Any:
         if self.is_simulated and not self.materialize_va_bytes:
             return memoryview(b"")
-        return self._wrap_va_u8(self.expert_layer_va(expert_id, layer_idx), self.expert_layer_stride_bytes(expert_id))
+        return self._wrap_va_u8(self.expert_layer_va(expert_id, layer_idx), self.expert_layer_stride_bytes_at(expert_id, layer_idx))
 
     def set_expert_pinned(self, expert_id: int, pinned: bool) -> None:
         self._check_rc(int(self.lib.ms_vmm_expert_set_pinned(self._hp, int(expert_id), int(bool(pinned)))), "ms_vmm_expert_set_pinned")
@@ -767,11 +814,12 @@ class SimulatedTriPoolBackend(TriPoolVMM):
         kv_swap_min_idle_s: float = 1.0,
         max_pool_bytes: int | None = None,
         prefer_kv_swap_over_expert_evict: bool = False,
+        kv_vmm_only: bool = False,
     ) -> None:
         pool_gib = max(16, (max(0, int(super_pool_mib)) + max(0, int(fine_kv_pool_mib)) + 2047) // 1024)
         super().__init__(
             device=device, super_pool_mib=super_pool_mib, fine_kv_pool_mib=fine_kv_pool_mib, super_handle_mib=super_handle_mib,
             transient_va_gib=pool_gib, kv_va_gib=16, allow_overflow=allow_overflow, simulated=True, materialize_va_bytes=materialize_va_bytes,
             kv_swap_high_watermark=kv_swap_high_watermark, kv_swap_low_watermark=kv_swap_low_watermark, kv_swap_min_idle_s=kv_swap_min_idle_s,
-            max_pool_bytes=max_pool_bytes, prefer_kv_swap_over_expert_evict=prefer_kv_swap_over_expert_evict, init_torch_cuda=False,
+            max_pool_bytes=max_pool_bytes, prefer_kv_swap_over_expert_evict=prefer_kv_swap_over_expert_evict, kv_vmm_only=kv_vmm_only, init_torch_cuda=False,
         )

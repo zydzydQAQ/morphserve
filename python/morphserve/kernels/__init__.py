@@ -1,5 +1,18 @@
 """MorphServe Module 3: Pure Cross-Paradigm State De-Redundancy kernels (`LECP CoW`, `GpuInPlaceLoopback`, `FlashPrefix-CFG`)."""
 
+from .batch_invariant_gemm import (
+    FIXED_BLOCK_K,
+    FIXED_BLOCK_M,
+    MAX_BATCH_INVARIANT_M,
+    apply_batch_invariant_linear,
+    apply_batch_invariant_mlp,
+    batch_invariant_linear,
+    batch_invariant_linear_ref,
+    env_batch_invariant_decode_enabled,
+    extract_linear_weight_bias,
+    has_triton_cuda_backend,
+    select_fixed_block_n,
+)
 from .cfg_prefix_attn import (
     get_fa2_backend_status,
     shared_prefix_cfg_attention,
@@ -27,17 +40,28 @@ from .lecp_cache import (
 
 __all__ = [
     "CoWBranchSpec",
+    "FIXED_BLOCK_K",
+    "FIXED_BLOCK_M",
     "GpuInPlaceLoopback",
+    "MAX_BATCH_INVARIANT_M",
     "SharedPrefixCache",
+    "apply_batch_invariant_linear",
+    "apply_batch_invariant_mlp",
+    "batch_invariant_linear",
+    "batch_invariant_linear_ref",
     "cow_fork_context",
     "decode_latent_to_u8_gpu",
     "detect_lecp_prefix_len",
+    "env_batch_invariant_decode_enabled",
+    "extract_linear_weight_bias",
     "get_fa2_backend_status",
+    "has_triton_cuda_backend",
     "pil_bicubic_resize_gpu",
     "pil_bicubic_resize_np",
     "prepare_vae_images_gpu",
     "prepare_vit_images_gpu",
     "rebind_cow_prefix",
+    "select_fixed_block_n",
     "shared_prefix_cfg_attention",
     "shared_prefix_cfg_attention_ref",
     "should_use_cascade_cfg_split",

@@ -48,6 +48,9 @@ struct WorkerState {
     int p2p_concurrent_links = 1;
     bool post_evict = false;   // true right after VMM expert eviction (remap contention regime)
     int colocated_ar_b = 0;    // active colocated AR decode tasks (3rd Performance Atlas axis)
+    int active_dit_resolution = 0;         // resolution of currently executing DiT turn (0 => fallback to req.resolution)
+    double active_dit_remaining_ms = 0.0;  // remaining ms of currently executing DiT turn (0 => fallback)
+    std::string soft_role;                 // Innovation 5B: "" (unset) | "vlm" | "dec"
 
     nlohmann::json to_json() const;
     static WorkerState from_json(const nlohmann::json& j);
@@ -123,6 +126,8 @@ public:
     void reserve_ar_queue(int gpu_id, double est_ar_ms);
     void release_ar_queue(int gpu_id, double est_ar_ms);
     void set_colocated_ar_count(int gpu_id, int count);
+    void set_active_dit(int gpu_id, int resolution, double remaining_ms);
+    void set_soft_roles(const std::map<int, std::string>& roles);
 
     int select_initial_gpu(
         int num_gpus,

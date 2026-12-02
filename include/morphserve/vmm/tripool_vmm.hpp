@@ -78,6 +78,9 @@ struct UnifiedVmmStatsPod {
     uint64_t kv_swap_d2h_bytes_total;
     uint64_t kv_swap_h2d_bytes_total;
     uint64_t kv_host_pinned_pool_bytes;
+    uint64_t kv_swap_in_sessions_total;
+    double kv_swap_in_us_total;
+    double kv_swap_in_p95_us;
 };
 
 struct TriPoolVMMConfig {
@@ -95,6 +98,7 @@ struct TriPoolVMMConfig {
     double kv_swap_min_idle_s = 1.0;
     uint64_t max_pool_bytes = 0;
     bool prefer_kv_swap_over_expert_evict = false;
+    bool kv_vmm_only = false;
 };
 
 class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
@@ -160,13 +164,20 @@ public:
     int kv_region_swap_in_async(int32_t region_id, void* target_stream);
     int kv_region_is_swapped(int32_t region_id);
     size_t kv_region_swapped_bytes(int32_t region_id);
+    int kv_region_host_swap_view(int32_t region_id, uint64_t* out_host_ptr, size_t* out_valid_bytes);
     int kv_flush_swaps();
 
     // Arena 3: Opportunistic Secondary Expert Cache & Background Streamer
     int expert_register(int num_layers, size_t layer_stride_mib, void* host_pinned_base, size_t host_bytes);
+    int expert_register_variable(
+        int num_layers,
+        const size_t* layer_strides_mib,
+        void* host_pinned_base,
+        size_t host_bytes);
     uint64_t expert_va_base(int expert_id);
     uint64_t expert_layer_va(int expert_id, int layer_idx);
     size_t expert_layer_stride_bytes(int expert_id);
+    size_t expert_layer_stride_bytes_at(int expert_id, int layer_idx);
     int expert_set_pinned(int expert_id, int pinned);
     int expert_set_layer_used_bytes(int expert_id, int layer_idx, size_t used_bytes);
     int expert_load_layers_sync(int expert_id, int start_layer, int end_layer_exclusive);
@@ -202,6 +213,9 @@ private:
         bool failed = false;
         bool failed_oom = false;
         std::string failed_msg;
+        size_t va_offset = 0;
+        size_t stride_bytes = 0;
+        size_t handles_count = 0;
         size_t used_bytes = 0;
         std::vector<SuperSlot> slots;
         void* ready_event = nullptr;
@@ -302,6 +316,8 @@ private:
         uint64_t kv_swap_ins_total = 0;
         uint64_t kv_swap_d2h_bytes_total = 0;
         uint64_t kv_swap_h2d_bytes_total = 0;
+        uint64_t kv_swap_in_sessions_total = 0;
+        double kv_swap_in_us_total = 0.0;
     };
 
     explicit TriPoolVMM(const TriPoolVMMConfig& cfg);
@@ -338,12 +354,22 @@ private:
     bool drain_one_queued_swap_out_locked();
     void cancel_queued_swap_out_locked(KvRegion& reg, void* target_stream);
     int submit_region_swap_out_locked(int32_t region_id, KvRegion& reg, size_t valid_bytes, void* compute_stream);
-    void swap_in_region_locked(int32_t region_id, KvRegion& reg, void* target_stream, std::unique_lock<std::mutex>* opt_lock);
+    void swap_in_region_locked(
+        int32_t region_id,
+        KvRegion& reg,
+        void* target_stream,
+        std::unique_lock<std::mutex>* opt_lock,
+        bool defer_event_sync = false,
+        bool* out_submitted_h2d = nullptr);
     size_t reclaim_thinking_kv_locked(
         size_t target_reclaim_bytes, bool sync, const uint64_t* exclude_session_ids, size_t num_excludes,
         void* stream, std::unique_lock<std::mutex>& lock);
 
     bool evict_layer_locked(ExpertBank& bank, int layer_idx, void* stream, bool is_auto, bool for_kv, bool already_synced = false);
+    size_t evict_contiguous_layer_run_locked(
+        ExpertBank& bank, int l_lo, int l_hi_inclusive, bool is_auto, bool for_kv);
+    size_t evict_tail_expert_layers_batch_locked(
+        size_t deficit_handles, void* stream, bool for_kv, int exclude_expert_id = -1);
     bool evict_one_tail_expert_layer_locked(void* stream, bool for_kv, int exclude_expert_id = -1);
     void map_and_submit_contiguous_locked(ExpertBank& bank, int start_layer, int end_layer, std::unique_lock<std::mutex>* opt_lock = nullptr);
     void* alloc_transient_from_iter_locked(std::map<size_t, size_t>::iterator it, size_t aligned);
@@ -369,7 +395,9 @@ private:
     void* h2d_stream_ = nullptr;
     void* swap_stream_ = nullptr;
     void* compute_bridge_event_ = nullptr;
+    void* session_swap_event_ = nullptr;
     void* last_compute_stream_ = nullptr;
+    bool transient_experts_synced_ = false;
     size_t min_gran_ = 2ULL << 20;
     size_t super_bytes_ = 64ULL << 20;
     size_t sub_pages_ = 32;
@@ -413,6 +441,7 @@ private:
     uint64_t expert_resident_layers_ = 0;
 
     SuiteCounters sc_{};
+    std::deque<double> kv_swap_in_us_samples_;
 };
 
 }  // namespace morphserve::vmm

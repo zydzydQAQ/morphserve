@@ -7,6 +7,7 @@ from .cost_router import (
     DualPathMorphRouter,
     HalfNodeH2DPacer,
     RouteDecision,
+    SoftRoleAffinityController,
     WorkerState,
 )
 from .topology import (
@@ -34,6 +35,7 @@ __all__ = [
     "OperatorLatencyProfile",
     "PcieHalfGroup",
     "RouteDecision",
+    "SoftRoleAffinityController",
     "WorkerState",
     "default_operator_profile",
     "default_topology_for",

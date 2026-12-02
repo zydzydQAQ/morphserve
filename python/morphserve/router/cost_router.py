@@ -68,6 +68,9 @@ class WorkerState:
     p2p_concurrent_links: int = 1
     post_evict: bool = False
     colocated_ar_b: int = 0
+    active_dit_resolution: int = 0
+    active_dit_remaining_ms: float = 0.0
+    soft_role: str = ""  # Innovation 5B: "" (unset) | "vlm" | "dec"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -84,6 +87,9 @@ class WorkerState:
             p2p_concurrent_links=int(d["p2p_concurrent_links"]),
             post_evict=bool(d.get("post_evict", False)),
             colocated_ar_b=int(d.get("colocated_ar_b", 0)),
+            active_dit_resolution=int(d.get("active_dit_resolution", 0)),
+            active_dit_remaining_ms=float(d.get("active_dit_remaining_ms", 0.0)),
+            soft_role=str(d.get("soft_role", "")),
         )
 
 
@@ -318,6 +324,17 @@ class DualPathMorphRouter:
     def set_colocated_ar_count(self, gpu_id: int, count: int) -> None:
         self._op("set_colocated_ar", {"gpu_id": int(gpu_id), "count": max(0, int(count))})
 
+    def set_active_dit(self, gpu_id: int, resolution: int, remaining_ms: float) -> None:
+        """Record active DiT turn resolution & remaining execution time on `gpu_id` (`ADOPT-10b`)."""
+        self._op(
+            "set_active_dit",
+            {"gpu_id": int(gpu_id), "resolution": max(0, int(resolution)), "remaining_ms": max(0.0, float(remaining_ms))},
+        )
+
+    def set_soft_roles(self, roles: Mapping[int, str]) -> None:
+        """Update per-GPU soft affinity roles (`""` | `"vlm"` | `"dec"`) for Innovation 5B."""
+        self._op("set_soft_roles", {"roles": {str(int(g)): str(r) for g, r in roles.items()}})
+
     def select_initial_gpu(
         self,
         *,
@@ -484,3 +501,122 @@ class DualPathMorphRouter:
         eff_workers = self.worker_states_snapshot() if workers is None else workers
         payload = {"requests": [r.to_dict() for r in requests], "workers": {str(g): w.to_dict() for g, w in eff_workers.items()}, "now_ms": float(now_ms)}
         return [RouteDecision.from_dict(d) for d in self._op("route_batch", payload)]
+
+
+class SoftRoleAffinityController:
+    """Innovation 5B: Elastic constrained-memory soft-role affinity clustering for `bridge_mllm_dit` (InternVL-U 12 GiB).
+
+    Partitions `N` GPUs into `k` VLM-hot (`soft_role="vlm"`) and `N - k` Decoder-hot (`soft_role="dec"`)
+    ranks balanced across PCIe half-nodes, and elastically morphs `k -> k +/- 1` on sustained phase shifts
+    under strict cooldown + hysteresis guards.
+    """
+
+    def __init__(
+        self,
+        num_gpus: int,
+        topology: ClusterTopologyProfile,
+        *,
+        initial_k_vlm: int | None = None,
+        window_s: float = 10.0,
+        eval_interval_s: float = 2.0,
+        cooldown_s: float = 15.0,
+        hysteresis_windows: int = 3,
+        min_samples: int = 4,
+    ) -> None:
+        self.num_gpus = max(1, int(num_gpus))
+        self.topology = topology
+        self.window_s = max(1.0, float(window_s))
+        self.eval_interval_s = max(0.1, float(eval_interval_s))
+        self.cooldown_s = max(0.0, float(cooldown_s))
+        self.hysteresis_windows = max(1, int(hysteresis_windows))
+        self.min_samples = max(1, int(min_samples))
+
+        if self.num_gpus <= 1:
+            self.k_vlm = 0
+        else:
+            default_k = max(1, min(self.num_gpus - 1, self.num_gpus // 2))
+            self.k_vlm = default_k if initial_k_vlm is None else max(1, min(self.num_gpus - 1, int(initial_k_vlm)))
+
+        self._ar_samples: list[tuple[float, float]] = []
+        self._dit_samples: list[tuple[float, float]] = []
+        self._last_eval_s: float | None = None
+        self._last_morph_s: float | None = None
+        self._sustained_dir = self._sustained_windows = self.role_morphs_total = 0
+        self.current_roles: dict[int, str] = self.assign_balanced_roles(self.num_gpus, self.k_vlm, self.topology)
+
+    @staticmethod
+    def assign_balanced_roles(num_gpus: int, k_vlm: int, topology: ClusterTopologyProfile) -> dict[int, str]:
+        """Distribute `k_vlm` VLM-hot ranks evenly across PCIe half-nodes, picking even slots first."""
+        n = max(0, int(num_gpus))
+        if n <= 1:
+            return {g: "" for g in range(n)}
+        k = max(1, min(n - 1, int(k_vlm)))
+        groups = [sorted(int(g) for g in grp.gpu_ids if 0 <= int(g) < n) for grp in topology.half_groups]
+        groups = [g for g in groups if g] or [list(range(n))]
+
+        total_slots = sum(len(g) for g in groups)
+        exact = [k * (len(g) / float(max(1, total_slots))) for g in groups]
+        counts = [min(len(groups[i]), int(exact[i])) for i in range(len(groups))]
+        rem = k - sum(counts)
+        if rem > 0:
+            for i in sorted(range(len(groups)), key=lambda i: (-(exact[i] - counts[i]), i)):
+                if rem <= 0:
+                    break
+                if counts[i] < len(groups[i]):
+                    counts[i] += 1
+                    rem -= 1
+
+        roles: dict[int, str] = {g: "dec" for g in range(n)}
+        for grp_gpus, kv in zip(groups, counts):
+            ordered = [g for g in grp_gpus if g % 2 == 0] + [g for g in grp_gpus if g % 2 == 1]
+            for g in ordered[:kv]:
+                roles[g] = "vlm"
+        return roles
+
+    def _prune(self, now_s: float) -> None:
+        cutoff = float(now_s) - self.window_s
+        if self._ar_samples:
+            self._ar_samples = [(t, d) for (t, d) in self._ar_samples if t >= cutoff]
+        if self._dit_samples:
+            self._dit_samples = [(t, d) for (t, d) in self._dit_samples if t >= cutoff]
+
+    def record_demand(self, kind: str, duration_ms: float, now_s: float) -> None:
+        """Record causal AR (`"ar"`) or DiT (`"dit"`) work duration in the sliding demand window."""
+        dur, ts = max(1.0, float(duration_ms)), float(now_s)
+        (self._ar_samples if kind == "ar" else self._dit_samples).append((ts, dur))
+        self._prune(ts)
+
+    def maybe_rebalance(self, now_s: float) -> dict[int, str] | None:
+        """Evaluate sliding-window AR/DiT demand ratio; returns updated role map iff a 1-rank morph triggers."""
+        if self.num_gpus <= 1:
+            return None
+        ts = float(now_s)
+        if self._last_eval_s is not None and (ts - self._last_eval_s) < self.eval_interval_s:
+            return None
+        self._last_eval_s = ts
+        self._prune(ts)
+        if (len(self._ar_samples) + len(self._dit_samples)) < self.min_samples:
+            return None
+        ar_ms = sum(d for _, d in self._ar_samples)
+        tot_ms = ar_ms + sum(d for _, d in self._dit_samples)
+        if tot_ms <= 0.0:
+            return None
+
+        k_target = max(1, min(self.num_gpus - 1, int(round((ar_ms / tot_ms) * float(self.num_gpus)))))
+        direction = 1 if k_target > self.k_vlm else (-1 if k_target < self.k_vlm else 0)
+        if direction == 0:
+            self._sustained_dir = self._sustained_windows = 0
+            return None
+        self._sustained_windows = (self._sustained_windows + 1) if direction == self._sustained_dir else 1
+        self._sustained_dir = direction
+        if self._sustained_windows < self.hysteresis_windows:
+            return None
+        if self._last_morph_s is not None and (ts - self._last_morph_s) < self.cooldown_s:
+            return None
+
+        self.k_vlm = max(1, min(self.num_gpus - 1, self.k_vlm + direction))
+        self._last_morph_s = ts
+        self._sustained_dir = self._sustained_windows = 0
+        self.role_morphs_total += 1
+        self.current_roles = self.assign_balanced_roles(self.num_gpus, self.k_vlm, self.topology)
+        return dict(self.current_roles)

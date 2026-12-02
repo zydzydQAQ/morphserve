@@ -2027,30 +2027,31 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = orig_set_frac  # type: ignore[assignment]
 
-    # 1. Unconstrained 40 GB MorphServe (8-GPU): exact 12,544 MiB super + 4,352 MiB warm fine (4,288 MiB at
-    #    live free=24,256 MiB) + 7,424 MiB PT/NCCL reserve (6,656 PT + 768 NCCL, matching live +204 MiB 8-GPU
-    #    NCCL overhead + 64 MiB xfer staging over 1-GPU's 7,168 MiB; zero overflow gap & 0.98/0.92 watermarks).
+    # 1. Unconstrained 40 GB MorphServe (8-GPU): exact 12,544 MiB super + 4,096 MiB warm fine (4,032 MiB at
+    #    live free=24,256 MiB) + 7,680 MiB PT/NCCL reserve (6,912 PT + 768 NCCL, keeping unscoped 1024px
+    #    `vae.decode` safely above the 5,632 MiB decode gate under `q=1.10` load; zero overflow gap & exact
+    #    demand-driven `1.00/0.99` watermarks).
     plan_ms, vmm_ms, ad_ms = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
     assert plan_ms["quota_constrained"] is False
     assert plan_ms["super_pool_mib"] == 12544
-    assert plan_ms["fine_kv_pool_mib"] == 4352
-    assert plan_ms["vmm_physical_pool_mib"] == 16896
-    assert plan_ms["pt_reserve_mib"] == 6656
+    assert plan_ms["fine_kv_pool_mib"] == 4096
+    assert plan_ms["vmm_physical_pool_mib"] == 16640
+    assert plan_ms["pt_reserve_mib"] == 6912
     assert plan_ms["nccl_reserve_mib"] == 768
-    assert plan_ms["max_pool_mib"] == pytest.approx(16896.0, abs=1.0)
+    assert plan_ms["max_pool_mib"] == pytest.approx(16640.0, abs=1.0)
     assert plan_ms["allow_overflow"] is True
-    assert plan_ms["kv_swap_high_watermark"] == 0.98
-    assert plan_ms["kv_swap_low_watermark"] == 0.92
+    assert plan_ms["kv_swap_high_watermark"] == 1.0
+    assert plan_ms["kv_swap_low_watermark"] == 0.99
     assert plan_ms["kv_swap_min_idle_s"] == 2.0
     assert plan_ms["prefer_kv_swap_over_expert_evict"] is True
     assert vmm_ms["prefer_kv_swap_over_expert_evict"] is True
 
     plan_ms_live8, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=8)
-    assert plan_ms_live8["fine_kv_pool_mib"] == 4288
-    assert plan_ms_live8["vmm_physical_pool_mib"] == 16832
-    assert plan_ms_live8["pt_reserve_mib"] == 6656
+    assert plan_ms_live8["fine_kv_pool_mib"] == 4032
+    assert plan_ms_live8["vmm_physical_pool_mib"] == 16576
+    assert plan_ms_live8["pt_reserve_mib"] == 6912
     assert plan_ms_live8["nccl_reserve_mib"] == 768
-    assert plan_ms_live8["max_pool_mib"] == pytest.approx(16832.0, abs=1.0)
+    assert plan_ms_live8["max_pool_mib"] == pytest.approx(16576.0, abs=1.0)
 
     # 1b. Unconstrained 40 GB MorphServe (1-GPU live free=24,256 MiB): 12,544 super + 4,544 fine = 17,088 MiB,
     #     leaving ~6.5 GiB live `free_drv + unused_pt` > 5,632 MiB `_should_scope_vae` decode gate!
@@ -3924,12 +3925,15 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Verify Item 4 (`diag-m1v4` 40 GB `q=0.40` AR TPOT & swap regression fixes):
-    1. `_is_heavy_preempt_cmd` classifies ANY swapped (even <= 256 MiB!) or recompute-dropped context as heavy.
+    1. `_is_heavy_preempt_cmd` allows tiny `<= 128 MiB` swapped text turns when `has_live_ar == False`,
+       while still classifying ANY swapped context as heavy when `has_live_ar == True` (protecting active AR TPOT)
+       and classifying `> 128 MiB` swapped or recompute-dropped contexts as heavy regardless of `has_live_ar`.
     2. Unconstrained 40 GB VMM skips premature Python swaps in `_ensure_ctx_resident` (both resident & native
        VMM-swapped) / `_prepare_turn_inner` and only evicts exact deficit (`est_b - avail_dit`, no 512 MiB
        phantom pad) in `prepare_stream_recv` / `unpack_state`.
-    3. Phase-2 1024px `generate_dit` runs pre-`vae.decode` `torch.cuda.empty_cache()` whenever `free_drv < 2,560 MiB`
-       and `unused_pt >= 256 MiB` (catching multi-1 GiB `vae.decode` `CUDACachingAllocator` OOM syncs).
+    3. Phase-2 1024px `generate_dit` runs pre-`vae.decode` `torch.cuda.empty_cache()` whenever `free_drv < 5,632 MiB`
+       (including `4,096 MiB`) and `unused_pt >= 384 MiB` (catching multi-1 GiB `vae.decode` `CUDACachingAllocator`
+       OOM syncs), and skips when `free_drv >= 5,632 MiB` or `unused_pt < 384 MiB`.
     4. `VmmNaiveCache.close()` and `truncate(0)` free all regions via ONE `kv_regions_free_batch` call."""
     from contextlib import nullcontext
     torch = pytest.importorskip("torch")
@@ -4037,17 +4041,26 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         assert evict_calls[0]["for_dit"] is True
         assert evict_calls[0]["reclaim_delta_bytes"] == 200 * MIB
 
-        # --- 2. `_is_heavy_preempt_cmd` classifies ANY swapped (even 64 MiB <= 256 MiB!) or recompute-dropped
-        #        context as heavy, AND Phase-2 1024px `generate_dit` runs `empty_cache()` strictly at
-        #        `free_drv < 2,560 MiB` (2,000 MiB triggers; 2,600 MiB does not)! ---
+        # --- 2. `_is_heavy_preempt_cmd` allows tiny `<= 128 MiB` swapped text turns when `has_live_ar == False`,
+        #        defers ALL swapped turns when `has_live_ar == True` or `swapped_bytes > 128 MiB`, AND Phase-2
+        #        1024px `generate_dit` runs pre-`vae.decode` `empty_cache()` at `free_drv < 5,632 MiB` (incl. 4,096 MiB)
+        #        with `unused_pt >= 384 MiB`! ---
         captured_heavy_cb: list[Any] = []
         empty_cache_calls: list[str] = []
         dit_phase = ["pre_dit"]
 
-        class _SmallSwappedCache(_FallbackNaiveCache):
+        class _SizedSwappedCache(_FallbackNaiveCache):
+            def __init__(self, n_layers: int, sw_bytes: int) -> None:
+                super().__init__(n_layers)
+                self._sw_bytes = int(sw_bytes)
+
             @property
             def is_swapped(self) -> bool:
                 return True
+
+            @property
+            def swapped_bytes(self) -> int:
+                return self._sw_bytes
 
         ad.pager = None
         ad.policy = EnginePolicyConfig.from_preset(
@@ -4062,7 +4075,13 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         )
         ad.sched = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk", step_executor=lambda t: setattr(t, "finished", True))
         ad._ctx_store["small_swapped"] = BagelSessionContext(
-            {"kv_lens": [16], "ropes": [16], "past_key_values": _SmallSwappedCache(2)}
+            {"kv_lens": [16], "ropes": [16], "past_key_values": _SizedSwappedCache(2, 64 * MIB)}
+        )
+        ad._ctx_store["boundary_swapped"] = BagelSessionContext(
+            {"kv_lens": [16], "ropes": [16], "past_key_values": _SizedSwappedCache(2, 128 * MIB)}
+        )
+        ad._ctx_store["large_swapped"] = BagelSessionContext(
+            {"kv_lens": [16], "ropes": [16], "past_key_values": _SizedSwappedCache(2, 256 * MIB)}
         )
         drop_sess = BagelSessionContext({"kv_lens": [16], "ropes": [16], "past_key_values": _FallbackNaiveCache(2)})
         drop_sess.is_dropped_for_recompute = True
@@ -4091,8 +4110,8 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         ad._update_hwm = lambda: None  # type: ignore[method-assign]
         ad.device = torch.device("cuda:0")
         monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-        # 2,000 MiB free_drv (< 2,560 MiB, >= old 1,536 MiB!) and 512 MiB unused_pt -> MUST trigger Phase-2 pre-VAE `empty_cache()`!
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (2000 * MIB, 40442 * MIB))
+        # 4,096 MiB free_drv (< 5,632 MiB, >= old 2,560 MiB!) and 512 MiB unused_pt (>= 384 MiB) -> MUST trigger Phase-2 pre-VAE `empty_cache()`!
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (4096 * MIB, 40442 * MIB))
         monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: 15750 * MIB)
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: (15750 + 512) * MIB)
         monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(dit_phase[0]))
@@ -4125,17 +4144,49 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         assert empty_cache_calls == ["post_dit"]
         assert len(captured_heavy_cb) == 1 and callable(captured_heavy_cb[0])
         is_heavy = captured_heavy_cb[0]
-        assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is True
+        # `has_live_ar == False`: tiny <= 128 MiB swapped text turns are NOT heavy; > 128 MiB / recompute ARE heavy!
+        assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is False
+        assert is_heavy({"ctx_id": "boundary_swapped", "prompt": "hi"}) is False
+        assert is_heavy({"ctx_id": "large_swapped", "prompt": "hi"}) is True
         assert is_heavy({"ctx_id": "dropped_recomp", "prompt": "hi"}) is True
         assert is_heavy({"ctx_id": "hot_text", "prompt": "hi"}) is False
+        assert is_heavy({"ctx_id": "hot_text", "prompt": "hi", "image_paths": ["a.png"]}) is True
+        # `has_live_ar == True`: even tiny 64 MiB swapped context IS heavy to protect active AR TPOT SLO!
+        ad.sched.active_ar_tasks.append(SimpleNamespace(req_id="live_ar"))  # type: ignore[arg-type]
+        try:
+            assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is True
+            assert is_heavy({"ctx_id": "hot_text", "prompt": "hi"}) is False
+        finally:
+            ad.sched.active_ar_tasks.clear()
+        # Same-wave admission (`_poll_has_live_ar == True` while `active_ar_tasks` is still empty):
+        ad.sched._poll_has_live_ar = True
+        try:
+            assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is True
+            assert is_heavy({"ctx_id": "hot_text", "prompt": "hi"}) is False
+        finally:
+            ad.sched._poll_has_live_ar = False
 
-        # Negative boundary: 2,600 MiB free_drv (>= 2,560 MiB) MUST NOT trigger Phase-2 `empty_cache()`.
+        # Negative boundary 1: `unused_pt = 256 MiB < 384 MiB` at `free_drv = 4,096 MiB` MUST NOT trigger.
         empty_cache_calls.clear()
         dit_phase[0] = "pre_dit"
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (2600 * MIB, 40442 * MIB))
-        res_dit2 = ad.generate_dit(
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: (15750 + 256) * MIB)
+        res_dit_low_u = ad.generate_dit(
             "dit_1024",
             {"ctx_id": "dit_1024", "prompt": "1024 test", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 2},
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=lambda _a: None,
+        )
+        assert res_dit_low_u["status"] == "ok"
+        assert empty_cache_calls == []
+
+        # Negative boundary 2: `free_drv = 5,700 MiB >= 5,632 MiB` with `unused_pt = 512 MiB` MUST NOT trigger.
+        empty_cache_calls.clear()
+        dit_phase[0] = "pre_dit"
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (5700 * MIB, 40442 * MIB))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: (15750 + 512) * MIB)
+        res_dit2 = ad.generate_dit(
+            "dit_1024",
+            {"ctx_id": "dit_1024", "prompt": "1024 test", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 3},
             poll_preempt_cmds=lambda: [],
             emit_preempt_ack=lambda _a: None,
         )
@@ -4645,3 +4696,567 @@ def test_osdi27_r1_quota35g_reset_suite_stats_and_batch_free_pure_python() -> No
     assert psess.has_live_main_kv() is False
     assert psess.swap_out(vmm=pvmm, use_cow=True) == (0, False)
     pcache.close()
+
+
+def test_bagel_quota_mode_pre_and_mid_dit_defrag_oom_retry_and_pager_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Gate 2A `35.0 GiB` quota fragmentation fixes & `LayerExpertPager` unscoped retry:
+    1. Under `_quota_constrained == True` with `free_drv == 5.5 GiB` (>> 2 GiB), pre-DiT & text `prep_dit`
+       defrag trigger whenever `unused_pt >= 256 MiB` (and skip when `< 256 MiB`), never gated on `free_drv < 2 GiB`.
+    2. Inside DiT step loop (`on_dit_step_done`), pre-admit (`_admit_preempt_cmd`), & after mid-DiT AR burst
+       completion, quota-mode defrag triggers at the configured thresholds (`256/384 MiB` or `pt_cap - alloc < 1,280 MiB`).
+    3. Phase-1 DiT OOM retry catches `444/888 MiB` fragmentation OOM (`allocated + req < pt_cap`), clears `prep`,
+       calls `empty_cache()`, and succeeds cleanly on retry.
+    4. `BagelSessionContext.swap_out()` and quota-mode Phase-2 `decode_latent_to_u8_gpu` offload `last_img_u8` to
+       CPU so 3 MiB image tensors never pin PyTorch caching allocator segments across multi-turn think time.
+    5. `LayerExpertPager._wrap_vae_callable` clears `exc.__traceback__` frames + GC before `empty_cache()`, freeing
+       real activation objects held in the failing frame and retrying unscoped `orig_fn` before touching Arena-2."""
+    from contextlib import nullcontext
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_adapter import BagelSessionContext, MIB, _FallbackNaiveCache
+    from morphserve.vmm.pager import LayerExpertPager
+    from morphserve.worker import PreemptionSession, UnifiedPreemptiveScheduler
+
+    pipe, cache_cls = _build_bagel_stub(torch, num_layers=2, hidden=8)
+    pol35 = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=8,
+        gpu_memory_quota_mib=35840.0,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_idle_kv_swap=True,
+        use_scoped_vae=True,
+        use_module3_cow_loopback=False,
+        preemption_mode="layer_chunk",
+    )
+    ad = BagelCPTGAdapter(
+        rank=0,
+        policy=pol35,
+        bench_root=tmp_path,
+        pipeline=pipe,
+        naive_cache_cls=cache_cls,
+        device=torch.device("cpu"),
+    )
+    try:
+        ad.vmm = SimpleNamespace(
+            stats_dict=lambda: {"pool_free_bytes": 1920 * MIB, "kv_dit_headroom_bytes": 1920 * MIB},
+            allow_overflow=False,
+            flush_kv_swaps=lambda: None,
+        )
+        ad._main_cache_factory = lambda: cache_cls  # type: ignore[method-assign]
+        ad._quota_constrained = True
+        ad._memory_plan = {
+            "quota_constrained": True,
+            "pytorch_cap_mib": 19968.0,
+            "vmm_physical_pool_mib": 14464,
+        }
+        ad.sched = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk", step_executor=lambda t: setattr(t, "finished", True))
+        ad._ctx_store["dit_q35"] = BagelSessionContext(
+            {"kv_lens": [16], "ropes": [16], "past_key_values": _FallbackNaiveCache(2)}
+        )
+        ad._update_hwm = lambda: None  # type: ignore[method-assign]
+        ad._ensure_scoped_vae_vmm_headroom = lambda *a, **kw: 0  # type: ignore[method-assign]
+        ad._ensure_cuda_driver_headroom_for_dit = lambda *a, **kw: 0  # type: ignore[method-assign]
+        ad.device = torch.device("cuda:0")
+
+        # Always keep CPU stub tensors on CPU even when running on real-CUDA hosts (avoids CPU/CUDA device mismatch!).
+        orig_tensor_to = torch.Tensor.to
+
+        def _cpu_safe_to(self_t: Any, *args: Any, **kwargs: Any):
+            if args and getattr(args[0], "type", None) == "cuda":
+                return self_t
+            if getattr(kwargs.get("device"), "type", None) == "cuda":
+                return self_t
+            return orig_tensor_to(self_t, *args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", _cpu_safe_to)
+
+        mem_state = {"alloc": 17640 * MIB, "unused": 512 * MIB, "free_drv": 5632 * MIB}  # 5.5 GiB free_drv!
+        empty_events: list[str] = []
+        phase = ["init"]
+        step_cb_holder: list[Any] = []
+        oom_attempts = [0]
+
+        def _fake_empty_cache() -> None:
+            empty_events.append(f"{phase[0]}:{mem_state['unused'] // MIB}")
+            mem_state["unused"] = 0
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (mem_state["free_drv"], 40442 * MIB))
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: mem_state["alloc"])
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: mem_state["alloc"] + mem_state["unused"])
+        monkeypatch.setattr(torch.cuda, "empty_cache", _fake_empty_cache)
+        monkeypatch.setattr(
+            torch.cuda,
+            "current_stream",
+            lambda dev=None: type("_S", (), {"cuda_stream": 0, "synchronize": lambda self: None})(),
+        )
+        monkeypatch.setattr(
+            torch.cuda,
+            "Event",
+            lambda enable_timing=True: type(
+                "_Ev",
+                (),
+                {
+                    "record": lambda self, s=None: None,
+                    "synchronize": lambda self: None,
+                    "elapsed_time": lambda self, o: 1.0,
+                },
+            )(),
+        )
+        monkeypatch.setattr(torch, "autocast", lambda **_kw: nullcontext())
+
+        orig_fwd_single = pipe._forward_single
+
+        def _tracked_fwd_single(*args: Any, **kwargs: Any):
+            phase[0] = "after_prep"
+            out = orig_fwd_single(*args, **kwargs)
+            # Simulate prep leaving 300 MiB fragmented unused cache while free_drv == 5.5 GiB!
+            mem_state["unused"] = 300 * MIB
+            return out
+
+        orig_gen = pipe.bagel.generate_image
+
+        def _tracked_gen(**kwargs: Any):
+            phase[0] = "in_dit"
+            if ad.sched is not None and ad.sched.on_dit_step_done is not None:
+                step_cb_holder.append(ad.sched.on_dit_step_done)
+            # Simulate mid-DiT step fragmentation (`400 MiB` unused, `free_drv == 5.5 GiB`).
+            mem_state["unused"] = 400 * MIB
+            if ad.sched is not None:
+                ad.sched.on_dit_step_complete(step_start_s=0.0, ar_compute_before_ms=0.0)
+            # Simulate low cap headroom (`pt_cap - alloc = 1,000 MiB < 1,280 MiB`) + `280 MiB` unused even with active AR!
+            mem_state["alloc"] = 18968 * MIB
+            mem_state["unused"] = 280 * MIB
+            ad.sched.active_ar_tasks.append(
+                SimpleNamespace(req_id="busy_ar", next_deadline_s=lambda: 1e18)
+            )  # type: ignore[arg-type]
+            try:
+                ad.sched.on_dit_step_complete(step_start_s=0.0, ar_compute_before_ms=0.0)
+            finally:
+                ad.sched.active_ar_tasks.clear()
+                mem_state["alloc"] = 17640 * MIB
+            # First attempt raises 888 MiB PyTorch cap fragmentation OOM -> retry MUST clear cache & succeed!
+            oom_attempts[0] += 1
+            if oom_attempts[0] == 1:
+                mem_state["unused"] = 600 * MIB
+                raise RuntimeError("CUDA out of memory. Tried to allocate 888.00 MiB.")
+            out = orig_gen(**kwargs)
+            phase[0] = "post_dit"
+            return out
+
+        pipe._forward_single = _tracked_fwd_single  # type: ignore[method-assign]
+        pipe.bagel.generate_image = _tracked_gen  # type: ignore[method-assign]
+
+        # Test pre-DiT (`init:512`, `after_prep:300`), mid-DiT (`in_dit:400`, `in_dit:280`), and Phase-1 OOM retry!
+        res = ad.generate_dit(
+            "dit_q35",
+            {"ctx_id": "dit_q35", "prompt": "quota 1024", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 1},
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=lambda _a: None,
+        )
+        assert res["status"] == "ok"
+        assert oom_attempts[0] == 2
+        assert "init:512" in empty_events
+        assert "after_prep:300" in empty_events
+        assert "in_dit:400" in empty_events
+        assert "in_dit:280" in empty_events
+        assert len(step_cb_holder) >= 1
+
+        # Negative boundary: `< 256 MiB` unused under quota MUST NOT call `empty_cache()`.
+        empty_events.clear()
+        mem_state["unused"] = 200 * MIB
+        assert ad._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB) is False
+        assert empty_events == []
+
+        # Text-only `prepare_turn(prepare_for_dit=True)` under quota defrags before allocating persistent `cfg_img_ctx`!
+        empty_events.clear()
+        mem_state["unused"] = 300 * MIB
+        phase[0] = "prep_dit_text"
+        ad.prepare_turn("dit_t2i_q35", {"prompt": "draw a cat", "prepare_for_dit": True})
+        assert "prep_dit_text:300" in empty_events
+
+        # `release_context()` under quota mode defrags when `unused_pt >= 384 MiB` regardless of `free_drv == 5.5 GiB`!
+        empty_events.clear()
+        ad._ctx_store["done_ctx"] = BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": _FallbackNaiveCache(2)}
+        )
+        mem_state["unused"] = 400 * MIB
+        phase[0] = "release_ctx"
+        ad.release_context("done_ctx")
+        assert "done_ctx" not in ad._ctx_store
+        assert empty_events == ["release_ctx:400"]
+
+        # Mid-DiT AR preemption pre-admit (`>= 256 MiB`) & post-burst completion (`>= 384 MiB`) quota defrag!
+        preempt_acks: list[dict[str, Any]] = []
+        ar_queue = [
+            {
+                "cmd_id": "ar_pre_1",
+                "op": "EXEC_AR_PREEMPT",
+                "ctx_id": "ar_ctx_1",
+                "prompt": "describe",
+                "max_ar_tokens": 1,
+            },
+        ]
+
+        def _gen_with_preempt(**kwargs: Any):
+            if ad.sched is not None and ad.sched.external_arrival_poll is not None:
+                owner = getattr(ad.sched.external_arrival_poll, "__self__", None)
+                assert isinstance(owner, PreemptionSession)
+                mem_state["unused"] = 300 * MIB
+                phase[0] = "before_admit_ar"
+                ad.sched.admit_due_arrivals(0.0)
+                if ad.sched.active_ar_tasks:
+                    t = ad.sched.active_ar_tasks.popleft()
+                    t.generated_token_ids.append(1)
+                    t.finished = True
+                    mem_state["unused"] = 420 * MIB
+                    phase[0] = f"after_ar_{t.req_id}"
+                    ad.sched._finalize_task_if_done(t)
+            return orig_gen(**kwargs)
+
+        pipe.bagel.generate_image = _gen_with_preempt  # type: ignore[method-assign]
+        pipe._forward_single = orig_fwd_single  # type: ignore[method-assign]
+        empty_events.clear()
+        mem_state["unused"] = 0
+        res2 = ad.generate_dit(
+            "dit_q35",
+            {"ctx_id": "dit_q35", "prompt": "quota 512", "height": 512, "width": 512, "dit_steps": 1, "seed": 2},
+            poll_preempt_cmds=lambda: [ar_queue.pop(0)] if ar_queue else [],
+            emit_preempt_ack=lambda a: preempt_acks.append(a),
+        )
+        assert res2["status"] == "ok"
+        assert len(preempt_acks) == 1 and preempt_acks[0]["status"] == "ok"
+        assert "before_admit_ar:300" in empty_events  # Pre-admit `256 MiB` quota defrag fired!
+        assert "after_ar_ar_pre_1:420" in empty_events  # Post-burst quota defrag fired!
+
+        # `BagelSessionContext.swap_out()` offloads CUDA `last_img_u8` to CPU so idle sessions never pin PyTorch segments!
+        class _FakeCudaImg:
+            is_cuda = True
+
+            def __init__(self) -> None:
+                self.moved_cpu = False
+
+            def detach(self):
+                return self
+
+            def cpu(self):
+                out = _FakeCudaImg()
+                out.is_cuda = False
+                out.moved_cpu = True
+                return out
+
+        sw_sess = BagelSessionContext(
+            {"kv_lens": [2], "ropes": [2], "past_key_values": _FallbackNaiveCache(2)},
+            last_img_u8=_FakeCudaImg(),
+        )
+        sw_sess.main_pkv.key_cache[0] = torch.zeros((2, 2, 4), dtype=torch.float32)
+        sw_sess.main_pkv.value_cache[0] = torch.zeros((2, 2, 4), dtype=torch.float32)
+        sw_sess.main_pkv.key_cache[1] = torch.zeros((2, 2, 4), dtype=torch.float32)
+        sw_sess.main_pkv.value_cache[1] = torch.zeros((2, 2, 4), dtype=torch.float32)
+        reclaimed_b, used_bundle = sw_sess.swap_out(vmm=None, pin_memory=False)
+        assert used_bundle is True and reclaimed_b > 0
+        assert sw_sess.last_img_u8 is not None and sw_sess.last_img_u8.is_cuda is False
+    finally:
+        ad.device = torch.device("cpu")
+        ad.vmm = None
+        ad.pager = None
+        ad.close()
+
+    # 5. Verify `LayerExpertPager._wrap_vae_callable` clears `exc.__traceback__` frames + GC BEFORE
+    #    `empty_cache()` (freeing a live activation object referenced only inside the OOM frame!),
+    #    and retries unscoped `orig_fn` once before touching Arena-2 (`run_in_transient_scope` == 0).
+    transient_calls: list[int] = []
+
+    class _FakeVmmForPager:
+        device = 0
+
+        def expert_resident_count(self, _eid: int) -> int:
+            return 28
+
+        def set_expert_pinned(self, _eid: int, _p: bool) -> None:
+            pass
+
+        def run_in_transient_scope(self, fn: Any, *args: Any, clone_fn: Any = None, **kwargs: Any) -> Any:
+            transient_calls.append(1)
+            return fn(*args, **kwargs)
+
+    pager_stub = object.__new__(LayerExpertPager)
+    pager_stub.vmm = _FakeVmmForPager()
+    pager_stub.expert_id = 0
+    pager_stub._vae_output_cloner = None
+    pager_stub._should_scope_vae_predicate = lambda _is_dec: False
+    pager_stub._generation_active = False
+    pager_stub._has_pending_async_prefetch = False
+    pager_stub._all_resident_synced = False
+    pager_stub._waited_layers = set()
+    pager_stub.spec = SimpleNamespace(vae_encode_restore="none", install_module_hooks=False, hook_modules=())
+    pager_stub.num_layers = 28
+
+    class _FakeBigActivation:
+        pass
+
+    act_ref: list[Any] = []
+    act_freed_before_empty: list[bool] = []
+    res_box = [2000 * MIB]
+    fn_calls = [0]
+
+    def _flaky_vae(x: int) -> int:
+        fn_calls[0] += 1
+        if fn_calls[0] == 1:
+            local_big_act = _FakeBigActivation()
+            act_ref.append(weakref.ref(local_big_act))
+            raise RuntimeError("CUDA out of memory. Tried to allocate 1024.00 MiB.")
+        return x + 1
+
+    def _pager_empty_cache() -> None:
+        # `traceback.clear_frames` + `gc.collect()` MUST have already freed `local_big_act`!
+        act_freed_before_empty.append(bool(act_ref and act_ref[0]() is None))
+        if act_freed_before_empty[-1]:
+            res_box[0] = 1200 * MIB
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda dev=None: res_box[0])
+    monkeypatch.setattr(torch.cuda, "empty_cache", _pager_empty_cache)
+
+    wrapped = pager_stub._wrap_vae_callable(_flaky_vae, is_decode=True)
+    assert wrapped(41) == 42
+    assert fn_calls[0] == 2
+    assert act_freed_before_empty == [True]
+    assert transient_calls == []  # Recovered unscoped without evicting experts!
+
+
+def test_causal_priority_release_ctx_and_dit_oom_preempt_requeue_pure_python() -> None:
+    """Pure-Python (torch-free) regression covering:
+    1. Causal priority `RELEASE_CTX` jumps ahead of queued `EXEC_DIT` in `WorkerRuntime.step_once()`,
+       respects `_pending_ctx_ops` ordering for the same `ctx_id`, and drains mid-DiT with `defrag=False`.
+    2. `BagelCPTGAdapter.evict_idle_kv_to_host()` drains pending causal `RELEASE_CTX` BEFORE swapping any live session.
+    3. `WorkerRuntime` re-queues unadmitted `pending_inflight` preempted AR commands onto `ar_preempt_q` on
+       `EXEC_DIT` OOM (zero collateral `'aborted mid-dit'` OOM kills), while non-OOM fatal DiT errors still abort orphans.
+    4. `PreemptionSession._poll_external()` updates `scheduler._poll_has_live_ar` mid-wave so a tiny swapped AR
+       command arriving right behind a light text AR command in the SAME wave is deferred (protecting TPOT)."""
+    from collections import deque
+    from morphserve.engine.worker_runtime import WorkerRuntime
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter
+    from morphserve.models.base import SyntheticCPTGAdapter
+    from morphserve.worker.preemptive_scheduler import ArDecodeTask, PreemptionSession
+
+    # --- 1. Causal priority RELEASE_CTX (queue jump + same-ctx ordering guard + mid-DiT drain) ---
+    pol = EnginePolicyConfig(policy_name="morphserve", num_gpus=1, preemption_mode="layer_chunk")
+    release_calls: list[tuple[str, bool]] = []
+    dit_saw_released: list[bool] = []
+    acks: list[dict[str, Any]] = []
+
+    class _CausalReleaseAdapter(SyntheticCPTGAdapter):
+        def __init__(self) -> None:
+            super().__init__(rank=0, policy=pol)
+            self._release_drain_cb: Any = None
+            self._fail_dit_exc: BaseException | None = None
+
+        def set_release_drain_cb(self, cb: Any) -> None:
+            self._release_drain_cb = cb
+
+        def release_context(self, ctx_id: str, *, defrag: bool = True) -> None:
+            release_calls.append((str(ctx_id), bool(defrag)))
+            super().release_context(ctx_id)
+
+        def generate_dit(self, ctx_id: str, cmd: dict[str, Any], poll_preempt_cmds=None, emit_preempt_ack=None):
+            if poll_preempt_cmds is not None:
+                _ = poll_preempt_cmds()
+            dit_saw_released.append("c_mid_dit_done" not in self._contexts)
+            if self._fail_dit_exc is not None:
+                raise self._fail_dit_exc
+            return super().generate_dit(ctx_id, cmd, poll_preempt_cmds=None, emit_preempt_ack=None)
+
+    ad = _CausalReleaseAdapter()
+    rt = WorkerRuntime(rank=0, policy=pol, adapter=ad, peer_mesh=None, ack_sink=acks.append)
+    try:
+        # 1a. `RELEASE_CTX(c_dead)` jumps ahead of queued `EXEC_DIT(c_dit)`!
+        rt.handle_command({"cmd_id": "p_dead", "op": "PREP_DIT", "ctx_id": "c_dead", "prompt": "a"})
+        rt.handle_command({"cmd_id": "p_dit", "op": "PREP_DIT", "ctx_id": "c_dit", "prompt": "b"})
+        assert "c_dead" in ad._contexts and "c_dit" in ad._contexts
+        acks.clear()
+        release_calls.clear()
+
+        rt.enqueue_command({"cmd_id": "d_wait", "op": "EXEC_DIT", "ctx_id": "c_dit", "prompt": "b", "dit_steps": 1})
+        rt.enqueue_command({"cmd_id": "r_dead", "op": "RELEASE_CTX", "ctx_id": "c_dead"})
+        assert rt.step_once(timeout_s=0.01) is True
+        assert [a["cmd_id"] for a in acks] == ["r_dead"]
+        assert "c_dead" not in ad._contexts
+        assert release_calls == [("c_dead", True)]
+
+        # 1b. Same-ctx ordering guard: `RELEASE_CTX(c_dit)` MUST wait until queued `d_wait` finishes!
+        rt.enqueue_command({"cmd_id": "r_same", "op": "RELEASE_CTX", "ctx_id": "c_dit"})
+        # Also prepare another dead session to be released mid-DiT via `_tracked_poll()` (`defrag=False`)!
+        ad._contexts["c_mid_dit_done"] = ad._contexts["c_dit"]
+        rt.enqueue_command({"cmd_id": "r_mid", "op": "RELEASE_CTX", "ctx_id": "c_mid_dit_done"})
+        # First step drains `r_mid` (no pending op), leaves `r_same` deferred because `d_wait` is pending for `c_dit`!
+        assert rt.step_once(timeout_s=0.01) is True
+        assert acks[-1]["cmd_id"] == "r_mid"
+        assert "c_dit" in ad._contexts
+        # Next step runs `d_wait` (which clears pending op for `c_dit`), then next step runs `r_same`!
+        assert rt.step_once(timeout_s=0.01) is True
+        assert acks[-1]["cmd_id"] == "d_wait" and acks[-1]["status"] == "ok"
+        assert rt.step_once(timeout_s=0.01) is True
+        assert acks[-1]["cmd_id"] == "r_same" and "c_dit" not in ad._contexts
+
+        # 1c. Mid-DiT causal drain inside `_tracked_poll()` uses `defrag=False`!
+        rt.handle_command({"cmd_id": "p_dit2", "op": "PREP_DIT", "ctx_id": "c_dit2", "prompt": "c"})
+        ad._contexts["c_mid_dit_done"] = ad._contexts["c_dit2"]
+        release_calls.clear()
+        dit_saw_released.clear()
+        rt.enqueue_command({"cmd_id": "r_mid2", "op": "RELEASE_CTX", "ctx_id": "c_mid_dit_done"})
+        res_mid = rt.handle_command({"cmd_id": "d_mid2", "op": "EXEC_DIT", "ctx_id": "c_dit2", "prompt": "c", "dit_steps": 1})
+        assert res_mid is not None and res_mid["status"] == "ok"
+        assert dit_saw_released == [True]
+        assert release_calls == [("c_mid_dit_done", False)]
+
+        # --- 2. `EXEC_DIT` OOM re-queues unadmitted `pending_inflight` AR (no collateral OOM kill);
+        #        non-OOM fatal DiT error still aborts orphans with `status='error'`! ---
+        acks.clear()
+        ad._fail_dit_exc = MemoryError("CUDA out of memory. Tried to allocate 444.00 MiB.")
+        rt.enqueue_command({"cmd_id": "ar_bystander", "op": "EXEC_AR_PREEMPT", "ctx_id": "c_ar_ok", "prompt": "hi", "max_ar_tokens": 2})
+        oom_ack = rt.handle_command({"cmd_id": "d_oom", "op": "EXEC_DIT", "ctx_id": "c_dit2", "prompt": "c", "dit_steps": 1})
+        assert oom_ack is not None and oom_ack["status"] == "oom"
+        # Bystander was NOT killed with `aborted mid-dit`; it was cleanly re-queued onto `ar_preempt_q`!
+        assert [a["cmd_id"] for a in acks] == ["d_oom"]
+        requeued = rt._poll_preempt_cmds()
+        assert [m["cmd_id"] for m in requeued] == ["ar_bystander"]
+
+        acks.clear()
+        ad._fail_dit_exc = RuntimeError("fatal kernel bug")
+        rt.enqueue_command({"cmd_id": "ar_err_orphan", "op": "EXEC_AR_PREEMPT", "ctx_id": "c_ar_err", "prompt": "hi", "max_ar_tokens": 2})
+        err_ack = rt.handle_command({"cmd_id": "d_err", "op": "EXEC_DIT", "ctx_id": "c_dit2", "prompt": "c", "dit_steps": 1})
+        assert err_ack is not None and err_ack["status"] == "error"
+        by_id = {a["cmd_id"]: a for a in acks}
+        assert by_id["ar_err_orphan"]["status"] == "error"
+        assert "aborted mid-dit" in by_id["ar_err_orphan"]["error"]
+        ad._fail_dit_exc = None
+    finally:
+        rt.handle_command({"cmd_id": "sh", "op": "SHUTDOWN"})
+
+    # --- 3. `BagelCPTGAdapter.evict_idle_kv_to_host()` drains pending causal releases BEFORE swapping live KV! ---
+    import threading
+
+    bagel_stub = object.__new__(BagelCPTGAdapter)
+    bagel_stub._ctx_lock = threading.RLock()
+    bagel_stub._active_ctx_pins = {}
+    bagel_stub._ctx_last_used_s = {"live_sess": 1.0}
+    bagel_stub.vmm = SimpleNamespace()
+    bagel_stub.policy = SimpleNamespace(use_module3_cow_loopback=True, kv_eviction_mode="swap")
+    bagel_stub._kv_host_swap_outs = 0
+    bagel_stub._kv_host_pinned_bytes = 0
+    bagel_stub._kv_recompute_evictions = 0
+    avail_box = [100 * 1024 * 1024]
+    live_swaps: list[str] = []
+
+    class _LiveSess:
+        def has_live_main_kv(self) -> bool:
+            return True
+
+        def swap_out(self, **_kw: Any) -> tuple[int, bool]:
+            live_swaps.append("live_sess")
+            avail_box[0] += 512 * 1024 * 1024
+            return 512 * 1024 * 1024, False
+
+    bagel_stub._ctx_store = {"live_sess": _LiveSess()}
+    bagel_stub.available_kv_bytes = lambda *, for_dit=False: avail_box[0]  # type: ignore[method-assign]
+
+    def _drain_dead() -> int:
+        avail_box[0] += 600 * 1024 * 1024  # Dead session freed 600 MiB!
+        return 1
+
+    bagel_stub.set_release_drain_cb(_drain_dead)
+    reclaimed = bagel_stub.evict_idle_kv_to_host(500 * 1024 * 1024, reclaim_delta_bytes=400 * 1024 * 1024)
+    assert reclaimed == 600 * 1024 * 1024
+    assert live_swaps == []  # ZERO live sessions swapped because causal release freed the deficit!
+
+    # --- 4. Same-wave `_poll_external` defers tiny swapped AR right behind a light text AR in the SAME wave,
+    #        AND `PreemptionSession.__exit__` clears `exc_val.__traceback__` frames before `drain()` on OOM! ---
+    from contextlib import nullcontext
+    import weakref
+
+    sched_stub = SimpleNamespace(
+        active_ar_tasks=deque(),
+        completed_ar_tasks=[],
+        ema_ar_step_ms=20.0,
+        guard_ms=5.0,
+        tpot_slo_ms=100.0,
+        _poll_has_live_ar=False,
+        ar_yield_guard=nullcontext,
+        external_arrival_poll=None,
+        on_task_complete=None,
+        on_oom_reclaim=None,
+        on_dit_step_done=None,
+        reset_telemetry=lambda preserve_layer_calibration=False: None,
+        compute_adaptive_chunk_layers=lambda: 4,
+        admit_due_arrivals=lambda _now: None,
+        drain_remaining_ar_tasks=lambda: None,
+    )
+    wave_cmds = [
+        {"cmd_id": "t0", "ctx_id": "light_text", "prompt": "hi"},
+        {"cmd_id": "t1", "ctx_id": "small_swapped", "prompt": "hi"},
+    ]
+    admitted_ids: list[str] = []
+
+    def _is_heavy_wave(msg: dict[str, Any]) -> bool:
+        if msg["ctx_id"] != "small_swapped":
+            return False
+        return bool(sched_stub.active_ar_tasks or getattr(sched_stub, "_poll_has_live_ar", False))
+
+    def _admit_wave(msg: dict[str, Any], now_s: float):
+        admitted_ids.append(msg["cmd_id"])
+        t = ArDecodeTask(
+            req_id=msg["cmd_id"],
+            kv_cache=None,
+            curr_tokens=None,
+            pos_ids=None,
+            max_tokens=4,
+            end_token_id=0,
+            tpot_slo_ms=100.0,
+            arrival_time_s=now_s,
+        )
+        return t, (msg["cmd_id"],)
+
+    ps = PreemptionSession(
+        sched_stub,  # type: ignore[arg-type]
+        poll_cmds=lambda: [wave_cmds.pop(0) for _ in range(len(wave_cmds))],
+        admit_cmd=_admit_wave,
+        is_heavy_cmd=_is_heavy_wave,
+    )
+    admitted = ps._poll_external(10.0)
+    assert [t.req_id for t in admitted] == ["t0"]
+    assert admitted_ids == ["t0"]
+    assert [c["cmd_id"] for c in ps._deferred_cmds] == ["t1"]
+    assert sched_stub._poll_has_live_ar is False
+
+    # Verify `PreemptionSession.__exit__` clears OOM traceback local frames BEFORE running `drain()`!
+    class _DitFrameAct:
+        pass
+
+    dit_act_ref: list[Any] = []
+    freed_before_drain: list[bool] = []
+
+    def _check_drain() -> None:
+        freed_before_drain.append(bool(dit_act_ref and dit_act_ref[0]() is None))
+        sched_stub.active_ar_tasks.clear()
+
+    sched_stub.drain_remaining_ar_tasks = _check_drain
+    ps_oom = PreemptionSession(sched_stub)  # type: ignore[arg-type]
+
+    def _raise_dit_oom() -> None:
+        local_dit_act = _DitFrameAct()
+        dit_act_ref.append(weakref.ref(local_dit_act))
+        raise MemoryError("CUDA out of memory. Tried to allocate 888.00 MiB.")
+
+    try:
+        with ps_oom:
+            sched_stub.active_ar_tasks.append(admitted[0])
+            _raise_dit_oom()
+    except MemoryError:
+        pass
+    assert freed_before_drain == [True]

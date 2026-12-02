@@ -69,6 +69,9 @@ typedef struct UnifiedVmmStatsC {
     uint64_t kv_swap_d2h_bytes_total;
     uint64_t kv_swap_h2d_bytes_total;
     uint64_t kv_host_pinned_pool_bytes;
+    uint64_t kv_swap_in_sessions_total;
+    double kv_swap_in_us_total;
+    double kv_swap_in_p95_us;
 } UnifiedVmmStatsC;
 
 typedef struct MsVmmConfigC {
@@ -86,6 +89,7 @@ typedef struct MsVmmConfigC {
     double kv_swap_min_idle_s;
     uint64_t max_pool_bytes;
     int prefer_kv_swap_over_expert_evict;
+    int kv_vmm_only;
 } MsVmmConfigC;
 
 typedef struct MsMirrorInfoC {
@@ -161,12 +165,16 @@ int ms_vmm_kv_region_swap_out_async(ms_vmm_t* h, int32_t region_id, size_t valid
 int ms_vmm_kv_region_swap_in_async(ms_vmm_t* h, int32_t region_id, void* target_stream);
 int ms_vmm_kv_region_is_swapped(ms_vmm_t* h, int32_t region_id);
 size_t ms_vmm_kv_region_swapped_bytes(ms_vmm_t* h, int32_t region_id);
+int ms_vmm_kv_region_host_swap_view(ms_vmm_t* h, int32_t region_id, uint64_t* out_host_ptr, size_t* out_valid_bytes);
 int ms_vmm_kv_flush_swaps(ms_vmm_t* h);
 
 int ms_vmm_expert_register(
     ms_vmm_t* h, int num_layers, size_t layer_stride_mib, void* host_pinned_base, size_t host_bytes);
+int ms_vmm_expert_register_variable(
+    ms_vmm_t* h, int num_layers, const size_t* layer_strides_mib, void* host_pinned_base, size_t host_bytes);
 uint64_t ms_vmm_expert_layer_va(ms_vmm_t* h, int expert_id, int layer_idx);
 size_t ms_vmm_expert_layer_stride_bytes(ms_vmm_t* h, int expert_id);
+size_t ms_vmm_expert_layer_stride_bytes_at(ms_vmm_t* h, int expert_id, int layer_idx);
 int ms_vmm_expert_set_pinned(ms_vmm_t* h, int expert_id, int pinned);
 int ms_vmm_expert_set_layer_used_bytes(ms_vmm_t* h, int expert_id, int layer_idx, size_t used_bytes);
 int ms_vmm_expert_load_layers_sync(ms_vmm_t* h, int expert_id, int start_layer, int end_layer_exclusive);
@@ -235,6 +243,9 @@ double ms_transport_send(
 int ms_transport_recv(
     ms_transport_t* t, void* dst_ptr, size_t nbytes, int src_rank, void* cuda_stream, int sync_stream,
     size_t* out_actual_bytes, double* out_elapsed_ms);
+int ms_transport_wait_event(ms_transport_t* t, void* cu_event, void* cuda_stream);
+int ms_transport_record_event(ms_transport_t* t, void* cu_event, void* cuda_stream);
+int ms_transport_sync_stream(ms_transport_t* t, void* cuda_stream);
 void ms_transport_close(ms_transport_t* t);
 void ms_transport_destroy(ms_transport_t* t);
 
@@ -248,9 +259,14 @@ void ms_edf_set_state(
     double ema_layer_ms, double ema_ar_step_ms, int max_microbatch_cap);
 void ms_edf_get_emas(const ms_edf_t* e, double* out_ema_layer_ms, double* out_ema_ar_step_ms);
 int ms_edf_adaptive_chunk_layers(const ms_edf_t* e, double override_tpot_slo_ms);
+int ms_edf_adaptive_chunk_layers_for_width(const ms_edf_t* e, double override_tpot_slo_ms, int active_batch_width);
 double ms_edf_record_layer(ms_edf_t* e, double layer_dt_ms);
 double ms_edf_record_ar_batch(ms_edf_t* e, double batch_dt_ms);
+double ms_edf_record_ar_batch_width(ms_edf_t* e, double batch_dt_ms, int batch_width);
+double ms_edf_predicted_ar_step_ms(const ms_edf_t* e, int batch_width);
 int ms_edf_should_yield(const ms_edf_t* e, double now_s, double earliest_deadline_s, double next_unit_ms);
+int ms_edf_should_yield_for_width(
+    const ms_edf_t* e, double now_s, double earliest_deadline_s, double next_unit_ms, int active_batch_width);
 int ms_edf_select_microbatch(
     const ms_edf_t* e, double now_s, const double* deadlines_s, size_t num_tasks, int force_all_urgent,
     size_t* out_due_indices, size_t* out_due_count, size_t* out_deferred_indices, size_t* out_deferred_count);

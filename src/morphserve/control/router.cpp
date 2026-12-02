@@ -36,12 +36,15 @@ double stretched_queue_wait_ms(
     const WorkerState& w,
     const std::string& cost_model_mode,
     const PerformanceAtlas& atlas) {
+    const int eff_res = (w.active_dit_resolution > 0) ? w.active_dit_resolution : req.resolution;
     const double stretch =
         (cost_model_mode == "atlas_3d" && w.colocated_ar_b > 0)
-            ? atlas.dit_step_stretch_factor(infer_model_family(req), req.resolution, w.colocated_ar_b)
+            ? atlas.dit_step_stretch_factor(infer_model_family(req), eff_res, w.colocated_ar_b)
             : 1.0;
     const double one_dit_ms = std::max(0.0, req.dit_step1_ms * static_cast<double>(std::max(1, req.dit_total_steps)));
-    const double active_dit_ms = std::min(w.queue_wait_ms, one_dit_ms);
+    const double active_dit_ms = (w.active_dit_remaining_ms > 0.0)
+                                     ? std::min(w.queue_wait_ms, w.active_dit_remaining_ms)
+                                     : std::min(w.queue_wait_ms, one_dit_ms);
     return w.queue_wait_ms + active_dit_ms * std::max(0.0, stretch - 1.0);
 }
 
@@ -262,6 +265,9 @@ nlohmann::json WorkerState::to_json() const {
         {"p2p_concurrent_links", p2p_concurrent_links},
         {"post_evict", post_evict},
         {"colocated_ar_b", colocated_ar_b},
+        {"active_dit_resolution", active_dit_resolution},
+        {"active_dit_remaining_ms", active_dit_remaining_ms},
+        {"soft_role", soft_role},
     };
 }
 
@@ -276,6 +282,9 @@ WorkerState WorkerState::from_json(const nlohmann::json& j) {
     w.p2p_concurrent_links = j.value("p2p_concurrent_links", 1);
     w.post_evict = j.value("post_evict", false);
     w.colocated_ar_b = j.value("colocated_ar_b", 0);
+    w.active_dit_resolution = j.value("active_dit_resolution", 0);
+    w.active_dit_remaining_ms = std::max(0.0, j.value("active_dit_remaining_ms", 0.0));
+    w.soft_role = j.value("soft_role", std::string{});
     return w;
 }
 
@@ -441,6 +450,25 @@ void DualPathMorphRouter::set_colocated_ar_count(int gpu_id, int count) {
     }
 }
 
+void DualPathMorphRouter::set_active_dit(int gpu_id, int resolution, double remaining_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (auto it = worker_states_.find(gpu_id); it != worker_states_.end()) {
+        it->second.active_dit_resolution = std::max(0, resolution);
+        it->second.active_dit_remaining_ms = std::max(0.0, remaining_ms);
+    }
+}
+
+void DualPathMorphRouter::set_soft_roles(const std::map<int, std::string>& roles) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& [gid, role] : roles) {
+        if (auto it = worker_states_.find(gid); it != worker_states_.end()) {
+            if (role == "vlm" || role == "dec" || role.empty()) {
+                it->second.soft_role = role;
+            }
+        }
+    }
+}
+
 int DualPathMorphRouter::select_initial_gpu(
     int num_gpus,
     const std::string& routing_mode,
@@ -468,7 +496,7 @@ int DualPathMorphRouter::select_initial_gpu(
     auto is_busy = [&](int g) { return map_get(gpu_busy, g, false); };
     auto dit_cnt = [&](int g) { return map_get(active_dit_ranks, g, 0); };
     auto pre_cnt = [&](int g) { return map_get(active_preemptions, g, 0); };
-    auto dit_crit = [&](int g) { return map_get(active_dit_slo_critical, g, 0) > 0 ? 1 : 0; };
+    auto dit_crit = [&](int g) { return std::clamp(map_get(active_dit_slo_critical, g, 0), 0, 2); };
     auto eff_queue_ms = [&](int g) {
         const double raw_q = w_map.at(g).queue_wait_ms;
         if (auto fit = feasible_queue_wait_ms.find(g); fit != feasible_queue_wait_ms.end()) {
@@ -477,8 +505,16 @@ int DualPathMorphRouter::select_initial_gpu(
         return raw_q;
     };
     auto ar_alpha_tier = [&](int g) {
-        const double alpha = w_map.at(g).expert_alpha;
-        return (architecture == "bridge_mllm_dit") ? (alpha <= 0.01 ? 0 : 1) : (alpha <= 0.50 ? 0 : 1);
+        const auto& wg = w_map.at(g);
+        const double alpha = wg.expert_alpha;
+        if (architecture == "bridge_mllm_dit") {
+            if (routing_mode == "dual_path" && !wg.soft_role.empty()) {
+                if (wg.soft_role == "vlm") return 0;
+                if (wg.soft_role == "dec") return 2;
+            }
+            return alpha <= 0.01 ? 0 : 1;
+        }
+        return alpha <= 0.50 ? 0 : 1;
     };
     auto dit_alpha_tier = [&](int g) { return (w_map.at(g).expert_alpha > 0.50) ? 0 : 1; };
 
@@ -529,7 +565,8 @@ int DualPathMorphRouter::select_initial_gpu(
                 std::sort(elig.begin(), elig.end(), [&](int a, int b) {
                     auto key = [&](int g) {
                         const int ld = eff_ar_load(g);
-                        const int crit = (dit_crit(g) > 0 || ld >= 2) ? 1 : 0;
+                        const int dc = dit_crit(g);
+                        const int crit = (dc >= 2) ? 2 : ((dc == 1 || ld >= 2) ? 1 : 0);
                         const double q_tie = is_ar_only
                                                  ? ((dit_cnt(g) == 0) ? round_3(w_map.at(g).queue_wait_ms) : 0.0)
                                                  : eff_queue_ms(g);
@@ -559,7 +596,8 @@ int DualPathMorphRouter::select_initial_gpu(
             if (routing_mode == "dual_path") {
                 if (architecture == "bridge_mllm_dit") {
                     alpha_key = w.expert_alpha;
-                    if (w.expert_alpha > 0.01) eff_q += 1200.0;
+                    if (w.soft_role == "dec") eff_q += 4500.0;
+                    else if (w.soft_role.empty() && w.expert_alpha > 0.01) eff_q += 1200.0;
                 } else {
                     alpha_key = static_cast<double>(dit_alpha_tier(g));
                 }
@@ -619,9 +657,11 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_b_morph_ms(
     const std::string eff_fam = infer_model_family(req);
     const double eff_q_wait_ms = stretched_queue_wait_ms(req, src_worker, cost_model_mode_, atlas_);
     const double eff_local_q_ms = std::max(0.0, eff_q_wait_ms - std::max(0.0, req.src_hold_credit_ms));
+    const double soft_vlm_pen_ms =
+        (req.architecture == "bridge_mllm_dit" && src_worker.soft_role == "vlm") ? 3500.0 : 0.0;
     const double alpha = std::clamp(src_worker.expert_alpha, 0.0, 1.0);
     if ((1.0 - alpha) * static_cast<double>(req.gen_expert_bytes) <= 0.0) {
-        return {round_3(eff_local_q_ms), topology_.solo_h2d_gbps(src_worker.gpu_id)};
+        return {round_3(eff_local_q_ms + soft_vlm_pen_ms), topology_.solo_h2d_gbps(src_worker.gpu_id)};
     }
 
     const double h2d_wait_ms = pacer_ ? pacer_->predicted_wait_ms(src_worker.gpu_id, now_ms) : 0.0;
@@ -645,7 +685,8 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_b_morph_ms(
             eff_fam, req.resolution, alpha, eff_post_evict, req.gen_expert_bytes, bw_h2d_gbps,
             req.dit_step1_ms, map_overhead_ms_full_, overlap_efficiency_, num_layers);
     }
-    return {round_3(eff_local_q_ms + h2d_wait_ms + stall_est.map_ms + stall_est.exposed_stall_ms), round_3(bw_h2d_gbps)};
+    return {round_3(eff_local_q_ms + h2d_wait_ms + stall_est.map_ms + stall_est.exposed_stall_ms + soft_vlm_pen_ms),
+            round_3(bw_h2d_gbps)};
 }
 
 std::pair<double, double> DualPathMorphRouter::evaluate_path_a_ship_ms(
@@ -688,6 +729,8 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_a_ship_ms(
         WorkerState probe = dst_worker;
         probe.queue_wait_ms = 0.0;
         dst_morph_ms = evaluate_path_b_morph_ms(req, probe, now_ms).first;
+    } else if (req.architecture == "bridge_mllm_dit" && dst_worker.soft_role == "vlm") {
+        dst_morph_ms = 3500.0;
     }
     return {round_3(ship_xfer_ms + eff_dst_q_ms + dst_morph_ms), round_3(bw_p2p)};
 }

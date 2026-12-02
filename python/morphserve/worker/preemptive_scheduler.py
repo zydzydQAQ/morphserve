@@ -116,6 +116,7 @@ class UnifiedPreemptiveScheduler:
         on_task_complete: Callable[[ArDecodeTask], None] | None = None,
         step_executor: Callable[[ArDecodeTask], None] | None = None,
         on_oom_reclaim: Callable[[list[ArDecodeTask]], int] | None = None,
+        on_dit_step_done: Callable[[], None] | None = None,
     ) -> None:
         if mode not in ("non_preemptive", "step_preemptive", "layer_chunk"):
             raise ValueError(f"unsupported scheduler mode: {mode}")
@@ -124,6 +125,8 @@ class UnifiedPreemptiveScheduler:
         self.mode, self.max_ar_tokens_per_yield = mode, int(max_ar_tokens_per_yield)
         self.pager, self.external_arrival_poll, self.on_task_complete = pager, external_arrival_poll, on_task_complete
         self._step_executor, self.on_oom_reclaim = step_executor, on_oom_reclaim
+        self.on_dit_step_done = on_dit_step_done
+        self._poll_has_live_ar: bool = False
 
         self._tpot_slo_ms, self._guard_ms, self._max_microbatch_cap = float(tpot_slo_ms), float(guard_ms), max(1, int(max_microbatch_cap))
         self.active_ar_tasks: deque[ArDecodeTask] = deque()
@@ -340,8 +343,15 @@ class UnifiedPreemptiveScheduler:
                 admitted += 1
         return admitted
 
-    def compute_adaptive_chunk_layers(self, tpot_slo_ms: float | None = None) -> int:
+    def compute_adaptive_chunk_layers(
+        self,
+        tpot_slo_ms: float | None = None,
+        active_batch_width: int | None = None,
+    ) -> int:
         ovr = -1.0 if tpot_slo_ms is None else float(tpot_slo_ms)
+        width = max(1, int(active_batch_width)) if active_batch_width is not None else max(1, len(self.active_ar_tasks))
+        if hasattr(self._lib, "ms_edf_adaptive_chunk_layers_for_width"):
+            return int(self._lib.ms_edf_adaptive_chunk_layers_for_width(ctypes.c_void_p(self._edf_handle), ctypes.c_double(ovr), ctypes.c_int(width)))
         return int(self._lib.ms_edf_adaptive_chunk_layers(ctypes.c_void_p(self._edf_handle), ctypes.c_double(ovr)))
 
     def _should_yield_now(self, now_s: float, next_unit_ms: float) -> bool:
@@ -349,6 +359,13 @@ class UnifiedPreemptiveScheduler:
         if not self.active_ar_tasks:
             return False
         earliest = min(t.next_deadline_s() for t in self.active_ar_tasks)
+        active_w = max(1, min(self._max_microbatch_cap, len(self.active_ar_tasks)))
+        if hasattr(self._lib, "ms_edf_should_yield_for_width"):
+            return bool(
+                self._lib.ms_edf_should_yield_for_width(
+                    ctypes.c_void_p(self._edf_handle), ctypes.c_double(now_s), ctypes.c_double(earliest), ctypes.c_double(next_unit_ms), ctypes.c_int(active_w)
+                )
+            )
         return bool(
             self._lib.ms_edf_should_yield(
                 ctypes.c_void_p(self._edf_handle), ctypes.c_double(now_s), ctypes.c_double(earliest), ctypes.c_double(next_unit_ms)
@@ -379,7 +396,10 @@ class UnifiedPreemptiveScheduler:
         self.ar_steps_executed += n_served
         if batch_ms is not None:
             self.ar_compute_total_ms += batch_ms
-            self._lib.ms_edf_record_ar_batch(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms))
+            if hasattr(self._lib, "ms_edf_record_ar_batch_width"):
+                self._lib.ms_edf_record_ar_batch_width(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms), ctypes.c_int(n_served))
+            else:
+                self._lib.ms_edf_record_ar_batch(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms))
             self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
         return n_served
 
@@ -596,6 +616,8 @@ class UnifiedPreemptiveScheduler:
                 if self.mode != "layer_chunk":
                     self._mark_sync_checkpoint(now_s, true_sync=False)
                 self.step_times_ms.append((now_s - step_start_s) * 1000.0 - (self.ar_compute_total_ms - ar_compute_before_ms))
+                if self.on_dit_step_done is not None:
+                    self.on_dit_step_done()
                 return
 
         _sync_cuda_if_present(dev)
@@ -614,6 +636,10 @@ class UnifiedPreemptiveScheduler:
                     self._mark_sync_checkpoint(time.perf_counter(), true_sync=True)
                 elif self._should_yield_now(now_s, next_unit_ms=1.6 * self._active_layer_ema_ms(step_b)):
                     self._service_due_with_recheck(1.6 * self._active_layer_ema_ms(step_b))
+        if self.on_dit_step_done is not None:
+            self.on_dit_step_done()
+            if self._last_sync_is_true_sync:
+                self._last_sync_s = time.perf_counter()
         self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
 
     @contextmanager
@@ -639,6 +665,7 @@ class PreemptionSession:
         on_abort_deferred: Callable[[dict[str, Any]], None] | None = None,
         on_abort_cmd: Callable[[dict[str, Any], BaseException | None], None] | None = None,
         on_oom_reclaim: Callable[[list[ArDecodeTask]], int] | None = None,
+        on_dit_step_done: Callable[[], None] | None = None,
         is_heavy_cmd: Callable[[dict[str, Any]], bool] | None = None,
         can_poll_cmds: Callable[[], bool] | None = None,
         can_admit_cmd: Callable[[dict[str, Any]], bool] | None = None,
@@ -653,7 +680,10 @@ class PreemptionSession:
         self._poll_cmds, self._admit_cmd, self._on_complete = poll_cmds, admit_cmd, on_complete
         self._on_abort, self._on_abort_deferred, self._on_abort_cmd = on_abort, on_abort_deferred, on_abort_cmd
         self._on_oom_reclaim = on_oom_reclaim
-        self._is_heavy_cmd = is_heavy_cmd or (lambda cmd: bool(cmd.get("image_paths") or cmd.get("use_prev_image")))
+        self._on_dit_step_done = on_dit_step_done
+        self._is_heavy_cmd = is_heavy_cmd or (
+            lambda cmd: bool((not cmd.get("_prefilled")) and (cmd.get("image_paths") or cmd.get("use_prev_image")))
+        )
         self._can_poll_cmds, self._can_admit_cmd = can_poll_cmds, can_admit_cmd
         self._enforce_admit_gate_on_drain = bool(enforce_admit_gate_on_drain)
         self._should_defer_admit_oom, self._drain_context_factory = should_defer_admit_oom, drain_context_factory
@@ -665,6 +695,7 @@ class PreemptionSession:
         self.rejected_cmds: list[dict[str, Any]] = []
         self._draining = False
         self._prev_oom_reclaim: Any = None
+        self._prev_dit_step_done: Any = None
 
     @property
     def calibrated_layer_ms(self) -> float | None:
@@ -711,49 +742,54 @@ class PreemptionSession:
 
         tasks: list[ArDecodeTask] = []
         admitted_while_active = 0
-        for ar_msg in incoming:
-            if (not self._draining or self._enforce_admit_gate_on_drain) and self._can_admit_cmd is not None and (not self._can_admit_cmd(ar_msg)):
+        self.scheduler._poll_has_live_ar = has_live_ar
+        try:
+            for ar_msg in incoming:
+                self.scheduler._poll_has_live_ar = has_live_ar
+                if (not self._draining or self._enforce_admit_gate_on_drain) and self._can_admit_cmd is not None and (not self._can_admit_cmd(ar_msg)):
+                    self._deferred_since_s.pop(id(ar_msg), None)
+                    self.rejected_cmds.append(ar_msg)
+                    continue
+                is_heavy = bool(self._is_heavy_cmd(ar_msg))
+                cur_now = time.perf_counter() if admitted_while_active > 0 else now_s
+                if has_live_ar:
+                    tight_active_slack = bool(existing_active) and (((min_dl_s - cur_now) * 1000.0) < tight_thresh_ms)
+                    if is_heavy or tight_active_slack or admitted_while_active >= 1 or (heavy_waiting_aged and not is_heavy):
+                        self._deferred_since_s.setdefault(id(ar_msg), cur_now)
+                        self._deferred_cmds.append(ar_msg)
+                        continue
                 self._deferred_since_s.pop(id(ar_msg), None)
-                self.rejected_cmds.append(ar_msg)
-                continue
-            is_heavy = bool(self._is_heavy_cmd(ar_msg))
-            cur_now = time.perf_counter() if admitted_while_active > 0 else now_s
-            if has_live_ar:
-                tight_active_slack = bool(existing_active) and (((min_dl_s - cur_now) * 1000.0) < tight_thresh_ms)
-                if is_heavy or tight_active_slack or admitted_while_active >= 1 or (heavy_waiting_aged and not is_heavy):
-                    self._deferred_since_s.setdefault(id(ar_msg), cur_now)
-                    self._deferred_cmds.append(ar_msg)
-                    continue
-            self._deferred_since_s.pop(id(ar_msg), None)
-            try:
-                with self.scheduler.ar_yield_guard():
-                    task, handle = self._admit_cmd(ar_msg, cur_now)
-            except BaseException as exc:
-                recovered = False
-                if self._on_oom_reclaim is not None and _is_oom_err(exc):
-                    try:
-                        reclaimed = int(self._on_oom_reclaim(list(self.scheduler.active_ar_tasks)))
-                    except Exception:
-                        reclaimed = 0
-                    if reclaimed > 0:
+                try:
+                    with self.scheduler.ar_yield_guard():
+                        task, handle = self._admit_cmd(ar_msg, cur_now)
+                except BaseException as exc:
+                    recovered = False
+                    if self._on_oom_reclaim is not None and _is_oom_err(exc):
                         try:
-                            with self.scheduler.ar_yield_guard():
-                                task, handle = self._admit_cmd(ar_msg, time.perf_counter())
-                            recovered = True
-                        except BaseException as retry_exc:
-                            exc = retry_exc
-                if not recovered:
-                    if self._should_defer_admit_oom is not None and _is_oom_err(exc) and self._should_defer_admit_oom(ar_msg, exc):
-                        self._deferred_since_s.pop(id(ar_msg), None)
-                        self.rejected_cmds.append(ar_msg)
-                    else:
-                        self._emit_cmd_abort(ar_msg, exc)
-                    continue
-            self._inflight[id(task)] = handle
-            tasks.append(task)
-            if has_live_ar:
-                admitted_while_active += 1
-            has_live_ar = True
+                            reclaimed = int(self._on_oom_reclaim(list(self.scheduler.active_ar_tasks)))
+                        except Exception:
+                            reclaimed = 0
+                        if reclaimed > 0:
+                            try:
+                                with self.scheduler.ar_yield_guard():
+                                    task, handle = self._admit_cmd(ar_msg, time.perf_counter())
+                                recovered = True
+                            except BaseException as retry_exc:
+                                exc = retry_exc
+                    if not recovered:
+                        if self._should_defer_admit_oom is not None and _is_oom_err(exc) and self._should_defer_admit_oom(ar_msg, exc):
+                            self._deferred_since_s.pop(id(ar_msg), None)
+                            self.rejected_cmds.append(ar_msg)
+                        else:
+                            self._emit_cmd_abort(ar_msg, exc)
+                        continue
+                self._inflight[id(task)] = handle
+                tasks.append(task)
+                if has_live_ar:
+                    admitted_while_active += 1
+                has_live_ar = True
+        finally:
+            self.scheduler._poll_has_live_ar = False
         return tasks
 
     def flush_completed(self) -> None:
@@ -811,16 +847,43 @@ class PreemptionSession:
             self.scheduler.last_effective_chunk_layers = self.scheduler.compute_adaptive_chunk_layers()
             self.scheduler.external_arrival_poll = self._poll_external if self._admit_cmd is not None else None
             self.scheduler.on_task_complete = (lambda _t: self.flush_completed()) if self._on_complete is not None else None
-            self._prev_oom_reclaim = self.scheduler.on_oom_reclaim
+            self._prev_oom_reclaim = getattr(self.scheduler, "on_oom_reclaim", None)
             if self._on_oom_reclaim is not None:
                 self.scheduler.on_oom_reclaim = self._on_oom_reclaim
+            self._prev_dit_step_done = getattr(self.scheduler, "on_dit_step_done", None)
+            if self._on_dit_step_done is not None:
+                self.scheduler.on_dit_step_done = self._on_dit_step_done
         return self
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         if self.scheduler is None:
             return
+        # `ADOPT-7`: Never kill innocent un-admitted `_deferred_cmds` on enclosing DiT OOM;
+        # move them to `rejected_cmds` so `WorkerRuntime` re-queues them cleanly after HBM frees.
+        if exc_val is not None and _is_oom_err(exc_val) and self._deferred_cmds:
+            for deferred_cmd in self._deferred_cmds:
+                self._deferred_since_s.pop(id(deferred_cmd), None)
+                self.rejected_cmds.append(deferred_cmd)
+            self._deferred_cmds.clear()
         try:
             if self._inflight or self._deferred_cmds or self.scheduler.active_ar_tasks or self.scheduler.completed_ar_tasks:
+                if exc_val is not None and _is_oom_err(exc_val):
+                    try:
+                        import gc
+                        import traceback
+
+                        if exc_val.__traceback__ is not None:
+                            traceback.clear_frames(exc_val.__traceback__)
+                        gc.collect()
+                    except Exception:
+                        pass
+                    try:
+                        import torch
+
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
                 try:
                     self.drain(stop_polling_after=True)
                 except Exception as ar_exc:
@@ -830,4 +893,7 @@ class PreemptionSession:
                 self.abort_all(exc_val)
             self.scheduler.external_arrival_poll = None
             self.scheduler.on_task_complete = None
-            self.scheduler.on_oom_reclaim = self._prev_oom_reclaim
+            if hasattr(self.scheduler, "on_oom_reclaim"):
+                self.scheduler.on_oom_reclaim = self._prev_oom_reclaim
+            if hasattr(self.scheduler, "on_dit_step_done"):
+                self.scheduler.on_dit_step_done = self._prev_dit_step_done

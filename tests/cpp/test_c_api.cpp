@@ -503,6 +503,56 @@ void test_c_api_gpu_queue_and_atlas() {
     MS_CHECK(std::fabs(est_atlas.at("exposed_stall_ms").get<double>() - 371.46) < 0.1);
     MS_CHECK(est_atlas.at("dit_step_stretch_factor").get<double>() > 1.2);
     MS_CHECK(est_legacy.at("exposed_stall_ms").get<double>() > 1000.0);
+
+    // Unified C ABI coverage for `ADOPT-3/4/5/9` & Innovation 5 (`expert_register_variable`, `set_active_dit`, `set_soft_roles`).
+    {
+        ms_edf_t* edf = ms_edf_create(28, 101.4, 12.0, 10.5, 51.0, 8);
+        MS_CHECK(edf != nullptr);
+        if (edf) {
+            MS_CHECK(ms_edf_predicted_ar_step_ms(edf, 4) > ms_edf_predicted_ar_step_ms(edf, 1));
+            MS_CHECK(ms_edf_adaptive_chunk_layers_for_width(edf, -1.0, 8) < ms_edf_adaptive_chunk_layers_for_width(edf, -1.0, 1));
+            MS_CHECK(ms_edf_record_ar_batch_width(edf, 70.0, 4) > 51.0);
+            MS_CHECK(ms_edf_should_yield_for_width(edf, 10.0, 10.05, 10.5, 4) == 1);
+            ms_edf_destroy(edf);
+        }
+
+        const auto topo_s = take_json(ms_control_rpc_json("topology.a100_default", "{}")).dump();
+        ms_router_t* r = ms_router_create(topo_s.c_str(), nullptr, "{}");
+        MS_CHECK(r != nullptr);
+        if (r) {
+            take_json(ms_router_op_json(r, "init_workers", R"({"num_gpus":2})"));
+            take_json(ms_router_op_json(r, "set_active_dit", R"({"gpu_id":0,"resolution":1024,"remaining_ms":3500.0})"));
+            take_json(ms_router_op_json(r, "set_soft_roles", R"({"roles":{"0":"vlm","1":"dec"}})"));
+            const auto w0 = take_json(ms_router_op_json(r, "get_worker", R"({"gpu_id":0})"));
+            const auto w1 = take_json(ms_router_op_json(r, "get_worker", R"({"gpu_id":1})"));
+            MS_CHECK(w0.at("active_dit_resolution").get<int>() == 1024);
+            MS_CHECK(w0.at("soft_role").get<std::string>() == "vlm");
+            MS_CHECK(w1.at("soft_role").get<std::string>() == "dec");
+            ms_router_destroy(r);
+        }
+
+        MsVmmConfigC vcfg = make_sim_vmm_cfg(80, 16, 16);
+        vcfg.materialize_sim_va = 1;
+        ms_vmm_t* vh = ms_vmm_create(&vcfg);
+        MS_CHECK(vh != nullptr);
+        if (vh) {
+            const size_t strides[2] = {16, 64};
+            const int eid = ms_vmm_expert_register_variable(vh, 2, strides, nullptr, 0);
+            MS_CHECK(eid >= 0);
+            MS_CHECK(ms_vmm_expert_layer_stride_bytes_at(vh, eid, 0) == 16 * kMiB);
+            MS_CHECK(ms_vmm_expert_layer_stride_bytes_at(vh, eid, 1) == 64 * kMiB);
+            uint64_t hptr = 0;
+            size_t hlen = 0;
+            const uint64_t sid = ms_vmm_kv_session_create(vh);
+            const int32_t rid = ms_vmm_kv_region_alloc(vh, 4 * kMiB, sid);
+            MS_CHECK(ms_vmm_kv_region_ensure(vh, rid, 2 * kMiB, nullptr) != 0);
+            MS_CHECK(ms_vmm_kv_region_host_swap_view(vh, rid, &hptr, &hlen) == 1);
+            MS_CHECK(ms_vmm_kv_region_free(vh, rid, nullptr) == 0);
+            ms_vmm_kv_session_destroy(vh, sid);
+            MS_CHECK(ms_vmm_shutdown(vh) == 0);
+            ms_vmm_destroy(vh);
+        }
+    }
 }
 
 }  // namespace

@@ -284,10 +284,13 @@ MorphStallEstimate PerformanceAtlas::estimate_morph_stall(
                 est.raw_h2d_ms = est_lo.raw_h2d_ms * (1.0 - rt) + est_hi.raw_h2d_ms * rt;
                 est.exposed_stall_ms = est_lo.exposed_stall_ms * (1.0 - rt) + est_hi.exposed_stall_ms * rt;
                 est.map_ms = est_lo.map_ms * (1.0 - rt) + est_hi.map_ms * rt;
-                // Adjust proportionally for minor PCIe H2D bandwidth drift within envelope.
+                // Adjust additively for minor PCIe H2D bandwidth drift within envelope:
+                // only the H2D transfer portion shifts while GPU DiT compute overlap stays fixed.
                 const double bw_scale = ref_solo_h2d_gbps_ / std::max(0.1, bw_h2d_gbps);
-                est.raw_h2d_ms *= bw_scale;
-                est.exposed_stall_ms *= bw_scale;
+                const double raw0 = est.raw_h2d_ms;
+                est.raw_h2d_ms = raw0 * bw_scale;
+                est.exposed_stall_ms = std::clamp(
+                    est.exposed_stall_ms + raw0 * (bw_scale - 1.0), 0.0, est.raw_h2d_ms);
                 est.hidden_frac =
                     (est.raw_h2d_ms > 1e-9) ? std::clamp(1.0 - est.exposed_stall_ms / est.raw_h2d_ms, 0.0, 1.0) : 1.0;
                 est.from_atlas = true;

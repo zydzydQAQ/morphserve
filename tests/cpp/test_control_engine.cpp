@@ -1524,6 +1524,187 @@ void test_symmetric_feasible_wait_and_honest_path_b_accounting() {
     MS_CHECK(rep.at("path_b_local_hot").get<int>() == 4);
 }
 
+void test_commit1_edf_width_router_active_dit_atlas_and_swap_telemetry() {
+    using namespace morphserve::control;
+
+    // 1. `ADOPT-4`: Batch-width-aware `PreemptEdfController`.
+    PreemptEdfController edf(28, 101.4, 12.0, 10.5, 51.0, 8);
+    MS_CHECK(edf.predicted_ar_step_ms(1) < edf.predicted_ar_step_ms(8));
+    const int k_b1 = edf.compute_adaptive_chunk_layers(-1.0, 1);
+    const int k_b8 = edf.compute_adaptive_chunk_layers(-1.0, 8);
+    MS_CHECK(k_b8 < k_b1);
+    for (int i = 0; i < 6; ++i) edf.record_ar_batch_sample_width(72.0, 4);
+    MS_CHECK(edf.ema_ar_per_extra_ms() > 4.5);
+    MS_CHECK(edf.predicted_ar_step_ms(4) > 65.0);
+    MS_CHECK(edf.predicted_ar_step_ms(1) < 58.0);
+    const double dls[3] = {10.055, 10.090, 10.095};
+    std::vector<size_t> due;
+    std::vector<size_t> deferred;
+    edf.select_edf_microbatch(10.0, dls, 3, false, due, deferred);
+    MS_CHECK(due.size() == 1 && due[0] == 0 && deferred.size() == 2);
+
+    // 2. `ADOPT-5` 3-tier `dit_crit` (0/1/2) + `ADOPT-10b` `set_active_dit`.
+    const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
+    DualPathMorphRouter router(
+        topo, nullptr, default_operator_profile(), std::nullopt, 12.0, 0.90, true, true, 128LL * kMiB, "atlas_3d");
+    router.init_workers(
+        3, [](int) { return "hybrid"; }, {{0, 1.0}, {1, 1.0}, {2, 1.0}},
+        {{0, 16 * kGiB}, {1, 16 * kGiB}, {2, 16 * kGiB}});
+    const int pick_crit = router.select_initial_gpu(
+        2, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+        {{0, true}, {1, true}}, {{0, 1}, {1, 1}}, {{0, 0}, {1, 0}}, 4, "tight_mot", {}, {{0, 2}, {1, 1}});
+    MS_CHECK(pick_crit == 1);
+
+    router.set_worker_state_fields(0, 1.0, 5000.0, 0, 16 * kGiB, 1);
+    router.set_colocated_ar_count(0, 2);
+    CPTGRequestSpec req512;
+    req512.req_id = "r_act";
+    req512.src_gpu = 0;
+    req512.resolution = 512;
+    req512.dit_step1_ms = 280.0;
+    req512.dit_total_steps = 20;
+    router.set_active_dit(0, 512, 4000.0);
+    const double cost_running_512 = router.evaluate_path_b_morph_ms(req512, router.get_worker_state(0), 0.0).first;
+    router.set_active_dit(0, 1024, 4000.0);
+    const auto ws_1024 = router.get_worker_state(0);
+    const double cost_running_1024 = router.evaluate_path_b_morph_ms(req512, ws_1024, 0.0).first;
+    MS_CHECK(ws_1024.active_dit_resolution == 1024);
+    MS_CHECK(cost_running_1024 != cost_running_512);
+
+    // 3. `ADOPT-10b` additive BW-drift scaling in `PerformanceAtlas::estimate_morph_stall`.
+    const auto atlas = PerformanceAtlas::a100_default();
+    const auto est_slow = atlas.estimate_morph_stall("bagel", 512, 0.5, false, 12446LL * kMiB, 7.0, 287.0);
+    MS_CHECK(est_slow.exposed_stall_ms >= 0.0 && est_slow.exposed_stall_ms <= est_slow.raw_h2d_ms + 1e-6);
+
+    // 4. `ADOPT-9` real `kv_swap_in_mean_ms` / `kv_swap_in_p95_ms` aggregation in `MorphControlEngine`.
+    const PolicyConfig pol_ms = PolicyConfig::from_preset("morphserve", 2);
+    const nlohmann::json w_stats = nlohmann::json::array({
+        {
+            {"kv_host_swap_outs", 28},
+            {"kv_host_swap_ins", 28},
+            {"kv_host_swap_sessions", 1},
+            {"kv_host_swap_regions", 28},
+            {"vmm_stats", {{"kv_swap_in_sessions_total", 2}, {"kv_swap_in_us_total", 30000.0}, {"kv_swap_in_p95_us", 18500.0}}},
+        },
+        {
+            {"kv_host_swap_outs", 56},
+            {"kv_host_swap_ins", 56},
+            {"kv_host_swap_sessions", 2},
+            {"kv_host_swap_regions", 56},
+            {"vmm_stats", {{"kv_swap_in_sessions_total", 3}, {"kv_swap_in_us_total", 70000.0}, {"kv_swap_in_p95_us", 26000.0}}},
+        },
+    });
+    const auto rep_sw = MorphControlEngine::aggregate_cluster_run_report(
+        pol_ms, "swap_telemetry_unit", 0.5, 10.0, 0.0, nlohmann::json::array(), w_stats);
+    MS_CHECK(std::abs(rep_sw.at("kv_swap_in_mean_ms").get<double>() - 20.0) < 1e-6);
+    MS_CHECK(std::abs(rep_sw.at("kv_swap_in_p95_ms").get<double>() - 26.0) < 1e-6);
+    MS_CHECK(rep_sw.at("kv_host_swap_sessions").get<int>() == 3);
+    MS_CHECK(rep_sw.at("kv_host_swap_regions").get<int>() == 84);
+}
+
+void test_innov4_session_utility_queue_scheduler() {
+    GpuQueueWaiter w_json;
+    w_json.waiter_id = 42;
+    w_json.completed_turns = 3;
+    w_json.sunk_compute_ms = 22500.0;
+    w_json.state_bytes = 512LL * kMiB;
+    w_json.src_gpu = 2;
+    const auto parsed = GpuQueueWaiter::from_json(w_json.to_json());
+    MS_CHECK(parsed.completed_turns == 3);
+    MS_CHECK(std::abs(parsed.sunk_compute_ms - 22500.0) < 1e-6);
+    MS_CHECK(parsed.state_bytes == 512LL * kMiB);
+    MS_CHECK(parsed.src_gpu == 2);
+
+    auto make_overload_waiters = []() {
+        GpuQueueWaiter turn0_512;
+        turn0_512.waiter_id = 1;
+        turn0_512.enqueue_ms = 100.0;
+        turn0_512.est_exec_ms = 3500.0;
+        turn0_512.slo_deadline_ms = 6000.0;
+        turn0_512.session_slo_intact = true;
+        turn0_512.completed_turns = 0;
+        turn0_512.sunk_compute_ms = 0.0;
+
+        GpuQueueWaiter turn3_1024;
+        turn3_1024.waiter_id = 2;
+        turn3_1024.enqueue_ms = 120.0;
+        turn3_1024.est_exec_ms = 18000.0;
+        turn3_1024.slo_deadline_ms = 20000.0;
+        turn3_1024.session_slo_intact = true;
+        turn3_1024.completed_turns = 3;
+        turn3_1024.sunk_compute_ms = 30000.0;
+        return std::vector<GpuQueueWaiter>{turn0_512, turn3_1024};
+    };
+
+    {
+        GpuQueuePolicy pol;
+        pol.mode = "memory_slack";
+        GpuWaitQueueScheduler sched(pol);
+        auto ws = make_overload_waiters();
+        const auto sel = sched.peek_next(ws, 150.0, 16LL * kGiB);
+        MS_CHECK(sel.has_value() && sel->waiter_id == 1);
+    }
+    {
+        GpuQueuePolicy pol;
+        pol.mode = "session_utility";
+        GpuWaitQueueScheduler sched(pol);
+        auto ws = make_overload_waiters();
+        const auto sel = sched.peek_next(ws, 150.0, 16LL * kGiB);
+        MS_CHECK(sel.has_value() && sel->waiter_id == 2);
+
+        ws[1].completed_turns = 0;
+        ws[1].sunk_compute_ms = 0.0;
+        const auto sel_t0 = sched.peek_next(ws, 150.0, 16LL * kGiB);
+        MS_CHECK(sel_t0.has_value() && sel_t0->waiter_id == 1);
+
+        ws[1].completed_turns = 3;
+        ws[1].sunk_compute_ms = 30000.0;
+        ws[1].slo_deadline_ms = 30000.0;
+        const auto sel_edf = sched.peek_next(ws, 150.0, 16LL * kGiB);
+        MS_CHECK(sel_edf.has_value() && sel_edf->waiter_id == 1);
+    }
+}
+
+void test_innov5_soft_role_affinity_clustering() {
+    const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
+    DualPathMorphRouter router(topo);
+    router.init_workers(
+        4, [](int) { return "hybrid"; }, {{0, 0.0}, {1, 1.0}, {2, 0.0}, {3, 1.0}},
+        {{0, 12 * kGiB}, {1, 12 * kGiB}, {2, 12 * kGiB}, {3, 12 * kGiB}});
+    router.set_soft_roles({{0, "vlm"}, {1, "dec"}, {2, "vlm"}, {3, "dec"}});
+    MS_CHECK(router.get_worker_state(0).soft_role == "vlm");
+    MS_CHECK(router.get_worker_state(1).soft_role == "dec");
+
+    router.set_worker_state_fields(0, std::nullopt, 1500.0, std::nullopt, std::nullopt, std::nullopt);
+    router.set_worker_state_fields(2, std::nullopt, 1800.0, std::nullopt, std::nullopt, std::nullopt);
+    const int pick_vlm = router.select_initial_gpu(
+        4, "dual_path", "non_preemptive", {}, "dit_t2i", nullptr,
+        {{0, true}, {1, false}, {2, true}, {3, false}}, {}, {}, 4, "bridge_mllm_dit");
+    MS_CHECK(pick_vlm == 0);
+
+    router.set_worker_state_fields(0, std::nullopt, 6000.0, std::nullopt, std::nullopt, std::nullopt);
+    router.set_worker_state_fields(2, std::nullopt, 6500.0, std::nullopt, std::nullopt, std::nullopt);
+    const int pick_spill = router.select_initial_gpu(
+        4, "dual_path", "non_preemptive", {}, "dit_t2i", nullptr,
+        {{0, true}, {1, false}, {2, true}, {3, false}}, {}, {}, 4, "bridge_mllm_dit");
+    MS_CHECK(pick_spill == 1 || pick_spill == 3);
+
+    router.set_worker_state_fields(0, 1.0, 0.0, std::nullopt, std::nullopt, std::nullopt);
+    router.set_worker_state_fields(1, 1.0, 200.0, std::nullopt, std::nullopt, std::nullopt);
+    router.set_worker_state_fields(2, 1.0, 0.0, std::nullopt, std::nullopt, std::nullopt);
+    router.set_worker_state_fields(3, 1.0, 500.0, std::nullopt, std::nullopt, std::nullopt);
+    CPTGRequestSpec req_bridge;
+    req_bridge.req_id = "bridge_soft";
+    req_bridge.src_gpu = 0;
+    req_bridge.architecture = "bridge_mllm_dit";
+    req_bridge.model_family = "internvl_u";
+    req_bridge.bridge_bytes = 512LL * 1024LL;
+    req_bridge.dit_step1_ms = 220.0;
+    req_bridge.dit_total_steps = 20;
+    const auto dec = router.decide(req_bridge);
+    MS_CHECK(dec.path == "state_ship" && dec.dst_gpu == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -1536,6 +1717,9 @@ int main() {
     test_performance_atlas_3d_and_fallbacks();
     test_gpu_wait_queue_scheduler();
     test_symmetric_feasible_wait_and_honest_path_b_accounting();
+    test_commit1_edf_width_router_active_dit_atlas_and_swap_telemetry();
+    test_innov4_session_utility_queue_scheduler();
+    test_innov5_soft_role_affinity_clustering();
 
     if (g_failures > 0) {
         std::cerr << "[FAILED] test_control_engine (" << g_failures << " checks failed)\n";

@@ -33,6 +33,7 @@ class LayerPackPlan:
     layer_idx: int
     used_bytes: int
     params: list[ParamSlice] = field(default_factory=list)
+    stride_bytes: int = 0  # Innovation 5A: 0 => inherit uniform ExpertPartitionSpec.layer_stride_bytes
 
 
 def align_up(n: int, align: int = ALIGN_BYTES) -> int:
@@ -79,6 +80,7 @@ class ExpertPartitionSpec:
     install_module_hooks: bool = True
     vae_encode_restore: str = "none"
     vae_output_cloner: Callable[[Any], Any] | None = None
+    hook_layer_indices: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.vae_encode_restore not in _VALID_VAE_ENCODE_RESTORE:
@@ -91,6 +93,22 @@ class ExpertPartitionSpec:
     @property
     def layer_stride_mib(self) -> int:
         return self.layer_stride_bytes // MIB
+
+    @property
+    def layer_strides_bytes(self) -> list[int]:
+        return [int(p.stride_bytes) if int(p.stride_bytes) > 0 else int(self.layer_stride_bytes) for p in self.plans]
+
+    @property
+    def layer_strides_mib(self) -> list[int]:
+        return [max(1, sb // MIB) for sb in self.layer_strides_bytes]
+
+    @property
+    def uses_variable_stride(self) -> bool:
+        return len(set(self.layer_strides_bytes)) > 1
+
+    @property
+    def total_mirror_bytes(self) -> int:
+        return sum(self.layer_strides_bytes)
 
     @classmethod
     def for_bagel(
@@ -153,18 +171,29 @@ class ExpertPartitionSpec:
         )
 
     @classmethod
-    def for_internvlu_vlm(cls, pipeline: Any, super_handle_mib: int = 16, install_module_hooks: bool = False) -> "ExpertPartitionSpec":
-        """Build balanced FFD `LayerPackPlan` bins for `InternVL-U` VLM stage co-paging."""
+    def for_internvlu_vlm(
+        cls,
+        pipeline: Any,
+        super_handle_mib: int = 16,
+        install_module_hooks: bool = False,
+        *,
+        topological_variable_stride: bool = False,
+    ) -> "ExpertPartitionSpec":
+        """Build FFD (default) or Innovation 5A topological variable-stride bins for `InternVL-U` VLM co-paging."""
+        vlm = pipeline.vlm
+        super_b = max(2 * MIB, int(super_handle_mib) * MIB)
+        if topological_variable_stride:
+            return cls._build_internvlu_vlm_topological(vlm, super_bytes=super_b)
+
         seen_ids: set[int] = set()
         unique_params: list[tuple[int, str, Any, int, int]] = []
-        named_fn = getattr(pipeline.vlm, "named_parameters", None)
+        named_fn = getattr(vlm, "named_parameters", None)
         for idx, (pname, param) in enumerate(named_fn() if callable(named_fn) else ()):
             if id(param) not in seen_ids:
                 seen_ids.add(id(param))
                 nb = int(param.numel() * param.element_size())
                 unique_params.append((idx, pname, param, nb, align_up(max(nb, 1), ALIGN_BYTES)))
 
-        super_b = max(2 * MIB, int(super_handle_mib) * MIB)
         target_min = max(max((x[4] for x in unique_params), default=4096), 256 * MIB)
         stride_b = max(super_b, int(math.ceil(target_min / super_b)) * super_b)
 
@@ -180,10 +209,117 @@ class ExpertPartitionSpec:
             bin_offsets[b_idx] += aligned_nb
 
         plans = (
-            [LayerPackPlan(layer_idx=i, used_bytes=max(bin_offsets[i], 4096), params=bin_entries[i]) for i in range(len(bin_offsets))]
-            if bin_offsets else [LayerPackPlan(layer_idx=0, used_bytes=4096, params=[])]
+            [LayerPackPlan(layer_idx=i, used_bytes=max(bin_offsets[i], 4096), params=bin_entries[i], stride_bytes=stride_b) for i in range(len(bin_offsets))]
+            if bin_offsets
+            else [LayerPackPlan(layer_idx=0, used_bytes=4096, params=[], stride_bytes=stride_b)]
         )
         return cls(name="internvlu_vlm", plans=plans, layer_stride_bytes=stride_b, hook_modules=[], install_module_hooks=install_module_hooks)
+
+    @classmethod
+    def _build_internvlu_vlm_topological(cls, vlm: Any, *, super_bytes: int) -> "ExpertPartitionSpec":
+        """Pack `InternVL-U` VLM in strict topological execution order with tight per-bucket strides."""
+        def _round_super(nbytes: int) -> int:
+            return max(super_bytes, int(math.ceil(max(4096, nbytes) / super_bytes)) * super_bytes)
+
+        def _collect_unique(mod: Any, prefix: str, seen: set[int]) -> list[tuple[str, Any, int, int]]:
+            out: list[tuple[str, Any, int, int]] = []
+            np_fn = getattr(mod, "named_parameters", None) if mod is not None else None
+            if not callable(np_fn):
+                return out
+            for pname, param in np_fn():
+                if id(param) in seen:
+                    continue
+                seen.add(id(param))
+                nb = int(param.numel() * param.element_size())
+                out.append((f"{prefix}.{pname}" if prefix else str(pname), param, nb, align_up(max(nb, 1), ALIGN_BYTES)))
+            return out
+
+        def _pack_entries(items: list[tuple[str, Any, int, int]]) -> tuple[list[ParamSlice], int]:
+            off, slices = 0, []
+            for pname, param, nb, aligned_nb in items:
+                slices.append(ParamSlice(name=pname, offset=off, nbytes=nb, shape=tuple(int(d) for d in param.shape), dtype_str=str(param.dtype), param_ref=param))
+                off += aligned_nb
+            return slices, max(off, 4096)
+
+        lm_root = getattr(vlm, "language_model", None) or vlm
+        lm_inner = getattr(lm_root, "model", None) or lm_root
+        embed_mod = getattr(lm_inner, "embed_tokens", None) or getattr(lm_inner, "tok_embeddings", None)
+        layers_seq = getattr(lm_inner, "layers", None)
+        layer_mods = list(layers_seq) if layers_seq is not None and len(layers_seq) > 0 else []
+        norm_mod = getattr(lm_inner, "norm", None)
+        lm_head_mod = getattr(lm_root, "lm_head", None) or getattr(vlm, "lm_head", None)
+
+        seen_ids: set[int] = set()
+        embed_items = _collect_unique(embed_mod, "embed_tokens", seen_ids)
+        layer_item_groups = [_collect_unique(lmod, f"layers.{i}", seen_ids) for i, lmod in enumerate(layer_mods)]
+        head_items = _collect_unique(norm_mod, "norm", seen_ids) + _collect_unique(lm_head_mod, "lm_head", seen_ids)
+        stage0_items = _collect_unique(vlm, "", seen_ids)
+
+        plans: list[LayerPackPlan] = []
+        hook_modules: list[Any] = []
+        hook_layer_indices: list[int] = []
+
+        if stage0_items or (not embed_items and not layer_item_groups and not head_items):
+            s0_slices, s0_used = _pack_entries(stage0_items)
+            plans.append(LayerPackPlan(layer_idx=len(plans), used_bytes=s0_used, params=s0_slices, stride_bytes=_round_super(s0_used)))
+
+        if embed_items:
+            emb_slices, emb_used = _pack_entries(embed_items)
+            b_idx = len(plans)
+            plans.append(LayerPackPlan(layer_idx=b_idx, used_bytes=emb_used, params=emb_slices, stride_bytes=_round_super(emb_used)))
+            if embed_mod is not None:
+                hook_modules.append(embed_mod)
+                hook_layer_indices.append(b_idx)
+
+        target_layer_bin_bytes = max(super_bytes, 2 * super_bytes)
+        cur_items: list[tuple[str, Any, int, int]] = []
+        cur_bytes = 0
+        cur_mods: list[Any] = []
+
+        def _flush_layer_bin() -> None:
+            nonlocal cur_items, cur_bytes, cur_mods
+            if not cur_items:
+                return
+            sl, used = _pack_entries(cur_items)
+            b_idx = len(plans)
+            plans.append(LayerPackPlan(layer_idx=b_idx, used_bytes=used, params=sl, stride_bytes=_round_super(used)))
+            for m in cur_mods:
+                hook_modules.append(m)
+                hook_layer_indices.append(b_idx)
+            cur_items, cur_bytes, cur_mods = [], 0, []
+
+        for lmod, items in zip(layer_mods, layer_item_groups):
+            if not items:
+                continue
+            l_bytes = sum(it[3] for it in items)
+            if cur_items and (cur_bytes + l_bytes) > target_layer_bin_bytes:
+                _flush_layer_bin()
+            cur_items.extend(items)
+            cur_bytes += l_bytes
+            cur_mods.append(lmod)
+        _flush_layer_bin()
+
+        if head_items:
+            h_slices, h_used = _pack_entries(head_items)
+            b_idx = len(plans)
+            plans.append(LayerPackPlan(layer_idx=b_idx, used_bytes=h_used, params=h_slices, stride_bytes=_round_super(h_used)))
+            for hm in (norm_mod, lm_head_mod):
+                if hm is not None:
+                    hook_modules.append(hm)
+                    hook_layer_indices.append(b_idx)
+
+        max_stride = max((p.stride_bytes for p in plans), default=super_bytes)
+        return cls(
+            name="internvlu_vlm_topological",
+            plans=plans,
+            layer_stride_bytes=max_stride,
+            hook_modules=hook_modules,
+            vae_module=None,
+            extra_hook_methods=(),
+            install_module_hooks=bool(hook_modules),
+            vae_encode_restore="none",
+            hook_layer_indices=hook_layer_indices,
+        )
 
 
 def _current_cuda_stream_ptr(device: Any) -> int:
@@ -220,7 +356,16 @@ class LayerExpertPager:
         self.spec, self.numa_node = spec, int(numa_node)
         self.plans, self.num_layers = spec.plans, spec.num_layers
         self.layer_stride_bytes, self.layer_stride_mib = spec.layer_stride_bytes, spec.layer_stride_mib
-        self.total_mirror_bytes = self.num_layers * self.layer_stride_bytes
+        self.layer_strides_bytes: list[int] = spec.layer_strides_bytes
+        self.layer_strides_mib: list[int] = spec.layer_strides_mib
+        self.uses_variable_stride: bool = spec.uses_variable_stride
+        offsets: list[int] = []
+        acc_off = 0
+        for sb in self.layer_strides_bytes:
+            offsets.append(acc_off)
+            acc_off += int(sb)
+        self.layer_offsets_bytes: list[int] = offsets
+        self.total_mirror_bytes = acc_off if offsets else (self.num_layers * self.layer_stride_bytes)
         self._should_wait_predicate = should_wait_predicate
         self._should_scope_vae_predicate: Callable[[bool], bool] | None = None
         self._vae_output_cloner = vae_output_cloner if vae_output_cloner is not None else spec.vae_output_cloner
@@ -234,6 +379,7 @@ class LayerExpertPager:
         self._generation_active = self._all_resident_synced = self._has_pending_async_prefetch = False
         self._waited_layers: set[int] = set()
         self._active_pacer_release_cb: Callable[[bool], None] | None = None
+        self._active_pacer_release_thread: threading.Thread | None = None
         self.layer_hook_calls, self.hook_methods_triggered = 0, set()
         self._packed_params_count = self._packed_data_bytes = 0
 
@@ -256,11 +402,21 @@ class LayerExpertPager:
         if self._active_pacer_release_cb is not None:
             self._active_pacer_release_cb(bool(sync_stream))
 
+    def layers_fitting_bytes(self, budget_bytes: int) -> int:
+        """Count how many leading layers `[0..k)` fit inside `budget_bytes` using exact per-layer strides."""
+        rem, fitted = max(0, int(budget_bytes)), 0
+        for sb in self.layer_strides_bytes:
+            if sb > rem:
+                break
+            rem -= sb
+            fitted += 1
+        return fitted
+
     def _populate_and_drop_gpu_weights(self, mirror: NumaMemfdMirror, populate: bool) -> dict[str, Any]:
         packed_params = packed_bytes = 0
         has_torch = False
         for plan in self.plans:
-            base_off = self._mirror_offset + plan.layer_idx * self.layer_stride_bytes
+            base_off = self._mirror_offset + self.layer_offsets_bytes[plan.layer_idx]
             for ps in plan.params:
                 p = ps.param_ref
                 if p is not None and hasattr(p, "detach"):
@@ -311,7 +467,10 @@ class LayerExpertPager:
         if not 0.0 <= float(initial_alpha) <= 1.0:
             raise ValueError("initial_alpha must be in [0.0, 1.0]")
         self.vmm = vmm
-        self.expert_id = vmm.register_expert(num_layers=self.num_layers, layer_stride_mib=self.layer_stride_mib, mirror=self.mirror, mirror_offset=self._mirror_offset, mirror_nbytes=self.total_mirror_bytes)
+        if self.uses_variable_stride and callable(getattr(vmm, "register_expert_variable", None)):
+            self.expert_id = vmm.register_expert_variable(layer_strides_mib=self.layer_strides_mib, mirror=self.mirror, mirror_offset=self._mirror_offset, mirror_nbytes=self.total_mirror_bytes)
+        else:
+            self.expert_id = vmm.register_expert(num_layers=self.num_layers, layer_stride_mib=self.layer_stride_mib, mirror=self.mirror, mirror_offset=self._mirror_offset, mirror_nbytes=self.total_mirror_bytes)
 
         self._va_views, is_sim = [], bool(getattr(vmm, "is_simulated", False))
         for plan in self.plans:
@@ -359,7 +518,12 @@ class LayerExpertPager:
             self._all_resident_synced, self._has_pending_async_prefetch = True, False
 
     def _install_layer_hooks(self) -> None:
-        for layer_idx, mod in enumerate(self.spec.hook_modules):
+        idx_map = (
+            self.spec.hook_layer_indices
+            if len(self.spec.hook_layer_indices) == len(self.spec.hook_modules)
+            else list(range(len(self.spec.hook_modules)))
+        )
+        for mod, layer_idx in zip(self.spec.hook_modules, idx_map):
             if hasattr(mod, "register_forward_pre_hook"):
                 self._hook_handles.append(mod.register_forward_pre_hook(lambda _m, _inp, idx=layer_idx: self.wait_layer_if_needed(idx, "forward")))
             for meth_name in self.spec.extra_hook_methods:
@@ -375,6 +539,10 @@ class LayerExpertPager:
     def _wrap_vae_callable(self, orig_fn: Callable[..., Any], *, is_decode: bool, output_cloner: Callable[[Any], Any] | None = None) -> Callable[..., Any]:
         eff_cloner = output_cloner if output_cloner is not None else self._vae_output_cloner
 
+        def _is_vae_oom(e: BaseException) -> bool:
+            low = str(e).lower()
+            return isinstance(e, MemoryError) or type(e).__name__ == "OutOfMemoryError" or "out of memory" in low or "cudaerrormemoryallocation" in low
+
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             assert self.vmm is not None
             vmm = self.vmm
@@ -382,16 +550,41 @@ class LayerExpertPager:
                 try:
                     return orig_fn(*args, **kwargs)
                 except BaseException as exc:
-                    low = str(exc).lower()
-                    if not (isinstance(exc, MemoryError) or type(exc).__name__ == "OutOfMemoryError" or "out of memory" in low or "cudaerrormemoryallocation" in low):
+                    if not _is_vae_oom(exc):
                         raise
+                    reclaimed_pt_b = 0
                     try:
+                        import traceback
                         import torch
 
-                        if torch.cuda.is_available():
+                        has_cuda = bool(torch.cuda.is_available())
+                        dev_idx = int(getattr(vmm, "device", 0))
+                        res_before = int(torch.cuda.memory_reserved(dev_idx)) if has_cuda else 0
+                        if exc.__traceback__ is not None:
+                            traceback.clear_frames(exc.__traceback__)
+                        gc.collect()
+                        if has_cuda:
                             torch.cuda.empty_cache()
+                            reclaimed_pt_b = max(0, res_before - int(torch.cuda.memory_reserved(dev_idx)))
                     except Exception:
                         pass
+                    if reclaimed_pt_b >= 256 * MIB and not self._should_scope_vae_predicate(is_decode):
+                        try:
+                            return orig_fn(*args, **kwargs)
+                        except BaseException as exc2:
+                            if not _is_vae_oom(exc2):
+                                raise
+                            try:
+                                import traceback
+                                import torch
+
+                                if exc2.__traceback__ is not None:
+                                    traceback.clear_frames(exc2.__traceback__)
+                                gc.collect()
+                                if torch.cuda.is_available():
+                                    torch.cuda.empty_cache()
+                            except Exception:
+                                pass
             was_gen_active, had_pending, prev_res = self._generation_active, self._has_pending_async_prefetch, vmm.expert_resident_count(self.expert_id)
             self._generation_active = self._all_resident_synced = False
             self._waited_layers.clear()
@@ -445,7 +638,16 @@ class LayerExpertPager:
         if self.vmm is None or missing_layers <= 0:
             return 0
         margin = min(512 * MIB, self.layer_stride_bytes) if self.layer_stride_bytes >= 256 * MIB else 0
-        return int(self.vmm.ensure_expert_headroom(self.expert_id, int(missing_layers) * self.layer_stride_bytes + margin, exclude_session_ids=exclude_session_ids, stream=_current_cuda_stream_ptr(self.vmm.device)))
+        if self.uses_variable_stride and callable(getattr(self.vmm, "expert_is_resident", None)):
+            missing_bytes = sum(
+                self.layer_strides_bytes[i] for i in range(self.num_layers) if not self.vmm.expert_is_resident(self.expert_id, i)
+            )
+            if missing_bytes <= 0:
+                missing_bytes = sum(sorted(self.layer_strides_bytes, reverse=True)[: int(missing_layers)])
+            needed_bytes = int(missing_bytes) + margin
+        else:
+            needed_bytes = int(missing_layers) * self.layer_stride_bytes + margin
+        return int(self.vmm.ensure_expert_headroom(self.expert_id, needed_bytes, exclude_session_ids=exclude_session_ids, stream=_current_cuda_stream_ptr(self.vmm.device)))
 
     def resident_alpha(self) -> float:
         return (self.vmm.expert_resident_count(self.expert_id) / float(self.num_layers)) if (self.vmm is not None and self.num_layers > 0) else 0.0
@@ -468,7 +670,17 @@ class LayerExpertPager:
         if cur_res >= self.num_layers:
             return 0
         st = self.vmm.stats_dict()
-        can_restore = min(self.num_layers - cur_res, (int(st.get("super_pool_free_handles", 0)) * int(st.get("super_handle_bytes", 0))) // self.layer_stride_bytes)
+        free_super_b = int(st.get("super_pool_free_handles", 0)) * int(st.get("super_handle_bytes", 0))
+        if self.uses_variable_stride:
+            can_restore, acc_b = 0, 0
+            for lidx in range(cur_res, self.num_layers):
+                sb = self.layer_strides_bytes[lidx]
+                if acc_b + sb > free_super_b:
+                    break
+                acc_b += sb
+                can_restore += 1
+        else:
+            can_restore = min(self.num_layers - cur_res, free_super_b // self.layer_stride_bytes)
         if can_restore <= 0:
             return 0
         queued = int(self.vmm.prefetch_expert_async(self.expert_id, cur_res, cur_res + can_restore))
@@ -561,7 +773,17 @@ class LayerExpertPager:
                     _release_pacer_once(False)
             yield self
         finally:
+            cur_cb = self._active_pacer_release_cb
             self._active_pacer_release_cb = prev_cb
+            if cur_cb is not None and cur_cb is not _release_pacer_once:
+                try:
+                    cur_cb(False)
+                except Exception:
+                    pass
+            resumed_thr = self._active_pacer_release_thread
+            self._active_pacer_release_thread = None
+            if resumed_thr is not None:
+                resumed_thr.join(timeout=10.0)
             if h2d_thread is not None:
                 h2d_thread.join(timeout=10.0)
             _release_pacer_once(False)
@@ -569,6 +791,86 @@ class LayerExpertPager:
             self._waited_layers.clear()
             if pinned_entered:
                 vmm.set_expert_pinned(self.expert_id, False)
+
+    def resume_generation_prefetch_async(
+        self,
+        *,
+        pacer: Any = None,
+        rank: int = 0,
+        exclude_session_ids: Sequence[int] = (),
+    ) -> int:
+        """Re-pin and asynchronously prefetch evicted generation layers under `HalfNodeH2DPacer` after preemption (`ADOPT-8`)."""
+        assert self.vmm is not None
+        vmm = self.vmm
+        prev_cb = self._active_pacer_release_cb
+        if callable(prev_cb):
+            prev_cb(False)
+        prev_thr = self._active_pacer_release_thread
+        self._active_pacer_release_thread = None
+        if prev_thr is not None:
+            prev_thr.join(timeout=10.0)
+
+        cur_res = int(vmm.expert_resident_count(self.expert_id))
+        missing = max(0, self.num_layers - cur_res)
+        if missing <= 0:
+            vmm.set_expert_pinned(self.expert_id, True)
+            self._generation_active = True
+            self._waited_layers.clear()
+            self._all_resident_synced = not self._has_pending_async_prefetch
+            return 0
+
+        pacer_cm: Any = None
+        if pacer is not None and missing >= min(8, max(1, self.num_layers // 4)):
+            pacer_cm = pacer.acquire_process_slot(int(rank)) if hasattr(pacer, "acquire_process_slot") else (pacer if (hasattr(pacer, "__enter__") and hasattr(pacer, "__exit__")) else None)
+        pacer_lock = threading.Lock() if pacer_cm is not None else None
+        pacer_held = False
+
+        def _release_resumed_once(sync_stream: bool = False) -> None:
+            nonlocal pacer_held
+            if pacer_cm is None or pacer_lock is None:
+                return
+            with pacer_lock:
+                if not pacer_held:
+                    return
+                if sync_stream:
+                    _sync_cuda_stream(vmm.device)
+                pacer_held = False
+                pacer_cm.__exit__(None, None, None)
+
+        if pacer_cm is not None:
+            pacer_cm.__enter__()
+            pacer_held = True
+            self._active_pacer_release_cb = _release_resumed_once
+
+        try:
+            self._ensure_expert_headroom(missing, exclude_session_ids=exclude_session_ids)
+            vmm.set_expert_pinned(self.expert_id, True)
+            self._generation_active = True
+            self._waited_layers.clear()
+            queued = int(vmm.prefetch_expert_async(self.expert_id, 0, self.num_layers))
+            self._has_pending_async_prefetch = bool(queued > 0)
+            self._all_resident_synced = False
+            if pacer_cm is not None and queued > 0 and callable(getattr(vmm, "sync_expert_h2d", None)) and not bool(getattr(vmm, "is_simulated", False)):
+                eid = int(self.expert_id)
+
+                def _wait_and_rel() -> None:
+                    try:
+                        vmm.sync_expert_h2d(eid)
+                    except Exception:
+                        pass
+                    finally:
+                        _release_resumed_once(False)
+
+                thr = threading.Thread(target=_wait_and_rel, name=f"ms-h2d-resume-rel-{eid}", daemon=True)
+                self._active_pacer_release_thread = thr
+                thr.start()
+            else:
+                _release_resumed_once(False)
+            self.wait_layer_if_needed(0, "post_preempt_resume")
+            return queued
+        except BaseException:
+            _release_resumed_once(False)
+            raise
 
     def unbind_vmm_keep_mirror(self) -> None:
         for h in self._hook_handles:

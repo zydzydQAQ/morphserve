@@ -203,6 +203,15 @@ class CPTGModelAdapter(ABC):
     def reclaim_driver_headroom(self, needed_bytes: int, exclude_ctx_ids: Iterable[str] = ()) -> int:
         return 0
 
+    def speculative_prewarm_loopback(
+        self,
+        ctx_id: str,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Optional think-time read-only speculative VAE/ViT feature prewarm (Innovation 3; never mutates KV)."""
+        return {"status": "unsupported"}
+
     @abstractmethod
     def release_context(self, ctx_id: str) -> None: ...
 
@@ -911,6 +920,11 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         nvml_peak = self._max_driver_used_mib if self._max_driver_used_mib > 0.0 else self._max_reserved_mib
         poller = getattr(self, "_nvml_poller", None)
         comp_apps = poller.compute_apps_summary() if poller is not None else {}
+        swap_in_sess = int(vmm_st.get("kv_swap_in_sessions_total", 0))
+        swap_in_us = float(vmm_st.get("kv_swap_in_us_total", 0.0))
+        swap_in_p95_us = float(vmm_st.get("kv_swap_in_p95_us", 0.0))
+        swap_in_mean_ms = round((swap_in_us / 1000.0) / float(swap_in_sess), 2) if swap_in_sess > 0 else 0.0
+        swap_in_p95_ms = round(swap_in_p95_us / 1000.0, 2)
         return {
             "peak_reserved_mib": round(self._max_pytorch_reserved_mib, 2),
             "combined_physical_mib": round(self._max_reserved_mib, 2),
@@ -930,6 +944,13 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
             "swapped_kv_contexts": 0,
             "kv_host_swap_outs": int(vmm_st.get("kv_swap_outs_total", 0)),
             "kv_host_swap_ins": int(vmm_st.get("kv_swap_ins_total", 0)),
+            "kv_host_swap_sessions": swap_in_sess,
+            "kv_host_swap_regions": int(vmm_st.get("kv_swap_ins_total", 0)),
+            "kv_swap_in_sessions_total": swap_in_sess,
+            "kv_swap_in_us_total": round(swap_in_us, 2),
+            "kv_swap_in_p95_us": round(swap_in_p95_us, 2),
+            "kv_swap_in_mean_ms": swap_in_mean_ms,
+            "kv_swap_in_p95_ms": swap_in_p95_ms,
             "kv_host_pinned_bytes": int(vmm_st.get("kv_swapped_bytes_current", 0)),
             **comp_apps,
         }

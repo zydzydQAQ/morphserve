@@ -9,7 +9,14 @@ import math
 import time
 from typing import Any, Callable, Sequence
 
-from morphserve.kernels import SharedPrefixCache, shared_prefix_cfg_attention
+from morphserve.kernels import (
+    MAX_BATCH_INVARIANT_M,
+    SharedPrefixCache,
+    apply_batch_invariant_linear,
+    apply_batch_invariant_mlp,
+    env_batch_invariant_decode_enabled,
+    shared_prefix_cfg_attention,
+)
 from morphserve.vmm import VmmNaiveCache
 
 
@@ -101,7 +108,7 @@ def _ensure_contextvar_naive_merge_hook() -> None:
 class BagelExecutionInterceptor:
     """Permanent per-pipeline coordinator owning `gen` pager/EDF/CFG hooks & packed `[B, D]` `und` AR fast-paths."""
 
-    def __init__(self, pipeline: Any) -> None:
+    def __init__(self, pipeline: Any, *, batch_invariant_decode: bool | None = None) -> None:
         self.pipeline, self.bagel = pipeline, pipeline.bagel
         self.lm_model = pipeline.bagel.language_model.model
         self.device = getattr(pipeline, "device", None)
@@ -122,10 +129,19 @@ class BagelExecutionInterceptor:
         self._direct_ws_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._cu_seqlens_cache: dict[tuple[str, tuple[int, ...]], Any] = {}
         self._attn_meta_cache: dict[tuple[str, tuple[int, ...]], Any] = {}
+        self._o_proj_idx_cache: dict[tuple[str, int, int], tuple[Any, Any]] = {}
+        self.batch_invariant_decode: bool = (
+            env_batch_invariant_decode_enabled() if batch_invariant_decode is None else bool(batch_invariant_decode)
+        )
         self.reset_cfg_telemetry()
         self.reset_ar_telemetry()
 
+    def set_batch_invariant_decode(self, enabled: bool) -> None:
+        """Enable or disable Innovation 1 decode-only batch-invariant GEMMs for `B=1..16` AR decode."""
+        self.batch_invariant_decode = bool(enabled)
+
     def reset_ar_telemetry(self) -> None:
+        self.batch_invariant_gemm_calls = 0
         self.ar_q1_fast_attn_calls = self.ar_vmm_inplace_appends = 0
         self.ar_batched_step_calls = self.ar_batched_tokens_total = self.max_ar_batch_width_seen = 0
 
@@ -138,6 +154,7 @@ class BagelExecutionInterceptor:
         self._direct_ws_cache.clear()
         self._cu_seqlens_cache.clear()
         self._attn_meta_cache.clear()
+        self._o_proj_idx_cache.clear()
         SharedPrefixCache.clear_memo()
 
     @classmethod
@@ -250,13 +267,19 @@ class BagelExecutionInterceptor:
 
                     attn_out = torch.stack(branch_outs, dim=0).reshape(num_b, -1, mod.q_size)
                     text_attn, vae_attn = attn_out[:, :text_per].reshape(-1, mod.q_size), attn_out[:, text_per:].reshape(-1, mod.q_size)
-                    text_len = text_attn.shape[0]
+                    text_len, vae_len = text_attn.shape[0], vae_attn.shape[0]
                     local_packed = torch.cat([text_attn, vae_attn], dim=0)
-                    local_out, _ = mod.o_proj(
-                        local_packed,
-                        torch.arange(text_len, device=local_packed.device),
-                        torch.arange(text_len, text_len + vae_attn.shape[0], device=local_packed.device),
-                    )
+                    o_key = (str(local_packed.device), int(text_len), int(vae_len))
+                    cached_o = ic._o_proj_idx_cache.get(o_key)
+                    if cached_o is None:
+                        local_text_idx = torch.arange(text_len, device=local_packed.device)
+                        local_vae_idx = torch.arange(text_len, text_len + vae_len, device=local_packed.device)
+                        if len(ic._o_proj_idx_cache) >= 64:
+                            ic._o_proj_idx_cache.clear()
+                        ic._o_proj_idx_cache[o_key] = (local_text_idx, local_vae_idx)
+                    else:
+                        local_text_idx, local_vae_idx = cached_o
+                    local_out, _ = mod.o_proj(local_packed, local_text_idx, local_vae_idx)
                     full_out = local_out.new_zeros((packed_query_sequence.shape[0], mod.hidden_size))
                     full_out[t_idx], full_out[v_idx] = local_out[:text_len], local_out[text_len:]
                     return full_out, past_key_values
@@ -291,11 +314,23 @@ class BagelExecutionInterceptor:
             _ACTIVE_CFG_INTERCEPTOR.reset(tok)
             SharedPrefixCache.clear_memo()
 
-    @staticmethod
-    def _project_und_qkv_rope(attn_mod: Any, hidden: Any, cos_half: Any, sin_half: Any, *, num_rows: int = -1) -> tuple[Any, Any, Any]:
+    def _project_und_qkv_rope(
+        self,
+        attn_mod: Any,
+        hidden: Any,
+        cos_half: Any,
+        sin_half: Any,
+        *,
+        num_rows: int = -1,
+        use_batch_invariant: bool = False,
+    ) -> tuple[Any, Any, Any]:
         import torch
 
-        qkv, _ = attn_mod.qkv_proj(hidden)
+        if use_batch_invariant:
+            qkv, _ = apply_batch_invariant_linear(attn_mod.qkv_proj, hidden, return_tuple=True)
+            self.batch_invariant_gemm_calls += 1
+        else:
+            qkv, _ = attn_mod.qkv_proj(hidden)
         q, k, v = qkv.split([attn_mod.q_size, attn_mod.kv_size, attn_mod.kv_size], dim=-1)
         q = attn_mod.q_norm(q.view(num_rows, attn_mod.num_heads, attn_mod.head_dim).to(torch.float32))
         k = attn_mod.k_norm(k.view(num_rows, attn_mod.num_kv_heads, attn_mod.head_dim).to(torch.float32))
@@ -391,11 +426,14 @@ class BagelExecutionInterceptor:
 
         first_half_d = lm.layers[0].self_attn.head_dim // 2
         cos_h0, sin_h0 = cos[..., :first_half_d], sin[..., :first_half_d]
+        use_bi = bool(self.batch_invariant_decode and 1 <= batch_size <= MAX_BATCH_INVARIANT_M)
         for layer_idx, decoder_layer in enumerate(lm.layers):
             attn_mod = decoder_layer.self_attn
             half_d = attn_mod.head_dim // 2
             cos_h, sin_h = (cos_h0, sin_h0) if half_d == first_half_d else (cos[..., :half_d], sin[..., :half_d])
-            q, k, v = self._project_und_qkv_rope(attn_mod, decoder_layer.input_layernorm(hidden), cos_h, sin_h, num_rows=batch_size)
+            q, k, v = self._project_und_qkv_rope(
+                attn_mod, decoder_layer.input_layernorm(hidden), cos_h, sin_h, num_rows=batch_size, use_batch_invariant=use_bi
+            )
             sm_scale, use_gqa = 1.0 / (attn_mod.head_dim**0.5), attn_mod.num_heads != attn_mod.num_kv_heads
 
             if batch_size == 1:
@@ -408,11 +446,26 @@ class BagelExecutionInterceptor:
                     attn_packed[b : b + 1] = _sdpa_4d(q[b : b + 1], fkb, fvb, scale=sm_scale, enable_gqa=use_gqa).reshape(1, attn_mod.q_size)
             self.ar_q1_fast_attn_calls += batch_size
 
-            attn_proj, _ = attn_mod.o_proj(attn_packed)
+            if use_bi:
+                attn_proj, _ = apply_batch_invariant_linear(attn_mod.o_proj, attn_packed, return_tuple=True)
+                self.batch_invariant_gemm_calls += 1
+            else:
+                attn_proj, _ = attn_mod.o_proj(attn_packed)
             hidden = hidden + attn_proj
-            hidden = hidden + decoder_layer.mlp(decoder_layer.post_attention_layernorm(hidden))
+            post_norm = decoder_layer.post_attention_layernorm(hidden)
+            if use_bi:
+                mlp_out = apply_batch_invariant_mlp(decoder_layer.mlp, post_norm)
+                self.batch_invariant_gemm_calls += 2
+            else:
+                mlp_out = decoder_layer.mlp(post_norm)
+            hidden = hidden + mlp_out
 
-        logits = self.bagel.language_model.lm_head(lm.norm(hidden))
+        normed_h = lm.norm(hidden)
+        if use_bi:
+            logits = apply_batch_invariant_linear(self.bagel.language_model.lm_head, normed_h, return_tuple=False)
+            self.batch_invariant_gemm_calls += 1
+        else:
+            logits = self.bagel.language_model.lm_head(normed_h)
         return (logits if return_logits else torch.argmax(logits, dim=-1)), updated_caches
 
     def _install_und_attn_hooks(self) -> None:

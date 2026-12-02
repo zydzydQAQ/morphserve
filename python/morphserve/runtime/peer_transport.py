@@ -128,6 +128,46 @@ class PeerByteTransport:
             return out_tensor, elapsed_ms
         return sliced, elapsed_ms
 
+    def wait_cuda_event(self, event: Any, cuda_stream: int | None = None) -> bool:
+        """Enqueue GPU-side `cuStreamWaitEvent` on the transport stream; returns False if host fallback needed."""
+        if event is None:
+            return True
+        raw_ev = int(getattr(event, "cuda_event", 0) or 0)
+        if raw_ev == 0 or not hasattr(self._lib, "ms_transport_wait_event"):
+            return False
+        rc = int(
+            self._lib.ms_transport_wait_event(
+                ctypes.c_void_p(self._ensure_open()), ctypes.c_void_p(raw_ev), ctypes.c_void_p(int(cuda_stream or 0))
+            )
+        )
+        if rc != 0:
+            raise self._send_error_cls(f"ms_transport_wait_event({self._transport_kind}) failed: {last_error(self._lib)}")
+        return True
+
+    def record_cuda_event(self, event: Any, cuda_stream: int | None = None) -> bool:
+        """Record `event` onto the transport CUDA stream (`cuEventRecord`); returns False if unavailable."""
+        if event is None:
+            return False
+        raw_ev = int(getattr(event, "cuda_event", 0) or 0)
+        if raw_ev == 0 or not hasattr(self._lib, "ms_transport_record_event"):
+            return False
+        rc = int(
+            self._lib.ms_transport_record_event(
+                ctypes.c_void_p(self._ensure_open()), ctypes.c_void_p(raw_ev), ctypes.c_void_p(int(cuda_stream or 0))
+            )
+        )
+        if rc != 0:
+            raise self._send_error_cls(f"ms_transport_record_event({self._transport_kind}) failed: {last_error(self._lib)}")
+        return True
+
+    def sync_transfer_stream(self, cuda_stream: int | None = None) -> None:
+        """Synchronize the transport CUDA stream once after async double-buffered chunks."""
+        if not hasattr(self._lib, "ms_transport_sync_stream"):
+            return
+        rc = int(self._lib.ms_transport_sync_stream(ctypes.c_void_p(self._ensure_open()), ctypes.c_void_p(int(cuda_stream or 0))))
+        if rc != 0:
+            raise self._send_error_cls(f"ms_transport_sync_stream({self._transport_kind}) failed: {last_error(self._lib)}")
+
     def close(self) -> None:
         h = getattr(self, "_handle", 0)
         if h:
@@ -166,7 +206,16 @@ class NcclPeerAdapter(PeerByteTransport):
         torch.cuda.set_device(self.device)
         return torch.empty((max(0, int(nbytes)),), dtype=torch.uint8, device=self.device)
 
-    def send_u8(self, tensor_u8: Any, dst_rank: int, sync_stream: bool = True, *, ready_event: Any = None, cuda_stream: int | None = None) -> float:
+    def send_u8(
+        self,
+        tensor_u8: Any,
+        dst_rank: int,
+        sync_stream: bool = True,
+        *,
+        ready_event: Any = None,
+        cuda_stream: int | None = None,
+        use_gpu_wait: bool = False,
+    ) -> float:
         import torch
 
         torch.cuda.set_device(self.device)
@@ -175,13 +224,22 @@ class NcclPeerAdapter(PeerByteTransport):
             return 0.0
         stream_ptr = int(cuda_stream) if cuda_stream is not None else 0
         if ready_event is not None:
-            ready_event.synchronize()
+            if not (use_gpu_wait and self.wait_cuda_event(ready_event, cuda_stream=stream_ptr)):
+                ready_event.synchronize()
         elif stream_ptr == 0 and getattr(tensor_u8, "is_cuda", False):
             torch.cuda.current_stream(self.device).synchronize()
         return self._send_ptr(int(tensor_u8.data_ptr()), nbytes, int(dst_rank), cuda_stream=stream_ptr, sync_stream=sync_stream)
 
     def recv_u8(
-        self, nbytes: int, src_rank: int, sync_stream: bool = True, *, out_tensor: Any = None, ready_event: Any = None, cuda_stream: int | None = None
+        self,
+        nbytes: int,
+        src_rank: int,
+        sync_stream: bool = True,
+        *,
+        out_tensor: Any = None,
+        ready_event: Any = None,
+        cuda_stream: int | None = None,
+        use_gpu_wait: bool = False,
     ) -> tuple[Any, float]:
         import torch
 
@@ -197,7 +255,8 @@ class NcclPeerAdapter(PeerByteTransport):
             return flat, 0.0
         stream_ptr = int(cuda_stream) if cuda_stream is not None else 0
         if ready_event is not None:
-            ready_event.synchronize()
+            if not (use_gpu_wait and self.wait_cuda_event(ready_event, cuda_stream=stream_ptr)):
+                ready_event.synchronize()
         elif stream_ptr == 0 and getattr(flat, "is_cuda", False):
             torch.cuda.default_stream(self.device).synchronize()
         _, elapsed_ms = self._recv_ptr(int(flat.data_ptr()), nb, int(src_rank), cuda_stream=stream_ptr, sync_stream=sync_stream)

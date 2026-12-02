@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 import gc
 import inspect
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable
@@ -352,8 +353,21 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             self.num_expert_layers = dec_spec.num_layers
             self.bind_expert_partition(dec_spec, drop_for_fission=(self.role == "und"), vae_output_cloner=_clone_diffusers_output)
             if copage_vlm and self.pager is not None and getattr(self.pipe, "vlm", None) is not None:
+                use_topo_vlm = bool(
+                    str(policy.routing_mode) == "dual_path"
+                    and (
+                        getattr(policy, "enable_topological_copaging", None) is True
+                        or (
+                            getattr(policy, "enable_topological_copaging", None) is None
+                            and os.environ.get("MORPHSERVE_ENABLE_TOPOLOGICAL_COPAGING", "1").strip().lower() not in ("0", "false", "no")
+                        )
+                    )
+                )
                 vlm_spec = ExpertPartitionSpec.for_internvlu_vlm(
-                    self.pipe, super_handle_mib=policy.super_handle_mib, install_module_hooks=False
+                    self.pipe,
+                    super_handle_mib=policy.super_handle_mib,
+                    install_module_hooks=False,
+                    topological_variable_stride=use_topo_vlm,
                 )
                 self.vlm_pager = LayerExpertPager(vlm_spec, numa_node=self.numa_node)
         else:
@@ -457,7 +471,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 self._initial_bound_alpha = float(init_alpha)
                 self.pager.bind_vmm(self.vmm, initial_alpha=init_alpha)
             if self.vlm_pager is not None:
-                vlm_fit = int(plan["super_pool_mib"]) // max(1, self.vlm_pager.layer_stride_mib)
+                vlm_fit = self.vlm_pager.layers_fitting_bytes(int(plan["super_pool_mib"]) * MIB)
                 vlm_init = 0.0 if float(getattr(self, "_initial_bound_alpha", 0.0)) > 0.0 else min(1.0, float(vlm_fit) / float(max(1, self.vlm_pager.num_layers)))
                 self._initial_vlm_alpha = float(vlm_init)
                 self.vlm_pager.bind_vmm(self.vmm, initial_alpha=vlm_init)
@@ -499,6 +513,11 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             return
         if self.pager is not None and self.pager.expert_id >= 0:
             self.vmm.set_expert_pinned(self.pager.expert_id, False)
+        if self.vlm_pager.spec.install_module_hooks and self.vlm_pager.spec.hook_modules and self.vlm_pager.num_layers > 1:
+            with self.vlm_pager.generation_mode(prefetch_all=True, pacer=self.pacer, rank=self.rank):
+                self.vlm_pager.wait_layer_if_needed(0, "vlm_stage0_entry")
+                yield
+            return
         if self.vmm.expert_resident_count(self.vlm_pager.expert_id) < self.vlm_pager.num_layers:
             pacer_cm = self.pacer.acquire_process_slot(self.rank) if self.pacer is not None else nullcontext()
             with pacer_cm:
@@ -967,19 +986,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     if self.vlm_pager.expert_id >= 0:
                         self.vmm.set_expert_pinned(self.vlm_pager.expert_id, False)
                     self._maybe_empty_cache(min_unused_mib=128)
-                    cur_dec = int(self.vmm.expert_resident_count(self.pager.expert_id))
-                    if cur_dec < self.pager.num_layers:
-                        self.pager._ensure_expert_headroom(self.pager.num_layers - cur_dec)
-                    self.vmm.set_expert_pinned(self.pager.expert_id, True)
-                    self.pager._generation_active = True
-                    self.pager._waited_layers.clear()
-                    if cur_dec < self.pager.num_layers:
-                        queued = int(self.vmm.prefetch_expert_async(self.pager.expert_id, 0, self.pager.num_layers))
-                        self.pager._has_pending_async_prefetch = bool(queued > 0)
-                        self.pager._all_resident_synced = False
-                        self.pager.wait_layer_if_needed(0, "post_preempt_resume")
-                    else:
-                        self.pager._all_resident_synced = not self.pager._has_pending_async_prefetch
+                    self.pager.resume_generation_prefetch_async(pacer=self.pacer, rank=self.rank)
                     last_vmm_yield_t = time.perf_counter()
             state["preempt_yield_ms"] += (time.perf_counter() - t_ar0) * 1000.0
             if served_n > 0:

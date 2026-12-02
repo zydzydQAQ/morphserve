@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import gc
+import inspect
 from multiprocessing import shared_memory
 import queue
 import threading
@@ -19,6 +20,10 @@ _XFER_OPS = frozenset({
     "ALLOC_RECV_BUF", "SEND_NCCL", "RECV_NCCL", "DROP_PACKED_CTX", "DROP_RECV_BUF",
     "PIN_STREAM_CTX", "UNPIN_STREAM_CTX", "STREAM_SEND_NCCL", "STREAM_RECV_NCCL",
 })
+# `ADOPT-1`: Fast main-thread KV/bridge pack & unpack ahead of late preempts (`RELEASE_CTX` uses causal `release_cmd_q`).
+_FAST_MAIN_OPS = frozenset({"PACK_CTX", "UNPACK_CTX"})
+# Innovation 3: Lowest-priority idle think-time speculative feature prewarm (aborts on any live arrival).
+_SPEC_OPS = frozenset({"SPEC_LOOPBACK"})
 
 
 def _clear_cuda_cache_if_present() -> None:
@@ -69,9 +74,21 @@ class WorkerRuntime:
         self.max_ar_batch_size = max(1, int(max_ar_batch_size))
 
         self.main_cmd_q: queue.Queue = queue.Queue()
+        self.fast_main_q: queue.Queue = queue.Queue()
+        self.release_cmd_q: queue.Queue = queue.Queue()
         self.ar_preempt_q: queue.Queue = queue.Queue()
         self.xfer_cmd_q: queue.Queue = queue.Queue()
+        self.spec_cmd_q: queue.Queue = queue.Queue()
+        self._wake_cv = threading.Condition()
         self._deferred_main_cmds: list[dict[str, Any]] = []
+        self._ctx_op_lock = threading.Lock()
+        self._cmd_id_to_cids: dict[Any, tuple[str, ...]] = {}
+        self._pending_ctx_ops: dict[str, int] = {}
+        self._draining_releases = False
+        try:
+            self._adapter_release_has_defrag = "defrag" in inspect.signature(self.adapter.release_context).parameters
+        except Exception:
+            self._adapter_release_has_defrag = False
         self._xfer_store_lock = threading.Lock()
         self._telemetry_lock = threading.Lock()
         self._telemetry_seq = 0
@@ -87,10 +104,104 @@ class WorkerRuntime:
         self._stream_recv_store: dict[str, tuple[str, dict[str, Any], list[Any], dict[str, Any], Any]] = {}
         self._xfer_send_buf: Any = None
         self._xfer_recv_buf: Any = None
+        self._xfer_send_bufs: list[Any] = [None, None]
+        self._xfer_recv_bufs: list[Any] = [None, None]
         self._xfer_send_stream: Any = None
         self._xfer_recv_stream: Any = None
         self._shutdown_requested = self._xfer_thread_running = False
         self.oom_count = 0
+        set_drain_cb = getattr(self.adapter, "set_release_drain_cb", None)
+        if callable(set_drain_cb):
+            set_drain_cb(lambda: self._drain_release_cmds(defrag=False))
+
+    @staticmethod
+    def _cmd_tracked_ctx_ids(cmd: dict[str, Any]) -> tuple[str, ...]:
+        cids: list[str] = []
+        for k in ("ctx_id", "new_ctx_id"):
+            v = cmd.get(k)
+            if v is not None:
+                s = str(v)
+                if s and s not in cids:
+                    cids.append(s)
+        return tuple(cids)
+
+    def _is_adapter_ctx_pinned(self, cid: str) -> bool:
+        pins = getattr(self.adapter, "_active_ctx_pins", None)
+        return isinstance(pins, dict) and int(pins.get(cid, 0)) > 0
+
+    def _release_ctx_on_adapter(self, cid: str, *, defrag: bool = True) -> None:
+        if self._adapter_release_has_defrag:
+            self.adapter.release_context(cid, defrag=defrag)  # type: ignore[call-arg]
+        else:
+            self.adapter.release_context(cid)
+
+    def _has_runnable_release(self) -> bool:
+        if self.release_cmd_q.empty():
+            return False
+        with self.release_cmd_q.mutex:
+            queued = list(self.release_cmd_q.queue)
+        for cmd in queued:
+            cid = str(cmd.get("ctx_id", ""))
+            with self._ctx_op_lock:
+                has_inflight = self._pending_ctx_ops.get(cid, 0) > 0
+            if not has_inflight and not self._is_adapter_ctx_pinned(cid):
+                return True
+        return False
+
+    def _drain_release_cmds(self, *, defrag: bool = True) -> int:
+        """Drain causal `RELEASE_CTX` commands ahead of queued compute without preempting in-flight ops for the same ctx."""
+        if self._draining_releases or self.release_cmd_q.empty():
+            return 0
+        self._draining_releases = True
+        released = 0
+        deferred: list[dict[str, Any]] = []
+        try:
+            pending: list[dict[str, Any]] = []
+            while True:
+                try:
+                    pending.append(self.release_cmd_q.get_nowait())
+                except queue.Empty:
+                    break
+            for cmd in pending:
+                cid = str(cmd["ctx_id"])
+                with self._ctx_op_lock:
+                    has_inflight = self._pending_ctx_ops.get(cid, 0) > 0
+                if has_inflight or self._is_adapter_ctx_pinned(cid):
+                    deferred.append(cmd)
+                    continue
+                cmd_id = cmd.get("cmd_id")
+                try:
+                    self._release_ctx_on_adapter(cid, defrag=defrag)
+                    self._ok_ack(cmd_id)
+                except BaseException as exc:
+                    self._emit_ack({
+                        "cmd_id": cmd_id, "rank": self.rank, "status": "error",
+                        "error": f"{type(exc).__name__}: {exc}", "traceback": traceback.format_exc()[-1200:],
+                    })
+                released += 1
+        finally:
+            for d_cmd in deferred:
+                self.release_cmd_q.put(d_cmd)
+            self._draining_releases = False
+        return released
+
+    def _notify_main_wake(self) -> None:
+        with self._wake_cv:
+            self._wake_cv.notify()
+
+    def _has_live_main_work(self) -> bool:
+        """True when any non-speculative command is runnable on this worker."""
+        return bool(
+            self._has_runnable_release()
+            or (not self.fast_main_q.empty())
+            or (not self.ar_preempt_q.empty())
+            or ((not self._xfer_thread_running) and (not self.xfer_cmd_q.empty()))
+            or self._deferred_main_cmds
+            or (not self.main_cmd_q.empty())
+        )
+
+    def _has_ready_main_work(self) -> bool:
+        return self._has_live_main_work() or (not self.spec_cmd_q.empty())
 
     def _current_kv_free_bytes(self) -> int:
         return max(0, int(getattr(self.adapter, "reported_kv_free_bytes", self.adapter.available_kv_bytes)()))
@@ -106,16 +217,56 @@ class WorkerRuntime:
 
     def enqueue_command(self, msg: dict[str, Any]) -> None:
         op = msg.get("op")
+        if op == "RELEASE_CTX":
+            self.release_cmd_q.put(msg)
+            self._notify_main_wake()
+            return
+        if op in _SPEC_OPS:
+            self.spec_cmd_q.put(msg)
+            self._notify_main_wake()
+            return
+        cid_key = msg.get("cmd_id")
+        if cid_key is not None and op not in ("SHUTDOWN", "GET_STATS", "RESET_SUITE"):
+            tracked_cids = self._cmd_tracked_ctx_ids(msg)
+            if tracked_cids:
+                with self._ctx_op_lock:
+                    self._cmd_id_to_cids[cid_key] = tracked_cids
+                    for c in tracked_cids:
+                        self._pending_ctx_ops[c] = self._pending_ctx_ops.get(c, 0) + 1
         if op in ("EXEC_AR", "EXEC_AR_PREEMPT"):
             msg = dict(msg, _worker_recv_s=time.perf_counter())
         if op == "EXEC_AR_PREEMPT":
             self.ar_preempt_q.put(msg)
+            # `ADOPT-6` + C3 parity: immediate condition wakeup for M4 `layer_chunk`.
+            if getattr(self.policy, "preemption_mode", "layer_chunk") == "layer_chunk":
+                self._notify_main_wake()
         elif op in _XFER_OPS:
             self.xfer_cmd_q.put(msg)
+            if not self._xfer_thread_running:
+                self._notify_main_wake()
+        elif op in _FAST_MAIN_OPS:
+            self.fast_main_q.put(msg)
+            self._notify_main_wake()
         else:
             self.main_cmd_q.put(msg)
+            self._notify_main_wake()
 
     def _emit_ack(self, ack: dict[str, Any]) -> dict[str, Any]:
+        cid_key = ack.get("cmd_id")
+        unblocked_any = False
+        if cid_key is not None:
+            with self._ctx_op_lock:
+                tracked_cids = self._cmd_id_to_cids.pop(cid_key, None)
+                if tracked_cids:
+                    for c in tracked_cids:
+                        rem = self._pending_ctx_ops.get(c, 1) - 1
+                        if rem <= 0:
+                            self._pending_ctx_ops.pop(c, None)
+                            unblocked_any = True
+                        else:
+                            self._pending_ctx_ops[c] = rem
+        if unblocked_any and not self.release_cmd_q.empty():
+            self._notify_main_wake()
         self.ack_sink(ack)
         return ack
 
@@ -167,13 +318,30 @@ class WorkerRuntime:
         if self._deferred_main_cmds:
             return self._deferred_main_cmds.pop(0)
         try:
+            if timeout <= 0.0:
+                return self.main_cmd_q.get_nowait()
             return self.main_cmd_q.get(timeout=timeout)
         except queue.Empty:
             return None
 
     @staticmethod
     def _is_serial_ar_cmd(cmd: dict[str, Any]) -> bool:
-        return bool(cmd.get("prepare_for_dit") or cmd.get("image_paths") or cmd.get("use_prev_image"))
+        if cmd.get("prepare_for_dit"):
+            return True
+        if cmd.get("_prefilled") or cmd.get("_skip_prepare"):
+            return False
+        return bool(cmd.get("image_paths") or cmd.get("use_prev_image"))
+
+    def _allows_m4_multimodal_batching(self) -> bool:
+        """Gate M4 iteration-level multimodal AR batching strictly to MorphServe `layer_chunk` (C3 fairness)."""
+        return (
+            getattr(self.policy, "preemption_mode", "") == "layer_chunk"
+            and getattr(self.policy, "cptg_architecture", "tight_mot") == "tight_mot"
+        )
+
+    @staticmethod
+    def _is_multimodal_decode_batchable(cmd: dict[str, Any]) -> bool:
+        return bool((not cmd.get("prepare_for_dit")) and (cmd.get("image_paths") or cmd.get("use_prev_image")))
 
     def _collect_ar_batch(self, first_cmd: dict[str, Any]) -> list[dict[str, Any]]:
         """Coalesce queued `EXEC_AR` commands with causal SRPT/EDF ordering & text/multimodal separation."""
@@ -210,7 +378,17 @@ class WorkerRuntime:
             ready_ars.sort(key=_prio)
 
         if self._is_serial_ar_cmd(ready_ars[0]):
-            batch, leftover = [ready_ars[0]], ready_ars[1:]
+            if self._allows_m4_multimodal_batching() and self._is_multimodal_decode_batchable(ready_ars[0]):
+                first_bkt, mm_cap = buckets.get(id(ready_ars[0]), 0), min(self.max_ar_batch_size, 4)
+                batch, leftover = [ready_ars[0]], []
+                for c in ready_ars[1:]:
+                    same_tier = (not has_slo) or (first_bkt > 0) or (buckets.get(id(c), 0) == 0)
+                    if len(batch) < mm_cap and self._is_multimodal_decode_batchable(c) and same_tier:
+                        batch.append(c)
+                    else:
+                        leftover.append(c)
+            else:
+                batch, leftover = [ready_ars[0]], ready_ars[1:]
         else:
             first_bkt = buckets.get(id(ready_ars[0]), 0)
             batch, leftover = [ready_ars[0]], []
@@ -250,17 +428,30 @@ class WorkerRuntime:
         late = self._poll_preempt_cmds()
         if not late:
             return False
+        allow_mm_batch, mm_cap = self._allows_m4_multimodal_batching(), min(self.max_ar_batch_size, 4)
         text_batch: list[dict[str, Any]] = []
+        mm_batch: list[dict[str, Any]] = []
+
+        def _flush(buf: list[dict[str, Any]]) -> None:
+            if buf:
+                self._execute_ar_cmds_and_ack(buf, preempted_flag=False)
+                buf.clear()
+
         for cmd in late:
             if self._is_serial_ar_cmd(cmd):
-                if text_batch:
-                    self._execute_ar_cmds_and_ack(text_batch, preempted_flag=False)
-                    text_batch.clear()
-                self._execute_ar_cmds_and_ack([cmd], preempted_flag=False)
+                _flush(text_batch)
+                if allow_mm_batch and self._is_multimodal_decode_batchable(cmd):
+                    mm_batch.append(cmd)
+                    if len(mm_batch) >= mm_cap:
+                        _flush(mm_batch)
+                else:
+                    _flush(mm_batch)
+                    self._execute_ar_cmds_and_ack([cmd], preempted_flag=False)
             else:
+                _flush(mm_batch)
                 text_batch.append(cmd)
-        if text_batch:
-            self._execute_ar_cmds_and_ack(text_batch, preempted_flag=False)
+        _flush(text_batch)
+        _flush(mm_batch)
         return True
 
     def _send_shm(self, ctx_id: str, shm_name: str, *, include_cfg_dup: bool = True, release_after_send: bool = False) -> dict[str, Any]:
@@ -358,37 +549,87 @@ class WorkerRuntime:
         if total_bytes > 0:
             import torch
 
-            is_cuda = bool(views and getattr(views[0], "is_cuda", False))
+            adapter_dev = getattr(self.adapter, "device", None)
+            adapter_is_cuda = getattr(adapter_dev, "type", "cpu") == "cuda"
+            first_cuda_view = next((v for v in views if getattr(v, "is_cuda", False)), None)
+            is_cuda = bool(views and (adapter_is_cuda or first_cuda_view is not None))
             use_tensor_wire = hasattr(self.peer_mesh, "alloc_recv_u8")
             need_cap = min(chunk_bytes, total_bytes)
-            dev = views[0].device if is_cuda else "cpu"
             if is_cuda:
+                dev = adapter_dev if adapter_is_cuda else first_cuda_view.device
                 torch.cuda.set_device(dev)
                 if self._xfer_send_stream is None:
                     self._xfer_send_stream = torch.cuda.Stream(device=dev)
+                cstream = self._xfer_send_stream
                 if ready_ev is not None:
-                    self._xfer_send_stream.wait_event(ready_ev)
-            if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
-                self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device=dev)
-            off = 0
-            while off < total_bytes:
-                n = min(chunk_bytes, total_bytes - off)
-                buf_slice = self._xfer_send_buf[:n]
-                if is_cuda:
-                    with torch.cuda.stream(self._xfer_send_stream):
-                        copy_views_to_chunk(views, off, buf_slice)
-                    ev = self._xfer_send_stream.record_event()
-                    if use_tensor_wire:
-                        ship_ms += float(self.peer_mesh.send_u8(buf_slice, dst_rank=dst_rank, ready_event=ev))
-                    else:
-                        ev.synchronize()
-                        ship_ms += float(self.peer_mesh.send_u8(buf_slice.detach().cpu().numpy().tobytes(), dst_rank=dst_rank))
+                    cstream.wait_event(ready_ev)
+                has_gpu_ev_api = (
+                    use_tensor_wire
+                    and getattr(self.policy, "routing_mode", "") == "dual_path"
+                    and total_bytes > chunk_bytes
+                    and callable(getattr(self.peer_mesh, "wait_cuda_event", None))
+                    and callable(getattr(self.peer_mesh, "record_cuda_event", None))
+                    and callable(getattr(self.peer_mesh, "sync_transfer_stream", None))
+                )
+                use_double_buf = False
+                probe_evs: list[Any] = []
+                if has_gpu_ev_api:
+                    try:
+                        if self._xfer_send_bufs[0] is None and self._xfer_send_buf is not None and int(self._xfer_send_buf.numel()) >= need_cap and getattr(self._xfer_send_buf, "device", None) == dev:
+                            self._xfer_send_bufs[0] = self._xfer_send_buf
+                        for si in (0, 1):
+                            if self._xfer_send_bufs[si] is None or int(self._xfer_send_bufs[si].numel()) < need_cap:
+                                self._xfer_send_bufs[si] = torch.empty((need_cap,), dtype=torch.uint8, device=dev)
+                        probe_evs = [torch.cuda.Event(), torch.cuda.Event()]
+                        for pev in probe_evs:
+                            pev.record(cstream)
+                        use_double_buf = all(int(getattr(pev, "cuda_event", 0) or 0) != 0 for pev in probe_evs)
+                    except Exception:
+                        use_double_buf = False
+                if use_double_buf:
+                    t_db0, off, k_idx = time.perf_counter(), 0, 0
+                    while off < total_bytes:
+                        n, slot = min(chunk_bytes, total_bytes - off), k_idx & 1
+                        if k_idx >= 2:
+                            cstream.wait_event(probe_evs[slot])
+                        buf_slice = self._xfer_send_bufs[slot][:n]
+                        with torch.cuda.stream(cstream):
+                            copy_views_to_chunk(views, off, buf_slice)
+                        copy_ev = cstream.record_event()
+                        self.peer_mesh.send_u8(buf_slice, dst_rank=dst_rank, sync_stream=False, ready_event=copy_ev, use_gpu_wait=True)
+                        self.peer_mesh.record_cuda_event(probe_evs[slot])
+                        off += n
+                        k_idx += 1
+                    self.peer_mesh.sync_transfer_stream()
+                    cstream.synchronize()
+                    ship_ms += round((time.perf_counter() - t_db0) * 1000.0, 3)
                 else:
+                    if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
+                        self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device=dev)
+                    off = 0
+                    while off < total_bytes:
+                        n = min(chunk_bytes, total_bytes - off)
+                        buf_slice = self._xfer_send_buf[:n]
+                        with torch.cuda.stream(cstream):
+                            copy_views_to_chunk(views, off, buf_slice)
+                        ev = cstream.record_event()
+                        if use_tensor_wire:
+                            ship_ms += float(self.peer_mesh.send_u8(buf_slice, dst_rank=dst_rank, ready_event=ev))
+                        else:
+                            ev.synchronize()
+                            ship_ms += float(self.peer_mesh.send_u8(buf_slice.detach().cpu().numpy().tobytes(), dst_rank=dst_rank))
+                        off += n
+                    cstream.synchronize()
+            else:
+                if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
+                    self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device="cpu")
+                off = 0
+                while off < total_bytes:
+                    n = min(chunk_bytes, total_bytes - off)
+                    buf_slice = self._xfer_send_buf[:n]
                     copy_views_to_chunk(views, off, buf_slice)
                     ship_ms += float(self.peer_mesh.send_u8(buf_slice if use_tensor_wire else buf_slice.numpy().tobytes(), dst_rank=dst_rank))
-                off += n
-            if is_cuda:
-                self._xfer_send_stream.synchronize()
+                    off += n
         del views
         return self._ok_ack(cmd.get("cmd_id"), include_telemetry=False, ship_ms=ship_ms, bytes=total_bytes)
 
@@ -411,24 +652,70 @@ class WorkerRuntime:
                 torch.cuda.set_device(dev)
                 if self._xfer_recv_stream is None:
                     self._xfer_recv_stream = torch.cuda.Stream(device=dev)
-                if self._xfer_recv_buf is None or int(self._xfer_recv_buf.numel()) < need_cap:
-                    self._xfer_recv_buf = self.peer_mesh.alloc_recv_u8(need_cap) if use_tensor_wire else torch.empty((need_cap,), dtype=torch.uint8, device=dev)
-                    alloc_ev = _cuda_stream_event(self._xfer_recv_buf, default_stream=True)
-                prev_ev, off = alloc_ev, 0
-                while off < total_bytes:
-                    n = min(chunk_bytes, total_bytes - off)
-                    if use_tensor_wire:
-                        got, cms = self.peer_mesh.recv_u8(n, src_rank=src_rank, out_tensor=self._xfer_recv_buf[:n], ready_event=prev_ev)
-                        src_t = got[:n]
-                    else:
-                        raw_b, cms = self.peer_mesh.recv_u8(n, src_rank=src_rank)
-                        src_t = torch.frombuffer(bytearray(raw_b), dtype=torch.uint8).to(dev)
-                    ship_ms += float(cms)
-                    with torch.cuda.stream(self._xfer_recv_stream):
-                        copy_chunk_to_views(views, off, src_t)
-                    prev_ev = self._xfer_recv_stream.record_event()
-                    off += n
-                self._xfer_recv_stream.synchronize()
+                rstream = self._xfer_recv_stream
+                has_gpu_ev_api = (
+                    use_tensor_wire
+                    and getattr(self.policy, "routing_mode", "") == "dual_path"
+                    and total_bytes > chunk_bytes
+                    and callable(getattr(self.peer_mesh, "wait_cuda_event", None))
+                    and callable(getattr(self.peer_mesh, "record_cuda_event", None))
+                    and callable(getattr(self.peer_mesh, "sync_transfer_stream", None))
+                )
+                use_double_buf = False
+                recv_done_evs: list[Any] = []
+                if has_gpu_ev_api:
+                    try:
+                        if self._xfer_recv_bufs[0] is None and self._xfer_recv_buf is not None and int(self._xfer_recv_buf.numel()) >= need_cap and getattr(self._xfer_recv_buf, "device", None) == dev:
+                            self._xfer_recv_bufs[0] = self._xfer_recv_buf
+                        for si in (0, 1):
+                            if self._xfer_recv_bufs[si] is None or int(self._xfer_recv_bufs[si].numel()) < need_cap:
+                                self._xfer_recv_bufs[si] = self.peer_mesh.alloc_recv_u8(need_cap)
+                        recv_done_evs = [torch.cuda.Event(), torch.cuda.Event()]
+                        for rev in recv_done_evs:
+                            rev.record(rstream)
+                        use_double_buf = all(int(getattr(rev, "cuda_event", 0) or 0) != 0 for rev in recv_done_evs)
+                    except Exception:
+                        use_double_buf = False
+                if use_double_buf:
+                    t_db0 = time.perf_counter()
+                    init_ev = _cuda_stream_event(self._xfer_recv_bufs[0], default_stream=True)
+                    unpack_evs: list[Any] = [init_ev, init_ev]
+                    off, k_idx = 0, 0
+                    while off < total_bytes:
+                        n, slot = min(chunk_bytes, total_bytes - off), k_idx & 1
+                        got, _ = self.peer_mesh.recv_u8(
+                            n, src_rank=src_rank, sync_stream=False, out_tensor=self._xfer_recv_bufs[slot][:n],
+                            ready_event=unpack_evs[slot], use_gpu_wait=True,
+                        )
+                        self.peer_mesh.record_cuda_event(recv_done_evs[slot])
+                        rstream.wait_event(recv_done_evs[slot])
+                        with torch.cuda.stream(rstream):
+                            copy_chunk_to_views(views, off, got[:n])
+                        unpack_evs[slot] = rstream.record_event()
+                        off += n
+                        k_idx += 1
+                    rstream.synchronize()
+                    self.peer_mesh.sync_transfer_stream()
+                    ship_ms += round((time.perf_counter() - t_db0) * 1000.0, 3)
+                else:
+                    if self._xfer_recv_buf is None or int(self._xfer_recv_buf.numel()) < need_cap:
+                        self._xfer_recv_buf = self.peer_mesh.alloc_recv_u8(need_cap) if use_tensor_wire else torch.empty((need_cap,), dtype=torch.uint8, device=dev)
+                        alloc_ev = _cuda_stream_event(self._xfer_recv_buf, default_stream=True)
+                    prev_ev, off = alloc_ev, 0
+                    while off < total_bytes:
+                        n = min(chunk_bytes, total_bytes - off)
+                        if use_tensor_wire:
+                            got, cms = self.peer_mesh.recv_u8(n, src_rank=src_rank, out_tensor=self._xfer_recv_buf[:n], ready_event=prev_ev)
+                            src_t = got[:n]
+                        else:
+                            raw_b, cms = self.peer_mesh.recv_u8(n, src_rank=src_rank)
+                            src_t = torch.frombuffer(bytearray(raw_b), dtype=torch.uint8).to(dev)
+                        ship_ms += float(cms)
+                        with torch.cuda.stream(rstream):
+                            copy_chunk_to_views(views, off, src_t)
+                        prev_ev = rstream.record_event()
+                        off += n
+                    rstream.synchronize()
             else:
                 off = 0
                 while off < total_bytes:
@@ -490,21 +777,25 @@ class WorkerRuntime:
                         return self._emit_ack({"cmd_id": cmd_id, "rank": self.rank, "status": "needs_recompute", "ctx_id": cid, **self._telemetry_snapshot()})
                     raise
                 total_bytes = int(meta["total_bytes"])
-                if total_bytes > 0 and views and getattr(views[0], "is_cuda", False):
+                adapter_dev = getattr(self.adapter, "device", None)
+                adapter_is_cuda = getattr(adapter_dev, "type", "cpu") == "cuda"
+                first_cuda_view = next((v for v in views if getattr(v, "is_cuda", False)), None)
+                if total_bytes > 0 and views and (adapter_is_cuda or first_cuda_view is not None):
                     import torch
 
-                    torch.cuda.set_device(views[0].device)
+                    buf_dev = adapter_dev if adapter_is_cuda else first_cuda_view.device
+                    torch.cuda.set_device(buf_dev)
                     need_cap = min(chunk_bytes, total_bytes)
                     if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
                         try:
-                            self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device=views[0].device)
+                            self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device=buf_dev)
                         except BaseException:
                             if callable(getattr(self.adapter, "finish_stream_send", None)):
                                 self.adapter.finish_stream_send(cid, release_ctx=False)
                             raise
                 stream_id = f"st_{cid}__{cmd_id}"
                 with self._xfer_store_lock:
-                    self._stream_send_store[stream_id] = (cid, views, _cuda_stream_event(views[0], default_stream=True) if views else None, total_bytes)
+                    self._stream_send_store[stream_id] = (cid, views, _cuda_stream_event(first_cuda_view, default_stream=True) if first_cuda_view is not None else None, total_bytes)
                 return self._ok_ack(cmd_id, stream_id=stream_id, meta=meta)
             if op == "UNPIN_STREAM_CTX":
                 cid, stream_id, rel_ctx = str(cmd["ctx_id"]), cmd.get("stream_id"), bool(cmd.get("release_ctx", False))
@@ -558,6 +849,7 @@ class WorkerRuntime:
                 cid, pending_inflight = str(cmd["ctx_id"]), []
 
                 def _tracked_poll() -> list[dict[str, Any]]:
+                    self._drain_release_cmds(defrag=False)
                     polled = self._poll_preempt_cmds()
                     pending_inflight.extend(polled)
                     return polled
@@ -571,6 +863,17 @@ class WorkerRuntime:
                 try:
                     dit_res = self.adapter.generate_dit(cid, cmd, poll_preempt_cmds=_tracked_poll, emit_preempt_ack=_tracked_ack)
                 except BaseException as dit_exc:
+                    if is_oom_exception(dit_exc) and not self._shutdown_requested:
+                        # `91de33d` + `ADOPT-7`: Never collateral-kill untouched preempted AR bystanders on DiT OOM.
+                        if pending_inflight:
+                            for leftover in pending_inflight:
+                                self.ar_preempt_q.put(leftover)
+                            pending_inflight.clear()
+                            if getattr(self.policy, "preemption_mode", "layer_chunk") == "layer_chunk":
+                                self._notify_main_wake()
+                        gc.collect()
+                        _clear_cuda_cache_if_present()
+                        raise
                     err_status = "oom" if is_oom_exception(dit_exc) else "error"
                     for orphan in pending_inflight:
                         self._emit_ack({"cmd_id": orphan["cmd_id"], "rank": self.rank, "status": err_status, **self._telemetry_snapshot(), "error": f"aborted mid-dit: {dit_exc}"[:200]})
@@ -676,16 +979,23 @@ class WorkerRuntime:
                 new_alpha = self.adapter.set_residency_alpha(float(cmd["alpha"]))
                 return self._ok_ack(cmd_id, resident_alpha=new_alpha, resident_layers=int(round(new_alpha * self.adapter.num_expert_layers)))
             if op == "RELEASE_CTX":
-                self.adapter.release_context(str(cmd["ctx_id"]))
+                self._release_ctx_on_adapter(str(cmd["ctx_id"]), defrag=True)
                 return self._ok_ack(cmd_id)
             if op == "GET_STATS":
                 return self._ok_ack(cmd_id, oom_count=self.oom_count, **self.adapter.memory_and_vmm_stats())
             if op == "RESET_SUITE":
+                self._drain_spec_queue_discard()
+                self._drain_release_cmds(defrag=False)
+                with self._ctx_op_lock:
+                    self._cmd_id_to_cids.clear()
+                    self._pending_ctx_ops.clear()
                 self.oom_count = 0
                 with self._xfer_store_lock:
                     for st_map in (self._stream_send_store, self._stream_recv_store, self._compact_recv_pool, self._recv_pool_meta):
                         st_map.clear()
                 self._xfer_send_buf = self._xfer_recv_buf = None
+                self._xfer_send_bufs = [None, None]
+                self._xfer_recv_bufs = [None, None]
                 gc.collect()
                 _clear_cuda_cache_if_present()
                 if bool(cmd.get("reset_alpha", True)):
@@ -698,9 +1008,39 @@ class WorkerRuntime:
         except BaseException as exc:
             return self._error_or_oom_ack(cmd_id, exc)
 
+    def _drain_spec_queue_discard(self) -> None:
+        while True:
+            try:
+                self.spec_cmd_q.get_nowait()
+            except queue.Empty:
+                break
+
+    def _dispatch_spec_cmd(self, cmd: dict[str, Any]) -> dict[str, Any] | None:
+        """Run lowest-priority speculative prewarm, aborting immediately on any live arrival."""
+        op, cmd_id = cmd.get("op"), cmd.get("cmd_id")
+        expect_ack = bool(cmd.get("expect_ack", bool(cmd_id)))
+        if op == "SPEC_LOOPBACK":
+            fn = getattr(self.adapter, "speculative_prewarm_loopback", None)
+            if callable(fn):
+                try:
+                    res = dict(fn(str(cmd.get("ctx_id", "")), abort_check=self._has_live_main_work))
+                except BaseException as exc:
+                    res = {"status": "error", "error": f"{type(exc).__name__}: {exc}"}
+            else:
+                res = {"status": "unsupported"}
+        else:
+            res = {"status": "error", "error": f"unknown spec op: {op}"}
+        ack = {"cmd_id": cmd_id, "rank": self.rank, **res}
+        return self._emit_ack(ack) if expect_ack else ack
+
     def _handle_shutdown(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        self._drain_spec_queue_discard()
         while self._drain_late_preempt_cmds():
             pass
+        with self._ctx_op_lock:
+            self._cmd_id_to_cids.clear()
+            self._pending_ctx_ops.clear()
+        self._drain_release_cmds(defrag=False)
         self._shutdown_requested = True
         with self._xfer_store_lock:
             for st_map in (self._packed_store, self._recv_store, self._compact_recv_pool, self._recv_pool_meta):
@@ -716,11 +1056,29 @@ class WorkerRuntime:
             stamped.setdefault("_worker_recv_s", time.perf_counter())
             acks = self._execute_ar_cmds_and_ack([stamped], preempted_flag=(False if op == "EXEC_AR_PREEMPT" else None))
             return acks[-1] if acks else None
-        return self._dispatch_xfer_cmd(cmd) if op in _XFER_OPS else self._dispatch_main_cmd(cmd)
+        if op in _XFER_OPS:
+            return self._dispatch_xfer_cmd(cmd)
+        if op in _SPEC_OPS:
+            return self._dispatch_spec_cmd(cmd)
+        return self._dispatch_main_cmd(cmd)
 
-    def step_once(self, timeout_s: float = 0.05) -> bool:
+    def _try_step_ready_once(self) -> bool:
+        """Process at most one ready command/batch in strict priority order without blocking."""
+        # Priority 0 (`91de33d`): Causal priority `RELEASE_CTX` frees VRAM ahead of compute/pack/preempts.
+        if self._drain_release_cmds(defrag=True) > 0:
+            return True
+        # Priority 1 (`ADOPT-1`): Fast main-thread KV/bridge pack/unpack ahead of late preempts.
+        try:
+            fcmd = self.fast_main_q.get_nowait()
+        except queue.Empty:
+            fcmd = None
+        if fcmd is not None:
+            self._dispatch_main_cmd(fcmd)
+            return True
+        # Priority 2: Late preemptive AR commands.
         if self._drain_late_preempt_cmds():
             return True
+        # Priority 3: Inline xfer commands when no background xfer thread is running.
         if not self._xfer_thread_running:
             try:
                 xcmd = self.xfer_cmd_q.get_nowait()
@@ -730,17 +1088,36 @@ class WorkerRuntime:
                 if xcmd.get("op") != "SHUTDOWN":
                     self._dispatch_xfer_cmd(xcmd)
                 return True
-        cmd = self._pop_next_main_cmd(timeout=timeout_s)
-        if cmd is None:
+        # Priority 4: Regular `main_cmd_q` (and deferred main commands).
+        cmd = self._pop_next_main_cmd(timeout=0.0)
+        if cmd is not None:
+            op = cmd.get("op")
+            if op == "SHUTDOWN":
+                self._handle_shutdown(cmd)
+            elif op == "EXEC_AR":
+                self._execute_ar_cmds_and_ack(self._collect_ar_batch(cmd))
+            else:
+                self._dispatch_main_cmd(cmd)
+            return True
+        # Priority 5 (Innovation 3): Idle think-time speculative feature prewarm (only when all live queues empty).
+        try:
+            scmd = self.spec_cmd_q.get_nowait()
+        except queue.Empty:
+            scmd = None
+        if scmd is not None:
+            self._dispatch_spec_cmd(scmd)
+            return True
+        return False
+
+    def step_once(self, timeout_s: float = 0.05) -> bool:
+        if self._try_step_ready_once():
+            return True
+        if timeout_s <= 0.0:
             return False
-        op = cmd.get("op")
-        if op == "SHUTDOWN":
-            self._handle_shutdown(cmd)
-        elif op == "EXEC_AR":
-            self._execute_ar_cmds_and_ack(self._collect_ar_batch(cmd))
-        else:
-            self._dispatch_main_cmd(cmd)
-        return True
+        with self._wake_cv:
+            if not self._has_ready_main_work():
+                self._wake_cv.wait(timeout=timeout_s)
+        return self._try_step_ready_once()
 
     def serve_forever(self) -> None:
         self._shutdown_requested = False

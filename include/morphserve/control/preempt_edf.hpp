@@ -20,19 +20,29 @@ public:
     double tpot_slo_ms() const noexcept { return tpot_slo_ms_; }
     double guard_ms() const noexcept { return guard_ms_; }
     double ema_layer_ms() const noexcept { return ema_layer_ms_; }
-    double ema_ar_step_ms() const noexcept { return ema_ar_step_ms_; }
+    double ema_ar_step_ms() const noexcept { return ema_ar_base_ms_; }
+    double ema_ar_per_extra_ms() const noexcept { return ema_ar_per_extra_ms_; }
+    double predicted_ar_step_ms(int batch_width = 1) const noexcept;
     int max_microbatch_cap() const noexcept { return max_microbatch_cap_; }
 
     void set_tpot_slo_ms(double v) noexcept { tpot_slo_ms_ = v; }
     void set_guard_ms(double v) noexcept { guard_ms_ = v; }
     void set_ema_layer_ms(double v) noexcept { ema_layer_ms_ = v; }
-    void set_ema_ar_step_ms(double v) noexcept { ema_ar_step_ms_ = v; }
+    void set_ema_ar_step_ms(double v) noexcept { ema_ar_base_ms_ = v; }
+    void set_ema_ar_per_extra_ms(double v) noexcept;
     void set_max_microbatch_cap(int v) noexcept;
 
-    int compute_adaptive_chunk_layers(double override_tpot_slo_ms = -1.0) const noexcept;
+    int compute_adaptive_chunk_layers(
+        double override_tpot_slo_ms = -1.0,
+        int active_batch_width = 1) const noexcept;
     double record_layer_sample(double layer_dt_ms) noexcept;
     double record_ar_batch_sample(double batch_dt_ms) noexcept;
-    bool should_yield_now(double now_s, double earliest_deadline_s, double next_unit_ms) const noexcept;
+    double record_ar_batch_sample_width(double batch_dt_ms, int batch_width) noexcept;
+    bool should_yield_now(
+        double now_s,
+        double earliest_deadline_s,
+        double next_unit_ms,
+        int active_batch_width = 1) const noexcept;
 
     // Given task `deadlines_s` (arbitrary order), partitions indices into `{due_edf_order, deferred_order}`.
     void select_edf_microbatch(
@@ -48,7 +58,8 @@ private:
     double tpot_slo_ms_ = 101.4;
     double guard_ms_ = 12.0;
     double ema_layer_ms_ = 10.5;
-    double ema_ar_step_ms_ = 51.0;
+    double ema_ar_base_ms_ = 51.0;
+    double ema_ar_per_extra_ms_ = 3.5;
     int max_microbatch_cap_ = 8;
 };
 

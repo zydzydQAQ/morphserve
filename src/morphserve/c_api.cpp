@@ -431,6 +431,9 @@ json dispatch_router_op(ctrl::DualPathMorphRouter& router, const std::string& op
     if (op == "get_workers") {
         return workers_to_json(router.worker_states_snapshot());
     }
+    if (op == "get_worker") {
+        return router.get_worker_state(j.at("gpu_id").get<int>()).to_json();
+    }
     if (op == "init_workers") {
         const auto roles = parse_int_map_t<std::string>(j, "roles");
         const auto alphas = parse_int_map_t<double>(j, "initial_alphas");
@@ -470,6 +473,23 @@ json dispatch_router_op(ctrl::DualPathMorphRouter& router, const std::string& op
     }
     if (op == "set_colocated_ar") {
         router.set_colocated_ar_count(j.at("gpu_id").get<int>(), j.value("count", 0));
+        return {{"ok", true}};
+    }
+    if (op == "set_active_dit") {
+        router.set_active_dit(
+            j.at("gpu_id").get<int>(),
+            j.value("resolution", 0),
+            j.value("remaining_ms", 0.0));
+        return {{"ok", true}};
+    }
+    if (op == "set_soft_roles") {
+        std::map<int, std::string> roles = parse_int_map_t<std::string>(j, "roles");
+        if (roles.empty() && j.is_object() && !j.contains("roles")) {
+            for (auto it = j.begin(); it != j.end(); ++it) {
+                if (it.value().is_string()) roles[std::stoi(it.key())] = it.value().get<std::string>();
+            }
+        }
+        router.set_soft_roles(roles);
         return {{"ok", true}};
     }
     if (op == "reserve_kv_bytes") {
@@ -694,6 +714,7 @@ ms_vmm_t* ms_vmm_create(const MsVmmConfigC* cfg) {
         c.kv_swap_min_idle_s = cfg->kv_swap_min_idle_s;
         c.max_pool_bytes = cfg->max_pool_bytes;
         c.prefer_kv_swap_over_expert_evict = (cfg->prefer_kv_swap_over_expert_evict != 0);
+        c.kv_vmm_only = (cfg->kv_vmm_only != 0);
         return new ms_vmm_handle{vmm::TriPoolVMM::create(c)};
     });
 }
@@ -840,6 +861,12 @@ int ms_vmm_kv_region_is_swapped(ms_vmm_t* h, int32_t region_id) {
 size_t ms_vmm_kv_region_swapped_bytes(ms_vmm_t* h, int32_t region_id) {
     return (h && h->ptr) ? h->ptr->kv_region_swapped_bytes(region_id) : 0;
 }
+int ms_vmm_kv_region_host_swap_view(
+    ms_vmm_t* h, int32_t region_id, uint64_t* out_host_ptr, size_t* out_valid_bytes) {
+    return capi_handle(h, "ms_vmm_kv_region_host_swap_view: null handle", -1, [&](auto& v) {
+        return v.kv_region_host_swap_view(region_id, out_host_ptr, out_valid_bytes);
+    });
+}
 int ms_vmm_kv_flush_swaps(ms_vmm_t* h) {
     return capi_handle(h, "ms_vmm_kv_flush_swaps: null handle", -1, [](auto& v) { return v.kv_flush_swaps(); });
 }
@@ -850,11 +877,20 @@ int ms_vmm_expert_register(
         return v.expert_register(num_layers, layer_stride_mib, host_pinned_base, host_bytes);
     });
 }
+int ms_vmm_expert_register_variable(
+    ms_vmm_t* h, int num_layers, const size_t* layer_strides_mib, void* host_pinned_base, size_t host_bytes) {
+    return capi_handle(h, "ms_vmm_expert_register_variable: null handle", -1, [&](auto& v) {
+        return v.expert_register_variable(num_layers, layer_strides_mib, host_pinned_base, host_bytes);
+    });
+}
 uint64_t ms_vmm_expert_layer_va(ms_vmm_t* h, int expert_id, int layer_idx) {
     return (h && h->ptr) ? h->ptr->expert_layer_va(expert_id, layer_idx) : 0;
 }
 size_t ms_vmm_expert_layer_stride_bytes(ms_vmm_t* h, int expert_id) {
     return (h && h->ptr) ? h->ptr->expert_layer_stride_bytes(expert_id) : 0;
+}
+size_t ms_vmm_expert_layer_stride_bytes_at(ms_vmm_t* h, int expert_id, int layer_idx) {
+    return (h && h->ptr) ? h->ptr->expert_layer_stride_bytes_at(expert_id, layer_idx) : 0;
 }
 int ms_vmm_expert_set_pinned(ms_vmm_t* h, int expert_id, int pinned) {
     return capi_handle(h, "ms_vmm_expert_set_pinned: null handle", -1, [&](auto& v) {
@@ -1182,6 +1218,21 @@ int ms_transport_recv(
         return 0;
     });
 }
+int ms_transport_wait_event(ms_transport_t* t, void* cu_event, void* cuda_stream) {
+    return capi_handle(t, "ms_transport_wait_event: null handle", -1, [&](auto& tp) {
+        return tp.wait_cuda_event(cu_event, cuda_stream);
+    });
+}
+int ms_transport_record_event(ms_transport_t* t, void* cu_event, void* cuda_stream) {
+    return capi_handle(t, "ms_transport_record_event: null handle", -1, [&](auto& tp) {
+        return tp.record_cuda_event(cu_event, cuda_stream);
+    });
+}
+int ms_transport_sync_stream(ms_transport_t* t, void* cuda_stream) {
+    return capi_handle(t, "ms_transport_sync_stream: null handle", -1, [&](auto& tp) {
+        return tp.sync_transfer_stream(cuda_stream);
+    });
+}
 void ms_transport_close(ms_transport_t* t) {
     if (t && t->ptr) t->ptr->close();
 }
@@ -1214,7 +1265,10 @@ void ms_edf_get_emas(const ms_edf_t* e, double* out_ema_layer_ms, double* out_em
     if (out_ema_ar_step_ms) *out_ema_ar_step_ms = e->ctrl.ema_ar_step_ms();
 }
 int ms_edf_adaptive_chunk_layers(const ms_edf_t* e, double override_tpot_slo_ms) {
-    return e ? e->ctrl.compute_adaptive_chunk_layers(override_tpot_slo_ms) : 1;
+    return e ? e->ctrl.compute_adaptive_chunk_layers(override_tpot_slo_ms, 1) : 1;
+}
+int ms_edf_adaptive_chunk_layers_for_width(const ms_edf_t* e, double override_tpot_slo_ms, int active_batch_width) {
+    return e ? e->ctrl.compute_adaptive_chunk_layers(override_tpot_slo_ms, active_batch_width) : 1;
 }
 double ms_edf_record_layer(ms_edf_t* e, double layer_dt_ms) {
     return e ? e->ctrl.record_layer_sample(layer_dt_ms) : 0.0;
@@ -1222,8 +1276,18 @@ double ms_edf_record_layer(ms_edf_t* e, double layer_dt_ms) {
 double ms_edf_record_ar_batch(ms_edf_t* e, double batch_dt_ms) {
     return e ? e->ctrl.record_ar_batch_sample(batch_dt_ms) : 0.0;
 }
+double ms_edf_record_ar_batch_width(ms_edf_t* e, double batch_dt_ms, int batch_width) {
+    return e ? e->ctrl.record_ar_batch_sample_width(batch_dt_ms, batch_width) : 0.0;
+}
+double ms_edf_predicted_ar_step_ms(const ms_edf_t* e, int batch_width) {
+    return e ? e->ctrl.predicted_ar_step_ms(batch_width) : 0.0;
+}
 int ms_edf_should_yield(const ms_edf_t* e, double now_s, double earliest_deadline_s, double next_unit_ms) {
-    return (e && e->ctrl.should_yield_now(now_s, earliest_deadline_s, next_unit_ms)) ? 1 : 0;
+    return (e && e->ctrl.should_yield_now(now_s, earliest_deadline_s, next_unit_ms, 1)) ? 1 : 0;
+}
+int ms_edf_should_yield_for_width(
+    const ms_edf_t* e, double now_s, double earliest_deadline_s, double next_unit_ms, int active_batch_width) {
+    return (e && e->ctrl.should_yield_now(now_s, earliest_deadline_s, next_unit_ms, active_batch_width)) ? 1 : 0;
 }
 int ms_edf_select_microbatch(
     const ms_edf_t* e, double now_s, const double* deadlines_s, size_t num_tasks, int force_all_urgent,

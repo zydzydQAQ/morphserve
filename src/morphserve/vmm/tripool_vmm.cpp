@@ -91,6 +91,7 @@ void TriPoolVMM::init_pools() {
         h2d_stream_ = backend_->create_stream(/*high_priority=*/true);
         swap_stream_ = backend_->create_stream(/*high_priority=*/false);
         compute_bridge_event_ = backend_->create_event();
+        session_swap_event_ = backend_->create_event();
 
         const size_t t_va_bytes = ((std::max<size_t>(1, cfg_.transient_va_gib) * (1ULL << 30)) + super_bytes_ - 1) / super_bytes_ * super_bytes_;
         transient_va_handles_ = t_va_bytes / super_bytes_;
@@ -136,6 +137,7 @@ void TriPoolVMM::release_backend_primitives_locked() noexcept {
         kv_free_slots_.clear();
         if (kv_va_) { backend_->free_va(kv_va_, kv_va_slots_ * min_gran_); kv_va_ = 0; }
         if (transient_va_) { backend_->free_va(transient_va_, transient_va_handles_ * super_bytes_); transient_va_ = 0; }
+        if (session_swap_event_) { backend_->destroy_event(session_swap_event_); session_swap_event_ = nullptr; }
         if (compute_bridge_event_) { backend_->destroy_event(compute_bridge_event_); compute_bridge_event_ = nullptr; }
         if (swap_stream_) { backend_->destroy_stream(swap_stream_); swap_stream_ = nullptr; }
         if (h2d_stream_) { backend_->destroy_stream(h2d_stream_); h2d_stream_ = nullptr; }
@@ -170,7 +172,7 @@ int TriPoolVMM::shutdown() {
             for (int l = 0; l < bank.num_layers; ++l) {
                 auto& lyr = bank.layers[static_cast<size_t>(l)];
                 if (!lyr.slots.empty()) {
-                    backend_->unmap_range(bank.va_base + static_cast<size_t>(l) * bank.layer_stride_bytes, bank.layer_stride_bytes, true);
+                    backend_->unmap_range(bank.va_base + lyr.va_offset, lyr.stride_bytes, true);
                     for (auto& s : lyr.slots) release_super_slot_to_pool_locked(s);
                     lyr.slots.clear();
                 }
@@ -242,9 +244,11 @@ void TriPoolVMM::reset_counters_locked() {
     kv_host_pinned_pool_bytes_ = free_host_pinned_bytes_ = evictable_clock_ = 0;
     expert_use_clock_ = expert_mapped_handles_ = expert_resident_layers_ = 0;
     last_compute_stream_ = nullptr;
+    transient_experts_synced_ = false;
     scope_depth_ = 0;
     streamer_error_ = false;
     sc_ = SuiteCounters{};
+    kv_swap_in_us_samples_.clear();
 }
 
 TriPoolVMM::KvBudgetSnapshot TriPoolVMM::compute_kv_budget_locked(bool for_dit) const {
@@ -268,7 +272,7 @@ TriPoolVMM::KvBudgetSnapshot TriPoolVMM::compute_kv_budget_locked(bool for_dit) 
             pinned_expert_va_bytes += bank.va_bytes;
         } else {
             for (const auto& lyr : bank.layers) {
-                if (lyr.state == LayerState::RESIDENT && !lyr.slots.empty()) b.expert_unpinned_bytes += bank.layer_stride_bytes;
+                if (lyr.state == LayerState::RESIDENT && !lyr.slots.empty()) b.expert_unpinned_bytes += lyr.stride_bytes;
             }
         }
     }
@@ -335,9 +339,11 @@ int TriPoolVMM::scope_end(void* stream) {
     std::lock_guard<std::mutex> lock(mu_);
     if (scope_depth_ <= 0) {
         scope_depth_ = 0;
+        transient_experts_synced_ = false;
         return initialized_ ? static_cast<int>(transient_live_allocs_.size()) : 0;
     }
     --scope_depth_;
+    if (scope_depth_ == 0) transient_experts_synced_ = false;
     if (!initialized_) return 0;
     if (scope_depth_ == 0 && transient_live_allocs_.empty() && !transient_mapped_slots_.empty()) {
         try {
@@ -426,7 +432,7 @@ size_t TriPoolVMM::missing_expert_handles_locked() const noexcept {
     size_t missing = 0;
     for (const auto& bank : experts_) {
         for (const auto& lyr : bank.layers) {
-            if (lyr.state != LayerState::RESIDENT) missing += bank.handles_per_layer;
+            if (lyr.state != LayerState::RESIDENT) missing += lyr.handles_count;
         }
     }
     return missing;
@@ -628,6 +634,9 @@ int TriPoolVMM::kv_session_mark_active(uint64_t session_id, void* stream) {
 
         std::sort(swapped_rids.begin(), swapped_rids.end());
         std::vector<std::pair<int32_t, size_t>> restored;
+        const bool batch_barrier = !cfg_.kv_vmm_only;
+        bool any_h2d_submitted = false;
+        const auto t_swap0 = std::chrono::steady_clock::now();
         try {
             for (int32_t rid : swapped_rids) {
                 auto& reg = kv_regions_[static_cast<size_t>(rid)];
@@ -639,18 +648,30 @@ int TriPoolVMM::kv_session_mark_active(uint64_t session_id, void* stream) {
                 if (reg.state == KvRegionState::SWAP_OUT_QUEUED) {
                     cancel_queued_swap_out_locked(reg, stream);
                 } else if (reg.state == KvRegionState::SWAPPED) {
+                    bool did_h2d = false;
                     try {
-                        swap_in_region_locked(rid, reg, stream, &lock);
+                        swap_in_region_locked(rid, reg, stream, &lock, batch_barrier, &did_h2d);
                     } catch (const VmmOutOfMemoryError&) {
                         const size_t rec = reclaim_thinking_kv_locked(
                             std::max(min_gran_, needed_restore_bytes), true, &session_id, 1, stream, lock);
-                        if (rec > 0) swap_in_region_locked(rid, reg, stream, &lock);
+                        if (rec > 0) swap_in_region_locked(rid, reg, stream, &lock, batch_barrier, &did_h2d);
                         else throw;
                     }
+                    if (did_h2d) any_h2d_submitted = true;
                     restored.emplace_back(rid, prev_valid);
                 }
             }
+            if (batch_barrier && any_h2d_submitted) {
+                if (stream) {
+                    if (!session_swap_event_) session_swap_event_ = backend_->create_event();
+                    backend_->record_event(session_swap_event_, swap_stream_);
+                    backend_->stream_wait_event(stream, session_swap_event_);
+                } else {
+                    backend_->sync_stream(swap_stream_);
+                }
+            }
         } catch (...) {
+            if (batch_barrier && any_h2d_submitted) backend_->sync_stream(swap_stream_);
             for (const auto& rv : restored) {
                 auto& r_reg = kv_regions_[static_cast<size_t>(rv.first)];
                 if (r_reg.active && r_reg.state == KvRegionState::RESIDENT) {
@@ -658,6 +679,14 @@ int TriPoolVMM::kv_session_mark_active(uint64_t session_id, void* stream) {
                 }
             }
             throw;
+        }
+        if (!restored.empty()) {
+            const double swap_us =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t_swap0).count();
+            ++sc_.kv_swap_in_sessions_total;
+            sc_.kv_swap_in_us_total += swap_us;
+            if (kv_swap_in_us_samples_.size() >= 4096) kv_swap_in_us_samples_.pop_front();
+            kv_swap_in_us_samples_.push_back(swap_us);
         }
         return 0;
     } catch (const VmmOutOfMemoryError&) {
@@ -1063,6 +1092,39 @@ size_t TriPoolVMM::kv_region_swapped_bytes(int32_t region_id) {
     return (reg.active && reg.state != KvRegionState::RESIDENT) ? reg.swapped_valid_bytes : 0;
 }
 
+int TriPoolVMM::kv_region_host_swap_view(int32_t region_id, uint64_t* out_host_ptr, size_t* out_valid_bytes) {
+    if (out_host_ptr) *out_host_ptr = 0;
+    if (out_valid_bytes) *out_valid_bytes = 0;
+    std::unique_lock<std::mutex> lock(mu_);
+    if (!initialized_) return -1;
+    if (region_id < 0 || static_cast<size_t>(region_id) >= kv_regions_.size()) return -2;
+    auto& reg = kv_regions_[static_cast<size_t>(region_id)];
+    if (!reg.active) return -2;
+    if (reg.state == KvRegionState::SWAP_OUT_FINISHING) {
+        cv_ready_.wait(lock, [&] {
+            return !initialized_ || stop_streamer_ ||
+                   kv_regions_[static_cast<size_t>(region_id)].state != KvRegionState::SWAP_OUT_FINISHING;
+        });
+        if (!initialized_ || stop_streamer_) return -1;
+    }
+    auto& cur = kv_regions_[static_cast<size_t>(region_id)];
+    if (!cur.active) return -2;
+    if (cur.state == KvRegionState::RESIDENT) return 1;
+    if (cur.state == KvRegionState::SWAP_OUT_QUEUED && cur.swap_event) {
+        try {
+            backend_->ensure_context();
+            backend_->sync_event(cur.swap_event);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[tripool_vmm] kv_region_host_swap_view sync error: %s\n", e.what());
+            return -3;
+        }
+    }
+    if (cur.swapped_valid_bytes > 0 && !cur.swap_host_pinned) return -3;
+    if (out_host_ptr) *out_host_ptr = reinterpret_cast<uint64_t>(cur.swap_host_pinned);
+    if (out_valid_bytes) *out_valid_bytes = cur.swapped_valid_bytes;
+    return 0;
+}
+
 int TriPoolVMM::kv_flush_swaps() {
     std::unique_lock<std::mutex> lock(mu_);
     if (!initialized_) return -1;
@@ -1220,27 +1282,52 @@ int TriPoolVMM::kv_regions_free_batch(const int32_t* region_ids, size_t count, v
 // ==================== Arena 3: Opportunistic Expert Cache ====================
 
 int TriPoolVMM::expert_register(int num_layers, size_t layer_stride_mib, void* host_pinned_base, size_t host_bytes) {
+    if (num_layers <= 0 || layer_stride_mib == 0) return -1;
+    std::vector<size_t> uniform(static_cast<size_t>(num_layers), layer_stride_mib);
+    return expert_register_variable(num_layers, uniform.data(), host_pinned_base, host_bytes);
+}
+
+int TriPoolVMM::expert_register_variable(
+    int num_layers, const size_t* layer_strides_mib, void* host_pinned_base, size_t host_bytes) {
     std::lock_guard<std::mutex> lock(mu_);
-    if (!initialized_ || num_layers <= 0 || layer_stride_mib == 0) return -1;
+    if (!initialized_ || num_layers <= 0 || layer_strides_mib == nullptr) return -1;
     try {
         backend_->ensure_context();
-        const size_t aligned_stride = (((layer_stride_mib * (1ULL << 20)) + super_bytes_ - 1) / super_bytes_) * super_bytes_;
+        std::vector<size_t> aligned_strides(static_cast<size_t>(num_layers), 0);
+        size_t total_va = 0;
+        size_t max_stride = 0;
+        for (int l = 0; l < num_layers; ++l) {
+            const size_t smib = layer_strides_mib[static_cast<size_t>(l)];
+            if (smib == 0) return -1;
+            const size_t aligned = (((smib * (1ULL << 20)) + super_bytes_ - 1) / super_bytes_) * super_bytes_;
+            aligned_strides[static_cast<size_t>(l)] = aligned;
+            total_va += aligned;
+            max_stride = std::max(max_stride, aligned);
+        }
         ExpertBank bank;
         bank.id = static_cast<int>(experts_.size());
         bank.num_layers = num_layers;
-        bank.layer_stride_bytes = aligned_stride;
-        bank.handles_per_layer = aligned_stride / super_bytes_;
-        bank.va_bytes = static_cast<size_t>(num_layers) * aligned_stride;
+        bank.layer_stride_bytes = max_stride;
+        bank.handles_per_layer = max_stride / super_bytes_;
+        bank.va_bytes = total_va;
         bank.host_pinned_base = static_cast<uint8_t*>(host_pinned_base);
         bank.host_bytes = host_bytes;
         bank.last_used_seq = ++expert_use_clock_;
         bank.va_base = backend_->reserve_va(bank.va_bytes, super_bytes_);
         bank.layers.resize(static_cast<size_t>(num_layers));
-        for (int l = 0; l < num_layers; ++l) bank.layers[static_cast<size_t>(l)].ready_event = backend_->create_event();
+        size_t cur_off = 0;
+        for (int l = 0; l < num_layers; ++l) {
+            auto& lyr = bank.layers[static_cast<size_t>(l)];
+            lyr.va_offset = cur_off;
+            lyr.stride_bytes = aligned_strides[static_cast<size_t>(l)];
+            lyr.handles_count = lyr.stride_bytes / super_bytes_;
+            lyr.ready_event = backend_->create_event();
+            cur_off += lyr.stride_bytes;
+        }
         experts_.push_back(std::move(bank));
         return static_cast<int>(experts_.size() - 1);
     } catch (const std::exception& e) {
-        std::fprintf(stderr, "[tripool_vmm] expert_register error: %s\n", e.what());
+        std::fprintf(stderr, "[tripool_vmm] expert_register_variable error: %s\n", e.what());
         return -2;
     }
 }
@@ -1254,12 +1341,19 @@ uint64_t TriPoolVMM::expert_layer_va(int expert_id, int layer_idx) {
     std::lock_guard<std::mutex> lock(mu_);
     if (expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) return 0;
     const auto& b = experts_[static_cast<size_t>(expert_id)];
-    return (layer_idx >= 0 && layer_idx < b.num_layers) ? (b.va_base + static_cast<size_t>(layer_idx) * b.layer_stride_bytes) : 0;
+    return (layer_idx >= 0 && layer_idx < b.num_layers) ? (b.va_base + b.layers[static_cast<size_t>(layer_idx)].va_offset) : 0;
 }
 
 size_t TriPoolVMM::expert_layer_stride_bytes(int expert_id) {
     std::lock_guard<std::mutex> lock(mu_);
     return (expert_id >= 0 && static_cast<size_t>(expert_id) < experts_.size()) ? experts_[static_cast<size_t>(expert_id)].layer_stride_bytes : 0;
+}
+
+size_t TriPoolVMM::expert_layer_stride_bytes_at(int expert_id, int layer_idx) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) return 0;
+    const auto& b = experts_[static_cast<size_t>(expert_id)];
+    return (layer_idx >= 0 && layer_idx < b.num_layers) ? b.layers[static_cast<size_t>(layer_idx)].stride_bytes : 0;
 }
 
 int TriPoolVMM::expert_set_pinned(int expert_id, int pinned) {
@@ -1276,8 +1370,9 @@ int TriPoolVMM::expert_set_layer_used_bytes(int expert_id, int layer_idx, size_t
     if (expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) return -1;
     auto& bank = experts_[static_cast<size_t>(expert_id)];
     if (layer_idx < 0 || layer_idx >= bank.num_layers) return -2;
-    if (used_bytes > bank.layer_stride_bytes) return -3;
-    bank.layers[static_cast<size_t>(layer_idx)].used_bytes = used_bytes;
+    auto& lyr = bank.layers[static_cast<size_t>(layer_idx)];
+    if (used_bytes > lyr.stride_bytes) return -3;
+    lyr.used_bytes = used_bytes;
     return 0;
 }
 
@@ -1286,6 +1381,7 @@ int TriPoolVMM::expert_load_layers_sync(int expert_id, int start_layer, int end_
     if (!initialized_ || expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) return -1;
     auto& bank = experts_[static_cast<size_t>(expert_id)];
     bank.last_used_seq = ++expert_use_clock_;
+    transient_experts_synced_ = false;
     start_layer = std::max(0, start_layer);
     end_layer_exclusive = std::min(bank.num_layers, end_layer_exclusive);
     try {
@@ -1324,6 +1420,7 @@ int TriPoolVMM::expert_prefetch_async(int expert_id, int start_layer, int end_la
     if (!initialized_ || expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) return -1;
     auto& bank = experts_[static_cast<size_t>(expert_id)];
     bank.last_used_seq = ++expert_use_clock_;
+    transient_experts_synced_ = false;
     start_layer = std::max(0, start_layer);
     end_layer_exclusive = std::min(bank.num_layers, end_layer_exclusive);
     bank.clear_error();
@@ -1352,6 +1449,7 @@ int TriPoolVMM::expert_wait_layer(int expert_id, int layer_idx, void* compute_st
 
     auto& lyr = bank.layers[static_cast<size_t>(layer_idx)];
     last_compute_stream_ = compute_stream;
+    transient_experts_synced_ = false;
     if (lyr.state == LayerState::RESIDENT && !lyr.needs_stream_wait) return 0;
     if (lyr.state == LayerState::EVICTED) {
         lyr.clear_error();
@@ -1517,8 +1615,24 @@ int TriPoolVMM::expert_evict_range(int expert_id, int start_layer, int end_layer
         backend_->sync_stream(stream);
         if (last_compute_stream_ && last_compute_stream_ != stream) backend_->sync_stream(last_compute_stream_);
         int evicted = 0;
-        for (int l = end_layer_exclusive - 1; l >= start_layer; --l) {
-            if (evict_layer_locked(bank, l, nullptr, false, false, true)) ++evicted;
+        int l = end_layer_exclusive - 1;
+        while (l >= start_layer) {
+            while (l >= start_layer &&
+                   (bank.layers[static_cast<size_t>(l)].state != LayerState::RESIDENT ||
+                    bank.layers[static_cast<size_t>(l)].slots.empty())) {
+                --l;
+            }
+            if (l < start_layer) break;
+            const int run_hi = l;
+            while (l >= start_layer &&
+                   bank.layers[static_cast<size_t>(l)].state == LayerState::RESIDENT &&
+                   !bank.layers[static_cast<size_t>(l)].slots.empty()) {
+                --l;
+            }
+            const int run_lo = l + 1;
+            if (evict_contiguous_layer_run_locked(bank, run_lo, run_hi, false, false) > 0) {
+                evicted += (run_hi - run_lo + 1);
+            }
         }
         return evicted;
     } catch (const std::exception& e) {
@@ -1556,7 +1670,7 @@ size_t TriPoolVMM::ensure_expert_headroom(
         for (const auto& bank : experts_) {
             if (bank.pinned || bank.id == expert_id) continue;
             for (const auto& lyr : bank.layers) {
-                if (lyr.state == LayerState::RESIDENT && !lyr.slots.empty()) other_unpinned += bank.layer_stride_bytes;
+                if (lyr.state == LayerState::RESIDENT && !lyr.slots.empty()) other_unpinned += lyr.stride_bytes;
             }
         }
         uint64_t growth = 0;
@@ -1645,12 +1759,26 @@ void TriPoolVMM::get_stats(UnifiedVmmStatsPod* out) {
     out->kv_swap_d2h_bytes_total = sc_.kv_swap_d2h_bytes_total;
     out->kv_swap_h2d_bytes_total = sc_.kv_swap_h2d_bytes_total;
     out->kv_host_pinned_pool_bytes = kv_host_pinned_pool_bytes_;
+    out->kv_swap_in_sessions_total = sc_.kv_swap_in_sessions_total;
+    out->kv_swap_in_us_total = sc_.kv_swap_in_us_total;
+    if (!kv_swap_in_us_samples_.empty()) {
+        std::vector<double> sorted_s(kv_swap_in_us_samples_.begin(), kv_swap_in_us_samples_.end());
+        std::sort(sorted_s.begin(), sorted_s.end());
+        const double idx = static_cast<double>(sorted_s.size() - 1) * 0.95;
+        const size_t lo = static_cast<size_t>(idx);
+        const size_t hi = std::min(sorted_s.size() - 1, lo + 1);
+        const double frac = idx - static_cast<double>(lo);
+        out->kv_swap_in_p95_us = sorted_s[lo] * (1.0 - frac) + sorted_s[hi] * frac;
+    } else {
+        out->kv_swap_in_p95_us = 0.0;
+    }
 }
 
 void TriPoolVMM::reset_suite_stats() {
     std::lock_guard<std::mutex> lock(mu_);
     if (!initialized_) return;
     sc_ = SuiteCounters{};
+    kv_swap_in_us_samples_.clear();
     sc_.kv_mapped_pages_peak = kv_mapped_pages_;
     sc_.transient_mapped_handles_peak = static_cast<uint64_t>(transient_mapped_slots_.size());
 }
@@ -1772,7 +1900,13 @@ void TriPoolVMM::cancel_queued_swap_out_locked(KvRegion& reg, void* target_strea
 }
 
 void TriPoolVMM::swap_in_region_locked(
-    int32_t region_id, KvRegion& reg, void* target_stream, std::unique_lock<std::mutex>* opt_lock) {
+    int32_t region_id,
+    KvRegion& reg,
+    void* target_stream,
+    std::unique_lock<std::mutex>* opt_lock,
+    bool defer_event_sync,
+    bool* out_submitted_h2d) {
+    if (out_submitted_h2d) *out_submitted_h2d = false;
     const size_t pages = reg.swapped_pages;
     const size_t valid_bytes = reg.swapped_valid_bytes;
     if (pages == 0) {
@@ -1796,11 +1930,14 @@ void TriPoolVMM::swap_in_region_locked(
         backend_->set_access_rw(reg.va_base, pages * min_gran_, true);
 
         if (valid_bytes > 0 && reg.swap_host_pinned) {
-            if (!reg.swap_event) reg.swap_event = backend_->create_event();
             backend_->memcpy_h2d_async(reg.va_base, reg.swap_host_pinned, valid_bytes, swap_stream_);
-            backend_->record_event(reg.swap_event, swap_stream_);
-            if (target_stream) backend_->stream_wait_event(target_stream, reg.swap_event);
-            else backend_->sync_stream(swap_stream_);
+            if (out_submitted_h2d) *out_submitted_h2d = true;
+            if (!defer_event_sync) {
+                if (!reg.swap_event) reg.swap_event = backend_->create_event();
+                backend_->record_event(reg.swap_event, swap_stream_);
+                if (target_stream) backend_->stream_wait_event(target_stream, reg.swap_event);
+                else backend_->sync_stream(swap_stream_);
+            }
         }
 
         reg.handles = std::move(staged);
@@ -1891,9 +2028,9 @@ bool TriPoolVMM::evict_layer_locked(
         if (last_compute_stream_ && last_compute_stream_ != stream) backend_->sync_stream(last_compute_stream_);
     }
 
-    const uint64_t base = bank.va_base + static_cast<size_t>(layer_idx) * bank.layer_stride_bytes;
+    const uint64_t base = bank.va_base + lyr.va_offset;
     const auto t0 = std::chrono::steady_clock::now();
-    backend_->unmap_range(base, bank.layer_stride_bytes, true);
+    backend_->unmap_range(base, lyr.stride_bytes, true);
     sc_.expert_unmap_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 
     const size_t n = lyr.slots.size();
@@ -1916,6 +2053,96 @@ bool TriPoolVMM::evict_layer_locked(
     return true;
 }
 
+size_t TriPoolVMM::evict_contiguous_layer_run_locked(
+    ExpertBank& bank, int l_lo, int l_hi_inclusive, bool is_auto, bool for_kv) {
+    if (l_lo < 0 || l_hi_inclusive < l_lo || l_hi_inclusive >= bank.num_layers) return 0;
+    const uint64_t base = bank.va_base + bank.layers[static_cast<size_t>(l_lo)].va_offset;
+    size_t total_bytes = 0;
+    for (int l = l_lo; l <= l_hi_inclusive; ++l) total_bytes += bank.layers[static_cast<size_t>(l)].stride_bytes;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    backend_->unmap_range(base, total_bytes, true);
+    sc_.expert_unmap_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+
+    size_t freed_handles = 0;
+    for (int l = l_hi_inclusive; l >= l_lo; --l) {
+        auto& lyr = bank.layers[static_cast<size_t>(l)];
+        const size_t n = lyr.slots.size();
+        size_t bundles_freed = 0;
+        for (auto& s : lyr.slots) {
+            if (s.is_fine_bundle()) ++bundles_freed;
+            release_super_slot_to_pool_locked(s);
+        }
+        lyr.slots.clear();
+        lyr.state = LayerState::EVICTED;
+        lyr.needs_stream_wait = false;
+        freed_handles += n;
+        if (expert_mapped_handles_ >= n) expert_mapped_handles_ -= n;
+        if (expert_fine_bundles_current_ >= bundles_freed) expert_fine_bundles_current_ -= bundles_freed;
+        if (expert_resident_layers_ > 0) --expert_resident_layers_;
+        if (is_auto) {
+            ++(for_kv ? sc_.expert_auto_evictions_for_kv : sc_.expert_auto_evictions_for_transient);
+        } else {
+            ++sc_.expert_manual_evictions;
+        }
+    }
+    return freed_handles;
+}
+
+size_t TriPoolVMM::evict_tail_expert_layers_batch_locked(
+    size_t deficit_handles, void* stream, bool for_kv, int exclude_expert_id) {
+    if (deficit_handles == 0) return 0;
+    std::vector<ExpertBank*> candidates;
+    candidates.reserve(experts_.size());
+    for (auto& bank : experts_) {
+        if (bank.pinned || bank.id == exclude_expert_id) continue;
+        const bool has_res = std::any_of(bank.layers.begin(), bank.layers.end(), [](const auto& lyr) {
+            return lyr.state == LayerState::RESIDENT && !lyr.slots.empty();
+        });
+        if (has_res) candidates.push_back(&bank);
+    }
+    if (candidates.empty()) return 0;
+    std::sort(candidates.begin(), candidates.end(), [](const ExpertBank* a, const ExpertBank* b) {
+        if (a->last_used_seq != b->last_used_seq) return a->last_used_seq < b->last_used_seq;
+        return a->id < b->id;
+    });
+
+    const bool use_scope_sync_cache = (!for_kv && scope_depth_ > 0);
+    if (!use_scope_sync_cache || !transient_experts_synced_) {
+        backend_->sync_stream(h2d_stream_);
+        backend_->sync_stream(stream);
+        if (last_compute_stream_ && last_compute_stream_ != stream) backend_->sync_stream(last_compute_stream_);
+        if (use_scope_sync_cache) transient_experts_synced_ = true;
+    }
+
+    size_t reclaimed = 0;
+    for (ExpertBank* bank : candidates) {
+        if (reclaimed >= deficit_handles) break;
+        int l = bank->num_layers - 1;
+        while (l >= 0 && reclaimed < deficit_handles) {
+            while (l >= 0 &&
+                   (bank->layers[static_cast<size_t>(l)].state != LayerState::RESIDENT ||
+                    bank->layers[static_cast<size_t>(l)].slots.empty())) {
+                --l;
+            }
+            if (l < 0) break;
+            const int run_hi = l;
+            size_t run_handles = bank->layers[static_cast<size_t>(l)].slots.size();
+            --l;
+            while (l >= 0 &&
+                   reclaimed + run_handles < deficit_handles &&
+                   bank->layers[static_cast<size_t>(l)].state == LayerState::RESIDENT &&
+                   !bank->layers[static_cast<size_t>(l)].slots.empty()) {
+                run_handles += bank->layers[static_cast<size_t>(l)].slots.size();
+                --l;
+            }
+            const int run_lo = l + 1;
+            reclaimed += evict_contiguous_layer_run_locked(*bank, run_lo, run_hi, true, for_kv);
+        }
+    }
+    return reclaimed;
+}
+
 bool TriPoolVMM::evict_one_tail_expert_layer_locked(void* stream, bool for_kv, int exclude_expert_id) {
     ExpertBank* victim_bank = nullptr;
     int victim_layer = -1;
@@ -1932,7 +2159,13 @@ bool TriPoolVMM::evict_one_tail_expert_layer_locked(void* stream, bool for_kv, i
             victim_layer = tail_res;
         }
     }
-    return (victim_bank && victim_layer >= 0) ? evict_layer_locked(*victim_bank, victim_layer, stream, true, for_kv) : false;
+    if (victim_bank && victim_layer >= 0) {
+        const bool use_scope_sync = (!for_kv && scope_depth_ > 0);
+        const bool ok = evict_layer_locked(*victim_bank, victim_layer, stream, true, for_kv, use_scope_sync && transient_experts_synced_);
+        if (ok && use_scope_sync) transient_experts_synced_ = true;
+        return ok;
+    }
+    return false;
 }
 
 TriPoolVMM::SuperSlot TriPoolVMM::pop_fine_bundle_locked() {
@@ -2015,10 +2248,16 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
 void TriPoolVMM::map_and_submit_contiguous_locked(
     ExpertBank& bank, int start_layer, int end_layer, std::unique_lock<std::mutex>* opt_lock) {
     if (start_layer >= end_layer) return;
+    transient_experts_synced_ = false;
     const int count = end_layer - start_layer;
-    const size_t total_handles = static_cast<size_t>(count) * bank.handles_per_layer;
-    const uint64_t batch_va = bank.va_base + static_cast<size_t>(start_layer) * bank.layer_stride_bytes;
-    const size_t batch_bytes = static_cast<size_t>(count) * bank.layer_stride_bytes;
+    size_t total_handles = 0;
+    size_t batch_bytes = 0;
+    for (int l = start_layer; l < end_layer; ++l) {
+        const auto& lyr = bank.layers[static_cast<size_t>(l)];
+        total_handles += lyr.handles_count;
+        batch_bytes += lyr.stride_bytes;
+    }
+    const uint64_t batch_va = bank.va_base + bank.layers[static_cast<size_t>(start_layer)].va_offset;
 
     std::vector<SuperSlot> all_slots;
     all_slots.reserve(total_handles);
@@ -2036,12 +2275,13 @@ void TriPoolVMM::map_and_submit_contiguous_locked(
         sc_.expert_map_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tm0).count();
 
         const auto th0 = std::chrono::steady_clock::now();
+        size_t slot_cursor = 0;
         for (int idx = 0; idx < count; ++idx) {
             const int l = start_layer + idx;
             auto& lyr = bank.layers[static_cast<size_t>(l)];
-            const size_t byte_off = static_cast<size_t>(l) * bank.layer_stride_bytes;
+            const size_t byte_off = lyr.va_offset;
             const size_t copy_bytes =
-                (lyr.used_bytes > 0 && lyr.used_bytes <= bank.layer_stride_bytes) ? lyr.used_bytes : bank.layer_stride_bytes;
+                (lyr.used_bytes > 0 && lyr.used_bytes <= lyr.stride_bytes) ? lyr.used_bytes : lyr.stride_bytes;
             if (bank.host_pinned_base && byte_off < bank.host_bytes) {
                 const size_t avail = std::min(copy_bytes, bank.host_bytes - byte_off);
                 if (avail > 0) backend_->memcpy_h2d_async(bank.va_base + byte_off, bank.host_pinned_base + byte_off, avail, h2d_stream_);
@@ -2050,17 +2290,18 @@ void TriPoolVMM::map_and_submit_contiguous_locked(
             bank.last_h2d_event = lyr.ready_event;
 
             lyr.slots.clear();
-            lyr.slots.reserve(bank.handles_per_layer);
+            lyr.slots.reserve(lyr.handles_count);
             size_t layer_bundles = 0;
-            for (size_t k = 0; k < bank.handles_per_layer; ++k) {
-                auto& sl = all_slots[static_cast<size_t>(idx) * bank.handles_per_layer + k];
+            for (size_t k = 0; k < lyr.handles_count; ++k) {
+                auto& sl = all_slots[slot_cursor + k];
                 if (sl.is_fine_bundle()) ++layer_bundles;
                 lyr.slots.push_back(std::move(sl));
             }
+            slot_cursor += lyr.handles_count;
             lyr.state = LayerState::RESIDENT;
             lyr.needs_stream_wait = true;
             lyr.clear_error();
-            expert_mapped_handles_ += bank.handles_per_layer;
+            expert_mapped_handles_ += lyr.handles_count;
             expert_fine_bundles_current_ += layer_bundles;
             ++expert_resident_layers_;
             ++sc_.expert_prefetch_layers_completed;
@@ -2079,6 +2320,37 @@ void TriPoolVMM::extend_transient_mapped_locked(size_t add_handles, void* stream
     const size_t start_idx = transient_mapped_slots_.size();
     const size_t old_end = start_idx * super_bytes_;
     const size_t add_bytes = add_handles * super_bytes_;
+
+    auto compute_avail_before_expert_evict = [&]() -> size_t {
+        size_t avail = free_super_handles_.size() + (free_fine_handles_.size() / sub_pages_);
+        if (cfg_.allow_overflow) {
+            if (cfg_.max_pool_bytes > 0) {
+                const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
+                if (cfg_.max_pool_bytes > cur_pool_b) {
+                    avail += static_cast<size_t>((cfg_.max_pool_bytes - cur_pool_b) / super_bytes_);
+                }
+            } else {
+                return add_handles;
+            }
+            const size_t rem_fine = free_fine_handles_.size() % sub_pages_;
+            avail += (rem_fine + total_evictable_thinking_pages_locked()) / sub_pages_;
+        }
+        return avail;
+    };
+
+    if (compute_avail_before_expert_evict() < add_handles) {
+        while (compute_avail_before_expert_evict() < add_handles && drain_one_queued_swap_out_locked()) {
+        }
+        if (opt_lock && compute_avail_before_expert_evict() < add_handles && has_finishing_swap_locked()) {
+            cv_ready_.wait(*opt_lock, [&] { return !has_finishing_swap_locked() || stop_streamer_; });
+            if (stop_streamer_) throw std::runtime_error("TriPool shutting down during transient extension");
+        }
+        const size_t avail_now = compute_avail_before_expert_evict();
+        if (avail_now < add_handles) {
+            evict_tail_expert_layers_batch_locked(add_handles - avail_now, stream, false, -1);
+        }
+    }
+
     std::vector<SuperSlot> acquired;
     acquired.reserve(add_handles);
     size_t mapped_now = 0;

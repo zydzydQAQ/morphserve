@@ -68,6 +68,9 @@ class UnifiedVmmStatsC(ctypes.Structure):
         ("kv_swap_d2h_bytes_total", ctypes.c_uint64),
         ("kv_swap_h2d_bytes_total", ctypes.c_uint64),
         ("kv_host_pinned_pool_bytes", ctypes.c_uint64),
+        ("kv_swap_in_sessions_total", ctypes.c_uint64),
+        ("kv_swap_in_us_total", ctypes.c_double),
+        ("kv_swap_in_p95_us", ctypes.c_double),
     ]
 
     def to_dict(self) -> dict[str, Any]:
@@ -90,6 +93,7 @@ class MsVmmConfigC(ctypes.Structure):
         ("kv_swap_min_idle_s", ctypes.c_double),
         ("max_pool_bytes", ctypes.c_uint64),
         ("prefer_kv_swap_over_expert_evict", ctypes.c_int),
+        ("kv_vmm_only", ctypes.c_int),
     ]
 
 
@@ -163,10 +167,13 @@ _BINDINGS: dict[str, tuple[list[Any], Any]] = {
     "ms_vmm_kv_region_swap_in_async": ([_P, _I32, _P], _I),
     "ms_vmm_kv_region_is_swapped": ([_P, _I32], _I),
     "ms_vmm_kv_region_swapped_bytes": ([_P, _I32], _SZ),
+    "ms_vmm_kv_region_host_swap_view": ([_P, _I32, _PU64, _PSZ], _I),
     "ms_vmm_kv_flush_swaps": ([_P], _I),
     "ms_vmm_expert_register": ([_P, _I, _SZ, _P, _SZ], _I),
+    "ms_vmm_expert_register_variable": ([_P, _I, _PSZ, _P, _SZ], _I),
     "ms_vmm_expert_layer_va": ([_P, _I, _I], _U64),
     "ms_vmm_expert_layer_stride_bytes": ([_P, _I], _SZ),
+    "ms_vmm_expert_layer_stride_bytes_at": ([_P, _I, _I], _SZ),
     "ms_vmm_expert_set_pinned": ([_P, _I, _I], _I),
     "ms_vmm_expert_set_layer_used_bytes": ([_P, _I, _I, _SZ], _I),
     "ms_vmm_expert_load_layers_sync": ([_P, _I, _I, _I], _I),
@@ -217,6 +224,9 @@ _BINDINGS: dict[str, tuple[list[Any], Any]] = {
     "ms_mem_bus_pop_shm_size": ([_P, _C, _PP], _SZ),
     "ms_transport_send": ([_P, _P, _SZ, _I, _P, _I], _D),
     "ms_transport_recv": ([_P, _P, _SZ, _I, _P, _I, _PSZ, _PD], _I),
+    "ms_transport_wait_event": ([_P, _P, _P], _I),
+    "ms_transport_record_event": ([_P, _P, _P], _I),
+    "ms_transport_sync_stream": ([_P, _P], _I),
     "ms_transport_close": ([_P], None),
     "ms_transport_destroy": ([_P], None),
     # PreemptEdfController
@@ -225,9 +235,13 @@ _BINDINGS: dict[str, tuple[list[Any], Any]] = {
     "ms_edf_set_state": ([_P, _D, _D, _D, _D, _I], None),
     "ms_edf_get_emas": ([_P, _PD, _PD], None),
     "ms_edf_adaptive_chunk_layers": ([_P, _D], _I),
+    "ms_edf_adaptive_chunk_layers_for_width": ([_P, _D, _I], _I),
     "ms_edf_record_layer": ([_P, _D], _D),
     "ms_edf_record_ar_batch": ([_P, _D], _D),
+    "ms_edf_record_ar_batch_width": ([_P, _D, _I], _D),
+    "ms_edf_predicted_ar_step_ms": ([_P, _I], _D),
     "ms_edf_should_yield": ([_P, _D, _D, _D], _I),
+    "ms_edf_should_yield_for_width": ([_P, _D, _D, _D, _I], _I),
     "ms_edf_select_microbatch": ([_P, _D, _PD, _SZ, _I, _PSZ, _PSZ, _PSZ, _PSZ], _I),
     # Unified Deep JSON RPC Entrypoints
     "ms_control_rpc_json": ([_C, _C], _P),
@@ -292,7 +306,11 @@ def resolve_core_so(
         if cand.is_file():
             return cand
 
-    if auto_build and os.environ.get("MORPHSERVE_NO_AUTO_BUILD", "").strip() not in ("1", "true", "yes"):
+    disable_auto = any(
+        os.environ.get(var, "").strip().lower() in ("1", "true", "yes")
+        for var in ("MORPHSERVE_NO_AUTO_BUILD", "MORPHSERVE_DISABLE_AUTO_BUILD")
+    )
+    if auto_build and not disable_auto:
         with _LOAD_LOCK:
             for cand in candidates:
                 if cand.is_file():

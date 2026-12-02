@@ -1082,6 +1082,190 @@ void test_reset_suite_stats_coalesce_and_batch_region_free() {
     MS_EXPECT(st_after.expert_auto_evictions_for_kv == 0);
     MS_EXPECT(st_after.kv_swap_outs_total == 0);
     MS_EXPECT(st_after.kv_swap_ins_total == 0);
+    MS_EXPECT(st_after.kv_swap_in_sessions_total == 0);
+    MS_EXPECT(vmm->shutdown() == 0);
+}
+
+void test_batch_evict_single_sync_and_host_swap_view_and_swap_in_telemetry() {
+    // 1. Batch-Evict VMM (`ADOPT-2`): Evict contiguous & gapped resident ranges during transient alloc.
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 48;  // 6 x 8 MiB
+        cfg.fine_kv_pool_mib = 4;
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const int eid = vmm->expert_register(6, 8, nullptr, 0);
+        MS_EXPECT(eid >= 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 6) == 0);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 6);
+
+        // Create a non-contiguous gap by evicting layer 3: resident = {0,1,2, 4,5}.
+        MS_EXPECT(vmm->expert_evict_layer(eid, 3, nullptr) == 1);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 5);
+
+        // Request 32 MiB transient (4 handles; 1 free -> needs 3 more -> evicts {4,5} + {2}).
+        vmm->scope_begin();
+        void* tr = vmm->transient_alloc(32 * kMiB, nullptr);
+        MS_EXPECT(tr != nullptr);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+        MS_EXPECT(vmm->expert_is_resident(eid, 0) == 1);
+        MS_EXPECT(vmm->expert_is_resident(eid, 1) == 1);
+        MS_EXPECT(vmm->expert_is_resident(eid, 2) == 0);
+        MS_EXPECT(vmm->expert_is_resident(eid, 4) == 0);
+        MS_EXPECT(vmm->expert_is_resident(eid, 5) == 0);
+
+        UnifiedVmmStatsPod st{};
+        vmm->get_stats(&st);
+        MS_EXPECT(st.expert_auto_evictions_for_transient == 3);
+
+        vmm->transient_free(tr, 32 * kMiB, nullptr);
+        MS_EXPECT(vmm->scope_end(nullptr) == 0);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+
+    // 2. `ADOPT-3` (`kv_region_host_swap_view`) + `ADOPT-9` (single-barrier batched swap-in + us stats).
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 16;
+        cfg.fine_kv_pool_mib = 16;
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.kv_vmm_only = false;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = true;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const uint64_t sid = vmm->kv_session_create();
+        std::vector<int32_t> rids;
+        std::vector<size_t> vbytes;
+        for (int i = 0; i < 4; ++i) {
+            const int32_t rid = vmm->kv_region_alloc(4 * kMiB, sid);
+            MS_EXPECT(rid >= 0);
+            const uint64_t va = vmm->kv_region_ensure(rid, 2 * kMiB, nullptr);
+            MS_EXPECT(va != 0);
+            uint8_t* ptr = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+            std::memset(ptr, static_cast<uint8_t>(0x30 + i), 4096);
+            rids.push_back(rid);
+            vbytes.push_back(4096);
+
+            uint64_t hptr = 0;
+            size_t hlen = 0;
+            MS_EXPECT(vmm->kv_region_host_swap_view(rid, &hptr, &hlen) == 1);
+        }
+
+        vmm->kv_session_mark_thinking(sid, rids.data(), vbytes.data(), rids.size(), false, nullptr);
+        const size_t rec = vmm->reclaim_thinking_kv_bytes(8 * kMiB, true, 0, nullptr);
+        MS_EXPECT(rec >= 4 * 2 * kMiB);
+
+        vmm->kv_session_set_pinned(sid, true);
+        for (size_t i = 0; i < rids.size(); ++i) {
+            uint64_t hptr = 0;
+            size_t hlen = 0;
+            MS_EXPECT(vmm->kv_region_host_swap_view(rids[i], &hptr, &hlen) == 0);
+            MS_EXPECT(hptr != 0 && hlen == 4096);
+            const uint8_t* raw = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(hptr));
+            MS_EXPECT(raw[0] == static_cast<uint8_t>(0x30 + i));
+            MS_EXPECT(raw[4095] == static_cast<uint8_t>(0x30 + i));
+        }
+        UnifiedVmmStatsPod st_before_in{};
+        vmm->get_stats(&st_before_in);
+        MS_EXPECT(st_before_in.kv_swap_ins_total == 0);
+        MS_EXPECT(st_before_in.kv_swap_in_sessions_total == 0);
+
+        MS_EXPECT(vmm->kv_session_mark_active(sid, nullptr) == 0);
+        UnifiedVmmStatsPod st_after_in{};
+        vmm->get_stats(&st_after_in);
+        MS_EXPECT(st_after_in.kv_swap_ins_total == 4);
+        MS_EXPECT(st_after_in.kv_swap_in_sessions_total == 1);
+        MS_EXPECT(st_after_in.kv_swap_in_us_total >= 0.0);
+
+        for (size_t i = 0; i < rids.size(); ++i) {
+            const uint8_t* ptr = reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(vmm->kv_region_va(rids[i])));
+            MS_EXPECT(ptr[0] == static_cast<uint8_t>(0x30 + i));
+            MS_EXPECT(ptr[4095] == static_cast<uint8_t>(0x30 + i));
+        }
+
+        MS_EXPECT(vmm->kv_regions_free_batch(rids.data(), rids.size(), nullptr) == 0);
+        vmm->kv_session_destroy(sid);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+}
+
+void test_variable_stride_expert_copaging_and_batch_evict() {
+    // Innovation 5A: Variable-stride expert bank (`[16, 64, 16, 16, 64]` MiB with 16 MiB super handles).
+    TriPoolVMMConfig cfg;
+    cfg.device = 0;
+    cfg.super_pool_mib = 176;  // 11 x 16 MiB handles = exact fit for 16+64+16+16+64 MiB
+    cfg.fine_kv_pool_mib = 4;
+    cfg.super_handle_mib = 16;
+    cfg.transient_va_gib = 1;
+    cfg.kv_va_gib = 1;
+    cfg.allow_overflow = false;
+    cfg.simulated = true;
+    cfg.materialize_sim_va = true;
+
+    const std::vector<size_t> strides_mib = {16, 64, 16, 16, 64};
+    const size_t total_bytes = 176 * kMiB;
+    std::vector<uint8_t> host_mirror(total_bytes, 0);
+    size_t off = 0;
+    for (size_t l = 0; l < strides_mib.size(); ++l) {
+        const size_t sb = strides_mib[l] * kMiB;
+        host_mirror[off] = static_cast<uint8_t>(0xA0 + l);
+        host_mirror[off + sb - 1] = static_cast<uint8_t>(0x50 + l);
+        off += sb;
+    }
+
+    auto vmm = TriPoolVMM::create(cfg);
+    const int eid = vmm->expert_register_variable(
+        static_cast<int>(strides_mib.size()), strides_mib.data(), host_mirror.data(), host_mirror.size());
+    MS_EXPECT(eid >= 0);
+
+    const uint64_t va0 = vmm->expert_va_base(eid);
+    size_t exp_off = 0;
+    for (size_t l = 0; l < strides_mib.size(); ++l) {
+        const size_t sb = strides_mib[l] * kMiB;
+        MS_EXPECT(vmm->expert_layer_stride_bytes_at(eid, static_cast<int>(l)) == sb);
+        MS_EXPECT(vmm->expert_layer_va(eid, static_cast<int>(l)) == va0 + exp_off);
+        exp_off += sb;
+    }
+
+    MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 5) == 0);
+    MS_EXPECT(vmm->expert_resident_count(eid) == 5);
+    UnifiedVmmStatsPod st{};
+    vmm->get_stats(&st);
+    MS_EXPECT(st.super_pool_free_handles == 0);
+    MS_EXPECT(st.expert_mapped_handles_current * st.super_handle_bytes == total_bytes);
+
+    for (size_t l = 0; l < strides_mib.size(); ++l) {
+        const size_t sb = strides_mib[l] * kMiB;
+        const uint8_t* ptr = reinterpret_cast<const uint8_t*>(
+            static_cast<uintptr_t>(vmm->expert_layer_va(eid, static_cast<int>(l))));
+        MS_EXPECT(ptr[0] == static_cast<uint8_t>(0xA0 + l));
+        MS_EXPECT(ptr[sb - 1] == static_cast<uint8_t>(0x50 + l));
+    }
+
+    MS_EXPECT(vmm->expert_evict_range(eid, 2, 5, nullptr) == 3);
+    MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+    vmm->get_stats(&st);
+    MS_EXPECT(st.super_pool_free_handles == 6);
+    MS_EXPECT(st.expert_mapped_handles_current * st.super_handle_bytes == 80 * kMiB);
+
+    vmm->scope_begin();
+    void* p = vmm->transient_alloc(80 * kMiB, nullptr);
+    MS_EXPECT(p != nullptr);
+    MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+    vmm->transient_free(p, 80 * kMiB, nullptr);
+    vmm->scope_end(nullptr);
     MS_EXPECT(vmm->shutdown() == 0);
 }
 
@@ -1099,6 +1283,8 @@ int main() {
     test_transient_bundles_before_expert_evict_and_expert_super_reserve();
     test_prefer_kv_swap_over_expert_evict_and_consistent_kv_budget();
     test_reset_suite_stats_coalesce_and_batch_region_free();
+    test_batch_evict_single_sync_and_host_swap_view_and_swap_in_telemetry();
+    test_variable_stride_expert_copaging_and_batch_evict();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] test_tripool_vmm (" << g_failures << " check(s) failed)\n";

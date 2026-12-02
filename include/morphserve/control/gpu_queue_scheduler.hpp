@@ -19,13 +19,18 @@ struct GpuQueueWaiter {
     int op_priority = 1;           // 0 = control/prep/pack, 1 = DiT/heavy compute
     int bypass_count = 0;
     bool session_slo_intact = true;  // true iff all prior turns in this session met SLO
+    // Innovation 4: strictly causal session progress & state-cost metadata (zero future lookahead).
+    int completed_turns = 0;
+    double sunk_compute_ms = 0.0;
+    int64_t state_bytes = 0;
+    int src_gpu = -1;
 
     nlohmann::json to_json() const;
     static GpuQueueWaiter from_json(const nlohmann::json& j);
 };
 
 struct GpuQueuePolicy {
-    std::string mode = "memory_slack";  // "memory_slack" | "fcfs"
+    std::string mode = "memory_slack";  // "memory_slack" | "session_utility" | "fcfs"
     double max_wait_aging_ms = 45000.0; // hard anti-starvation age threshold
     int max_bypasses = 5;               // max times a waiter may be skipped before promotion
 
@@ -51,8 +56,8 @@ struct GpuQueueStats {
 };
 
 // Shared C++17 per-GPU wait-queue selector (FlashGen-Sched ASPLOS'25-inspired).
-// Used identically by live `cluster_engine.py` (`MemorySlackGpuLock`) and `ClusterSimulator`
-// to eliminate DiT/memory head-of-line blocking under strict 0-OOM & bounded-starvation guards.
+// Used by live `cluster_engine.py` (`MemorySlackGpuLock`) to eliminate DiT/memory
+// head-of-line blocking under strict 0-OOM & bounded-starvation guards.
 class GpuWaitQueueScheduler {
 public:
     explicit GpuWaitQueueScheduler(GpuQueuePolicy policy = GpuQueuePolicy{});

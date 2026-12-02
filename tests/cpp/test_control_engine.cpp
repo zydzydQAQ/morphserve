@@ -1263,8 +1263,8 @@ void test_performance_atlas_3d_and_fallbacks() {
     // Hot-busy tight-MoT migration hysteresis: two hot GPUs (alpha=1.0) with a noisy 400 ms queue delta
     // must NOT ship a 400 MiB KV cache between busy peers, whereas an idle peer or a 3000 ms delta still ships.
     std::map<int, WorkerState> ws_hyst;
-    WorkerState wh0{0, "hybrid", 1.0, 5400.0, 0, 8LL * kGiB, 1, false, 0};
-    WorkerState wh1{1, "hybrid", 1.0, 5000.0, 0, 8LL * kGiB, 1, false, 0};
+    WorkerState wh0{0, "hybrid", 1.0, 5400.0, 0, 8LL * kGiB, 1, false, 0, ""};
+    WorkerState wh1{1, "hybrid", 1.0, 5000.0, 0, 8LL * kGiB, 1, false, 0, ""};
     ws_hyst[0] = wh0;
     ws_hyst[1] = wh1;
     CPTGRequestSpec req_hyst;
@@ -1575,7 +1575,7 @@ void test_commit1_edf_width_router_active_dit_atlas_and_swap_telemetry() {
 
     // 3. `ADOPT-10b` additive BW-drift scaling in `PerformanceAtlas::estimate_morph_stall`.
     const auto atlas = PerformanceAtlas::a100_default();
-    const auto est_slow = atlas.estimate_morph_stall("bagel", 512, 0.5, false, 12446LL * kMiB, 7.0, 287.0);
+    const auto est_slow = atlas.estimate_morph_stall("bagel", 512, 0.5, false, 12446LL * kMiB, 7.0, 287.0, 11.41);
     MS_CHECK(est_slow.exposed_stall_ms >= 0.0 && est_slow.exposed_stall_ms <= est_slow.raw_h2d_ms + 1e-6);
 
     // 4. `ADOPT-9` real `kv_swap_in_mean_ms` / `kv_swap_in_p95_ms` aggregation in `MorphControlEngine`.

@@ -1216,6 +1216,15 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
             def restore_free_super_layers_async(self) -> int:
                 return 0
 
+            def resume_generation_prefetch_async(self, *, pacer: Any = None, rank: int = 0) -> int:
+                missing = max(0, self.num_layers - vmm_c.expert_resident_count(self.expert_id))
+                vmm_c.set_expert_pinned(self.expert_id, True)
+                self._generation_active = True
+                if missing > 0:
+                    self._ensure_expert_headroom(missing)
+                    return vmm_c.prefetch_expert_async(self.expert_id, 0, self.num_layers)
+                return 0
+
         vmm_c = _StubVmm()
         ad_c.vmm = vmm_c  # type: ignore[assignment]
         ad_c.pager = _StubPager(0)  # type: ignore[assignment]

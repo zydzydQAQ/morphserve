@@ -1213,12 +1213,17 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             self.pipeline = load_bagel_pipeline(self.model_dir, device_index=self.cuda_device_index)
 
         lm_cfg = getattr(getattr(self.pipeline.bagel, "config", None), "llm_config", None)
+        lm_mod = getattr(self.pipeline.bagel, "language_model", None)
         self.num_expert_layers = (
             int(lm_cfg.num_hidden_layers)
             if (lm_cfg is not None and hasattr(lm_cfg, "num_hidden_layers"))
-            else len(self.pipeline.bagel.language_model.model.layers)
+            else (len(lm_mod.model.layers) if lm_mod is not None and hasattr(lm_mod, "model") else 0)
         )
-        self.interceptor = BagelExecutionInterceptor.for_pipeline(self.pipeline)
+        self.interceptor = (
+            BagelExecutionInterceptor.for_pipeline(self.pipeline)
+            if (lm_mod is not None and hasattr(lm_mod, "model"))
+            else None
+        )
         self.sched: UnifiedPreemptiveScheduler | None = None
 
         self._img_cache: dict[str, Any] = {}
@@ -1321,9 +1326,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
     def clear_all_speculative_loopback_caches(self, exclude_ctx_ids: Iterable[str] = ()) -> int:
         """Drop all read-only speculative loopback caches (zero KV cost) before reclaiming live KV."""
+        lock = getattr(self, "_ctx_lock", None)
+        store = getattr(self, "_ctx_store", None)
+        if lock is None or not store:
+            return 0
         excl, freed_total = set(exclude_ctx_ids), 0
-        with self._ctx_lock:
-            for cid, sess in self._ctx_store.items():
+        with lock:
+            for cid, sess in store.items():
                 if cid not in excl and getattr(sess, "speculative_loopback", None) is not None:
                     freed_total += sess.clear_speculative_loopback()
                     self._spec_loopback_evictions = int(getattr(self, "_spec_loopback_evictions", 0)) + 1

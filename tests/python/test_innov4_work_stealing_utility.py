@@ -499,7 +499,7 @@ def test_p0_code2_local_steal_compact_gate_kv_reservation_and_oom_fallback(tmp_p
             orig_exec_dit = eng._exec_dit_on_locked_gpu
 
             eng._pick_initial_gpu = lambda *a, **kw: 0  # type: ignore[method-assign]
-            eng._sync_router_telemetry = lambda *a, **kw: None  # type: ignore[method-assign]
+            eng._sync_worker_telemetry = lambda *a, **kw: None  # type: ignore[method-assign]
 
             async def _spy_rpc(rank: int, payload: dict):
                 res = dict(await orig_rpc(rank, payload))

@@ -794,7 +794,7 @@ def _run_check_b_for_resolution(
         num_layers = len(pipeline.bagel.language_model.model.layers)
         main_ctx = bagel_prepare_text_ctx(pipeline, prompt)
         cfg_img_ctx = bagel_prepare_text_ctx(pipeline, prompt)
-        cfg_txt_ctx = {"kv_lens": [0], "ropes": [0], "past_key_values": NaiveCache(num_layers)}
+        cfg_txt_ctx = bagel_prepare_text_ctx(pipeline, "")
 
         def _make_prep(steps_n: int) -> dict[str, Any]:
             sampling = OmniDiffusionSamplingParams(

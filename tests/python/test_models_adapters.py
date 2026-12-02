@@ -2037,87 +2037,72 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
             torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = orig_set_frac  # type: ignore[assignment]
 
-    # 1. Default unconstrained 40 GB MorphServe (`MORPHSERVE_40GB_ARENA2_VAE=1`, `PT_RESERVE_MIB=4608`):
-    #    12,544 MiB super + 6,400 MiB warm fine (6,336 MiB / ~6.19 GiB at live free=24,256 MiB) +
-    #    5,376 MiB PT/NCCL reserve (4,608 PT + 768 NCCL), with Arena-2 scoped VAE always enabled.
+    # 1. Default unconstrained 40 GB MorphServe (`MORPHSERVE_40GB_ARENA2_VAE=0`, elastic Arena-1 KV overflow):
+    #    12,544 MiB super + 4,096 MiB warm fine (4,032 MiB at live free=24,256 MiB) + 7,680 MiB PT/NCCL reserve,
+    #    with elastic `max_pool_mib` up to `free - (nccl + 2,816 MiB)` (~8.0 GiB KV) and pre-1024px overflow release.
     monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
     monkeypatch.delenv("MORPHSERVE_40GB_PT_RESERVE_MIB", raising=False)
     plan_ms, vmm_ms, ad_ms = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
     assert plan_ms["quota_constrained"] is False
     assert plan_ms["super_pool_mib"] == 12544
-    assert plan_ms["fine_kv_pool_mib"] == 6400
-    assert plan_ms["vmm_physical_pool_mib"] == 18944
-    assert plan_ms["pt_reserve_mib"] == 4608
+    assert plan_ms["fine_kv_pool_mib"] == 4096
+    assert plan_ms["vmm_physical_pool_mib"] == 16640
+    assert plan_ms["pt_reserve_mib"] == 6912
     assert plan_ms["nccl_reserve_mib"] == 768
-    assert plan_ms["max_pool_mib"] == pytest.approx(18944.0, abs=1.0)
+    assert plan_ms["max_pool_mib"] == pytest.approx(24320.0 - 768.0 - 2816.0, abs=1.0)
     assert plan_ms["allow_overflow"] is True
-    assert plan_ms["arena2_40gb_scoped_vae"] is True
+    assert plan_ms["arena2_40gb_scoped_vae"] is False
     assert plan_ms["kv_swap_high_watermark"] == 1.0
     assert plan_ms["kv_swap_low_watermark"] == 0.99
     assert plan_ms["kv_swap_min_idle_s"] == 2.0
     assert plan_ms["prefer_kv_swap_over_expert_evict"] is True
     assert vmm_ms["prefer_kv_swap_over_expert_evict"] is True
     assert callable(ad_ms._should_scope_vae_fn)
-    assert ad_ms._should_scope_vae_fn(True) is True
-    assert ad_ms._should_scope_vae_fn(False) is True
 
     plan_ms_live8, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=8)
-    assert plan_ms_live8["fine_kv_pool_mib"] == 6336
-    assert plan_ms_live8["vmm_physical_pool_mib"] == 18880
-    assert plan_ms_live8["pt_reserve_mib"] == 4608
+    assert plan_ms_live8["fine_kv_pool_mib"] == 4032
+    assert plan_ms_live8["vmm_physical_pool_mib"] == 16576
+    assert plan_ms_live8["pt_reserve_mib"] == 6912
     assert plan_ms_live8["nccl_reserve_mib"] == 768
-    assert plan_ms_live8["arena2_40gb_scoped_vae"] is True
-    assert plan_ms_live8["max_pool_mib"] == pytest.approx(18880.0, abs=1.0)
+    assert plan_ms_live8["arena2_40gb_scoped_vae"] is False
+    assert plan_ms_live8["max_pool_mib"] == pytest.approx(24256.0 - 768.0 - 2816.0, abs=1.0)
 
     plan_ms1, _, ad_ms1 = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=1)
     assert plan_ms1["super_pool_mib"] == 12544
-    assert plan_ms1["fine_kv_pool_mib"] == 7104
-    assert plan_ms1["vmm_physical_pool_mib"] == 19648
-    assert plan_ms1["pt_reserve_mib"] == 4608
+    assert plan_ms1["fine_kv_pool_mib"] == 4544
+    assert plan_ms1["vmm_physical_pool_mib"] == 17088
+    assert plan_ms1["pt_reserve_mib"] == 7168
     assert plan_ms1["nccl_reserve_mib"] == 0
-    assert plan_ms1["arena2_40gb_scoped_vae"] is True
-    assert plan_ms1["max_pool_mib"] == pytest.approx(19648.0, abs=1.0)
-    assert ad_ms1._should_scope_vae_fn(True) is True
+    assert plan_ms1["arena2_40gb_scoped_vae"] is False
+    assert plan_ms1["max_pool_mib"] == pytest.approx(24256.0 - 2816.0, abs=1.0)
 
-    # 1a. Verify `MORPHSERVE_40GB_PT_RESERVE_MIB` A/B override and empty-string fallback work cleanly.
+    # 1a. Verify blank env strings preserve elastic defaults cleanly.
+    monkeypatch.setenv("MORPHSERVE_40GB_ARENA2_VAE", "")
+    monkeypatch.setenv("MORPHSERVE_40GB_PT_RESERVE_MIB", "  ")
+    plan_ms_blank, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
+    assert plan_ms_blank["arena2_40gb_scoped_vae"] is False
+    assert plan_ms_blank["pt_reserve_mib"] == 6912
+
+    # 1b. Explicit A/B opt-in (`MORPHSERVE_40GB_ARENA2_VAE=1`): engages 4,608 MiB (or overridden) PT reserve + Arena-2 VAE.
+    monkeypatch.setenv("MORPHSERVE_40GB_ARENA2_VAE", "1")
+    monkeypatch.delenv("MORPHSERVE_40GB_PT_RESERVE_MIB", raising=False)
+    plan_ms_a2, _, ad_ms_a2 = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
+    assert plan_ms_a2["arena2_40gb_scoped_vae"] is True
+    assert plan_ms_a2["pt_reserve_mib"] == 4608
+    assert plan_ms_a2["fine_kv_pool_mib"] == 6400
+    assert plan_ms_a2["vmm_physical_pool_mib"] == 18944
+    assert plan_ms_a2["max_pool_mib"] == pytest.approx(18944.0, abs=1.0)
+    assert ad_ms_a2._should_scope_vae_fn(True) is True
     monkeypatch.setenv("MORPHSERVE_40GB_PT_RESERVE_MIB", "5120")
     plan_ms_ov, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
     assert plan_ms_ov["pt_reserve_mib"] == 5120
     assert plan_ms_ov["fine_kv_pool_mib"] == 5888
     assert plan_ms_ov["vmm_physical_pool_mib"] == 18432
-    assert plan_ms_ov["arena2_40gb_scoped_vae"] is True
-    monkeypatch.setenv("MORPHSERVE_40GB_ARENA2_VAE", "")
-    monkeypatch.setenv("MORPHSERVE_40GB_PT_RESERVE_MIB", "  ")
-    plan_ms_blank, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
-    assert plan_ms_blank["arena2_40gb_scoped_vae"] is True
-    assert plan_ms_blank["pt_reserve_mib"] == 4608
     monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
     monkeypatch.delenv("MORPHSERVE_40GB_PT_RESERVE_MIB", raising=False)
 
-    # 1b. Explicit A/B opt-out (`MORPHSERVE_40GB_ARENA2_VAE=0`): reverts to legacy 6,912/7,168 MiB PT reserve
-    #     and dynamic `_should_scope_vae` 5,632 MiB decode / 3,072 MiB encode thresholds.
-    monkeypatch.setenv("MORPHSERVE_40GB_ARENA2_VAE", "0")
-    plan_ms_leg, _, ad_ms_leg = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
-    assert plan_ms_leg["arena2_40gb_scoped_vae"] is False
-    assert plan_ms_leg["super_pool_mib"] == 12544
-    assert plan_ms_leg["fine_kv_pool_mib"] == 4096
-    assert plan_ms_leg["vmm_physical_pool_mib"] == 16640
-    assert plan_ms_leg["pt_reserve_mib"] == 6912
-    assert plan_ms_leg["nccl_reserve_mib"] == 768
-    assert plan_ms_leg["max_pool_mib"] == pytest.approx(16640.0, abs=1.0)
-
-    plan_ms_leg8, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=8)
-    assert plan_ms_leg8["fine_kv_pool_mib"] == 4032
-    assert plan_ms_leg8["vmm_physical_pool_mib"] == 16576
-    assert plan_ms_leg8["pt_reserve_mib"] == 6912
-
-    plan_ms_leg1, _, ad_ms_leg1 = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=1)
-    assert plan_ms_leg1["fine_kv_pool_mib"] == 4544
-    assert plan_ms_leg1["vmm_physical_pool_mib"] == 17088
-    assert plan_ms_leg1["pt_reserve_mib"] == 7168
-    assert plan_ms_leg1["nccl_reserve_mib"] == 0
-
-    # 1c. Verify `_should_scope_vae` threshold invariants under `MORPHSERVE_40GB_ARENA2_VAE=0` (5,632 MiB decode / 3,072 MiB encode).
+    # 1c. Verify `_should_scope_vae` threshold invariants under elastic 40 GB mode (5,632 MiB decode / 3,072 MiB encode).
+    ad_ms_leg = ad_ms
     assert callable(ad_ms_leg._should_scope_vae_fn)
     orig_mem_info = torch.cuda.mem_get_info
     orig_alloc = torch.cuda.memory_allocated

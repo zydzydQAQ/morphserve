@@ -1039,7 +1039,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 if aligned_m > 0:
                     eff_super_mib = min(eff_super_mib, aligned_m)
                 enable_40gb_arena2_vae = (
-                    ((os.environ.get("MORPHSERVE_40GB_ARENA2_VAE") or "").strip() or "1").lower() in ("1", "true", "yes")
+                    ((os.environ.get("MORPHSERVE_40GB_ARENA2_VAE") or "").strip() or "0").lower() in ("1", "true", "yes")
                     and self.pager is not None
                     and bool(self.policy.use_scoped_vae)
                 )
@@ -1053,7 +1053,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 if self.pager is not None:
                     eff_fine_mib = min(rem_safe, min(8192, max(eff_fine_mib, max(256, (rem_safe // handle_mib) * handle_mib))))
                     init_pool_mib = eff_super_mib + eff_fine_mib
-                    max_pool_b = (init_pool_mib * MIB) if rem_safe <= 8192 else max(init_pool_mib * MIB, avail_drv_b - headroom_b)
+                    if enable_40gb_arena2_vae:
+                        max_pool_b = (init_pool_mib * MIB) if rem_safe <= 8192 else max(init_pool_mib * MIB, avail_drv_b - headroom_b)
+                    else:
+                        # Elastic 40 GB sharing: borrow idle PyTorch headroom for Arena-1 KV during AR/DiT
+                        # (keeping a 2,816 MiB non-VAE PyTorch floor + NCCL) and release overflow before 1024px VAE decode.
+                        elastic_floor_b = (nccl_res + 2816) * MIB
+                        max_pool_b = max(init_pool_mib * MIB, avail_drv_b - elastic_floor_b)
                 else:
                     eff_fine_mib = min(max(eff_fine_mib, 1024), rem_safe)
                     init_pool_mib = eff_super_mib + eff_fine_mib
@@ -2088,7 +2094,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
                     session.drop_cfg_branches()
                     if self.vmm is not None and is_cuda and (int(img_shape[0]) >= 1024 or int(img_shape[1]) >= 1024):
-                        if self.policy.use_scoped_vae:
+                        use_arena2_direct = bool(
+                            self.policy.use_scoped_vae
+                            and (
+                                bool(getattr(self, "_quota_constrained", False))
+                                or bool(self._memory_plan.get("arena2_40gb_scoped_vae", False))
+                            )
+                        )
+                        if use_arena2_direct:
                             self._ensure_scoped_vae_vmm_headroom(6144 * MIB, is_decode=True, exclude_ctx_ids=(ctx_id,))
                             if bool(getattr(self, "_quota_constrained", False)):
                                 self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
@@ -2096,14 +2109,16 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 self._update_hwm()
                                 torch.cuda.empty_cache()
                         else:
-                            is_kv_vmm_unconstrained = bool(getattr(self.policy, "kv_vmm_only", False)) and (not bool(getattr(self, "_quota_constrained", False)))
-                            need_drv = (5632 * MIB) if is_kv_vmm_unconstrained else (5120 * MIB)
+                            is_elastic_unconstrained = (not bool(getattr(self, "_quota_constrained", False))) and (
+                                bool(getattr(self.policy, "kv_vmm_only", False)) or (self.pager is not None)
+                            )
+                            need_drv = (6144 * MIB) if (self.pager is not None and is_elastic_unconstrained) else ((5632 * MIB) if is_elastic_unconstrained else (5120 * MIB))
                             self._ensure_cuda_driver_headroom_for_dit(need_drv, exclude_ctx_ids=(ctx_id,))
-                            if is_kv_vmm_unconstrained:
+                            if is_elastic_unconstrained:
                                 free_drv_now = int(torch.cuda.mem_get_info(self.device)[0])
-                                if free_drv_now < 5632 * MIB:
-                                    self._release_vmm_overflow_to_driver(5632 * MIB - free_drv_now)
-                                    if int(torch.cuda.mem_get_info(self.device)[0]) < 5632 * MIB and self._cuda_unused_reserved_bytes() >= 384 * MIB:
+                                if free_drv_now < need_drv:
+                                    self._release_vmm_overflow_to_driver(need_drv - free_drv_now)
+                                    if int(torch.cuda.mem_get_info(self.device)[0]) < need_drv and self._cuda_unused_reserved_bytes() >= 384 * MIB:
                                         self._update_hwm()
                                         torch.cuda.empty_cache()
 

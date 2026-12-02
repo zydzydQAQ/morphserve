@@ -1162,17 +1162,18 @@ void test_batch_evict_single_sync_and_host_swap_view_and_swap_in_telemetry() {
         MS_EXPECT(vmm->shutdown() == 0);
     }
 
-    // 2. `ADOPT-3` (`kv_region_host_swap_view`) + `ADOPT-9` (single-barrier batched swap-in + us stats).
-    {
+    // 2. `ADOPT-3` (`kv_region_host_swap_view`) + `ADOPT-9` (symmetric single-barrier batched swap-in + us stats
+    //    for both full TriPool-VMM and `kv_vmm_only` / `prism_tetriserve_coloc`).
+    for (const bool kv_only : {false, true}) {
         TriPoolVMMConfig cfg;
         cfg.device = 0;
-        cfg.super_pool_mib = 16;
+        cfg.super_pool_mib = kv_only ? 0 : 16;
         cfg.fine_kv_pool_mib = 16;
         cfg.super_handle_mib = 8;
         cfg.transient_va_gib = 1;
         cfg.kv_va_gib = 1;
         cfg.allow_overflow = false;
-        cfg.kv_vmm_only = false;
+        cfg.kv_vmm_only = kv_only;
         cfg.simulated = true;
         cfg.materialize_sim_va = true;
 

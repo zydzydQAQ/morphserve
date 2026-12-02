@@ -21,6 +21,10 @@ void set_non_morphserve_baseline_defaults(PolicyConfig& cfg, int num_gpus, doubl
     cfg.use_naive_offload = false;
     cfg.kv_vmm_only = false;
     cfg.use_idle_kv_swap = false;
+    cfg.batch_invariant_decode = false;
+    cfg.enable_work_stealing = false;
+    cfg.enable_speculative_loopback = false;
+    cfg.enable_soft_role_affinity = false;
     cfg.preemption_mode = "non_preemptive";
     cfg.cost_model_mode = "legacy_analytical";
     cfg.gpu_queue_mode = "memory_slack";
@@ -118,6 +122,10 @@ void apply_policy_overrides(PolicyConfig& cfg, const nlohmann::json& j) {
         {"use_naive_offload", val_setter(&PolicyConfig::use_naive_offload)},
         {"kv_vmm_only", val_setter(&PolicyConfig::kv_vmm_only)},
         {"use_idle_kv_swap", val_setter(&PolicyConfig::use_idle_kv_swap)},
+        {"batch_invariant_decode", val_setter(&PolicyConfig::batch_invariant_decode)},
+        {"enable_work_stealing", val_setter(&PolicyConfig::enable_work_stealing)},
+        {"enable_speculative_loopback", val_setter(&PolicyConfig::enable_speculative_loopback)},
+        {"enable_soft_role_affinity", val_setter(&PolicyConfig::enable_soft_role_affinity)},
         {"preemption_mode", val_setter(&PolicyConfig::preemption_mode)},
         {"cost_model_mode", val_setter(&PolicyConfig::cost_model_mode)},
         {"gpu_queue_mode", val_setter(&PolicyConfig::gpu_queue_mode)},
@@ -239,6 +247,10 @@ nlohmann::json PolicyConfig::to_json() const {
         {"use_naive_offload", use_naive_offload},
         {"kv_vmm_only", kv_vmm_only},
         {"use_idle_kv_swap", use_idle_kv_swap},
+        {"batch_invariant_decode", batch_invariant_decode},
+        {"enable_work_stealing", enable_work_stealing},
+        {"enable_speculative_loopback", enable_speculative_loopback},
+        {"enable_soft_role_affinity", enable_soft_role_affinity},
         {"preemption_mode", preemption_mode},
         {"cost_model_mode", cost_model_mode},
         {"gpu_queue_mode", gpu_queue_mode},
@@ -349,8 +361,12 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.use_naive_offload = false;
         cfg.kv_vmm_only = false;
         cfg.use_idle_kv_swap = true;
+        cfg.batch_invariant_decode = false;
+        cfg.enable_work_stealing = (cfg.routing_mode == "dual_path");
+        cfg.enable_speculative_loopback = cfg.use_module3_cow_loopback;
+        cfg.enable_soft_role_affinity = false;
         cfg.preemption_mode = (fam == "internvl_u" && is_ivlu_capped) ? "step_preemptive" : "layer_chunk";
-        cfg.cost_model_mode = "pipeline_analytical";
+        cfg.cost_model_mode = "atlas_3d";
         cfg.gpu_queue_mode = "memory_slack";
         cfg.gpu_queue_max_aging_ms = 45000.0;
         cfg.gpu_queue_max_bypasses = 5;
@@ -394,6 +410,16 @@ PolicyConfig PolicyConfig::from_preset(
     }
 
     apply_policy_overrides(cfg, overrides);
+    const bool has_ws_ov =
+        has_ov && overrides.contains("enable_work_stealing") && !overrides["enable_work_stealing"].is_null();
+    if (!has_ws_ov && cfg.routing_mode != "dual_path") {
+        cfg.enable_work_stealing = false;
+    }
+    const bool has_spec_ov = has_ov && overrides.contains("enable_speculative_loopback") &&
+                             !overrides["enable_speculative_loopback"].is_null();
+    if (!has_spec_ov && !cfg.use_module3_cow_loopback) {
+        cfg.enable_speculative_loopback = false;
+    }
     return cfg;
 }
 
@@ -411,9 +437,9 @@ std::vector<std::pair<std::string, PolicyConfig>> build_ablation_configs(
         {"full_morphserve", full},
         make_variant("no_m1_tripool_vmm", [](PolicyConfig& c) { c.use_tripool_vmm = false; c.use_expert_pager = false; }),
         make_variant("no_m1_scoped_vae", [](PolicyConfig& c) { c.use_scoped_vae = false; }),
-        make_variant("no_m2_dual_path", [](PolicyConfig& c) { c.routing_mode = "sticky_least_loaded"; }),
+        make_variant("no_m2_dual_path", [](PolicyConfig& c) { c.routing_mode = "sticky_least_loaded"; c.enable_work_stealing = false; }),
         make_variant("no_m2_pacer_numa", [](PolicyConfig& c) { c.use_h2d_pacer = false; c.use_shared_numa_mirror = false; }),
-        make_variant("no_m3_cow_loopback", [](PolicyConfig& c) { c.use_module3_cow_loopback = false; }),
+        make_variant("no_m3_cow_loopback", [](PolicyConfig& c) { c.use_module3_cow_loopback = false; c.enable_speculative_loopback = false; }),
         make_variant("no_m4_layer_chunk", [](PolicyConfig& c) { c.preemption_mode = "non_preemptive"; }),
         make_variant("no_queue_sched", [](PolicyConfig& c) { c.gpu_queue_mode = "fcfs"; }),
     };

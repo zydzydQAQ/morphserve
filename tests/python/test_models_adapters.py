@@ -2103,11 +2103,12 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
         torch.cuda.memory_allocated = orig_alloc  # type: ignore[assignment]
         torch.cuda.memory_reserved = orig_res  # type: ignore[assignment]
 
-    # 2. Unconstrained 40 GB Prism+TetriServe (`kv_vmm_only`): symmetric 4,096 MiB warm fine floor.
+    # 2. Unconstrained 40 GB Prism+TetriServe (`kv_vmm_only`): dynamic 512 MiB fine floor (no eager 4 GiB pin).
     plan_prism, vmm_prism, _ = _run_plan("prism_tetriserve_coloc", with_pager=False, free_mib=11800)
     assert plan_prism["quota_constrained"] is False
     assert plan_prism["super_pool_mib"] == 0
-    assert plan_prism["fine_kv_pool_mib"] == 4096
+    assert plan_prism["fine_kv_pool_mib"] == 512
+    assert plan_prism["vmm_physical_pool_mib"] == 512
     assert plan_prism["pt_reserve_mib"] == 6656
     assert plan_prism["allow_overflow"] is True
     assert plan_prism["prefer_kv_swap_over_expert_evict"] is False
@@ -5270,3 +5271,74 @@ def test_causal_priority_release_ctx_and_dit_oom_preempt_requeue_pure_python() -
     except MemoryError:
         pass
     assert freed_before_drain == [True]
+
+
+def test_prism_kv_vmm_only_pre_vae_1024px_releases_overflow_and_defrags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-Code-4: Unconstrained `kv_vmm_only` releases idle VMM overflow & defrags PyTorch before 1024px `vae.decode`."""
+    torch = pytest.importorskip("torch")
+
+    MIB = 1024**2
+    pipe, cache_cls = _build_bagel_stub(torch)
+    pol = EnginePolicyConfig.from_preset(
+        "prism_tetriserve_coloc",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        preemption_mode="non_preemptive",
+    )
+    pol.kv_vmm_only = True
+    pol.use_scoped_vae = False
+    adapter = BagelCPTGAdapter(
+        rank=0,
+        policy=pol,
+        bench_root=tmp_path,
+        pipeline=pipe,
+        naive_cache_cls=cache_cls,
+        device=torch.device("cpu"),
+    )
+    try:
+        adapter.bind_runtime_resources()
+        adapter.prepare_turn("p0", {"prompt": "hi res scene", "prepare_for_dit": True})
+
+        overflow_calls: list[int] = []
+        empty_cache_calls: list[int] = []
+        headroom_calls: list[int] = []
+
+        class _StubVmm:
+            allow_overflow = True
+
+            def stats_dict(self) -> dict[str, Any]:
+                return {"pool_total_bytes": 2048 * MIB, "pool_free_bytes": 1024 * MIB}
+
+            def release_free_overflow_bytes(self, target: int = 0) -> int:
+                overflow_calls.append(int(target))
+                return 0
+
+        adapter.vmm = _StubVmm()
+        adapter._quota_constrained = False
+        adapter._is_cuda_device = lambda: True  # type: ignore[method-assign]
+        adapter._ensure_cuda_driver_headroom_for_dit = lambda needed, **kw: headroom_calls.append(int(needed)) or 0  # type: ignore[method-assign]
+        adapter._cuda_unused_reserved_bytes = lambda: 512 * MIB  # type: ignore[method-assign]
+        adapter._update_hwm = lambda: None  # type: ignore[method-assign]
+        adapter.reported_kv_free_bytes = lambda: 4096 * MIB  # type: ignore[method-assign]
+
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (3072 * MIB, 40442 * MIB))
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_cache_calls.append(1))
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda _dev=None: SimpleNamespace(synchronize=lambda: None))
+        monkeypatch.setattr(
+            torch.cuda,
+            "Event",
+            lambda enable_timing=True: SimpleNamespace(record=lambda _s=None: None, elapsed_time=lambda _o: 1.0),
+        )
+        monkeypatch.setattr(torch, "autocast", lambda *a, **kw: SimpleNamespace(__enter__=lambda s: None, __exit__=lambda s, *e: None))
+
+        res = adapter.generate_dit("p0", {"height": 1024, "width": 1024, "dit_steps": 1, "prompt": "hi res scene"})
+        assert res["status"] == "ok"
+        assert headroom_calls == [5632 * MIB]
+        assert overflow_calls[-1] == (5632 - 3072) * MIB
+        assert len(empty_cache_calls) >= 1
+    finally:
+        adapter.vmm = None
+        adapter._is_cuda_device = lambda: False  # type: ignore[method-assign]
+        adapter.close()

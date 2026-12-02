@@ -141,17 +141,95 @@ def compact_report_dict(
     return d
 
 
+def _evaluate_turn_record_slo_fallback(
+    tr: dict[str, Any],
+    *,
+    prev_dit_height: int,
+    policy: EnginePolicyConfig | None,
+) -> tuple[bool, int]:
+    """Evaluate single turn record SLO for phase breakdown (prefers explicit `slo_met`, else canonical thresholds)."""
+    plan = str(tr.get("modality_plan") or "")
+    has_ar = plan in ("ar_only", "cot_then_dit") or (tr.get("ar_ttft_ms") is not None)
+    has_dit = plan in ("dit_t2i", "dit_edit", "cot_then_dit") or (tr.get("dit_ms") is not None)
+    next_h = (int(tr.get("height") or 0) or 512) if has_dit else prev_dit_height
+    if tr.get("status", "ok") != "ok":
+        return False, next_h
+
+    if "slo_met" in tr and tr["slo_met"] is not None:
+        return bool(tr["slo_met"]), next_h
+    if "turn_slo_met" in tr and tr["turn_slo_met"] is not None:
+        return bool(tr["turn_slo_met"]), next_h
+
+    if policy is not None:
+        tpot_mode = str(getattr(policy, "ar_tpot_slo_mode", "turn_p95"))
+        tpot_cap = float(getattr(policy, "ar_tpot_slo_ms", 101.4))
+        ar_ttft_fn = policy.ar_ttft_slo_for
+        dit_slo_fn = policy.dit_turn_slo_for
+        default_steps = 16 if getattr(policy, "model_family", "bagel") == "internvl_u" else 20
+    else:
+        from morphserve.router.topology import default_operator_profile
+
+        prof = default_operator_profile()
+        tpot_mode = "turn_p95"
+        tpot_cap = float(prof.slo_thresholds_ms(k=2.0, model_family="bagel")["ar_tpot_slo_ms"])
+        ar_ttft_fn = lambda has_image, num_images=0, image_res=512: prof.ar_ttft_slo_for(
+            has_image=has_image, num_images=num_images, image_res=image_res, k=2.0, model_family="bagel"
+        )
+        dit_slo_fn = lambda height, steps=20: prof.dit_turn_slo_ms(
+            height=height, k=3.0, model_family="bagel", steps=steps
+        )
+        default_steps = 20
+
+    ar_ok = True
+    if has_ar:
+        has_img = bool(tr.get("has_image", False))
+        n_imgs = int(tr.get("num_images", 1 if has_img else 0) or 0)
+        img_res = int(tr.get("image_res") or 0) or prev_dit_height or 512
+        ttft_cap = float(ar_ttft_fn(has_image=has_img, num_images=n_imgs, image_res=img_res))
+        ttft_val = float(tr.get("ar_ttft_ms") or 0.0)
+        tpot_ok = True
+        raw_tpots = tr.get("ar_tpots_ms")
+        if isinstance(raw_tpots, Sequence) and raw_tpots:
+            tp = [float(x) for x in raw_tpots]
+            if tpot_mode == "turn_mean":
+                tpot_ok = (sum(tp) / float(len(tp))) <= tpot_cap
+            elif tpot_mode in ("token_max", "strict_max"):
+                tpot_ok = max(tp) <= tpot_cap
+            else:
+                tpot_ok = _pct(tp, 95.0) <= tpot_cap
+        elif tpot_mode == "turn_mean" and tr.get("ar_tpot_mean_ms") is not None:
+            tpot_ok = float(tr["ar_tpot_mean_ms"]) <= tpot_cap
+        elif tpot_mode in ("token_max", "strict_max") and tr.get("ar_tpot_strict_max_ms") is not None:
+            tpot_ok = float(tr["ar_tpot_strict_max_ms"]) <= tpot_cap
+        elif tr.get("ar_tpot_p95_ms") is not None:
+            tpot_ok = float(tr["ar_tpot_p95_ms"]) <= tpot_cap
+        ar_ok = (ttft_val <= ttft_cap) and tpot_ok
+
+    dit_ok = True
+    if has_dit:
+        h = int(tr.get("height") or 0) or 512
+        st = int(tr.get("dit_steps") or 0) or default_steps
+        dit_val = float(tr.get("dit_ms") or 0.0)
+        dit_ok = dit_val <= float(dit_slo_fn(h, st))
+
+    return bool(ar_ok and dit_ok), next_h
+
+
 def compute_phase_breakdown(
     sessions: Sequence[dict[str, Any]],
     suite_sessions: Sequence[InterleavedSession] | None = None,
+    *,
+    policy: EnginePolicyConfig | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Aggregate per-phase metrics across a continuous online modality phase-shift run."""
     phase_by_sid: dict[str, str] = {}
+    suite_turns_by_sid: dict[str, int] = {}
     phase_order: list[str] = []
     if suite_sessions is not None:
         for s in suite_sessions:
             pl = s.phase_label or "unlabeled"
             phase_by_sid[s.session_id] = pl
+            suite_turns_by_sid[s.session_id] = len(s.turns)
             if pl not in phase_order:
                 phase_order.append(pl)
 
@@ -173,12 +251,31 @@ def compute_phase_breakdown(
         tpots = [float(v) for r in ok for v in r.get("ar_tpots_ms", [])]
         dits = [float(v) for r in ok for v in r.get("dit_turns_ms", [])]
         denom = max(1, n_tot)
+        phase_planned_turns = 0
+        phase_ok_turns = 0
+        for r in rows:
+            recs = r.get("turn_records") or ()
+            raw_planned = int(r.get("planned_turns") or 0) or suite_turns_by_sid.get(str(r.get("session_id", "")), 0)
+            if recs:
+                phase_planned_turns += max(len(recs), raw_planned)
+                prev_h = 0
+                for tr in recs:
+                    if isinstance(tr, dict):
+                        t_ok, prev_h = _evaluate_turn_record_slo_fallback(tr, prev_dit_height=prev_h, policy=policy)
+                        if t_ok:
+                            phase_ok_turns += 1
+            else:
+                n_pl = max(1, raw_planned)
+                phase_planned_turns += n_pl
+                if r.get("status") == "ok" and bool(r.get("joint_slo_met")):
+                    phase_ok_turns += n_pl
         breakdown[pl] = {
             "total_sessions": n_tot,
             "completed_sessions": len(ok),
             "oom_sessions": sum(1 for r in rows if r.get("status") == "oom"),
             "error_sessions": sum(1 for r in rows if r.get("status") == "error"),
             "survival_rate_pct": round(100.0 * len(ok) / denom, 1),
+            "turn_slo_attainment_pct": round(100.0 * phase_ok_turns / max(1, phase_planned_turns), 1),
             "joint_slo_attainment_pct": round(100.0 * sum(1 for r in ok if r.get("joint_slo_met")) / denom, 1),
             "ar_slo_attainment_pct": round(100.0 * sum(1 for r in ok if r.get("ar_slo_met")) / denom, 1),
             "dit_slo_attainment_pct": round(100.0 * sum(1 for r in ok if r.get("dit_slo_met")) / denom, 1),

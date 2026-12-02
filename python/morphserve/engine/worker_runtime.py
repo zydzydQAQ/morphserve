@@ -247,9 +247,8 @@ class WorkerRuntime:
             msg = dict(msg, _worker_recv_s=time.perf_counter())
         if op == "EXEC_AR_PREEMPT":
             self.ar_preempt_q.put(msg)
-            # `ADOPT-6` + C3 parity: immediate condition wakeup for M4 `layer_chunk`.
-            if getattr(self.policy, "preemption_mode", "layer_chunk") == "layer_chunk":
-                self._notify_main_wake()
+            # Immediate condition wakeup for all preemptive modes (symmetric across baselines & MorphServe).
+            self._notify_main_wake()
         elif op in _XFER_OPS:
             self.xfer_cmd_q.put(msg)
             if not self._xfer_thread_running:
@@ -876,8 +875,7 @@ class WorkerRuntime:
                             for leftover in pending_inflight:
                                 self.ar_preempt_q.put(leftover)
                             pending_inflight.clear()
-                            if getattr(self.policy, "preemption_mode", "layer_chunk") == "layer_chunk":
-                                self._notify_main_wake()
+                            self._notify_main_wake()
                         gc.collect()
                         _clear_cuda_cache_if_present()
                         raise

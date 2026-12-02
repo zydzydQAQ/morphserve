@@ -275,9 +275,10 @@ def test_soft_role_affinity_balanced_half_nodes_and_elastic_hysteresis():
 
 
 def test_soft_role_c3_fairness_gate_and_worker_state_json_roundtrip(monkeypatch):
+    monkeypatch.delenv("MORPHSERVE_SOFT_ROLE_AFFINITY", raising=False)
     monkeypatch.delenv("MORPHSERVE_ENABLE_SOFT_ROLE_AFFINITY", raising=False)
 
-    # Constrained InternVL-U MorphServe `dual_path` -> enabled!
+    # Constrained InternVL-U MorphServe `dual_path` -> OFF by default (`enable_soft_role_affinity=False`)!
     p_constrained = EnginePolicyConfig(
         policy_name="morphserve",
         model_family="internvl_u",
@@ -285,21 +286,37 @@ def test_soft_role_c3_fairness_gate_and_worker_state_json_roundtrip(monkeypatch)
         num_gpus=8,
         gpu_memory_quota_mib=12288.0,
     )
-    assert MorphServeClusterEngine._soft_role_affinity_enabled(p_constrained) is True
+    assert MorphServeClusterEngine._soft_role_affinity_enabled(p_constrained) is False
 
-    # Unconstrained 40 GB InternVL-U -> disabled (Regime A keeps both VLM & Decoder resident!)
+    # Explicit policy flag `enable_soft_role_affinity=True` enables it for constrained `bridge_mllm_dit` + `dual_path`
+    p_constrained_on = EnginePolicyConfig(
+        policy_name="morphserve",
+        model_family="internvl_u",
+        routing_mode="dual_path",
+        num_gpus=8,
+        gpu_memory_quota_mib=12288.0,
+        enable_soft_role_affinity=True,
+    )
+    assert MorphServeClusterEngine._soft_role_affinity_enabled(p_constrained_on) is True
+
+    # Unconstrained 40 GB InternVL-U -> disabled even when flag is True (Regime A keeps both VLM & Decoder resident!)
     p_unconstrained = EnginePolicyConfig(
-        policy_name="morphserve", model_family="internvl_u", routing_mode="dual_path", num_gpus=8
+        policy_name="morphserve",
+        model_family="internvl_u",
+        routing_mode="dual_path",
+        num_gpus=8,
+        enable_soft_role_affinity=True,
     )
     assert MorphServeClusterEngine._soft_role_affinity_enabled(p_unconstrained) is False
 
-    # BAGEL tight_mot -> disabled
+    # BAGEL tight_mot -> disabled even when flag is True
     p_bagel = EnginePolicyConfig(
         policy_name="morphserve",
         model_family="bagel",
         routing_mode="dual_path",
         num_gpus=8,
         gpu_memory_quota_mib=35840.0,
+        enable_soft_role_affinity=True,
     )
     assert MorphServeClusterEngine._soft_role_affinity_enabled(p_bagel) is False
 
@@ -311,12 +328,16 @@ def test_soft_role_c3_fairness_gate_and_worker_state_json_roundtrip(monkeypatch)
             routing_mode=mode,
             num_gpus=8,
             gpu_memory_quota_mib=12288.0,
+            enable_soft_role_affinity=True,
         )
         assert MorphServeClusterEngine._soft_role_affinity_enabled(p_base) is False
 
-    # Env A/B disable switch
-    monkeypatch.setenv("MORPHSERVE_ENABLE_SOFT_ROLE_AFFINITY", "0")
-    assert MorphServeClusterEngine._soft_role_affinity_enabled(p_constrained) is False
+    # Env override cleanly enables/disables for unit tests & A/B sweeps
+    monkeypatch.setenv("MORPHSERVE_SOFT_ROLE_AFFINITY", "1")
+    assert MorphServeClusterEngine._soft_role_affinity_enabled(p_constrained) is True
+    assert MorphServeClusterEngine._soft_role_affinity_enabled(p_unconstrained) is False
+    monkeypatch.setenv("MORPHSERVE_SOFT_ROLE_AFFINITY", "0")
+    assert MorphServeClusterEngine._soft_role_affinity_enabled(p_constrained_on) is False
 
     # WorkerState JSON round-trip preserves `soft_role` cleanly
     ws = WorkerState(gpu_id=0, role="hybrid", expert_alpha=0.0, soft_role="vlm")

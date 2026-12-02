@@ -252,14 +252,25 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
     def _kv_recompute_enabled(self) -> bool:
         return str(getattr(self.policy, "kv_eviction_mode", "swap")).strip().lower() == "recompute"
 
+    def _is_policy_or_runtime_quota_constrained(self) -> bool:
+        if bool(getattr(self, "_quota_constrained", False)):
+            return True
+        raw_q = getattr(self.policy, "gpu_memory_quota_mib", None)
+        if raw_q is not None and float(raw_q) > 0.0:
+            return True
+        raw_f = getattr(self.policy, "gpu_memory_fraction", None)
+        return raw_f is not None and float(raw_f) < 0.999
+
     def _speculative_loopback_enabled(self) -> bool:
-        """Gate Innovation 3 strictly to MorphServe `dual_path` + `use_module3_cow_loopback` (C3 fairness)."""
+        """Gate Innovation 3 strictly to unconstrained MorphServe `dual_path` + `use_module3_cow_loopback` (C3 fairness)."""
         if getattr(self.policy, "routing_mode", "") != "dual_path" or not bool(getattr(self.policy, "use_module3_cow_loopback", False)):
             return False
-        explicit = getattr(self.policy, "enable_speculative_loopback", None)
-        if explicit is not None:
-            return bool(explicit)
-        return os.environ.get("MORPHSERVE_SPECULATIVE_LOOPBACK", "1").strip().lower() not in ("0", "false", "no")
+        if self._is_policy_or_runtime_quota_constrained():
+            return False
+        raw_env = os.environ.get("MORPHSERVE_SPECULATIVE_LOOPBACK")
+        if raw_env is not None and raw_env.strip() != "":
+            return raw_env.strip().lower() not in ("0", "false", "no", "off")
+        return bool(getattr(self.policy, "enable_speculative_loopback", False))
 
     def clear_all_speculative_loopback_caches(self, exclude_ctx_ids: Iterable[str] = ()) -> int:
         """Drop all read-only speculative loopback caches (zero KV cost) before reclaiming live KV."""
@@ -326,26 +337,36 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         to_dev = lambda d: {k: (v.to(self.device) if (torch.is_tensor(v) and v.device != self.device) else v) for k, v in d.items()}
         try:
             with torch.inference_mode():
-                vi_base, _, _ = prepare_vae_images_gpu(self.pipeline.bagel, [img_dev], [0], [0], self.pipeline.new_token_ids)
-                vi_base = to_dev(vi_base)
-                vae_n_tok = int(vi_base["packed_seqlens"][0].item())
-                if _aborted():
-                    return {"status": "aborted"}
-
+                skip_vae_scoped = bool(
+                    self.pager is not None
+                    and self._should_scope_vae_fn is not None
+                    and self._should_scope_vae_fn(False)
+                )
+                vi_base: dict[str, Any] | None = None
+                vae_n_tok = 0
                 vae_latent = None
-                vae_mod = getattr(self.pipeline, "vae", None)
-                if vae_mod is not None and callable(getattr(vae_mod, "encode", None)):
-                    vae_seed = 10007 + rope0
-                    torch.manual_seed(vae_seed)
-                    if torch.cuda.is_available():
-                        torch.cuda.manual_seed_all(vae_seed)
-                    try:
-                        with torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
-                            vae_latent = vae_mod.encode(vi_base["padded_images"])
-                    except Exception:
-                        vae_latent = None
-                if _aborted():
-                    return {"status": "aborted"}
+                if not skip_vae_scoped:
+                    vi_base, _, _ = prepare_vae_images_gpu(self.pipeline.bagel, [img_dev], [0], [0], self.pipeline.new_token_ids)
+                    vi_base = to_dev(vi_base)
+                    vae_n_tok = int(vi_base["packed_seqlens"][0].item())
+                    if _aborted():
+                        return {"status": "aborted"}
+
+                    vae_mod = getattr(self.pipeline, "vae", None)
+                    if vae_mod is not None and callable(getattr(vae_mod, "encode", None)):
+                        vae_seed = 10007 + rope0
+                        fork_devices = [self.device] if is_cuda else []
+                        with torch.random.fork_rng(devices=fork_devices):
+                            torch.manual_seed(vae_seed)
+                            if is_cuda:
+                                torch.cuda.manual_seed(vae_seed)
+                            try:
+                                with torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
+                                    vae_latent = vae_mod.encode(vi_base["padded_images"])
+                            except Exception:
+                                vae_latent = None
+                    if _aborted():
+                        return {"status": "aborted"}
 
                 vti_base, _, _ = prepare_vit_images_gpu(self.pipeline.bagel, self.pipeline.image_processor, [img_dev], [0], [0], self.pipeline.new_token_ids)
                 vti_base = to_dev(vti_base)
@@ -1032,7 +1053,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     init_pool_mib = eff_super_mib + eff_fine_mib
                     max_pool_b = (init_pool_mib * MIB) if rem_safe <= 8192 else max(init_pool_mib * MIB, avail_drv_b - headroom_b)
                 else:
-                    eff_fine_mib = min(max(eff_fine_mib, 4096), rem_safe)
+                    eff_fine_mib = min(max(eff_fine_mib, 512), rem_safe)
                     init_pool_mib = eff_super_mib + eff_fine_mib
                     max_pool_b = max(init_pool_mib * MIB, avail_drv_b - headroom_b)
                 eff_kv_high_wm, eff_kv_low_wm, eff_kv_min_idle_s, eff_prefer_kv_swap = 1.0, 0.99, 2.0, bool(self.pager is not None)
@@ -2035,7 +2056,16 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 self._update_hwm()
                                 torch.cuda.empty_cache()
                         else:
-                            self._ensure_cuda_driver_headroom_for_dit(5120 * MIB, exclude_ctx_ids=(ctx_id,))
+                            is_kv_vmm_unconstrained = bool(getattr(self.policy, "kv_vmm_only", False)) and (not bool(getattr(self, "_quota_constrained", False)))
+                            need_drv = (5632 * MIB) if is_kv_vmm_unconstrained else (5120 * MIB)
+                            self._ensure_cuda_driver_headroom_for_dit(need_drv, exclude_ctx_ids=(ctx_id,))
+                            if is_kv_vmm_unconstrained:
+                                free_drv_now = int(torch.cuda.mem_get_info(self.device)[0])
+                                if free_drv_now < 5632 * MIB:
+                                    self._release_vmm_overflow_to_driver(5632 * MIB - free_drv_now)
+                                    if int(torch.cuda.mem_get_info(self.device)[0]) < 5632 * MIB and self._cuda_unused_reserved_bytes() >= 384 * MIB:
+                                        self._update_hwm()
+                                        torch.cuda.empty_cache()
 
                     for vae_attempt in range(3):
                         try:

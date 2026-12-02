@@ -26,6 +26,8 @@ public:
         std::optional<double> gpu_memory_fraction = std::nullopt,
         std::optional<double> gpu_memory_quota_mib = std::nullopt);
 
+    static double internvlu_quota_cuda_reserve_mib(int num_gpus, bool use_tripool_vmm = false) noexcept;
+
     static std::pair<nlohmann::json, nlohmann::json> compute_internvlu_quota_overrides(
         const std::string& policy_name,
         int num_gpus,

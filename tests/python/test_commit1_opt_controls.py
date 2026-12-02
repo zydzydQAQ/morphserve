@@ -204,30 +204,50 @@ def test_adopt1_fast_main_q_priority_and_no_shutdown_overtake() -> None:
 
 
 def test_adopt6_condition_wakeup_eliminates_20ms_blind_spot() -> None:
-    """`ADOPT-6`: Idle `serve_forever()` wakes immediately (<15 ms) on `EXEC_AR_PREEMPT` in `layer_chunk`."""
-    acks: list[dict[str, Any]] = []
-    done = threading.Event()
+    """`ADOPT-6` + P0-Code-1: Idle `serve_forever()` wakes immediately (<15 ms) on `EXEC_AR_PREEMPT` across ALL preemption modes."""
+    for pre_mode in ("layer_chunk", "step_preemptive"):
+        acks: list[dict[str, Any]] = []
+        done = threading.Event()
 
-    def _sink(ack: dict[str, Any]) -> None:
-        acks.append(ack)
-        if ack.get("cmd_id") == "wake_pre":
-            done.set()
+        def _sink(ack: dict[str, Any]) -> None:
+            acks.append(ack)
+            if ack.get("cmd_id") == "wake_pre":
+                done.set()
 
-    adapter = _FakeAdapter()
-    pol = SimpleNamespace(preemption_mode="layer_chunk", routing_mode="dual_path", cptg_architecture="tight_mot")
-    rt = WorkerRuntime(rank=0, policy=pol, adapter=adapter, peer_mesh=None, ack_sink=_sink)
-    thr = threading.Thread(target=rt.serve_forever, daemon=True)
-    thr.start()
-    try:
-        time.sleep(0.03)
-        t0 = time.perf_counter()
-        rt.enqueue_command({"op": "EXEC_AR_PREEMPT", "cmd_id": "wake_pre", "ctx_id": "c_wake"})
-        assert done.wait(timeout=0.5)
-        wake_ms = (time.perf_counter() - t0) * 1000.0
-        assert wake_ms < 15.0, f"expected immediate wake (<15ms), got {wake_ms:.2f}ms"
-    finally:
-        rt.enqueue_command({"op": "SHUTDOWN", "cmd_id": "sd_wake"})
-        thr.join(timeout=2.0)
+        adapter = _FakeAdapter()
+        pol = SimpleNamespace(preemption_mode=pre_mode, routing_mode="dual_path", cptg_architecture="tight_mot")
+        rt = WorkerRuntime(rank=0, policy=pol, adapter=adapter, peer_mesh=None, ack_sink=_sink)
+        thr = threading.Thread(target=rt.serve_forever, daemon=True)
+        thr.start()
+        try:
+            time.sleep(0.03)
+            t0 = time.perf_counter()
+            rt.enqueue_command({"op": "EXEC_AR_PREEMPT", "cmd_id": "wake_pre", "ctx_id": "c_wake"})
+            assert done.wait(timeout=0.5)
+            wake_ms = (time.perf_counter() - t0) * 1000.0
+            assert wake_ms < 15.0, f"expected immediate wake (<15ms) for {pre_mode}, got {wake_ms:.2f}ms"
+        finally:
+            rt.enqueue_command({"op": "SHUTDOWN", "cmd_id": "sd_wake"})
+            thr.join(timeout=2.0)
+
+    # DiT-OOM bystander requeue must also wake unconditionally in `step_preemptive`.
+    wake_calls = 0
+    adapter_oom = _FakeAdapter(dit_oom=True)
+    pol_step = SimpleNamespace(preemption_mode="step_preemptive", routing_mode="sticky_least_loaded", cptg_architecture="tight_mot")
+    rt_step = WorkerRuntime(rank=0, policy=pol_step, adapter=adapter_oom, peer_mesh=None, ack_sink=lambda _: None)
+    orig_wake = rt_step._notify_main_wake
+
+    def _spy_wake() -> None:
+        nonlocal wake_calls
+        wake_calls += 1
+        orig_wake()
+
+    rt_step._notify_main_wake = _spy_wake  # type: ignore[method-assign]
+    rt_step.enqueue_command({"op": "EXEC_DIT", "cmd_id": "dit_oom_step", "ctx_id": "c_dit"})
+    rt_step.enqueue_command({"op": "EXEC_AR_PREEMPT", "cmd_id": "bystander_step", "ctx_id": "c_ar"})
+    wake_calls = 0
+    rt_step._dispatch_main_cmd(rt_step.main_cmd_q.get_nowait())
+    assert wake_calls >= 1
 
 
 def test_adopt7_dit_oom_requeues_innocent_ar_cmds_without_collateral_kill() -> None:

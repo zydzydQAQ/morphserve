@@ -278,6 +278,28 @@ def test_c3_fairness_gate_blocks_frozen_baselines(monkeypatch):
     p_ms = EnginePolicyConfig(policy_name="morphserve", routing_mode="dual_path", use_module3_cow_loopback=True)
     assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms) is True
 
+    # Policy flag `enable_speculative_loopback=False` cleanly disables Innovation 3
+    p_ms_off = EnginePolicyConfig(
+        policy_name="morphserve",
+        routing_mode="dual_path",
+        use_module3_cow_loopback=True,
+        enable_speculative_loopback=False,
+    )
+    assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms_off) is False
+
+    # Quota-constrained (e.g. 35 GiB BAGEL) disables speculative loopback cleanly on BOTH engine & adapter!
+    p_ms_quota = EnginePolicyConfig(
+        policy_name="morphserve",
+        routing_mode="dual_path",
+        use_module3_cow_loopback=True,
+        gpu_memory_quota_mib=35840.0,
+    )
+    assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms_quota) is False
+    ad_q = object.__new__(BagelCPTGAdapter)
+    ad_q.policy = p_ms_quota
+    ad_q._quota_constrained = True
+    assert ad_q._speculative_loopback_enabled() is False
+
     # Frozen baselines MUST stay disabled (C3 parity)
     for mode in ("sticky_least_loaded", "twostage_shm", "static_nccl_fission"):
         p_base = EnginePolicyConfig(policy_name=mode, routing_mode=mode, use_module3_cow_loopback=True)
@@ -291,9 +313,13 @@ def test_c3_fairness_gate_blocks_frozen_baselines(monkeypatch):
     )
     assert MorphServeClusterEngine._speculative_loopback_enabled(p_bridge) is False
 
-    # Env override cleanly disables Innovation 3 for A/B testing
+    # Env override cleanly toggles Innovation 3 for A/B testing (while quota stays disabled)
     monkeypatch.setenv("MORPHSERVE_SPECULATIVE_LOOPBACK", "0")
     assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms) is False
+    monkeypatch.setenv("MORPHSERVE_SPECULATIVE_LOOPBACK", "1")
+    assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms_off) is True
+    assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms_quota) is False
+    assert ad_q._speculative_loopback_enabled() is False
 
 
 def test_torch_optional_end_to_end_vae_vit_exact_order(monkeypatch):
@@ -411,3 +437,26 @@ def test_torch_optional_end_to_end_vae_vit_exact_order(monkeypatch):
     assert ops_log == ["vit:(256, 1):9"]
     assert vqa_ctx["past_key_values"].key_cache[0] is None
     assert vqa_ctx["past_key_values"].value_cache[0] is not None
+
+    # 4) RNG isolation (`fork_rng`): speculative prewarm MUST NOT mutate global CPU RNG state!
+    sess.clear_speculative_loopback()
+    torch.manual_seed(424242)
+    expected_next = torch.randn(4)
+    torch.manual_seed(424242)
+    res_rng = adapter.speculative_prewarm_loopback("s1")
+    assert res_rng["status"] == "ok" and res_rng["has_vae_latent"] is True
+    actual_next = torch.randn(4)
+    assert torch.equal(actual_next, expected_next)
+
+    # 5) 40 GB scoped-VAE guard: skip `vae.encode` when `pager` is present and `_should_scope_vae_fn(False)` is True!
+    sess.clear_speculative_loopback()
+    vae_before_skip = vae_encode_calls
+    vit_before_skip = vit_forward_calls
+    adapter.pager = SimpleNamespace()  # type: ignore[assignment]
+    adapter._should_scope_vae_fn = lambda is_decode: not bool(is_decode)
+    res_scoped = adapter.speculative_prewarm_loopback("s1")
+    assert res_scoped["status"] == "ok"
+    assert res_scoped["has_vae_latent"] is False
+    assert res_scoped["has_vit_features"] is True
+    assert vae_encode_calls == vae_before_skip
+    assert vit_forward_calls == vit_before_skip + 1

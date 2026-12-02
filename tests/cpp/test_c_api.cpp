@@ -206,12 +206,34 @@ void test_policy_and_sim_override_forwarding() {
     MS_CHECK(ms_control_rpc_json("unknown.op", "{}") == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
 
-    // 1b. `monolithic_kv_swap` preset exposes `use_idle_kv_swap=true` & `cooldown_s=30.0`
+    // 1b. `monolithic_kv_swap` & `morphserve` presets expose `cost_model_mode`, `gpu_queue_mode`, and the 4 feature flags
     const auto mono_swap = take_json(ms_control_rpc_json(
         "policy.from_preset", R"({"policy_name":"monolithic_kv_swap","num_gpus":8})"));
     MS_CHECK(mono_swap.at("policy_name").get<std::string>() == "monolithic_kv_swap");
     MS_CHECK(mono_swap.at("use_idle_kv_swap").get<bool>() == true);
+    MS_CHECK(mono_swap.at("gpu_queue_mode").get<std::string>() == "memory_slack");
+    MS_CHECK(mono_swap.at("batch_invariant_decode").get<bool>() == false);
+    MS_CHECK(mono_swap.at("enable_work_stealing").get<bool>() == false);
+    MS_CHECK(mono_swap.at("enable_speculative_loopback").get<bool>() == false);
+    MS_CHECK(mono_swap.at("enable_soft_role_affinity").get<bool>() == false);
     MS_CHECK(std::fabs(mono_swap.at("cooldown_s").get<double>() - 30.0) < 1e-6);
+
+    const auto ms_default = take_json(ms_control_rpc_json(
+        "policy.from_preset", R"({"policy_name":"morphserve","num_gpus":8})"));
+    MS_CHECK(ms_default.at("cost_model_mode").get<std::string>() == "atlas_3d");
+    MS_CHECK(ms_default.at("gpu_queue_mode").get<std::string>() == "memory_slack");
+    MS_CHECK(ms_default.at("batch_invariant_decode").get<bool>() == false);
+    MS_CHECK(ms_default.at("enable_work_stealing").get<bool>() == true);
+    MS_CHECK(ms_default.at("enable_speculative_loopback").get<bool>() == true);
+    MS_CHECK(ms_default.at("enable_soft_role_affinity").get<bool>() == false);
+
+    const auto ms_ov = take_json(ms_control_rpc_json(
+        "policy.from_preset",
+        R"({"policy_name":"morphserve","num_gpus":8,"overrides":{"batch_invariant_decode":true,"enable_work_stealing":false,"enable_speculative_loopback":false,"enable_soft_role_affinity":true}})"));
+    MS_CHECK(ms_ov.at("batch_invariant_decode").get<bool>() == true);
+    MS_CHECK(ms_ov.at("enable_work_stealing").get<bool>() == false);
+    MS_CHECK(ms_ov.at("enable_speculative_loopback").get<bool>() == false);
+    MS_CHECK(ms_ov.at("enable_soft_role_affinity").get<bool>() == true);
 
     // 2. `policy.ablations` (full + 7 decoupled single-mechanism LOO ablations)
     const auto ablations = take_json(ms_control_rpc_json(
@@ -227,14 +249,20 @@ void test_policy_and_sim_override_forwarding() {
         MS_CHECK(ablations[6].at("label").get<std::string>() == "no_m4_layer_chunk");
         MS_CHECK(ablations[7].at("label").get<std::string>() == "no_queue_sched");
         MS_CHECK(std::fabs(ablations[0].at("config").at("slo_scale_k").get<double>() - 2.5) < 1e-6);
+        MS_CHECK(ablations[0].at("config").at("cost_model_mode").get<std::string>() == "atlas_3d");
+        MS_CHECK(ablations[0].at("config").at("enable_work_stealing").get<bool>() == true);
+        MS_CHECK(ablations[0].at("config").at("enable_speculative_loopback").get<bool>() == true);
+        MS_CHECK(ablations[0].at("config").at("enable_soft_role_affinity").get<bool>() == false);
         MS_CHECK(ablations[1].at("config").at("use_tripool_vmm").get<bool>() == false);
         MS_CHECK(ablations[1].at("config").at("use_scoped_vae").get<bool>() == true);
         MS_CHECK(ablations[2].at("config").at("use_scoped_vae").get<bool>() == false);
         MS_CHECK(ablations[3].at("config").at("routing_mode").get<std::string>() == "sticky_least_loaded");
+        MS_CHECK(ablations[3].at("config").at("enable_work_stealing").get<bool>() == false);
         MS_CHECK(ablations[3].at("config").at("use_h2d_pacer").get<bool>() == true);
         MS_CHECK(ablations[4].at("config").at("use_h2d_pacer").get<bool>() == false);
         MS_CHECK(ablations[4].at("config").at("use_shared_numa_mirror").get<bool>() == false);
         MS_CHECK(ablations[5].at("config").at("use_module3_cow_loopback").get<bool>() == false);
+        MS_CHECK(ablations[5].at("config").at("enable_speculative_loopback").get<bool>() == false);
         MS_CHECK(ablations[6].at("config").at("preemption_mode").get<std::string>() == "non_preemptive");
         MS_CHECK(ablations[7].at("config").at("gpu_queue_mode").get<std::string>() == "fcfs");
     }
@@ -621,6 +649,29 @@ void test_wp1_bagel_budget_and_dit_reassign_c_api() {
     };
     const auto ver_ok = take_json(ms_control_rpc_json("budget.verify_bagel_quota", ver_req.dump().c_str()));
     MS_CHECK(ver_ok.at("within_quota").get<bool>() == true);
+
+    // 1b. InternVL-U 12 GiB quota overrides subtract symmetric CUDA/NCCL driver reserve for MorphServe & baselines.
+    const auto ivl_ms8 = take_json(ms_control_rpc_json(
+        "budget.internvlu_quota_overrides",
+        R"({"policy_name":"morphserve","num_gpus":8,"vendor_dir":"/tmp","constrained_gib":12.0,"total_gpu_gib":40.0})"));
+    MS_CHECK(std::fabs(ivl_ms8.at("budget").at("cuda_nccl_reserve_mib").get<double>() - 1408.0) < 1e-6);
+    MS_CHECK(std::fabs(ivl_ms8.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 4192.0) < 1e-6);
+    MS_CHECK(std::fabs(ivl_ms8.at("budget").at("runtime_combined_budget_mib").get<double>() - 10880.0) < 1e-6);
+    MS_CHECK(std::fabs(ivl_ms8.at("overrides").at("gpu_memory_fraction").get<double>() - 0.265625) < 1e-6);
+
+    const auto ivl_base8 = take_json(ms_control_rpc_json(
+        "budget.internvlu_quota_overrides",
+        R"({"policy_name":"prism_tetriserve_coloc","num_gpus":8,"vendor_dir":"/tmp","constrained_gib":12.0,"total_gpu_gib":40.0})"));
+    MS_CHECK(std::fabs(ivl_base8.at("budget").at("cuda_nccl_reserve_mib").get<double>() - 1344.0) < 1e-6);
+    MS_CHECK(std::fabs(ivl_base8.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 10944.0) < 1e-6);
+    MS_CHECK(std::fabs(ivl_base8.at("overrides").at("gpu_memory_fraction").get<double>() - 0.267188) < 1e-6);
+
+    const auto ivl_base1 = take_json(ms_control_rpc_json(
+        "budget.internvlu_quota_overrides",
+        R"({"policy_name":"monolithic_dp","num_gpus":1,"vendor_dir":"/tmp","constrained_gib":12.0,"total_gpu_gib":40.0})"));
+    MS_CHECK(std::fabs(ivl_base1.at("budget").at("cuda_nccl_reserve_mib").get<double>() - 1152.0) < 1e-6);
+    MS_CHECK(std::fabs(ivl_base1.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 11136.0) < 1e-6);
+    MS_CHECK(std::fabs(ivl_base1.at("overrides").at("gpu_memory_fraction").get<double>() - 0.271875) < 1e-6);
 
     // 2. Router `reserve_dit_queue` & `reassign_dit_reservation` JSON RPCs.
     const auto topo_s = take_json(ms_control_rpc_json("topology.a100_default", "{}")).dump();

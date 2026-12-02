@@ -634,7 +634,7 @@ int TriPoolVMM::kv_session_mark_active(uint64_t session_id, void* stream) {
 
         std::sort(swapped_rids.begin(), swapped_rids.end());
         std::vector<std::pair<int32_t, size_t>> restored;
-        const bool batch_barrier = !cfg_.kv_vmm_only;
+        const bool batch_barrier = true;
         bool any_h2d_submitted = false;
         const auto t_swap0 = std::chrono::steady_clock::now();
         try {

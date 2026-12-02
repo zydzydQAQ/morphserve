@@ -277,9 +277,15 @@ def test_session_utility_protects_multiturn_1024px_without_regressing_memory_sla
 
 
 def test_c3_fairness_gate_blocks_work_stealing_on_frozen_baselines(monkeypatch):
+    monkeypatch.delenv("MORPHSERVE_WORK_STEALING", raising=False)
     monkeypatch.delenv("MORPHSERVE_ENABLE_WORK_STEALING", raising=False)
     p_ms = EnginePolicyConfig(policy_name="morphserve", routing_mode="dual_path", num_gpus=8)
     assert MorphServeClusterEngine._work_stealing_enabled(p_ms) is True
+
+    p_ms_off = EnginePolicyConfig(
+        policy_name="morphserve", routing_mode="dual_path", num_gpus=8, enable_work_stealing=False
+    )
+    assert MorphServeClusterEngine._work_stealing_enabled(p_ms_off) is False
 
     for mode in ("sticky_least_loaded", "twostage_shm", "static_nccl_fission"):
         p_base = EnginePolicyConfig(policy_name=mode, routing_mode=mode, num_gpus=8)
@@ -287,6 +293,11 @@ def test_c3_fairness_gate_blocks_work_stealing_on_frozen_baselines(monkeypatch):
 
     monkeypatch.setenv("MORPHSERVE_ENABLE_WORK_STEALING", "0")
     assert MorphServeClusterEngine._work_stealing_enabled(p_ms) is False
+    monkeypatch.delenv("MORPHSERVE_ENABLE_WORK_STEALING", raising=False)
+    monkeypatch.setenv("MORPHSERVE_WORK_STEALING", "0")
+    assert MorphServeClusterEngine._work_stealing_enabled(p_ms) is False
+    monkeypatch.setenv("MORPHSERVE_WORK_STEALING", "1")
+    assert MorphServeClusterEngine._work_stealing_enabled(p_ms_off) is True
 
 
 def test_nccl_transfer_guard_dst_lock_held_releases_on_pack_error_and_avoids_abba_deadlock():
@@ -437,3 +448,204 @@ def test_nccl_transfer_guard_dst_lock_held_releases_on_pack_error_and_avoids_abb
         assert not eng_chk._gpu_locks[1].locked()
 
     asyncio.run(_run())
+
+
+def test_p0_code2_local_steal_compact_gate_kv_reservation_and_oom_fallback(tmp_path):
+    """P0-Code-2 regression:
+    1) <= 64 MiB compact states (or bridge / non-streaming ranks) are NOT marked stealable on Path B.
+    2) Path B steal reserves KV on target GPU (without corrupting src GPU reservations) and releases cleanly.
+    3) Path B steal OOM with `src_ctx_preserved=True` falls back in-place onto `resident_gpu` (including ti > 0).
+    """
+    from contextlib import asynccontextmanager
+
+    from morphserve.engine import InProcessWorkerFleet, InterleavedSession, InterleavedTurn
+
+    def _run_case(
+        *,
+        model_family: str,
+        kv_bytes: int,
+        stream_supported: bool,
+        force_steal_to_gpu1: bool,
+        steal_oom: bool,
+        two_turns: bool = False,
+    ):
+        pol = EnginePolicyConfig.from_preset(
+            "morphserve",
+            num_gpus=2,
+            model_family=model_family,
+            inter_turn_think_s_range=(0.0, 0.0),
+        )
+        eng = MorphServeClusterEngine(pol, fleet=InProcessWorkerFleet(pol), tmp_root=tmp_path / f"ws_{model_family}_{kv_bytes}_{steal_oom}")
+        eng.start()
+        try:
+            eng._reset_rank_runtime_state(2, rebuild_locks_policy=pol)
+            eng._rank_supports_stream_transfer = {0: stream_supported, 1: stream_supported}
+
+            # Seed an unrelated KV reservation on GPU 0 so we prove Bug-2 never subtracts from src GPU 0!
+            eng.router.set_worker_state_fields(0, expert_alpha=1.0, queue_wait_ms=0.0, kv_free_bytes=16 * GIB)
+            eng.router.set_worker_state_fields(1, expert_alpha=1.0, queue_wait_ms=0.0, kv_free_bytes=16 * GIB)
+            eng.router.reserve_kv_bytes(0, 1 * GIB)
+            gpu0_free_with_other_res = eng.router.get_worker_state(0).kv_free_bytes
+            assert gpu0_free_with_other_res == 15 * GIB
+
+            stealable_seen: list[bool] = []
+            kv_free_during_ship: list[tuple[int, int]] = []
+            exec_gpus: list[int] = []
+
+            orig_rpc = eng._rpc
+            orig_pick = eng._pick_initial_gpu
+            orig_plan = eng._plan_turn_transition
+            orig_acq_steal = eng._acquire_exclusive_gpu_stealable
+            orig_exec_dit = eng._exec_dit_on_locked_gpu
+
+            eng._pick_initial_gpu = lambda *a, **kw: 0  # type: ignore[method-assign]
+
+            async def _spy_rpc(rank: int, payload: dict):
+                res = dict(await orig_rpc(rank, payload))
+                res.pop("kv_free_bytes", None)
+                if payload.get("op") in ("PREP_DIT", "EXEC_AR"):
+                    res["kv_bytes"] = kv_bytes
+                return res
+
+            def _force_local_plan(ctrl_handle, **kw):
+                trans = orig_plan(ctrl_handle, **kw)
+                # Force Path B local execution on GPU 0 with no initial KV reservation
+                if trans["ship_mode"] != "none" or int(trans["dst_gpu"]) != 0:
+                    eng.router.release_dit_reservation(int(trans["dst_gpu"]), float(trans["est_dit_ms"]))
+                    if int(trans.get("reserved_kv_bytes", 0)) > 0:
+                        eng.router.release_kv_reservation(int(trans["dst_gpu"]), int(trans["reserved_kv_bytes"]))
+                    eng.router.reserve_dit_queue(0, float(trans["est_dit_ms"]))
+                    trans = dict(
+                        trans,
+                        ship_mode="none",
+                        dst_gpu=0,
+                        reserved_kv_bytes=0,
+                        dit_ctx_id=kw["base_ctx_id"],
+                        ephemeral_gen_ctx=False,
+                        needs_return_ship=False,
+                        release_src_on_fwd=False,
+                    )
+                return trans
+
+            async def _spy_acq_steal(gpu: int, **kw) -> int:
+                stealable_seen.append(bool(kw.get("stealable", False)))
+                if force_steal_to_gpu1 and bool(kw.get("stealable", False)) and gpu == 0:
+                    await eng._gpu_locks[1].acquire(est_exec_ms=float(kw.get("est_exec_ms", 100.0)))
+                    return 1
+                return await orig_acq_steal(gpu, **kw)
+
+            @asynccontextmanager
+            async def _spy_transfer(src_gpu: int, dst_gpu: int, ctx_id: str, new_ctx_id: str, *a, **kw):
+                kv_free_during_ship.append(
+                    (eng.router.get_worker_state(0).kv_free_bytes, eng.router.get_worker_state(1).kv_free_bytes)
+                )
+                try:
+                    if steal_oom:
+                        yield {
+                            "status": "oom",
+                            "packed_ok": False,
+                            "src_ctx_preserved": True,
+                            "src_ctx_released": False,
+                            "error": "injected_steal_dst_oom",
+                            "kv_free_bytes": 16 * GIB,
+                            "telemetry_seq": 99,
+                        }
+                    else:
+                        # Create target context on dst_gpu so `_exec_dit_on_locked_gpu` succeeds cleanly
+                        await orig_rpc(dst_gpu, {"op": "PREP_DIT", "ctx_id": new_ctx_id, "prompt": "stolen", "height": 512, "width": 512, "prepare_for_dit": True})
+                        yield {
+                            "status": "ok",
+                            "packed_ok": True,
+                            "src_ctx_preserved": False,
+                            "src_ctx_released": True,
+                            "ship_ms": 1.0,
+                            "kv_transfer_ms": 2.0,
+                            "queue_ms": 0.0,
+                            "bytes": kv_bytes,
+                            "kv_free_bytes": 16 * GIB - kv_bytes,
+                            "telemetry_seq": 99,
+                        }
+                finally:
+                    if kw.get("dst_lock_held") and eng._gpu_locks[dst_gpu].locked():
+                        eng._gpu_locks[dst_gpu].release()
+
+            async def _spy_exec_dit(gpu: int, *a, **kw):
+                exec_gpus.append(int(gpu))
+                return await orig_exec_dit(gpu, *a, **kw)
+
+            eng._rpc = _spy_rpc  # type: ignore[method-assign]
+            eng._plan_turn_transition = _force_local_plan  # type: ignore[method-assign]
+            eng._acquire_exclusive_gpu_stealable = _spy_acq_steal  # type: ignore[method-assign]
+            eng._nccl_transfer_guard = _spy_transfer  # type: ignore[method-assign]
+            eng._exec_dit_on_locked_gpu = _spy_exec_dit  # type: ignore[method-assign]
+
+            turns = []
+            if two_turns:
+                turns.append(InterleavedTurn(turn_idx=0, modality_plan="ar_only", prompt="intro", max_ar_tokens=2))
+                turns.append(InterleavedTurn(turn_idx=1, modality_plan="cot_then_dit", prompt="draw", max_ar_tokens=2, height=1024, width=1024, dit_steps=2))
+            else:
+                turns.append(InterleavedTurn(turn_idx=0, modality_plan="cot_then_dit", prompt="draw", max_ar_tokens=2, height=1024, width=1024, dit_steps=2))
+
+            sess = InterleavedSession(
+                session_id="s_ws_test",
+                quadrant="interleaved_co_creation",
+                source_dataset="unit",
+                arrival_offset_s=0.0,
+                turns=turns,
+            )
+
+            async def _go():
+                with eng._scoped_ctrl_handle(pol) as ch:
+                    return await eng._run_session_coro(sess, 0.0, eff_policy=pol, ctrl_handle=ch)
+
+            outcome = asyncio.run(_go())
+            after_gpu0_free = eng.router.get_worker_state(0).kv_free_bytes
+            after_gpu1_free = eng.router.get_worker_state(1).kv_free_bytes
+            after_q0 = eng.router.get_worker_state(0).queue_wait_ms
+            after_q1 = eng.router.get_worker_state(1).queue_wait_ms
+            assert not eng._gpu_locks[0].locked()
+            assert not eng._gpu_locks[1].locked()
+            return outcome, stealable_seen, kv_free_during_ship, exec_gpus, (after_gpu0_free, after_gpu1_free, after_q0, after_q1)
+        finally:
+            eng.shutdown()
+
+    # Case 1a: <= 64 MiB compact state on tight_mot -> NEVER stealable!
+    out_small, st_small, _, exec_small, _ = _run_case(
+        model_family="synthetic", kv_bytes=32 * MIB, stream_supported=True, force_steal_to_gpu1=True, steal_oom=False
+    )
+    assert out_small.status == "ok"
+    assert st_small == [False]
+    assert exec_small == [0]
+
+    # Case 1b: > 64 MiB on tight_mot WITHOUT stream transfer support -> NEVER stealable!
+    out_nostream, st_nostream, _, exec_nostream, _ = _run_case(
+        model_family="synthetic", kv_bytes=128 * MIB, stream_supported=False, force_steal_to_gpu1=True, steal_oom=False
+    )
+    assert out_nostream.status == "ok"
+    assert st_nostream == [False]
+    assert exec_nostream == [0]
+
+    # Case 2: > 64 MiB on tight_mot WITH stream transfer -> steals to GPU 1, reserves KV on GPU 1 WITHOUT
+    #         corrupting GPU 0's existing 1 GiB reservation, and releases cleanly!
+    out_ok, st_ok, kv_mid, exec_ok, (g0_after, g1_after, q0_after, q1_after) = _run_case(
+        model_family="synthetic", kv_bytes=128 * MIB, stream_supported=True, force_steal_to_gpu1=True, steal_oom=False
+    )
+    assert out_ok.status == "ok"
+    assert st_ok == [True]
+    assert exec_ok == [1]
+    assert kv_mid == [(15 * GIB, 16 * GIB - 128 * MIB)]
+    assert g0_after == 15 * GIB  # Unrelated reservation on GPU 0 untouched!
+    assert abs(q0_after) < 1e-6 and abs(q1_after) < 1e-6
+
+    # Case 3: Steal OOM with `src_ctx_preserved=True` on multi-turn (`ti=1`) -> falls back in-place onto GPU 0!
+    out_fb, st_fb, kv_fb, exec_fb, (g0_fb, g1_fb, q0_fb, q1_fb) = _run_case(
+        model_family="synthetic", kv_bytes=128 * MIB, stream_supported=True, force_steal_to_gpu1=True, steal_oom=True, two_turns=True
+    )
+    assert out_fb.status == "ok"
+    assert out_fb.oom_retries == 1
+    assert st_fb == [True]
+    assert kv_fb == [(15 * GIB, 16 * GIB - 128 * MIB)]
+    assert exec_fb == [0]
+    assert g0_fb == 15 * GIB
+    assert g1_fb == 16 * GIB
+    assert abs(q0_fb) < 1e-6 and abs(q1_fb) < 1e-6

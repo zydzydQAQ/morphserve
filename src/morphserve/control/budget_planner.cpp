@@ -155,6 +155,10 @@ nlohmann::json WorkerBudgetPlanner::compute_internvlu_memory_plan(
     };
 }
 
+double WorkerBudgetPlanner::internvlu_quota_cuda_reserve_mib(int num_gpus, bool use_tripool_vmm) noexcept {
+    return bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm);
+}
+
 std::pair<nlohmann::json, nlohmann::json> WorkerBudgetPlanner::compute_internvlu_quota_overrides(
     const std::string& policy_name,
     int num_gpus,
@@ -163,16 +167,20 @@ std::pair<nlohmann::json, nlohmann::json> WorkerBudgetPlanner::compute_internvlu
     double total_gpu_gib) {
     const double quota_mib = round_2(constrained_gib * 1024.0);
     const double total_mib = std::max(quota_mib, total_gpu_gib * 1024.0);
-    const double total_quota_frac = round_6(std::min(1.0, std::max(0.05, quota_mib / total_mib)));
+    const bool is_morphserve_vmm =
+        (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute");
+    const double reserve_mib = internvlu_quota_cuda_reserve_mib(num_gpus, is_morphserve_vmm);
+    const double nvml_usable_mib = round_2(std::max(256.0, quota_mib - reserve_mib));
+    const double usable_quota_frac = round_6(std::min(1.0, std::max(0.05, nvml_usable_mib / total_mib)));
 
     nlohmann::json overrides = {
         {"model_family", "internvl_u"},
         {"vendor_dir", vendor_dir},
         {"inter_turn_think_s_range", nlohmann::json::array({0.5, 1.5})},
-        {"gpu_memory_fraction", total_quota_frac},
+        {"gpu_memory_fraction", usable_quota_frac},
     };
 
-    if (policy_name == "morphserve") {
+    if (is_morphserve_vmm) {
         const int super_handle_mib = 16;
         const int fine_kv_pool_mib = 32;
         const int super_pool_mib = (quota_mib >= 11500.0 && quota_mib <= 13500.0)
@@ -182,7 +190,7 @@ std::pair<nlohmann::json, nlohmann::json> WorkerBudgetPlanner::compute_internvlu
                                              (static_cast<int>(std::floor(quota_mib * 0.54)) / super_handle_mib) *
                                                  super_handle_mib);
         const double vmm_pool_mib = static_cast<double>(super_pool_mib + fine_kv_pool_mib);
-        const double runtime_pt_mib = std::max(0.0, quota_mib - vmm_pool_mib);
+        const double runtime_pt_mib = round_2(std::max(0.0, nvml_usable_mib - vmm_pool_mib));
         nlohmann::json alphas = nlohmann::json::object();
         for (int g = 0; g < num_gpus; ++g) {
             alphas[std::to_string(g)] = 1.0;
@@ -195,9 +203,11 @@ std::pair<nlohmann::json, nlohmann::json> WorkerBudgetPlanner::compute_internvlu
         nlohmann::json budget = {
             {"quota_limit_mib", quota_mib},
             {"vmm_physical_pool_mib", vmm_pool_mib},
-            {"runtime_pytorch_budget_mib", round_2(runtime_pt_mib)},
+            {"cuda_nccl_reserve_mib", round_2(reserve_mib)},
+            {"runtime_pytorch_budget_mib", runtime_pt_mib},
             {"runtime_combined_budget_mib", round_2(runtime_pt_mib + vmm_pool_mib)},
-            {"total_quota_fraction", total_quota_frac},
+            {"runtime_total_nvml_budget_mib", quota_mib},
+            {"total_quota_fraction", usable_quota_frac},
         };
         return {overrides, budget};
     }
@@ -205,9 +215,11 @@ std::pair<nlohmann::json, nlohmann::json> WorkerBudgetPlanner::compute_internvlu
     nlohmann::json budget = {
         {"quota_limit_mib", quota_mib},
         {"vmm_physical_pool_mib", 0.0},
-        {"runtime_pytorch_budget_mib", quota_mib},
-        {"runtime_combined_budget_mib", quota_mib},
-        {"total_quota_fraction", total_quota_frac},
+        {"cuda_nccl_reserve_mib", round_2(reserve_mib)},
+        {"runtime_pytorch_budget_mib", nvml_usable_mib},
+        {"runtime_combined_budget_mib", nvml_usable_mib},
+        {"runtime_total_nvml_budget_mib", quota_mib},
+        {"total_quota_fraction", usable_quota_frac},
     };
     return {overrides, budget};
 }
@@ -224,7 +236,7 @@ nlohmann::json WorkerBudgetPlanner::verify_internvlu_memory_quota(
         has_reported_vmm_pool ? round_2(run_result["vmm_physical_pool_mib"].get<double>()) : 0.0;
     if (has_reported_vmm_pool && (reported_vmm_pool > 0.0 || !policy.use_tripool_vmm || policy.kv_vmm_only)) {
         vmm_physical_pool_mib = reported_vmm_pool;
-    } else if (policy.use_tripool_vmm) {
+    } else if (policy.use_tripool_vmm && !(policy.model_family == "internvl_u" && policy.kv_vmm_only)) {
         const double base_vmm = static_cast<double>(policy.super_pool_mib + policy.fine_kv_pool_mib);
         const double ovf = static_cast<double>(run_result.value("vmm_overflow_creates", 0) * policy.super_handle_mib);
         vmm_physical_pool_mib = round_2(base_vmm + ovf);

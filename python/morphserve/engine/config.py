@@ -30,7 +30,17 @@ STATIC_SPLIT_POLICIES = ("static_2und_6gen", "static_4und_4gen", "static_6und_2g
 VARIANT_POLICIES = ("morphserve_kv_recompute", "static_nccl_fission_kvswap")
 
 _COERCE_FIELDS: tuple[tuple[type, tuple[str, ...]], ...] = (
-    (bool, ("allow_cascade_cfg_split", "use_idle_kv_swap")),
+    (
+        bool,
+        (
+            "allow_cascade_cfg_split",
+            "use_idle_kv_swap",
+            "batch_invariant_decode",
+            "enable_work_stealing",
+            "enable_speculative_loopback",
+            "enable_soft_role_affinity",
+        ),
+    ),
     (str, ("think_time_dist", "ar_tpot_slo_mode", "steady_window_mode", "cost_model_mode", "gpu_queue_mode", "kv_eviction_mode")),
     (float, ("dit_slo_scale_k", "think_time_median_s", "think_time_sigma", "warmup_window_s", "steady_window_s", "cooldown_s", "gpu_queue_max_aging_ms")),
     (int, ("gpu_queue_max_bypasses",)),
@@ -84,8 +94,12 @@ class EnginePolicyConfig:
     use_naive_offload: bool = False
     use_idle_kv_swap: bool = False
     kv_vmm_only: bool = False
+    batch_invariant_decode: bool = False
+    enable_work_stealing: bool = True
+    enable_speculative_loopback: bool = True
+    enable_soft_role_affinity: bool = False
     preemption_mode: str = "layer_chunk"  # "non_preemptive" | "step_preemptive" | "layer_chunk"
-    cost_model_mode: str = "pipeline_analytical"  # "pipeline_analytical" | "atlas_3d" | "legacy_analytical"
+    cost_model_mode: str = "atlas_3d"  # "atlas_3d" | "pipeline_analytical" | "legacy_analytical"
     gpu_queue_mode: str = "memory_slack"  # "memory_slack" | "fcfs"
     gpu_queue_max_aging_ms: float = 45000.0
     gpu_queue_max_bypasses: int = 5

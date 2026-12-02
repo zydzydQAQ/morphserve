@@ -1784,3 +1784,77 @@ def test_nccl_stream_needs_recompute_serializes_on_main_thread(tmp_path: Path) -
         assert rk == 0 and src_lk is True and dst_lk is False
     finally:
         eng.shutdown()
+
+
+def test_compute_phase_breakdown_turn_slo_attainment_pct_and_vllm_omni_priority_inbox() -> None:
+    """P2-Code-3 + P1-Code-4 regressions: `turn_slo_attainment_pct` in `compute_phase_breakdown` and priority `release_q`."""
+    import queue
+
+    from morphserve.bench.harness import compute_phase_breakdown
+    from morphserve.bench.run_vllm_omni_baseline_8gpu import _PriorityWorkerInbox
+
+    sessions = [
+        # Phase A: 4-turn ok session with 3/4 turns meeting explicit `slo_met` -> session SLO 0%, Turn SLO 75%
+        {
+            "session_id": "s_a0",
+            "phase_label": "ar80_dit20",
+            "status": "ok",
+            "joint_slo_met": False,
+            "ar_slo_met": True,
+            "dit_slo_met": False,
+            "planned_turns": 4,
+            "turn_records": [
+                {"turn_idx": 0, "modality_plan": "ar_only", "status": "ok", "slo_met": True},
+                {"turn_idx": 1, "modality_plan": "dit_t2i", "status": "ok", "slo_met": True},
+                {"turn_idx": 2, "modality_plan": "ar_only", "status": "ok", "slo_met": True},
+                {"turn_idx": 3, "modality_plan": "dit_edit", "status": "ok", "slo_met": False},
+            ],
+        },
+        # Phase B: 4-turn session that OOMs on Turn 1 (Turn 0 ok + met SLO; Turns 2-3 unreached) -> Turn SLO 25%
+        {
+            "session_id": "s_b0",
+            "phase_label": "ar20_dit80",
+            "status": "oom",
+            "joint_slo_met": False,
+            "ar_slo_met": False,
+            "dit_slo_met": False,
+            "planned_turns": 4,
+            "turn_records": [
+                {"turn_idx": 0, "modality_plan": "ar_only", "status": "ok", "ar_ttft_ms": 50.0, "ar_tpot_p95_ms": 50.0},
+                {"turn_idx": 1, "modality_plan": "dit_t2i", "status": "oom"},
+            ],
+        },
+        # Phase C: legacy compact session record without `turn_records` -> falls back to `joint_slo_met`
+        {
+            "session_id": "s_c0",
+            "phase_label": "ar50_dit50",
+            "status": "ok",
+            "joint_slo_met": True,
+            "ar_slo_met": True,
+            "dit_slo_met": True,
+        },
+    ]
+    pb = compute_phase_breakdown(sessions)
+    assert pb["ar80_dit20"]["joint_slo_attainment_pct"] == 0.0
+    assert pb["ar80_dit20"]["turn_slo_attainment_pct"] == 75.0
+    assert pb["ar20_dit80"]["oom_sessions"] == 1
+    assert pb["ar20_dit80"]["turn_slo_attainment_pct"] == 25.0
+    assert pb["ar50_dit50"]["turn_slo_attainment_pct"] == 100.0
+
+    # Priority `release_q` drains strictly before `RUN_TURN` in `_PriorityWorkerInbox`
+    cmd_q: queue.Queue[Any] = queue.Queue()
+    rel_q: queue.Queue[Any] = queue.Queue()
+    cmd_q.put({"op": "RUN_TURN", "cmd_id": "turn_1"})
+    rel_q.put({"op": "RELEASE", "cmd_id": "rel_1", "session_id": "s_done"})
+    inbox = _PriorityWorkerInbox(cmd_q, rel_q)
+    time.sleep(0.02)
+    seen_order: list[str] = []
+    while len(seen_order) < 2:
+        rels, has_cmd, cmd = inbox.get_next()
+        for r in rels:
+            seen_order.append(str(r["cmd_id"]))
+        if has_cmd and cmd is not None:
+            seen_order.append(str(cmd["cmd_id"]))
+    assert seen_order == ["rel_1", "turn_1"]
+    cmd_q.put(None)
+    rel_q.put(None)

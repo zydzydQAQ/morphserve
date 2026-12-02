@@ -143,25 +143,44 @@ void test_policy_presets_and_overrides() {
     const PolicyConfig p_shm = PolicyConfig::from_preset("twostage_shm", 8);
     const PolicyConfig p_naive = PolicyConfig::from_preset("naive_host_offload", 8);
     MS_CHECK(p_ms.use_idle_kv_swap == true);
-    MS_CHECK(p_ms.cost_model_mode == "pipeline_analytical");
+    MS_CHECK(p_ms.cost_model_mode == "atlas_3d");
+    MS_CHECK(p_ms.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_ms.batch_invariant_decode == false);
+    MS_CHECK(p_ms.enable_work_stealing == true);
+    MS_CHECK(p_ms.enable_speculative_loopback == true);
+    MS_CHECK(p_ms.enable_soft_role_affinity == false);
     MS_CHECK(std::abs(p_ms.gpu_queue_max_aging_ms - 45000.0) < 1e-9);
     MS_CHECK(p_ms.gpu_queue_max_bypasses == 5);
+    const PolicyConfig p_ms_1g = PolicyConfig::from_preset("morphserve", 1);
+    MS_CHECK(p_ms_1g.routing_mode == "sticky_least_loaded");
+    MS_CHECK(p_ms_1g.enable_work_stealing == false);
+    MS_CHECK(p_ms_1g.enable_speculative_loopback == true);
+    MS_CHECK(p_ms_1g.enable_soft_role_affinity == false);
     MS_CHECK(p_mono.use_idle_kv_swap == false);
     MS_CHECK(p_mono.gpu_queue_mode == "memory_slack");
+    MS_CHECK(!p_mono.batch_invariant_decode && !p_mono.enable_work_stealing &&
+             !p_mono.enable_speculative_loopback && !p_mono.enable_soft_role_affinity);
     MS_CHECK(p_mono_swap.use_idle_kv_swap == true);
     MS_CHECK(p_mono_swap.gpu_queue_mode == "memory_slack");
+    MS_CHECK(!p_mono_swap.enable_work_stealing && !p_mono_swap.enable_speculative_loopback &&
+             !p_mono_swap.enable_soft_role_affinity);
     MS_CHECK(p_mono_swap.routing_mode == p_mono.routing_mode && !p_mono_swap.use_tripool_vmm && !p_mono_swap.use_scoped_vae);
     MS_CHECK(p_prism.use_idle_kv_swap == true);
     MS_CHECK(p_prism.gpu_queue_mode == "memory_slack");
+    MS_CHECK(!p_prism.batch_invariant_decode && !p_prism.enable_work_stealing &&
+             !p_prism.enable_speculative_loopback && !p_prism.enable_soft_role_affinity);
     MS_CHECK(std::abs(p_prism.gpu_queue_max_aging_ms - 45000.0) < 1e-9);
     MS_CHECK(p_prism.gpu_queue_max_bypasses == 5);
     MS_CHECK(p_prism.super_pool_mib == 0 && p_prism.fine_kv_pool_mib == 256);
     MS_CHECK(p_shm.use_idle_kv_swap == false);
     MS_CHECK(p_shm.gpu_queue_mode == "memory_slack");
+    MS_CHECK(!p_shm.enable_work_stealing && !p_shm.enable_speculative_loopback && !p_shm.enable_soft_role_affinity);
     MS_CHECK(p_naive.use_idle_kv_swap == false);
     MS_CHECK(p_naive.gpu_queue_mode == "memory_slack");
+    MS_CHECK(!p_naive.enable_work_stealing && !p_naive.enable_speculative_loopback && !p_naive.enable_soft_role_affinity);
     MS_CHECK(p44.use_idle_kv_swap == false);
     MS_CHECK(p44.gpu_queue_mode == "memory_slack");
+    MS_CHECK(!p44.enable_work_stealing && !p44.enable_speculative_loopback && !p44.enable_soft_role_affinity);
     MS_CHECK(std::abs(p_ms.warmup_window_s - 60.0) < 1e-9);
     MS_CHECK(std::abs(p_ms.steady_window_s - 150.0) < 1e-9);
     MS_CHECK(std::abs(p_ms.cooldown_s - 30.0) < 1e-9);
@@ -174,6 +193,10 @@ void test_policy_presets_and_overrides() {
     const PolicyConfig p_ivlu_b_f = PolicyConfig::from_preset(
         "morphserve", 8, {{"model_family", "internvl_u"}, {"gpu_memory_fraction", 0.30}});
     MS_CHECK(p_ivlu_a.preemption_mode == "layer_chunk");
+    MS_CHECK(p_ivlu_a.cost_model_mode == "atlas_3d");
+    MS_CHECK(p_ivlu_a.enable_work_stealing == true);
+    MS_CHECK(p_ivlu_a.enable_speculative_loopback == false);
+    MS_CHECK(p_ivlu_a.enable_soft_role_affinity == false);
     MS_CHECK(p_ivlu_a.allow_vmm_overflow == true);
     MS_CHECK(p_ivlu_a.super_pool_mib == 2560 && p_ivlu_a.fine_kv_pool_mib == 128);
     MS_CHECK(p_ivlu_b_q.preemption_mode == "step_preemptive");
@@ -199,8 +222,12 @@ void test_policy_presets_and_overrides() {
     const PolicyConfig p_recomp = PolicyConfig::from_preset("morphserve_kv_recompute", 8);
     MS_CHECK(p_recomp.policy_name == "morphserve_kv_recompute");
     MS_CHECK(p_recomp.routing_mode == "dual_path");
+    MS_CHECK(p_recomp.cost_model_mode == "atlas_3d");
     MS_CHECK(p_recomp.use_idle_kv_swap == true);
     MS_CHECK(p_recomp.kv_eviction_mode == "recompute");
+    MS_CHECK(p_recomp.enable_work_stealing == true);
+    MS_CHECK(p_recomp.enable_speculative_loopback == true);
+    MS_CHECK(p_recomp.enable_soft_role_affinity == false);
     MS_CHECK(p_recomp.max_ar_batch_size == 8);
 
     const PolicyConfig p_fiss_swap = PolicyConfig::from_preset("static_nccl_fission_kvswap", 8);
@@ -226,6 +253,10 @@ void test_policy_presets_and_overrides() {
             {"dit_slo_scale_k", 3.5},
             {"allow_cascade_cfg_split", true},
             {"use_idle_kv_swap", false},
+            {"batch_invariant_decode", true},
+            {"enable_work_stealing", false},
+            {"enable_speculative_loopback", false},
+            {"enable_soft_role_affinity", true},
             {"think_time_dist", "constant"},
             {"think_time_median_s", 11.5},
             {"think_time_sigma", 0.4},
@@ -242,6 +273,12 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(std::abs(rt.dit_slo_scale_k - 3.5) < 1e-9);
     MS_CHECK(rt.allow_cascade_cfg_split == true);
     MS_CHECK(rt.use_idle_kv_swap == false);
+    MS_CHECK(rt.batch_invariant_decode == true);
+    MS_CHECK(rt.enable_work_stealing == false);
+    MS_CHECK(rt.enable_speculative_loopback == false);
+    MS_CHECK(rt.enable_soft_role_affinity == true);
+    MS_CHECK(rt.use_module3_cow_loopback == true);  // Standalone `no_spec_loopback` keeps CoW loopback enabled.
+    MS_CHECK(rt.routing_mode == "dual_path");       // Standalone `no_work_steal` keeps dual-path routing enabled.
     MS_CHECK(rt.think_time_dist == "constant");
     MS_CHECK(std::abs(rt.think_time_median_s - 11.5) < 1e-9);
     MS_CHECK(std::abs(rt.think_time_sigma - 0.4) < 1e-9);
@@ -257,16 +294,19 @@ void test_policy_presets_and_overrides() {
     // Decoupled 7-mechanism Leave-One-Out M1-M4 + Queue ablation suite & static split suite propagate overrides.
     const auto abl = build_ablation_configs(8, {{"dit_slo_scale_k", 3.5}});
     MS_CHECK(abl.size() == 8);
-    MS_CHECK(abl[0].first == "full_morphserve" && abl[0].second.use_tripool_vmm && abl[0].second.preemption_mode == "layer_chunk");
+    MS_CHECK(abl[0].first == "full_morphserve" && abl[0].second.use_tripool_vmm && abl[0].second.preemption_mode == "layer_chunk" &&
+             abl[0].second.cost_model_mode == "atlas_3d" && abl[0].second.enable_work_stealing &&
+             abl[0].second.enable_speculative_loopback && !abl[0].second.enable_soft_role_affinity);
     MS_CHECK(abl[1].first == "no_m1_tripool_vmm" && !abl[1].second.use_tripool_vmm && !abl[1].second.use_expert_pager &&
              abl[1].second.use_scoped_vae && abl[1].second.use_h2d_pacer && abl[1].second.use_shared_numa_mirror);
     MS_CHECK(abl[2].first == "no_m1_scoped_vae" && !abl[2].second.use_scoped_vae && abl[2].second.use_tripool_vmm &&
              abl[2].second.use_expert_pager);
     MS_CHECK(abl[3].first == "no_m2_dual_path" && abl[3].second.routing_mode == "sticky_least_loaded" &&
-             abl[3].second.use_h2d_pacer && abl[3].second.use_shared_numa_mirror);
+             !abl[3].second.enable_work_stealing && abl[3].second.use_h2d_pacer && abl[3].second.use_shared_numa_mirror);
     MS_CHECK(abl[4].first == "no_m2_pacer_numa" && !abl[4].second.use_h2d_pacer && !abl[4].second.use_shared_numa_mirror &&
-             abl[4].second.routing_mode == "dual_path");
-    MS_CHECK(abl[5].first == "no_m3_cow_loopback" && !abl[5].second.use_module3_cow_loopback && abl[5].second.use_tripool_vmm);
+             abl[4].second.routing_mode == "dual_path" && abl[4].second.enable_work_stealing);
+    MS_CHECK(abl[5].first == "no_m3_cow_loopback" && !abl[5].second.use_module3_cow_loopback &&
+             !abl[5].second.enable_speculative_loopback && abl[5].second.use_tripool_vmm);
     MS_CHECK(abl[6].first == "no_m4_layer_chunk" && abl[6].second.preemption_mode == "non_preemptive" &&
              abl[6].second.use_tripool_vmm);
     MS_CHECK(abl[7].first == "no_queue_sched" && abl[7].second.gpu_queue_mode == "fcfs" &&
@@ -672,10 +712,49 @@ void test_worker_budget_planner() {
     MS_CHECK(!regime_a_tight.at("quota_constrained").get<bool>());
     MS_CHECK(regime_a_tight.at("vmm_physical_pool_mib").get<int>() <= 2816);
 
-    // 12 GiB Regime B quota plan & verification using canonical `peak_pytorch_reserved_mib` + `vmm_physical_pool_mib`.
+    // 12 GiB Regime B quota plan & verification using canonical `peak_pytorch_reserved_mib` + `vmm_physical_pool_mib`
+    // with symmetric CUDA/NCCL driver reserve across MorphServe and ALL baselines.
+    MS_CHECK(std::abs(WorkerBudgetPlanner::internvlu_quota_cuda_reserve_mib(1, false) - 1152.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::internvlu_quota_cuda_reserve_mib(1, true) - 1216.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::internvlu_quota_cuda_reserve_mib(8, false) - 1344.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::internvlu_quota_cuda_reserve_mib(8, true) - 1408.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::internvlu_quota_cuda_reserve_mib(16, false) - 1600.0) < 1e-9);
+    MS_CHECK(std::abs(WorkerBudgetPlanner::internvlu_quota_cuda_reserve_mib(16, true) - 1664.0) < 1e-9);
+
     const auto q_pair = WorkerBudgetPlanner::compute_internvlu_quota_overrides(
         "morphserve", 8, "/shared/data/MORPHSERVE/models/InternVL-U", 12.0, 40.0);
-    MS_CHECK(std::abs(q_pair.second.at("runtime_combined_budget_mib").get<double>() - 12288.0) < 1e-6);
+    MS_CHECK(std::abs(q_pair.second.at("cuda_nccl_reserve_mib").get<double>() - 1408.0) < 1e-6);
+    MS_CHECK(std::abs(q_pair.second.at("runtime_pytorch_budget_mib").get<double>() - 4192.0) < 1e-6);
+    MS_CHECK(std::abs(q_pair.second.at("runtime_combined_budget_mib").get<double>() - 10880.0) < 1e-6);
+    MS_CHECK(std::abs(q_pair.second.at("runtime_total_nvml_budget_mib").get<double>() - 12288.0) < 1e-6);
+    MS_CHECK(std::abs(q_pair.first.at("gpu_memory_fraction").get<double>() - 0.265625) < 1e-6);
+
+    const auto q_ms_1g = WorkerBudgetPlanner::compute_internvlu_quota_overrides(
+        "morphserve", 1, "/shared/data/MORPHSERVE/models/InternVL-U", 12.0, 40.0);
+    MS_CHECK(std::abs(q_ms_1g.second.at("cuda_nccl_reserve_mib").get<double>() - 1216.0) < 1e-6);
+    MS_CHECK(std::abs(q_ms_1g.second.at("runtime_pytorch_budget_mib").get<double>() - 4384.0) < 1e-6);
+    MS_CHECK(std::abs(q_ms_1g.second.at("runtime_combined_budget_mib").get<double>() - 11072.0) < 1e-6);
+
+    for (const char* base_pol : {"monolithic_dp", "prism_tetriserve_coloc", "naive_host_offload", "static_nccl_fission"}) {
+        const auto qb8 = WorkerBudgetPlanner::compute_internvlu_quota_overrides(
+            base_pol, 8, "/shared/data/MORPHSERVE/models/InternVL-U", 12.0, 40.0);
+        MS_CHECK(std::abs(qb8.second.at("cuda_nccl_reserve_mib").get<double>() - 1344.0) < 1e-6);
+        MS_CHECK(std::abs(qb8.second.at("vmm_physical_pool_mib").get<double>() - 0.0) < 1e-6);
+        MS_CHECK(std::abs(qb8.second.at("runtime_pytorch_budget_mib").get<double>() - 10944.0) < 1e-6);
+        MS_CHECK(std::abs(qb8.second.at("runtime_combined_budget_mib").get<double>() - 10944.0) < 1e-6);
+        MS_CHECK(std::abs(qb8.second.at("runtime_total_nvml_budget_mib").get<double>() - 12288.0) < 1e-6);
+        MS_CHECK(std::abs(qb8.first.at("gpu_memory_fraction").get<double>() - 0.267188) < 1e-6);
+        const PolicyConfig pol_base = PolicyConfig::from_preset(base_pol, 8, qb8.first);
+        const auto v_base_ok = WorkerBudgetPlanner::verify_internvlu_memory_quota(
+            {{"peak_pytorch_reserved_mib", 10800.0}, {"peak_nvml_used_mib", 12144.0}}, pol_base, 12.0);
+        MS_CHECK(v_base_ok.at("within_quota").get<bool>());
+        MS_CHECK(std::abs(v_base_ok.at("vmm_physical_pool_mib").get<double>() - 0.0) < 1e-6);
+    }
+    const auto qb1 = WorkerBudgetPlanner::compute_internvlu_quota_overrides(
+        "monolithic_dp", 1, "/shared/data/MORPHSERVE/models/InternVL-U", 12.0, 40.0);
+    MS_CHECK(std::abs(qb1.second.at("cuda_nccl_reserve_mib").get<double>() - 1152.0) < 1e-6);
+    MS_CHECK(std::abs(qb1.second.at("runtime_pytorch_budget_mib").get<double>() - 11136.0) < 1e-6);
+    MS_CHECK(std::abs(qb1.first.at("gpu_memory_fraction").get<double>() - 0.271875) < 1e-6);
 
     const PolicyConfig pol_12g = PolicyConfig::from_preset("morphserve", 8, q_pair.first);
     const auto plan_12g = WorkerBudgetPlanner::compute_internvlu_memory_plan(
@@ -690,7 +769,7 @@ void test_worker_budget_planner() {
         pol_12g.gpu_memory_fraction);
     MS_CHECK(plan_12g.at("quota_constrained").get<bool>());
     MS_CHECK(plan_12g.at("vmm_physical_pool_mib").get<int>() == 6688);
-    MS_CHECK(plan_12g.at("pytorch_cap_mib").get<double>() + plan_12g.at("vmm_physical_pool_mib").get<double>() <= 12288.0);
+    MS_CHECK(plan_12g.at("pytorch_cap_mib").get<double>() + plan_12g.at("vmm_physical_pool_mib").get<double>() + 1408.0 <= 12288.0);
 
     const nlohmann::json ok_rep = {
         {"peak_pytorch_reserved_mib", 5100.0},

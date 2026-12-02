@@ -34,6 +34,7 @@ from morphserve.bench.interleaved_bench import (
 )
 from morphserve.engine import EnginePolicyConfig, SessionOutcome
 from morphserve.engine.workload import build_time_window_suite
+from morphserve.models.base import _GpuNvmlPoller
 
 MIB = 1024**2
 DEFAULT_ARRIVAL_DURATION_S = 240.0
@@ -214,7 +215,69 @@ def _apply_symmetric_vllm_omni_vit_fix(pipeline: Any) -> None:
         vit_model._morphserve_post_ln_patched = True
 
 
-def _stock_vllm_omni_worker_main(rank: int, model_dir_str: str, bench_root_str: str, backend: str, cmd_q: Any, ack_q: Any) -> None:
+class _PriorityWorkerInbox:
+    """Drains priority `release_q` strictly before `cmd_q` with immediate condition wakeup."""
+
+    def __init__(self, cmd_q: Any, release_q: Any | None = None) -> None:
+        self._cmd_q = cmd_q
+        self._release_q = release_q
+        self._cv = threading.Condition()
+        self._releases: list[dict[str, Any]] = []
+        self._cmds: list[dict[str, Any] | None] = []
+        if release_q is not None:
+            threading.Thread(target=self._pump_release, daemon=True).start()
+            threading.Thread(target=self._pump_cmd, daemon=True).start()
+
+    def _pump_release(self) -> None:
+        while True:
+            item = self._release_q.get()
+            with self._cv:
+                if item is None:
+                    self._cv.notify_all()
+                    return
+                self._releases.append(item)
+                self._cv.notify()
+
+    def _pump_cmd(self) -> None:
+        while True:
+            item = self._cmd_q.get()
+            with self._cv:
+                self._cmds.append(item)
+                self._cv.notify()
+                if item is None or (isinstance(item, dict) and item.get("op") == "SHUTDOWN"):
+                    return
+
+    def drain_releases_nowait(self) -> list[dict[str, Any]]:
+        if self._release_q is None:
+            return []
+        with self._cv:
+            out = list(self._releases)
+            self._releases.clear()
+            return out
+
+    def get_next(self) -> tuple[list[dict[str, Any]], bool, dict[str, Any] | None]:
+        if self._release_q is None:
+            return [], True, self._cmd_q.get()
+        with self._cv:
+            while not self._releases and not self._cmds:
+                self._cv.wait()
+            rels = list(self._releases)
+            self._releases.clear()
+            if not self._cmds:
+                return rels, False, None
+            cmd = self._cmds.pop(0)
+            return rels, True, cmd
+
+
+def _stock_vllm_omni_worker_main(
+    rank: int,
+    model_dir_str: str,
+    bench_root_str: str,
+    backend: str,
+    cmd_q: Any,
+    ack_q: Any,
+    release_q: Any | None = None,
+) -> None:
     """Isolated per-GPU stock `vllm_omni` BagelPipeline worker process (zero MorphServe hooks)."""
     os.environ["CUDA_VISIBLE_DEVICES"] = str(rank)
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -366,121 +429,177 @@ def _stock_vllm_omni_worker_main(rank: int, model_dir_str: str, bench_root_str: 
             ttft_ms, tpots = total_ms, []
         return txt, len(gen_ids), round(ttft_ms, 2), tpots
 
+    nvml_poller: _GpuNvmlPoller | None = None
     try:
         _update_text(_new_ctx(), "Warmup.")
         torch.cuda.synchronize(device)
         torch.cuda.reset_peak_memory_stats(device)
     except Exception:
         pass
+    try:
+        nvml_poller = _GpuNvmlPoller(device, rank=rank, interval_s=0.075)
+        nvml_poller.start()
+        nvml_poller.reset()
+    except Exception:
+        nvml_poller = None
     ack_q.put({"op": "READY", "rank": rank, "status": "ok", "resolved_backend": "vllm_omni_pipeline",
                "requested_backend": backend, "peak_reserved_mib": round(_update_peak(), 2)})
 
     worker_oom_events = 0
-    while True:
-        cmd = cmd_q.get()
-        if cmd is None or cmd.get("op") == "SHUTDOWN":
-            break
-        op, sid, cmd_id = str(cmd.get("op", "")), str(cmd.get("session_id", "")), str(cmd.get("cmd_id", ""))
-        if op == "RELEASE":
-            sessions_kv.pop(sid, None)
-            last_pil_by_sid.pop(sid, None)
-            ack_q.put({"cmd_id": cmd_id, "rank": rank, "status": "ok", "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_events": worker_oom_events})
-            continue
-        if op != "RUN_TURN":
-            continue
+    inbox = _PriorityWorkerInbox(cmd_q, release_q)
 
-        turn = cmd["turn"]
-        plan, prompt = str(turn.get("modality_plan", "ar_only")), str(turn.get("prompt", ""))
-        use_prev = bool(cmd.get("use_prev_image", turn.get("use_prev_image", False)))
-        img_paths = list(cmd.get("image_paths", turn.get("image_paths") or []))
-        enq_s, t_start = float(cmd.get("enqueue_s", time.perf_counter())), time.perf_counter()
-        had_ctx = sid in sessions_kv
-        ctx_snap = _snapshot_kv_ctx(sessions_kv[sid]) if had_ctx else None
+    def _handle_release_cmd(rcmd: dict[str, Any]) -> None:
+        rsid, rcid = str(rcmd.get("session_id", "")), str(rcmd.get("cmd_id", ""))
+        sessions_kv.pop(rsid, None)
+        last_pil_by_sid.pop(rsid, None)
+        ack_q.put({"cmd_id": rcid, "rank": rank, "status": "ok", "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_events": worker_oom_events})
 
-        for attempt in range(3):
-            try:
-                ctx = sessions_kv.setdefault(sid, _new_ctx())
-                want_vae = plan in ("dit_edit", "dit_t2i", "cot_then_dit")
-                for rel_p in img_paths:
-                    _update_image(ctx, _load_pil(rel_p), update_vae=want_vae, update_vit=True)
-                if use_prev and sid in last_pil_by_sid:
-                    _update_image(ctx, last_pil_by_sid[sid], update_vae=want_vae, update_vit=True)
+    def _drain_priority_releases() -> int:
+        rels = inbox.drain_releases_nowait()
+        for rcmd in rels:
+            _handle_release_cmd(rcmd)
+        return len(rels)
 
-                if plan == "ar_only":
-                    txt, n_tok, ttft_ms, tpots = _run_ar_decode(ctx, prompt, max(1, int(turn.get("max_ar_tokens", 32))), enq_s)
-                    ack_q.put({
-                        "cmd_id": cmd_id, "rank": rank, "status": "ok", "plan": plan, "text": txt, "tokens": n_tok,
-                        "ttft_ms": ttft_ms, "tpots_ms": tpots, "wall_ms": round((time.perf_counter() - t_start) * 1000.0, 2),
-                        "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_retries": attempt, "worker_oom_events": worker_oom_events,
-                    })
-                else:
-                    cot_extra: dict[str, Any] = {}
-                    dit_clock_start = enq_s
-                    if plan == "cot_then_dit":
-                        txt, n_tok, ttft_ms, tpots = _run_ar_decode(ctx, prompt, max(1, int(turn.get("max_ar_tokens", 48))), enq_s)
-                        cot_extra = {"text": txt, "tokens": n_tok, "ttft_ms": ttft_ms, "tpots_ms": tpots}
-                        dit_clock_start = time.perf_counter()
-                    cfg_text_ctx = cfg_img_ctx = None
-                    try:
-                        cfg_text_ctx = deepcopy(ctx) if int(ctx["kv_lens"][0]) > 0 else None
-                        if plan != "cot_then_dit":
-                            _update_text(ctx, prompt)
-                        cfg_img_ctx = _new_ctx()
-                        _update_text(cfg_img_ctx, prompt)
-                        h, w = int(turn.get("height", 512)), int(turn.get("width", 512))
-                        sampling = OmniDiffusionSamplingParams(
-                            height=h, width=w, num_inference_steps=max(1, int(turn.get("dit_steps", 20))), seed=int(turn.get("seed", 52)),
-                            extra_args={"cfg_text_scale": 4.0, "cfg_img_scale": 1.5, "cfg_interval": [0.4, 1.0],
-                                        "cfg_renorm_type": "global", "cfg_renorm_min": 0.0, "timestep_shift": 3.0},
-                        )
-                        sampling.past_key_values, sampling.kv_metadata = ctx["past_key_values"], {"ropes": ctx["ropes"], "image_shape": [h, w]}
-                        if cfg_text_ctx is not None:
-                            sampling.cfg_text_past_key_values = cfg_text_ctx["past_key_values"]
-                            sampling.cfg_text_kv_metadata = {"ropes": cfg_text_ctx["ropes"], "image_shape": [h, w]}
-                        sampling.cfg_img_past_key_values = cfg_img_ctx["past_key_values"]
-                        sampling.cfg_img_kv_metadata = {"ropes": cfg_img_ctx["ropes"], "image_shape": [h, w]}
-                        with torch.inference_mode():
-                            out = pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling)
-                        torch.cuda.synchronize(device)
-                        last_pil_by_sid[sid] = out.output["payload"]["image"]
-                    finally:
-                        cfg_text_ctx = cfg_img_ctx = None
-                    t_end = time.perf_counter()
-                    ack_q.put({
-                        "cmd_id": cmd_id, "rank": rank, "status": "ok", "plan": plan,
-                        "dit_ms": round((t_end - dit_clock_start) * 1000.0, 2),
-                        "wall_ms": round((t_end - t_start) * 1000.0, 2),
-                        "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_retries": attempt,
-                        "worker_oom_events": worker_oom_events, **cot_extra,
-                    })
+    try:
+        while True:
+            pending_rels, has_cmd, cmd = inbox.get_next()
+            for rcmd in pending_rels:
+                _handle_release_cmd(rcmd)
+            if not has_cmd:
+                continue
+            if cmd is None or cmd.get("op") == "SHUTDOWN":
                 break
-            except BaseException as exc:
-                is_oom = _is_oom_exc(exc)
-                err_msg = f"{type(exc).__name__}: {exc}"[:300]
-                if exc.__traceback__ is not None:
+            op, sid, cmd_id = str(cmd.get("op", "")), str(cmd.get("session_id", "")), str(cmd.get("cmd_id", ""))
+            if op == "RELEASE":
+                _handle_release_cmd(cmd)
+                continue
+            if op == "GET_STATS":
+                stats_ack: dict[str, Any] = {
+                    "cmd_id": cmd_id, "rank": rank, "status": "ok",
+                    "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_events": worker_oom_events,
+                }
+                if nvml_poller is not None:
                     try:
-                        traceback.clear_frames(exc.__traceback__)
+                        nvml_poller.sample_once()
+                        snap = nvml_poller.snapshot_extended()
+                        stats_ack.update({
+                            "peak_nvml_used_mib": round(float(snap["peak_used_mib"]), 2),
+                            "nvml_sm_util_mean_pct": round(float(snap["sm_util_mean_pct"]), 2),
+                            "nvml_sm_util_samples": int(snap["sm_util_samples"]),
+                            "nvml_mem_util_mean_pct": round(float(snap["mem_util_mean_pct"]), 2),
+                            "nvml_mem_util_samples": int(snap["mem_util_samples"]),
+                            "effective_hbm_util_mean_pct": round(float(snap["hbm_util_mean_pct"]), 2),
+                            "effective_hbm_util_samples": int(snap["hbm_util_samples"]),
+                            **nvml_poller.compute_apps_summary(),
+                        })
                     except Exception:
                         pass
-                if is_oom:
-                    worker_oom_events += 1
-                    if attempt < 2:
-                        if had_ctx and ctx_snap is not None and sid in sessions_kv:
-                            _restore_kv_ctx_snapshot(sessions_kv[sid], ctx_snap)
-                        else:
-                            sessions_kv.pop(sid, None)
-                        gc.collect()
-                        torch.cuda.empty_cache()
-                        continue
-                sessions_kv.pop(sid, None)
-                last_pil_by_sid.pop(sid, None)
-                gc.collect()
-                torch.cuda.empty_cache()
-                ack_q.put({
-                    "cmd_id": cmd_id, "rank": rank, "status": "oom" if is_oom else "error", "error": err_msg,
-                    "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_retries": attempt, "worker_oom_events": worker_oom_events,
-                })
-                break
+                ack_q.put(stats_ack)
+                continue
+            if op != "RUN_TURN":
+                continue
+
+            _drain_priority_releases()
+            turn = cmd["turn"]
+            plan, prompt = str(turn.get("modality_plan", "ar_only")), str(turn.get("prompt", ""))
+            use_prev = bool(cmd.get("use_prev_image", turn.get("use_prev_image", False)))
+            img_paths = list(cmd.get("image_paths", turn.get("image_paths") or []))
+            enq_s, t_start = float(cmd.get("enqueue_s", time.perf_counter())), time.perf_counter()
+            had_ctx = sid in sessions_kv
+            ctx_snap = _snapshot_kv_ctx(sessions_kv[sid]) if had_ctx else None
+
+            for attempt in range(3):
+                try:
+                    ctx = sessions_kv.setdefault(sid, _new_ctx())
+                    want_vae = plan in ("dit_edit", "dit_t2i", "cot_then_dit")
+                    for rel_p in img_paths:
+                        _update_image(ctx, _load_pil(rel_p), update_vae=want_vae, update_vit=True)
+                    if use_prev and sid in last_pil_by_sid:
+                        _update_image(ctx, last_pil_by_sid[sid], update_vae=want_vae, update_vit=True)
+
+                    if plan == "ar_only":
+                        txt, n_tok, ttft_ms, tpots = _run_ar_decode(ctx, prompt, max(1, int(turn.get("max_ar_tokens", 32))), enq_s)
+                        ack_q.put({
+                            "cmd_id": cmd_id, "rank": rank, "status": "ok", "plan": plan, "text": txt, "tokens": n_tok,
+                            "ttft_ms": ttft_ms, "tpots_ms": tpots, "wall_ms": round((time.perf_counter() - t_start) * 1000.0, 2),
+                            "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_retries": attempt, "worker_oom_events": worker_oom_events,
+                        })
+                    else:
+                        cot_extra: dict[str, Any] = {}
+                        dit_clock_start = enq_s
+                        if plan == "cot_then_dit":
+                            txt, n_tok, ttft_ms, tpots = _run_ar_decode(ctx, prompt, max(1, int(turn.get("max_ar_tokens", 48))), enq_s)
+                            cot_extra = {"text": txt, "tokens": n_tok, "ttft_ms": ttft_ms, "tpots_ms": tpots}
+                            dit_clock_start = time.perf_counter()
+                        cfg_text_ctx = cfg_img_ctx = None
+                        try:
+                            cfg_text_ctx = deepcopy(ctx) if int(ctx["kv_lens"][0]) > 0 else None
+                            if plan != "cot_then_dit":
+                                _update_text(ctx, prompt)
+                            cfg_img_ctx = _new_ctx()
+                            _update_text(cfg_img_ctx, prompt)
+                            h, w = int(turn.get("height", 512)), int(turn.get("width", 512))
+                            sampling = OmniDiffusionSamplingParams(
+                                height=h, width=w, num_inference_steps=max(1, int(turn.get("dit_steps", 20))), seed=int(turn.get("seed", 52)),
+                                extra_args={"cfg_text_scale": 4.0, "cfg_img_scale": 1.5, "cfg_interval": [0.4, 1.0],
+                                            "cfg_renorm_type": "global", "cfg_renorm_min": 0.0, "timestep_shift": 3.0},
+                            )
+                            sampling.past_key_values, sampling.kv_metadata = ctx["past_key_values"], {"ropes": ctx["ropes"], "image_shape": [h, w]}
+                            if cfg_text_ctx is not None:
+                                sampling.cfg_text_past_key_values = cfg_text_ctx["past_key_values"]
+                                sampling.cfg_text_kv_metadata = {"ropes": cfg_text_ctx["ropes"], "image_shape": [h, w]}
+                            sampling.cfg_img_past_key_values = cfg_img_ctx["past_key_values"]
+                            sampling.cfg_img_kv_metadata = {"ropes": cfg_img_ctx["ropes"], "image_shape": [h, w]}
+                            with torch.inference_mode():
+                                out = pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling)
+                            torch.cuda.synchronize(device)
+                            last_pil_by_sid[sid] = out.output["payload"]["image"]
+                        finally:
+                            cfg_text_ctx = cfg_img_ctx = None
+                        t_end = time.perf_counter()
+                        ack_q.put({
+                            "cmd_id": cmd_id, "rank": rank, "status": "ok", "plan": plan,
+                            "dit_ms": round((t_end - dit_clock_start) * 1000.0, 2),
+                            "wall_ms": round((t_end - t_start) * 1000.0, 2),
+                            "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_retries": attempt,
+                            "worker_oom_events": worker_oom_events, **cot_extra,
+                        })
+                    break
+                except BaseException as exc:
+                    is_oom = _is_oom_exc(exc)
+                    err_msg = f"{type(exc).__name__}: {exc}"[:300]
+                    if exc.__traceback__ is not None:
+                        try:
+                            traceback.clear_frames(exc.__traceback__)
+                        except Exception:
+                            pass
+                    if is_oom:
+                        worker_oom_events += 1
+                        if attempt < 2:
+                            if had_ctx and ctx_snap is not None and sid in sessions_kv:
+                                _restore_kv_ctx_snapshot(sessions_kv[sid], ctx_snap)
+                            else:
+                                sessions_kv.pop(sid, None)
+                            _drain_priority_releases()
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                            continue
+                    sessions_kv.pop(sid, None)
+                    last_pil_by_sid.pop(sid, None)
+                    _drain_priority_releases()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    ack_q.put({
+                        "cmd_id": cmd_id, "rank": rank, "status": "oom" if is_oom else "error", "error": err_msg,
+                        "peak_reserved_mib": round(_update_peak(), 2), "worker_oom_retries": attempt, "worker_oom_events": worker_oom_events,
+                    })
+                    break
+    finally:
+        if nvml_poller is not None:
+            try:
+                nvml_poller.stop()
+            except Exception:
+                pass
 
 
 class _SessionStats:
@@ -709,6 +828,7 @@ def run_vllm_omni_baseline(
     lib = get_core_lib()
     policy_dict = {**policy.to_dict(), "policy_name": policy_name, "gpu_queue_mode": "fcfs"}
     peak_by_rank, oom_by_rank = [0.0] * num_gpus, [0] * num_gpus
+    raw_worker_stats: list[dict[str, Any]] = []
 
     if eff_backend == "mock":
         outcomes, wall_s, peak_mib = _run_mock_suite(
@@ -718,9 +838,15 @@ def run_vllm_omni_baseline(
         peak_by_rank = [float(peak_mib)] * num_gpus
     else:
         ctx_mp = mp.get_context("spawn")
-        cmd_qs, ack_q = [ctx_mp.Queue() for _ in range(num_gpus)], ctx_mp.Queue()
+        cmd_qs = [ctx_mp.Queue() for _ in range(num_gpus)]
+        release_qs = [ctx_mp.Queue() for _ in range(num_gpus)]
+        ack_q = ctx_mp.Queue()
         procs = [
-            ctx_mp.Process(target=_stock_vllm_omni_worker_main, args=(r, str(model_dir), str(bench_root), eff_backend, cmd_qs[r], ack_q), daemon=True)
+            ctx_mp.Process(
+                target=_stock_vllm_omni_worker_main,
+                args=(r, str(model_dir), str(bench_root), eff_backend, cmd_qs[r], ack_q, release_qs[r]),
+                daemon=True,
+            )
             for r in range(num_gpus)
         ]
         for p in procs:
@@ -730,6 +856,8 @@ def run_vllm_omni_baseline(
             if msg.get("status") != "ok":
                 for q_c in cmd_qs:
                     q_c.put(None)
+                for q_r in release_qs:
+                    q_r.put(None)
                 raise RuntimeError(f"vanilla vLLM-Omni worker {msg.get('rank')} failed init: {msg.get('error')}")
             rk = int(msg.get("rank", 0))
             if 0 <= rk < num_gpus:
@@ -766,7 +894,8 @@ def run_vllm_omni_baseline(
                 cmd_seq += 1
                 cid, ev, box = f"vo_{cmd_seq}", threading.Event(), {}
                 pending[cid] = (ev, box)
-            cmd_qs[rank].put(dict(payload, cmd_id=cid))
+            target_q = release_qs[rank] if payload.get("op") == "RELEASE" else cmd_qs[rank]
+            target_q.put(dict(payload, cmd_id=cid))
             ev.wait()
             return box
 
@@ -842,29 +971,81 @@ def run_vllm_omni_baseline(
             with ThreadPoolExecutor(max_workers=max(len(scaled_suite.sessions), num_gpus * 4, 16)) as pool:
                 outcomes = [f.result() for f in [pool.submit(_run_one_session, s) for s in scaled_suite.sessions]]
             wall_s = max(0.001, time.perf_counter() - run_t0)
+            for r in range(num_gpus):
+                try:
+                    raw_worker_stats.append(_send_and_wait(r, {"op": "GET_STATS"}))
+                except Exception:
+                    raw_worker_stats.append({"rank": r})
         finally:
             stop_router.set()
             for q_c in cmd_qs:
                 q_c.put(None)
+            for q_r in release_qs:
+                q_r.put(None)
             for p in procs:
                 p.join(timeout=30.0)
                 if p.is_alive():
                     p.terminate()
 
-    worker_stats = [
-        {
+    util_keys = (
+        ("nvml_sm_util_mean_pct", "nvml_sm_util_samples"),
+        ("nvml_mem_util_mean_pct", "nvml_mem_util_samples"),
+        ("effective_hbm_util_mean_pct", "effective_hbm_util_samples"),
+    )
+    util_samples: dict[str, list[float]] = {k: [] for k, _ in util_keys}
+    nvml_apps_by_rank: dict[str, Any] = {}
+    peak_nvml_by_rank: dict[str, float] = {}
+    max_stray_pids, max_stray_mib = 0, 0.0
+    worker_stats: list[dict[str, Any]] = []
+    for r in range(num_gpus):
+        st_d: dict[str, Any] = {
             "rank": r, "peak_reserved_mib": float(peak_by_rank[r]), "peak_pytorch_reserved_mib": float(peak_by_rank[r]),
             "vmm_physical_pool_mib": 0.0,
             "oom_count": int(oom_by_rank[r]) if eff_backend != "mock" else (sum(o.get("status") == "oom" for o in outcomes) if r == 0 else 0),
         }
-        for r in range(num_gpus)
-    ]
+        if r < len(raw_worker_stats) and isinstance(raw_worker_stats[r], dict):
+            raw_r = raw_worker_stats[r]
+            if isinstance(raw_r.get("peak_nvml_used_mib"), (int, float)):
+                pk_nvml = round(float(raw_r["peak_nvml_used_mib"]), 2)
+                st_d["peak_nvml_used_mib"] = pk_nvml
+                peak_nvml_by_rank[str(r)] = pk_nvml
+            if "nvml_compute_apps" in raw_r:
+                sc = int(raw_r.get("nvml_stray_pid_count", 0) or 0)
+                sm = round(float(raw_r.get("nvml_stray_used_mib", 0.0) or 0.0), 2)
+                max_stray_pids, max_stray_mib = max(max_stray_pids, sc), max(max_stray_mib, sm)
+                nvml_apps_by_rank[str(r)] = {
+                    "worker_pid": int(raw_r.get("worker_pid", 0) or 0),
+                    "device": str(raw_r.get("nvml_device_selector", "")),
+                    "pid_match_mode": str(raw_r.get("nvml_pid_match_mode", "")),
+                    "apps": list(raw_r.get("nvml_compute_apps") or ()),
+                    "stray_pid_count": sc, "stray_used_mib": sm,
+                }
+            for mean_k, cnt_k in util_keys:
+                val = raw_r.get(mean_k)
+                if isinstance(val, (int, float)) and int(raw_r.get(cnt_k, 1 if float(val) > 0.0 else 0)) > 0:
+                    fval = round(float(val), 2)
+                    st_d[mean_k] = fval
+                    util_samples[mean_k].append(fval)
+        worker_stats.append(st_d)
+
+    cluster_utils = {k: (round(sum(vs) / float(len(vs)), 2) if vs else None) for k, vs in util_samples.items()}
     agg = control_rpc(
         "ctrl.aggregate_report",
         {"policy": policy_dict, "suite_name": str(scaled_suite.name), "offered_qps": float(offered_qps),
          "wall_seconds": float(wall_s), "host_shmem_delta_gib": 0.0, "outcomes": outcomes, "worker_stats": worker_stats},
         lib=lib,
     )
+    for k, v in cluster_utils.items():
+        if k not in agg or (agg.get(k) is None and v is not None):
+            agg[k] = v
+    if nvml_apps_by_rank:
+        agg.update(
+            nvml_compute_apps_by_rank=nvml_apps_by_rank,
+            nvml_max_stray_pid_count=max_stray_pids,
+            nvml_max_stray_used_mib=round(max_stray_mib, 2),
+        )
+    if peak_nvml_by_rank:
+        agg["peak_nvml_by_rank_mib"] = peak_nvml_by_rank
     agg.update({
         "backend": eff_backend, "morphserve_hooks_enabled": False, "symmetric_vit_fix_enabled": True,
         "think_range_s": list(think_range), "think_dist": str(think_dist),

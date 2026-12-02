@@ -1941,12 +1941,12 @@ def test_tripool_transient_scope_keeps_quota_relaxed_until_mempool_freed() -> No
     assert state["frac"] == pytest.approx(PT_CAP_FRAC)
 
 
-def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
+def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify unconstrained 40 GB BAGEL aligns `super_pool_mib` to exact `moe_gen` mirror footprint
-    (12,544 MiB), reserves 5,120 MiB PT + 768 MiB NCCL (`5,888 MiB` total), pre-warms the full
-    64 MiB-aligned fine-KV headroom (`5,888 MiB` at `free_mib=24,320`, zero overflow gap), applies
-    0.92/0.80 watermarks + `prefer_kv_swap_over_expert_evict=True`, and enforces NVML-honest 34 GiB
-    quotas (`12,544` super + `512` fine + `1,536` CUDA/NCCL reserve for VMM; `1,408` for non-VMM)."""
+    (12,544 MiB), defaults to `MORPHSERVE_40GB_ARENA2_VAE=1` with `MORPHSERVE_40GB_PT_RESERVE_MIB=4608`
+    (yielding ~6.2 GiB fine KV pool with ~1.3 GiB PyTorch margin), preserves A/B env overrides
+    (`MORPHSERVE_40GB_ARENA2_VAE=0` -> 6,912/7,168 MiB PT reserve & 5,632/3,072 MiB VAE scope thresholds),
+    and enforces NVML-honest 34/35 GiB quotas."""
     torch = pytest.importorskip("torch")
     import morphserve.models.bagel_adapter as bagel_mod
     from morphserve.engine.config import EnginePolicyConfig, WorkerBudgetPlanner
@@ -2037,44 +2037,88 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
             torch.cuda.empty_cache = orig_empty  # type: ignore[assignment]
             torch.cuda.set_per_process_memory_fraction = orig_set_frac  # type: ignore[assignment]
 
-    # 1. Unconstrained 40 GB MorphServe (8-GPU): exact 12,544 MiB super + 4,096 MiB warm fine (4,032 MiB at
-    #    live free=24,256 MiB) + 7,680 MiB PT/NCCL reserve (6,912 PT + 768 NCCL, keeping unscoped 1024px
-    #    `vae.decode` safely above the 5,632 MiB decode gate under `q=1.10` load; zero overflow gap & exact
-    #    demand-driven `1.00/0.99` watermarks).
+    # 1. Default unconstrained 40 GB MorphServe (`MORPHSERVE_40GB_ARENA2_VAE=1`, `PT_RESERVE_MIB=4608`):
+    #    12,544 MiB super + 6,400 MiB warm fine (6,336 MiB / ~6.19 GiB at live free=24,256 MiB) +
+    #    5,376 MiB PT/NCCL reserve (4,608 PT + 768 NCCL), with Arena-2 scoped VAE always enabled.
+    monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
+    monkeypatch.delenv("MORPHSERVE_40GB_PT_RESERVE_MIB", raising=False)
     plan_ms, vmm_ms, ad_ms = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
     assert plan_ms["quota_constrained"] is False
     assert plan_ms["super_pool_mib"] == 12544
-    assert plan_ms["fine_kv_pool_mib"] == 4096
-    assert plan_ms["vmm_physical_pool_mib"] == 16640
-    assert plan_ms["pt_reserve_mib"] == 6912
+    assert plan_ms["fine_kv_pool_mib"] == 6400
+    assert plan_ms["vmm_physical_pool_mib"] == 18944
+    assert plan_ms["pt_reserve_mib"] == 4608
     assert plan_ms["nccl_reserve_mib"] == 768
-    assert plan_ms["max_pool_mib"] == pytest.approx(16640.0, abs=1.0)
+    assert plan_ms["max_pool_mib"] == pytest.approx(18944.0, abs=1.0)
     assert plan_ms["allow_overflow"] is True
+    assert plan_ms["arena2_40gb_scoped_vae"] is True
     assert plan_ms["kv_swap_high_watermark"] == 1.0
     assert plan_ms["kv_swap_low_watermark"] == 0.99
     assert plan_ms["kv_swap_min_idle_s"] == 2.0
     assert plan_ms["prefer_kv_swap_over_expert_evict"] is True
     assert vmm_ms["prefer_kv_swap_over_expert_evict"] is True
+    assert callable(ad_ms._should_scope_vae_fn)
+    assert ad_ms._should_scope_vae_fn(True) is True
+    assert ad_ms._should_scope_vae_fn(False) is True
 
     plan_ms_live8, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=8)
-    assert plan_ms_live8["fine_kv_pool_mib"] == 4032
-    assert plan_ms_live8["vmm_physical_pool_mib"] == 16576
-    assert plan_ms_live8["pt_reserve_mib"] == 6912
+    assert plan_ms_live8["fine_kv_pool_mib"] == 6336
+    assert plan_ms_live8["vmm_physical_pool_mib"] == 18880
+    assert plan_ms_live8["pt_reserve_mib"] == 4608
     assert plan_ms_live8["nccl_reserve_mib"] == 768
-    assert plan_ms_live8["max_pool_mib"] == pytest.approx(16576.0, abs=1.0)
+    assert plan_ms_live8["arena2_40gb_scoped_vae"] is True
+    assert plan_ms_live8["max_pool_mib"] == pytest.approx(18880.0, abs=1.0)
 
-    # 1b. Unconstrained 40 GB MorphServe (1-GPU live free=24,256 MiB): 12,544 super + 4,544 fine = 17,088 MiB,
-    #     leaving ~6.5 GiB live `free_drv + unused_pt` > 5,632 MiB `_should_scope_vae` decode gate!
     plan_ms1, _, ad_ms1 = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=1)
     assert plan_ms1["super_pool_mib"] == 12544
-    assert plan_ms1["fine_kv_pool_mib"] == 4544
-    assert plan_ms1["vmm_physical_pool_mib"] == 17088
-    assert plan_ms1["pt_reserve_mib"] == 7168
+    assert plan_ms1["fine_kv_pool_mib"] == 7104
+    assert plan_ms1["vmm_physical_pool_mib"] == 19648
+    assert plan_ms1["pt_reserve_mib"] == 4608
     assert plan_ms1["nccl_reserve_mib"] == 0
-    assert plan_ms1["max_pool_mib"] == pytest.approx(17088.0, abs=1.0)
+    assert plan_ms1["arena2_40gb_scoped_vae"] is True
+    assert plan_ms1["max_pool_mib"] == pytest.approx(19648.0, abs=1.0)
+    assert ad_ms1._should_scope_vae_fn(True) is True
 
-    # 1c. Verify `_should_scope_vae` threshold invariants (5,632 MiB decode / 3,072 MiB encode; always True in quota).
-    assert callable(ad_ms._should_scope_vae_fn)
+    # 1a. Verify `MORPHSERVE_40GB_PT_RESERVE_MIB` A/B override and empty-string fallback work cleanly.
+    monkeypatch.setenv("MORPHSERVE_40GB_PT_RESERVE_MIB", "5120")
+    plan_ms_ov, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
+    assert plan_ms_ov["pt_reserve_mib"] == 5120
+    assert plan_ms_ov["fine_kv_pool_mib"] == 5888
+    assert plan_ms_ov["vmm_physical_pool_mib"] == 18432
+    assert plan_ms_ov["arena2_40gb_scoped_vae"] is True
+    monkeypatch.setenv("MORPHSERVE_40GB_ARENA2_VAE", "")
+    monkeypatch.setenv("MORPHSERVE_40GB_PT_RESERVE_MIB", "  ")
+    plan_ms_blank, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
+    assert plan_ms_blank["arena2_40gb_scoped_vae"] is True
+    assert plan_ms_blank["pt_reserve_mib"] == 4608
+    monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
+    monkeypatch.delenv("MORPHSERVE_40GB_PT_RESERVE_MIB", raising=False)
+
+    # 1b. Explicit A/B opt-out (`MORPHSERVE_40GB_ARENA2_VAE=0`): reverts to legacy 6,912/7,168 MiB PT reserve
+    #     and dynamic `_should_scope_vae` 5,632 MiB decode / 3,072 MiB encode thresholds.
+    monkeypatch.setenv("MORPHSERVE_40GB_ARENA2_VAE", "0")
+    plan_ms_leg, _, ad_ms_leg = _run_plan("morphserve", with_pager=True, free_mib=24320, num_gpus=8)
+    assert plan_ms_leg["arena2_40gb_scoped_vae"] is False
+    assert plan_ms_leg["super_pool_mib"] == 12544
+    assert plan_ms_leg["fine_kv_pool_mib"] == 4096
+    assert plan_ms_leg["vmm_physical_pool_mib"] == 16640
+    assert plan_ms_leg["pt_reserve_mib"] == 6912
+    assert plan_ms_leg["nccl_reserve_mib"] == 768
+    assert plan_ms_leg["max_pool_mib"] == pytest.approx(16640.0, abs=1.0)
+
+    plan_ms_leg8, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=8)
+    assert plan_ms_leg8["fine_kv_pool_mib"] == 4032
+    assert plan_ms_leg8["vmm_physical_pool_mib"] == 16576
+    assert plan_ms_leg8["pt_reserve_mib"] == 6912
+
+    plan_ms_leg1, _, ad_ms_leg1 = _run_plan("morphserve", with_pager=True, free_mib=24256, num_gpus=1)
+    assert plan_ms_leg1["fine_kv_pool_mib"] == 4544
+    assert plan_ms_leg1["vmm_physical_pool_mib"] == 17088
+    assert plan_ms_leg1["pt_reserve_mib"] == 7168
+    assert plan_ms_leg1["nccl_reserve_mib"] == 0
+
+    # 1c. Verify `_should_scope_vae` threshold invariants under `MORPHSERVE_40GB_ARENA2_VAE=0` (5,632 MiB decode / 3,072 MiB encode).
+    assert callable(ad_ms_leg._should_scope_vae_fn)
     orig_mem_info = torch.cuda.mem_get_info
     orig_alloc = torch.cuda.memory_allocated
     orig_res = torch.cuda.memory_reserved
@@ -2083,36 +2127,47 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
         torch.cuda.memory_reserved = lambda dev=None: 19750 * MIB  # type: ignore[assignment]  # 4,000 MiB unused_pt
         # 2,536 free_drv + 4,000 unused_pt = 6,536 MiB >= 5,632 MiB -> unscoped (False)
         torch.cuda.mem_get_info = lambda dev=None: (2536 * MIB, 40442 * MIB)  # type: ignore[assignment]
-        assert ad_ms._should_scope_vae_fn(True) is False
-        assert ad_ms._should_scope_vae_fn(False) is False
+        assert ad_ms_leg._should_scope_vae_fn(True) is False
+        assert ad_ms_leg._should_scope_vae_fn(False) is False
         # Exact boundary: 1,632 + 4,000 = 5,632 MiB -> unscoped; 1,631 + 4,000 = 5,631 MiB -> scoped!
         torch.cuda.mem_get_info = lambda dev=None: (1632 * MIB, 40442 * MIB)  # type: ignore[assignment]
-        assert ad_ms._should_scope_vae_fn(True) is False
+        assert ad_ms_leg._should_scope_vae_fn(True) is False
         torch.cuda.mem_get_info = lambda dev=None: (1631 * MIB, 40442 * MIB)  # type: ignore[assignment]
-        assert ad_ms._should_scope_vae_fn(True) is True
-        assert ad_ms._should_scope_vae_fn(False) is False
+        assert ad_ms_leg._should_scope_vae_fn(True) is True
+        assert ad_ms_leg._should_scope_vae_fn(False) is False
         # Encode boundary: 3,071 MiB -> scoped!
         torch.cuda.memory_reserved = lambda dev=None: 15750 * MIB  # type: ignore[assignment]  # 0 unused_pt
         torch.cuda.mem_get_info = lambda dev=None: (3072 * MIB, 40442 * MIB)  # type: ignore[assignment]
-        assert ad_ms._should_scope_vae_fn(False) is False
+        assert ad_ms_leg._should_scope_vae_fn(False) is False
         torch.cuda.mem_get_info = lambda dev=None: (3071 * MIB, 40442 * MIB)  # type: ignore[assignment]
-        assert ad_ms._should_scope_vae_fn(False) is True
-        assert ad_ms1._should_scope_vae_fn(True) is True
+        assert ad_ms_leg._should_scope_vae_fn(False) is True
+        assert ad_ms_leg1._should_scope_vae_fn(True) is True
     finally:
         torch.cuda.mem_get_info = orig_mem_info  # type: ignore[assignment]
         torch.cuda.memory_allocated = orig_alloc  # type: ignore[assignment]
         torch.cuda.memory_reserved = orig_res  # type: ignore[assignment]
+    monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
 
-    # 2. Unconstrained 40 GB Prism+TetriServe (`kv_vmm_only`): dynamic 512 MiB fine floor (no eager 4 GiB pin).
+    # 2. Unconstrained 40 GB Prism+TetriServe (`kv_vmm_only`): dynamic 1024 MiB fine floor (reduced ioctl churn, full 1024px VAE headroom).
     plan_prism, vmm_prism, _ = _run_plan("prism_tetriserve_coloc", with_pager=False, free_mib=11800)
     assert plan_prism["quota_constrained"] is False
     assert plan_prism["super_pool_mib"] == 0
-    assert plan_prism["fine_kv_pool_mib"] == 512
-    assert plan_prism["vmm_physical_pool_mib"] == 512
+    assert plan_prism["fine_kv_pool_mib"] == 1024
+    assert plan_prism["vmm_physical_pool_mib"] == 1024
     assert plan_prism["pt_reserve_mib"] == 6656
     assert plan_prism["allow_overflow"] is True
     assert plan_prism["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_prism["prefer_kv_swap_over_expert_evict"] is False
+
+    # 2b. Explicit 35.0 GiB BAGEL Prism+TetriServe quota: 2048 MiB fine KV (fits single 4-turn CFG session) + <=35840 MiB NVML.
+    plan_prism35, _, _ = _run_plan("prism_tetriserve_coloc", with_pager=False, free_mib=11800, quota_gib=35.0, num_gpus=8)
+    assert plan_prism35["quota_constrained"] is True
+    assert plan_prism35["super_pool_mib"] == 0
+    assert plan_prism35["fine_kv_pool_mib"] == 2048
+    assert plan_prism35["vmm_physical_pool_mib"] == 2048
+    assert plan_prism35["cuda_nccl_reserve_mib"] == 1408.0
+    assert plan_prism35["pytorch_cap_mib"] == pytest.approx(32384.0, abs=0.1)
+    assert plan_prism35["allow_overflow"] is False
 
     # 3. Explicit 35.0 GiB (primary full 4-turn target) & 34.0 GiB BAGEL MorphServe quotas:
     plan_q35, vmm_q35, ad_q35 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=35.0, num_gpus=8)
@@ -5344,3 +5399,162 @@ def test_prism_kv_vmm_only_pre_vae_1024px_releases_overflow_and_defrags(tmp_path
         adapter.vmm = None
         adapter._is_cuda_device = lambda: False  # type: ignore[method-assign]
         adapter.close()
+
+
+def test_internvlu_naive_host_offload_vlm_cpu_offload_and_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0-4 fairness: Under constrained quota (e.g., 12 GiB), `InternVLUCPTGAdapter` with
+    `naive_host_offload` genuinely offloads the VLM weights to CPU before DiT+VAE and reloads
+    them synchronously afterward so VLM and DiT are never co-resident on GPU."""
+    torch = pytest.importorskip("torch")
+    import morphserve.models.internvl_u_adapter as iv_mod
+
+    pipe = _build_internvlu_stub(torch)
+    orig_vlm_w = pipe.vlm.w.detach().clone()
+    orig_dec_ws = [b.w.detach().clone() for b in pipe.generation_decoder.transformer_blocks]
+
+    pol_q = EnginePolicyConfig.from_preset(
+        "naive_host_offload",
+        num_gpus=8,
+        model_family="internvl_u",
+        gpu_memory_fraction=0.27,
+    )
+    adapter = InternVLUCPTGAdapter(
+        rank=0,
+        policy=pol_q,
+        bench_root=tmp_path,
+        pipeline=pipe,
+        device=torch.device("cpu"),
+    )
+    try:
+        assert adapter.naive_offloader is not None
+        assert adapter.vlm_naive_offloader is not None
+        assert adapter.naive_offloader.total_bytes > 0
+        assert adapter.vlm_naive_offloader.total_bytes > 0
+        # Initially both offloaded until `bind_runtime_resources()` brings VLM onto GPU.
+        assert adapter.naive_offloader.is_resident is False
+        assert adapter.vlm_naive_offloader.is_resident is False
+        assert pipe.vlm.w.numel() == 0
+        assert all(b.w.numel() == 0 for b in pipe.generation_decoder.transformer_blocks)
+
+        adapter.bind_runtime_resources()
+        assert adapter.vlm_naive_offloader.is_resident is True
+        assert adapter.naive_offloader.is_resident is False
+        assert torch.equal(pipe.vlm.w.detach(), orig_vlm_w)
+        assert all(b.w.numel() == 0 for b in pipe.generation_decoder.transformer_blocks)
+
+        # Observe residency DURING DiT denoising AND during VAE decode:
+        # (1) During DiT (`output_type="latent"`): VLM MUST be dropped while Decoder is resident & bit-exact!
+        # (2) During VAE (`latents_to_pixels`): BOTH VLM and Decoder MUST be dropped before 1024px VAE decode!
+        # Use a proper callable wrapper class (assigning `instance.__call__` is ignored by Python's special-method lookup).
+        seen_during_dit: list[tuple[bool, bool, int, list[int]]] = []
+        seen_during_vae: list[tuple[bool, bool, int, list[int]]] = []
+        orig_img_pipe = pipe.image_pipeline
+
+        class _SpyImagePipeline:
+            def __init__(self, inner: Any, *, raise_on_call: bool = False) -> None:
+                self._inner = inner
+                self._raise_on_call = raise_on_call
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+            def __call__(self, **kwargs: Any) -> Any:
+                if self._raise_on_call:
+                    raise RuntimeError("injected_dit_boom")
+                assert kwargs.get("output_type") == "latent"
+                assert all(
+                    torch.equal(b.w.detach(), orig)
+                    for b, orig in zip(pipe.generation_decoder.transformer_blocks, orig_dec_ws)
+                )
+                seen_during_dit.append((
+                    adapter.vlm_naive_offloader.is_resident if adapter.vlm_naive_offloader is not None else True,
+                    adapter.naive_offloader.is_resident if adapter.naive_offloader is not None else False,
+                    int(pipe.vlm.w.numel()),
+                    [int(b.w.numel()) for b in pipe.generation_decoder.transformer_blocks],
+                ))
+                return self._inner(**kwargs)
+
+            def latents_to_pixels(self, lat: Any) -> Any:
+                seen_during_vae.append((
+                    adapter.vlm_naive_offloader.is_resident if adapter.vlm_naive_offloader is not None else True,
+                    adapter.naive_offloader.is_resident if adapter.naive_offloader is not None else False,
+                    int(pipe.vlm.w.numel()),
+                    [int(b.w.numel()) for b in pipe.generation_decoder.transformer_blocks],
+                ))
+                return self._inner.latents_to_pixels(lat)
+
+        pipe.image_pipeline = _SpyImagePipeline(orig_img_pipe)
+
+        adapter.prepare_turn("s0", {"prompt": "draw a bridge", "prepare_for_dit": True, "height": 512, "width": 512})
+        assert adapter.vlm_naive_offloader.is_resident is True
+        assert adapter.naive_offloader.is_resident is False
+
+        out = adapter.generate_dit("s0", {"height": 512, "width": 512, "dit_steps": 2, "prompt": "draw a bridge"})
+        assert out["status"] == "ok"
+        assert seen_during_dit == [(False, True, 0, [16, 16])]
+        assert seen_during_vae == [(False, False, 0, [0, 0])]
+        # After DiT+VAE: Decoder dropped, VLM bit-exact reloaded, and H2D bytes cover Decoder + VLM.
+        assert adapter.naive_offloader.is_resident is False
+        assert adapter.vlm_naive_offloader.is_resident is True
+        assert all(b.w.numel() == 0 for b in pipe.generation_decoder.transformer_blocks)
+        assert torch.equal(pipe.vlm.w.detach(), orig_vlm_w)
+        assert out["h2d_weight_ms"] > 0.0
+        assert out["h2d_weight_bytes"] == adapter.naive_offloader.total_bytes + adapter.vlm_naive_offloader.total_bytes
+
+        # Subsequent AR turn runs cleanly with VLM already resident (no redundant swap-in).
+        prev_vlm_swaps = adapter.vlm_naive_offloader.swap_in_count
+        ar_out = adapter.decode_ar("s0", max_tokens=4)
+        assert ar_out["tokens"] >= 1
+        assert adapter.vlm_naive_offloader.swap_in_count == prev_vlm_swaps
+
+        # Mid-DiT exception still drops Decoder and reloads VLM cleanly without masking the error.
+        pipe.image_pipeline = _SpyImagePipeline(orig_img_pipe, raise_on_call=True)
+        with pytest.raises(RuntimeError, match="injected_dit_boom"):
+            adapter.generate_dit("s0", {"height": 512, "width": 512, "dit_steps": 2, "prompt": "boom"})
+        assert adapter.naive_offloader.is_resident is False
+        assert adapter.vlm_naive_offloader.is_resident is True
+        assert torch.equal(pipe.vlm.w.detach(), orig_vlm_w)
+
+        # Suite reset restores clean VLM-resident / Decoder-offloaded invariant even if VLM was dropped.
+        adapter.vlm_naive_offloader.drop_from_gpu(force=True)
+        assert adapter.vlm_naive_offloader.is_resident is False
+        adapter.reset_for_new_suite()
+        assert adapter.naive_offloader.is_resident is False
+        assert adapter.vlm_naive_offloader.is_resident is True
+        assert torch.equal(pipe.vlm.w.detach(), orig_vlm_w)
+    finally:
+        adapter.close()
+        assert adapter.vlm_naive_offloader is None
+
+    # Verify `load_internvlu_pipeline` receives `defer_vlm_gpu=True` under quota-constrained `naive_host_offload`.
+    load_kwargs_seen: list[dict[str, Any]] = []
+    stub_pipe_2 = _build_internvlu_stub(torch)
+
+    def _fake_loader(model_dir: Path, **kw: Any) -> Any:
+        del model_dir
+        load_kwargs_seen.append(dict(kw))
+        return stub_pipe_2
+
+    monkeypatch.setattr(iv_mod, "load_internvlu_pipeline", _fake_loader)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    ad_load = InternVLUCPTGAdapter(rank=0, policy=pol_q, model_dir=tmp_path, bench_root=tmp_path, device=torch.device("cpu"))
+    try:
+        assert len(load_kwargs_seen) == 1
+        assert load_kwargs_seen[0]["defer_decoder_gpu"] is True
+        assert load_kwargs_seen[0]["defer_vlm_gpu"] is True
+        assert ad_load.vlm_naive_offloader is not None
+    finally:
+        ad_load.close()
+
+    # Unconstrained `naive_host_offload` (40 GB Regime A) keeps VLM resident (`vlm_naive_offloader is None`).
+    pol_unc = EnginePolicyConfig.from_preset("naive_host_offload", num_gpus=8, model_family="internvl_u")
+    pipe_unc = _build_internvlu_stub(torch)
+    ad_unc = InternVLUCPTGAdapter(rank=0, policy=pol_unc, bench_root=tmp_path, pipeline=pipe_unc, device=torch.device("cpu"))
+    try:
+        assert ad_unc.naive_offloader is not None
+        assert ad_unc.vlm_naive_offloader is None
+        assert pipe_unc.vlm.w.numel() == 16
+    finally:
+        ad_unc.close()

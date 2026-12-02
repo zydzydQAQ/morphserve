@@ -129,7 +129,7 @@ class ClusterStateShipper:
         if use_chunked:
             chunk_b = (
                 min(int(self.stream_chunk_bytes), 32 * MIB)
-                if self.routing_mode == "dual_path"
+                if self.routing_mode in ("dual_path", "static_nccl_fission")
                 else int(self.stream_chunk_bytes)
             )
             if src_lock_held:

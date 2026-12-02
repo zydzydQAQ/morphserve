@@ -27,7 +27,14 @@ MAIN_QPS_POLICIES = (
     "prism_tetriserve_coloc",
 )
 STATIC_SPLIT_POLICIES = ("static_2und_6gen", "static_4und_4gen", "static_6und_2gen")
-VARIANT_POLICIES = ("morphserve_kv_recompute", "static_nccl_fission_kvswap")
+VARIANT_POLICIES = ("morphserve_kv_recompute", "static_nccl_fission_kvswap", "graceful_admission_coloc")
+SELECTABLE_POLICIES = (*VALID_POLICIES, *STATIC_SPLIT_POLICIES, *VARIANT_POLICIES)
+
+
+def is_valid_policy_name(policy_name: str) -> bool:
+    """Return True if `policy_name` is a supported primary, static-split, or variant preset."""
+    return str(policy_name) in SELECTABLE_POLICIES
+
 
 _COERCE_FIELDS: tuple[tuple[type, tuple[str, ...]], ...] = (
     (
@@ -39,6 +46,7 @@ _COERCE_FIELDS: tuple[tuple[type, tuple[str, ...]], ...] = (
             "enable_work_stealing",
             "enable_speculative_loopback",
             "enable_soft_role_affinity",
+            "enable_graceful_admission_control",
         ),
     ),
     (str, ("think_time_dist", "ar_tpot_slo_mode", "steady_window_mode", "cost_model_mode", "gpu_queue_mode", "kv_eviction_mode")),
@@ -96,8 +104,9 @@ class EnginePolicyConfig:
     kv_vmm_only: bool = False
     batch_invariant_decode: bool = False
     enable_work_stealing: bool = True
-    enable_speculative_loopback: bool = True
+    enable_speculative_loopback: bool = False
     enable_soft_role_affinity: bool = False
+    enable_graceful_admission_control: bool = False
     preemption_mode: str = "layer_chunk"  # "non_preemptive" | "step_preemptive" | "layer_chunk"
     cost_model_mode: str = "atlas_3d"  # "atlas_3d" | "pipeline_analytical" | "legacy_analytical"
     gpu_queue_mode: str = "memory_slack"  # "memory_slack" | "fcfs"
@@ -277,6 +286,13 @@ def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False
     return _core_bagel_quota_cuda_reserve_mib(int(num_gpus), use_tripool_vmm=bool(use_tripool_vmm))
 
 
+def internvlu_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:
+    """Empirically grounded non-PyTorch CUDA/cuBLAS/cuDNN/NCCL + pinned-DMA/VMM reserve for InternVL-U quotas."""
+    from morphserve._core import internvlu_quota_cuda_reserve_mib as _core_internvlu_quota_cuda_reserve_mib
+
+    return _core_internvlu_quota_cuda_reserve_mib(int(num_gpus), use_tripool_vmm=bool(use_tripool_vmm))
+
+
 class WorkerBudgetPlanner:
     """Public Python adapter over C++17 `morphserve::control::WorkerBudgetPlanner` (`budget.*` RPCs)."""
 
@@ -366,6 +382,7 @@ __all__ = [
     "EnginePolicyConfig",
     "MAIN_QPS_POLICIES",
     "RunWindowOptions",
+    "SELECTABLE_POLICIES",
     "STATIC_SPLIT_POLICIES",
     "VALID_POLICIES",
     "VARIANT_POLICIES",
@@ -373,4 +390,6 @@ __all__ = [
     "bagel_quota_cuda_reserve_mib",
     "build_ablation_configs",
     "build_static_split_configs",
+    "internvlu_quota_cuda_reserve_mib",
+    "is_valid_policy_name",
 ]

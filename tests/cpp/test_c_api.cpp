@@ -224,15 +224,15 @@ void test_policy_and_sim_override_forwarding() {
     MS_CHECK(ms_default.at("gpu_queue_mode").get<std::string>() == "memory_slack");
     MS_CHECK(ms_default.at("batch_invariant_decode").get<bool>() == false);
     MS_CHECK(ms_default.at("enable_work_stealing").get<bool>() == true);
-    MS_CHECK(ms_default.at("enable_speculative_loopback").get<bool>() == true);
+    MS_CHECK(ms_default.at("enable_speculative_loopback").get<bool>() == false);
     MS_CHECK(ms_default.at("enable_soft_role_affinity").get<bool>() == false);
 
     const auto ms_ov = take_json(ms_control_rpc_json(
         "policy.from_preset",
-        R"({"policy_name":"morphserve","num_gpus":8,"overrides":{"batch_invariant_decode":true,"enable_work_stealing":false,"enable_speculative_loopback":false,"enable_soft_role_affinity":true}})"));
+        R"({"policy_name":"morphserve","num_gpus":8,"overrides":{"batch_invariant_decode":true,"enable_work_stealing":false,"enable_speculative_loopback":true,"enable_soft_role_affinity":true}})"));
     MS_CHECK(ms_ov.at("batch_invariant_decode").get<bool>() == true);
     MS_CHECK(ms_ov.at("enable_work_stealing").get<bool>() == false);
-    MS_CHECK(ms_ov.at("enable_speculative_loopback").get<bool>() == false);
+    MS_CHECK(ms_ov.at("enable_speculative_loopback").get<bool>() == true);
     MS_CHECK(ms_ov.at("enable_soft_role_affinity").get<bool>() == true);
 
     // 2. `policy.ablations` (full + 7 decoupled single-mechanism LOO ablations)
@@ -251,7 +251,7 @@ void test_policy_and_sim_override_forwarding() {
         MS_CHECK(std::fabs(ablations[0].at("config").at("slo_scale_k").get<double>() - 2.5) < 1e-6);
         MS_CHECK(ablations[0].at("config").at("cost_model_mode").get<std::string>() == "atlas_3d");
         MS_CHECK(ablations[0].at("config").at("enable_work_stealing").get<bool>() == true);
-        MS_CHECK(ablations[0].at("config").at("enable_speculative_loopback").get<bool>() == true);
+        MS_CHECK(ablations[0].at("config").at("enable_speculative_loopback").get<bool>() == false);
         MS_CHECK(ablations[0].at("config").at("enable_soft_role_affinity").get<bool>() == false);
         MS_CHECK(ablations[1].at("config").at("use_tripool_vmm").get<bool>() == false);
         MS_CHECK(ablations[1].at("config").at("use_scoped_vae").get<bool>() == true);
@@ -625,6 +625,12 @@ void test_wp1_bagel_budget_and_dit_reassign_c_api() {
     const auto res_16 = take_json(
         ms_control_rpc_json("budget.bagel_cuda_reserve", R"({"num_gpus":16,"use_tripool_vmm":true})"));
     MS_CHECK(std::fabs(res_16.at("cuda_reserve_mib").get<double>() - 1664.0) < 1e-6);
+    const auto iv_res_8 = take_json(
+        ms_control_rpc_json("budget.internvlu_cuda_reserve", R"({"num_gpus":8,"use_tripool_vmm":false})"));
+    MS_CHECK(std::fabs(iv_res_8.at("cuda_reserve_mib").get<double>() - 1344.0) < 1e-6);
+    const auto iv_res_16 = take_json(
+        ms_control_rpc_json("budget.internvlu_cuda_reserve", R"({"num_gpus":16,"use_tripool_vmm":true})"));
+    MS_CHECK(std::fabs(iv_res_16.at("cuda_reserve_mib").get<double>() - 1664.0) < 1e-6);
 
     const auto bag_ov = take_json(ms_control_rpc_json(
         "budget.bagel_quota_overrides", R"({"policy_name":"morphserve","num_gpus":8,"constrained_gib":35.0})"));

@@ -147,14 +147,14 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_ms.gpu_queue_mode == "memory_slack");
     MS_CHECK(p_ms.batch_invariant_decode == false);
     MS_CHECK(p_ms.enable_work_stealing == true);
-    MS_CHECK(p_ms.enable_speculative_loopback == true);
+    MS_CHECK(p_ms.enable_speculative_loopback == false);
     MS_CHECK(p_ms.enable_soft_role_affinity == false);
     MS_CHECK(std::abs(p_ms.gpu_queue_max_aging_ms - 45000.0) < 1e-9);
     MS_CHECK(p_ms.gpu_queue_max_bypasses == 5);
     const PolicyConfig p_ms_1g = PolicyConfig::from_preset("morphserve", 1);
     MS_CHECK(p_ms_1g.routing_mode == "sticky_least_loaded");
     MS_CHECK(p_ms_1g.enable_work_stealing == false);
-    MS_CHECK(p_ms_1g.enable_speculative_loopback == true);
+    MS_CHECK(p_ms_1g.enable_speculative_loopback == false);
     MS_CHECK(p_ms_1g.enable_soft_role_affinity == false);
     MS_CHECK(p_mono.use_idle_kv_swap == false);
     MS_CHECK(p_mono.gpu_queue_mode == "memory_slack");
@@ -215,10 +215,11 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_prism_ivlu_b.preemption_mode == "step_preemptive");
     MS_CHECK(p_prism_ivlu_b.gpu_queue_mode == "memory_slack");
 
-    // Live KV recompute & static-fission+KVSwap variant presets are accepted without changing `kValidPolicies` size (7).
+    // Live KV recompute, static-fission+KVSwap & graceful-admission variant presets are accepted without changing `kValidPolicies` size (7).
     MS_CHECK(kValidPolicies.size() == 7);
     MS_CHECK(is_valid_policy_name("morphserve_kv_recompute"));
     MS_CHECK(is_valid_policy_name("static_nccl_fission_kvswap"));
+    MS_CHECK(is_valid_policy_name("graceful_admission_coloc"));
     const PolicyConfig p_recomp = PolicyConfig::from_preset("morphserve_kv_recompute", 8);
     MS_CHECK(p_recomp.policy_name == "morphserve_kv_recompute");
     MS_CHECK(p_recomp.routing_mode == "dual_path");
@@ -226,16 +227,31 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_recomp.use_idle_kv_swap == true);
     MS_CHECK(p_recomp.kv_eviction_mode == "recompute");
     MS_CHECK(p_recomp.enable_work_stealing == true);
-    MS_CHECK(p_recomp.enable_speculative_loopback == true);
+    MS_CHECK(p_recomp.enable_speculative_loopback == false);
     MS_CHECK(p_recomp.enable_soft_role_affinity == false);
+    MS_CHECK(p_recomp.enable_graceful_admission_control == false);
     MS_CHECK(p_recomp.max_ar_batch_size == 8);
 
     const PolicyConfig p_fiss_swap = PolicyConfig::from_preset("static_nccl_fission_kvswap", 8);
     MS_CHECK(p_fiss_swap.policy_name == "static_nccl_fission_kvswap");
     MS_CHECK(p_fiss_swap.routing_mode == "static_nccl_fission");
     MS_CHECK(p_fiss_swap.use_idle_kv_swap == true);
+    MS_CHECK(p_fiss_swap.enable_graceful_admission_control == false);
     MS_CHECK(p_fiss_swap.static_und_ranks == (std::vector<int>{0, 1, 4, 5}));
     MS_CHECK(p_fiss_swap.static_gen_ranks == (std::vector<int>{2, 3, 6, 7}));
+
+    const PolicyConfig p_graceful = PolicyConfig::from_preset(
+        "graceful_admission_coloc", 8, {{"model_family", "internvl_u"}, {"gpu_memory_quota_mib", 12288.0}});
+    MS_CHECK(p_graceful.policy_name == "graceful_admission_coloc");
+    MS_CHECK(p_graceful.routing_mode == "sticky_least_loaded");
+    MS_CHECK(p_graceful.use_tripool_vmm == true);
+    MS_CHECK(p_graceful.kv_vmm_only == true);
+    MS_CHECK(p_graceful.use_expert_pager == false);
+    MS_CHECK(p_graceful.use_scoped_vae == false);
+    MS_CHECK(p_graceful.use_idle_kv_swap == true);
+    MS_CHECK(p_graceful.preemption_mode == "step_preemptive");
+    MS_CHECK(p_graceful.enable_graceful_admission_control == true);
+    MS_CHECK(p_prism.enable_graceful_admission_control == false);
 
     // Explicit BAGEL GPU memory quota disables VMM overflow cleanly for both MorphServe and Prism.
     const PolicyConfig p_bagel_q = PolicyConfig::from_preset(
@@ -296,7 +312,7 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(abl.size() == 8);
     MS_CHECK(abl[0].first == "full_morphserve" && abl[0].second.use_tripool_vmm && abl[0].second.preemption_mode == "layer_chunk" &&
              abl[0].second.cost_model_mode == "atlas_3d" && abl[0].second.enable_work_stealing &&
-             abl[0].second.enable_speculative_loopback && !abl[0].second.enable_soft_role_affinity);
+             !abl[0].second.enable_speculative_loopback && !abl[0].second.enable_soft_role_affinity);
     MS_CHECK(abl[1].first == "no_m1_tripool_vmm" && !abl[1].second.use_tripool_vmm && !abl[1].second.use_expert_pager &&
              abl[1].second.use_scoped_vae && abl[1].second.use_h2d_pacer && abl[1].second.use_shared_numa_mirror);
     MS_CHECK(abl[2].first == "no_m1_scoped_vae" && !abl[2].second.use_scoped_vae && abl[2].second.use_tripool_vmm &&
@@ -1816,6 +1832,18 @@ void test_wp1_bagel_budget_report_aggregator_and_dit_reassign() {
     MS_CHECK(bag_prism.at("overrides").at("super_pool_mib").get<int>() == 0);
     MS_CHECK(bag_prism.at("overrides").at("fine_kv_pool_mib").get<int>() == 1024);
     MS_CHECK(std::abs(bag_prism.at("budget").at("runtime_total_nvml_budget_mib").get<double>() - 34816.0) < 1e-6);
+
+    const auto bag_prism35 = WorkerBudgetPlanner::compute_bagel_quota_overrides("prism_tetriserve_coloc", 8, 35.0);
+    MS_CHECK(bag_prism35.at("overrides").at("super_pool_mib").get<int>() == 0);
+    MS_CHECK(bag_prism35.at("overrides").at("fine_kv_pool_mib").get<int>() == 2048);
+    MS_CHECK(bag_prism35.at("overrides").at("allow_vmm_overflow").get<bool>() == false);
+    MS_CHECK(std::abs(bag_prism35.at("budget").at("cuda_nccl_reserve_mib").get<double>() - 1408.0) < 1e-6);
+    MS_CHECK(std::abs(bag_prism35.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 32384.0) < 1e-6);
+    MS_CHECK(std::abs(bag_prism35.at("budget").at("runtime_total_nvml_budget_mib").get<double>() - 35840.0) < 1e-6);
+
+    const auto bag_graceful35 = WorkerBudgetPlanner::compute_bagel_quota_overrides("graceful_admission_coloc", 8, 35.0);
+    MS_CHECK(bag_graceful35.at("overrides").at("fine_kv_pool_mib").get<int>() == 2048);
+    MS_CHECK(std::abs(bag_graceful35.at("budget").at("runtime_pytorch_budget_mib").get<double>() - 32384.0) < 1e-6);
 
     const auto bag_mono = WorkerBudgetPlanner::compute_bagel_quota_overrides("monolithic_dp", 8, 35.0);
     MS_CHECK(std::abs(bag_mono.at("budget").at("vmm_physical_pool_mib").get<double>() - 0.0) < 1e-6);

@@ -357,6 +357,12 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
             j.value("use_tripool_vmm", false));
         return {{"cuda_reserve_mib", res_mib}};
     }
+    if (op == "budget.internvlu_cuda_reserve") {
+        const double res_mib = ctrl::WorkerBudgetPlanner::internvlu_quota_cuda_reserve_mib(
+            j.value("num_gpus", 1),
+            j.value("use_tripool_vmm", false));
+        return {{"cuda_reserve_mib", res_mib}};
+    }
     if (op == "budget.bagel_quota_overrides") {
         return ctrl::WorkerBudgetPlanner::compute_bagel_quota_overrides(
             j.value("policy_name", std::string("morphserve")),

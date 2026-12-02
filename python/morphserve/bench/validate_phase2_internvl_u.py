@@ -28,7 +28,13 @@ from morphserve.bench.interleaved_bench import (
     load_burstgpt_interarrivals,
     load_gentd26_interarrivals,
 )
-from morphserve.engine.config import EnginePolicyConfig, RunWindowOptions, WorkerBudgetPlanner
+from morphserve.engine.config import (
+    EnginePolicyConfig,
+    RunWindowOptions,
+    SELECTABLE_POLICIES,
+    WorkerBudgetPlanner,
+    is_valid_policy_name,
+)
 from morphserve.engine.workload import build_time_window_suite
 
 DEFAULT_INTERNVLU_ARRIVAL_DURATION_S = 180.0
@@ -320,6 +326,11 @@ def run_internvlu_generality_validation(
     )
     think_ov = _think_time_overrides(smoke_1gpu)
 
+    if policies:
+        invalid = [p for p in policies if not is_valid_policy_name(p)]
+        if invalid:
+            raise ValueError(f"Unsupported policy preset(s): {invalid}; selectable={SELECTABLE_POLICIES}")
+
     # Regime A: 40 GiB unconstrained non-regression / overhead check
     regime_a_policies = tuple(policies) if policies else (
         ("morphserve", "monolithic_dp") if (smoke_1gpu or num_gpus < 2) else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc")
@@ -367,7 +378,7 @@ def run_internvlu_generality_validation(
     regime_b_policies = tuple(policies) if policies else (
         ("morphserve", "monolithic_dp") if smoke_1gpu else (
             ("morphserve", "monolithic_dp", "naive_host_offload") if num_gpus < 2
-            else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc", "naive_host_offload")
+            else ("morphserve", "monolithic_dp", "static_nccl_fission", "prism_tetriserve_coloc", "graceful_admission_coloc", "naive_host_offload")
         )
     )
     regime_b_results: list[dict[str, Any]] = []
@@ -462,7 +473,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--steady-s", type=float, default=DEFAULT_INTERNVLU_STEADY_S)
     parser.add_argument("--cooldown-s", type=float, default=DEFAULT_INTERNVLU_COOLDOWN_S)
     parser.add_argument("--min-steady-sessions", type=int, default=0)
-    parser.add_argument("--policies", type=str, default=None)
+    parser.add_argument(
+        "--policies",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated policy presets (e.g., morphserve,monolithic_dp,static_nccl_fission,"
+            "static_nccl_fission_kvswap,prism_tetriserve_coloc,graceful_admission_coloc,naive_host_offload). "
+            f"Selectable: {','.join(SELECTABLE_POLICIES)}"
+        ),
+    )
     parser.add_argument("--smoke-1gpu", action="store_true")
     return parser
 

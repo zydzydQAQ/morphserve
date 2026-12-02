@@ -12,6 +12,7 @@ from typing import Any, Callable
 
 from morphserve.vmm import (
     LayerExpertPager,
+    NaiveHostOffloader,
     NumaMemfdMirror,
     TriPoolVMM,
 )
@@ -316,6 +317,9 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         self.role = policy.role_of(self.rank)
         self._init_gpu_lifecycle_state()
         self.vlm_pager: LayerExpertPager | None = None
+        self.vlm_naive_offloader: NaiveHostOffloader | None = None
+        self._transient_expert_reloads = 0
+        self._transient_expert_reload_layers = 0
         self.device = self._resolve_gpu_device(device, pipeline)
 
         is_static_fission = policy.routing_mode in ("static_nccl_fission", "twostage_shm")
@@ -325,6 +329,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             (raw_quota is not None and float(raw_quota) > 0.0) or (raw_frac is not None and float(raw_frac) < 0.999)
         )
         copage_vlm = bool((not is_static_fission) and policy.use_tripool_vmm and policy.use_expert_pager and self._quota_constrained)
+        naive_offload_vlm = bool((not is_static_fission) and policy.use_naive_offload and self._quota_constrained)
 
         if pipeline is not None:
             self.pipe = pipeline
@@ -339,7 +344,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 vendor_dir=vendor_p,
                 device_index=self.cuda_device_index,
                 defer_decoder_gpu=bool(policy.use_expert_pager or policy.use_naive_offload or (is_static_fission and self.role == "und")),
-                defer_vlm_gpu=copage_vlm,
+                defer_vlm_gpu=bool(copage_vlm or naive_offload_vlm),
                 drop_vlm_on_load=bool(is_static_fission and self.role == "gen"),
                 drop_vae_on_load=bool(is_static_fission and self.role == "und"),
             )
@@ -373,6 +378,16 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     topological_variable_stride=use_topo_vlm,
                 )
                 self.vlm_pager = LayerExpertPager(vlm_spec, numa_node=self.numa_node)
+            elif naive_offload_vlm and self.naive_offloader is not None and getattr(self.pipe, "vlm", None) is not None:
+                vlm_spec = build_internvlu_vlm_partition(
+                    self.pipe,
+                    super_handle_mib=policy.super_handle_mib,
+                    install_module_hooks=False,
+                    topological_variable_stride=False,
+                )
+                self.vlm_naive_offloader = NaiveHostOffloader(vlm_spec, device=self.device)
+                self._update_hwm()
+                self.vlm_naive_offloader.offload_to_cpu()
         else:
             self.num_expert_layers = 20
 
@@ -409,10 +424,31 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         if not self._is_cuda_device():
             return 0
         free_drv, total_drv = torch.cuda.mem_get_info(self.device)
-        if getattr(self.policy, "gpu_memory_fraction", None) is not None:
-            quota_b = int(total_drv * float(self.policy.gpu_memory_fraction))
+        raw_frac = getattr(self.policy, "gpu_memory_fraction", None)
+        if raw_frac is not None:
+            quota_b = int(total_drv * float(raw_frac))
+            return max(0, quota_b - int(torch.cuda.memory_allocated(self.device)) - 256 * MIB)
+        raw_quota_mib = getattr(self.policy, "gpu_memory_quota_mib", None)
+        if raw_quota_mib is not None and float(raw_quota_mib) > 0.0:
+            from morphserve.engine.config import internvlu_quota_cuda_reserve_mib
+
+            res_mib = internvlu_quota_cuda_reserve_mib(int(getattr(self.policy, "num_gpus", 1)), use_tripool_vmm=False)
+            quota_b = int(max(256.0, float(raw_quota_mib) - res_mib) * MIB)
             return max(0, quota_b - int(torch.cuda.memory_allocated(self.device)) - 256 * MIB)
         return max(0, int(free_drv) - 1024 * MIB)
+
+    def _check_graceful_admission_dit(self, gh: int, gw: int) -> str | None:
+        if not bool(getattr(self.policy, "enable_graceful_admission_control", False)):
+            return None
+        req_bytes = (3072 if max(int(gh), int(gw)) >= 1024 else 1280) * MIB
+        if self._is_cuda_device() or self.vmm is not None:
+            avail_b = self.available_kv_bytes(for_dit=True)
+            if avail_b < req_bytes:
+                return (
+                    f"admission_rejected_vram_quota: internvlu_dit_{max(gh, gw)}px "
+                    f"req={req_bytes // MIB}MiB > avail={avail_b // MIB}MiB"
+                )
+        return None
 
     def bind_runtime_resources(self, pacer: Any | None = None) -> dict[str, Any]:
         import torch
@@ -483,6 +519,10 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 (getattr(self.policy, "gpu_memory_quota_mib", None) or 0.0) > 0.0
                 or (getattr(self.policy, "gpu_memory_fraction", None) is not None and float(self.policy.gpu_memory_fraction) < 0.999)
             )
+            if self.vlm_naive_offloader is not None and not self.vlm_naive_offloader.is_resident:
+                if self.naive_offloader is not None and self.naive_offloader.is_resident:
+                    self.naive_offloader.drop_from_gpu(force=True)
+                self.vlm_naive_offloader.swap_in_sync()
 
         if is_cuda:
             self._update_hwm()
@@ -511,22 +551,42 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
 
     @contextmanager
     def _vlm_execution_scope(self):
+        if self.vlm_naive_offloader is not None:
+            if self.naive_offloader is not None and self.naive_offloader.is_resident:
+                self.naive_offloader.drop_from_gpu(force=True)
+            if not self.vlm_naive_offloader.is_resident:
+                if self._is_cuda_device():
+                    import torch
+
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                self.vlm_naive_offloader.swap_in_sync()
+                self._update_hwm()
+            yield
+            return
         if self.vlm_pager is None or self.vmm is None:
             yield
             return
         if self.pager is not None and self.pager.expert_id >= 0:
             self.vmm.set_expert_pinned(self.pager.expert_id, False)
+        cur_vlm = int(self.vmm.expert_resident_count(self.vlm_pager.expert_id))
+        missing_vlm = max(0, int(self.vlm_pager.num_layers) - cur_vlm)
         if self.vlm_pager.spec.install_module_hooks and self.vlm_pager.spec.hook_modules and self.vlm_pager.num_layers > 1:
+            if missing_vlm > 0:
+                self._transient_expert_reloads += 1
+                self._transient_expert_reload_layers += missing_vlm
             with self.vlm_pager.generation_mode(prefetch_all=True, pacer=self.pacer, rank=self.rank):
                 self.vlm_pager.wait_layer_if_needed(0, "vlm_stage0_entry")
                 yield
             return
-        if self.vmm.expert_resident_count(self.vlm_pager.expert_id) < self.vlm_pager.num_layers:
+        if missing_vlm > 0:
             pacer_cm = self.pacer.acquire_process_slot(self.rank) if self.pacer is not None else nullcontext()
             with pacer_cm:
                 self.vmm.set_expert_pinned(self.vlm_pager.expert_id, True)
                 try:
                     self.vlm_pager.ensure_all_resident_sync()
+                    self._transient_expert_reloads += 1
+                    self._transient_expert_reload_layers += missing_vlm
                 except BaseException:
                     self.vmm.set_expert_pinned(self.vlm_pager.expert_id, False)
                     raise
@@ -855,7 +915,13 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         sched_obj = getattr(self.pipe.image_pipeline, "scheduler", None)
         orig_sched_step = getattr(sched_obj, "step", None)
         preempt_mode = str(getattr(self.policy, "preemption_mode", "non_preemptive"))
-        if preempt_mode == "non_preemptive" or poll_preempt_cmds is None or emit_preempt_ack is None or not callable(orig_sched_step):
+        if (
+            preempt_mode == "non_preemptive"
+            or self.vlm_naive_offloader is not None
+            or poll_preempt_cmds is None
+            or emit_preempt_ack is None
+            or not callable(orig_sched_step)
+        ):
             yield state
             return
 
@@ -951,7 +1017,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 if pace_pending_ev is not None:
                     pace_pending_ev.synchronize()
                 pace_pending_ev = ev
-            if need_vmm_handoff and last_vmm_yield_t > 0.0 and (time.perf_counter() - last_vmm_yield_t) < 0.45:
+            if need_vmm_handoff and last_vmm_yield_t > 0.0 and (time.perf_counter() - last_vmm_yield_t) < 2.0:
                 return step_out
             polled = poll_preempt_cmds()
             if not polled:
@@ -989,7 +1055,10 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     if self.vlm_pager.expert_id >= 0:
                         self.vmm.set_expert_pinned(self.vlm_pager.expert_id, False)
                     self._maybe_empty_cache(min_unused_mib=128)
-                    self.pager.resume_generation_prefetch_async(pacer=self.pacer, rank=self.rank)
+                    resumed_layers = int(self.pager.resume_generation_prefetch_async(pacer=self.pacer, rank=self.rank) or 0)
+                    if resumed_layers > 0:
+                        self._transient_expert_reloads += 1
+                        self._transient_expert_reload_layers += resumed_layers
                     last_vmm_yield_t = time.perf_counter()
             state["preempt_yield_ms"] += (time.perf_counter() - t_ar0) * 1000.0
             if served_n > 0:
@@ -1023,6 +1092,15 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         stride = self.pipe.processor.image_gen_processor.merge_size * self.pipe.processor.image_gen_processor.patch_size
         req_gh = (int(cmd.get("height", entry.get("gh", 512))) // stride) * stride
         req_gw = (int(cmd.get("width", entry.get("gw", 512))) // stride) * stride
+        reject_reason = self._check_graceful_admission_dit(req_gh, req_gw)
+        if reject_reason is not None:
+            return {
+                "status": "rejected",
+                "ctx_id": ctx_id,
+                "error": reject_reason,
+                "resident_alpha": self.resident_alpha(),
+                "kv_free_bytes": self.available_kv_bytes(),
+            }
         if "diff_inp" not in entry or ((req_gh, req_gw) != (int(entry["gh"]), int(entry["gw"])) and getattr(self.pipe, "vlm", None) is not None):
             self.prepare_turn(ctx_id, dict(cmd, prompt=str(entry.get("prompt") or cmd.get("prompt", "")), height=req_gh, width=req_gw, prepare_for_dit=True))
             entry = self._ctx_store[ctx_id]
@@ -1036,10 +1114,9 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
 
         vmm_st0 = self.vmm.stats_dict() if (self.pager is not None and self.vmm is not None) else None
         h2d_weight_ms, vae_ms, t0 = 0.0, 0.0, time.perf_counter()
-        if self.naive_offloader is not None:
-            t_sw0 = time.perf_counter()
-            if self.naive_offloader.swap_in_sync():
-                h2d_weight_ms += (time.perf_counter() - t_sw0) * 1000.0
+        vlm_offloaded_for_dit = False
+        vlm_reloaded_bytes = 0
+        dec_swapped_in = False
 
         use_regime_a_fast = (
             (not self._quota_constrained) and self.pager is not None and self.vmm is not None
@@ -1053,6 +1130,19 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         }
 
         try:
+            if self.vlm_naive_offloader is not None and self.vlm_naive_offloader.is_resident:
+                t_vlm_off0 = time.perf_counter()
+                self.vlm_naive_offloader.drop_from_gpu(force=True)
+                if is_cuda:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                h2d_weight_ms += (time.perf_counter() - t_vlm_off0) * 1000.0
+                vlm_offloaded_for_dit = True
+            if self.naive_offloader is not None:
+                t_sw0 = time.perf_counter()
+                if self.naive_offloader.swap_in_sync():
+                    h2d_weight_ms += (time.perf_counter() - t_sw0) * 1000.0
+                    dec_swapped_in = True
             with self._dit_preempt_hooks(
                 gh=gh, gw=gw, steps=steps, cmd=cmd, poll_preempt_cmds=poll_preempt_cmds, emit_preempt_ack=emit_preempt_ack
             ) as p_state:
@@ -1072,6 +1162,33 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                             torch.cuda.current_stream(self.device).synchronize()
                         vae_ms = (time.perf_counter() - t_vae0) * 1000.0
                         del lat_bf16
+                    elif (
+                        self._quota_constrained
+                        and self.naive_offloader is not None
+                        and callable(getattr(self.pipe.image_pipeline, "latents_to_pixels", None))
+                        and (
+                            "output_type" in img_pipe_params
+                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in img_pipe_params.values())
+                        )
+                    ):
+                        if "generator_device" in img_pipe_params:
+                            base_kwargs["generator_device"] = None
+                        latents_out = self.pipe.image_pipeline(**base_kwargs, output_type="latent").images
+                        lat_bf16 = latents_out.to(torch.bfloat16)
+                        del latents_out
+                        if is_cuda:
+                            torch.cuda.current_stream(self.device).synchronize()
+                        self._update_hwm()
+                        self.naive_offloader.drop_from_gpu(force=True)
+                        if is_cuda:
+                            gc.collect()
+                            torch.cuda.empty_cache()
+                        t_vae0 = time.perf_counter()
+                        imgs_t = self.pipe.image_pipeline.latents_to_pixels(lat_bf16)
+                        if is_cuda:
+                            torch.cuda.current_stream(self.device).synchronize()
+                        vae_ms = (time.perf_counter() - t_vae0) * 1000.0
+                        del lat_bf16
                     else:
                         if "generator_device" in img_pipe_params:
                             base_kwargs["generator_device"] = None
@@ -1084,13 +1201,31 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     pass
             self._update_hwm()
             if self.naive_offloader is not None:
-                self.naive_offloader.drop_from_gpu()
+                self.naive_offloader.drop_from_gpu(force=True)
+            if vlm_offloaded_for_dit and self.vlm_naive_offloader is not None:
+                if is_cuda:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                t_vlm_rel0 = time.perf_counter()
+                try:
+                    if self.vlm_naive_offloader.swap_in_sync():
+                        h2d_weight_ms += (time.perf_counter() - t_vlm_rel0) * 1000.0
+                        vlm_reloaded_bytes = int(getattr(self.vlm_naive_offloader, "total_bytes", 0))
+                except Exception:
+                    self.vlm_naive_offloader.drop_from_gpu(force=True)
+                self._update_hwm()
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         d_ms, loaded_layers, h2d_weight_bytes = self._vmm_h2d_delta(vmm_st0)
         h2d_weight_ms += d_ms
+        turn_transient_reloads = 0
+        if vmm_st0 is not None and loaded_layers > 0:
+            self._transient_expert_reloads += 1
+            self._transient_expert_reload_layers += int(loaded_layers)
+            turn_transient_reloads += 1
         if vmm_st0 is None and self.naive_offloader is not None and h2d_weight_ms > 0.0:
-            loaded_layers, h2d_weight_bytes = int(self.num_expert_layers), int(getattr(self.naive_offloader, "total_bytes", 0))
+            dec_b = int(getattr(self.naive_offloader, "total_bytes", 0)) if dec_swapped_in else 0
+            loaded_layers, h2d_weight_bytes = int(self.num_expert_layers), dec_b + vlm_reloaded_bytes
 
         release_after_dit, save_tmp_path = bool(cmd.get("release_after_dit", False)), cmd.get("save_tmp_image_path")
         if (not release_after_dit) or save_tmp_path:
@@ -1109,6 +1244,10 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             restore_fn = getattr(self.pager, "restore_free_super_layers_async", None)
             if callable(restore_fn):
                 queued_restore = int(restore_fn())
+                if queued_restore > 0:
+                    self._transient_expert_reloads += 1
+                    self._transient_expert_reload_layers += int(queued_restore)
+                    turn_transient_reloads += 1
         self._update_hwm()
         self._maybe_empty_cache(min_unused_mib=256)
         eff_alpha = self.resident_alpha()
@@ -1128,6 +1267,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             "resident_alpha": eff_alpha,
             "kv_free_bytes": self.available_kv_bytes(),
             "yield_count": int(p_state["yield_count"]),
+            "transient_expert_reloads": int(turn_transient_reloads),
         }
 
     def reset_for_new_suite(self) -> float:
@@ -1147,6 +1287,15 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 self.vlm_pager.set_residency_alpha(init_vlm)
             self._finish_suite_reset_coalesce()
             return self.resident_alpha()
+        if self.naive_offloader is not None and self.naive_offloader.is_resident:
+            self.naive_offloader.drop_from_gpu(force=True)
+        if self.vlm_naive_offloader is not None and not self.vlm_naive_offloader.is_resident:
+            if self._is_cuda_device():
+                import torch
+
+                gc.collect()
+                torch.cuda.empty_cache()
+            self.vlm_naive_offloader.swap_in_sync()
         alpha_now = super().reset_for_new_suite()
         self._finish_suite_reset_coalesce()
         return alpha_now
@@ -1161,11 +1310,25 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         elif self._quota_constrained:
             self._maybe_empty_cache(min_unused_mib=256)
 
+    def reset_peak_memory_stats(self) -> None:
+        self._transient_expert_reloads = 0
+        self._transient_expert_reload_layers = 0
+        super().reset_peak_memory_stats()
+
     def memory_and_vmm_stats(self) -> dict[str, Any]:
         stats = super().memory_and_vmm_stats()
+        vmm_st = stats.get("vmm_stats") or {}
         stats["memory_plan"] = dict(self._memory_plan)
+        stats["transient_expert_reloads"] = int(self._transient_expert_reloads)
+        stats["vmm_expert_reloads_after_eviction"] = int(self._transient_expert_reloads)
+        stats["vmm_expert_reload_layers"] = max(
+            int(self._transient_expert_reload_layers),
+            int(vmm_st.get("expert_prefetch_layers_completed", 0)),
+        )
+        stats["vmm_expert_h2d_bytes"] = int(vmm_st.get("expert_h2d_bytes_total", 0))
         return stats
 
     def close(self) -> None:
         vlm_pgr, self.vlm_pager = self.vlm_pager, None
-        self._close_gpu_resources((vlm_pgr,))
+        vlm_off, self.vlm_naive_offloader = self.vlm_naive_offloader, None
+        self._close_gpu_resources((vlm_pgr, vlm_off))

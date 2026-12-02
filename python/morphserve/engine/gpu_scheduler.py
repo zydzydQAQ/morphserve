@@ -106,11 +106,22 @@ class MemorySlackGpuLock:
         free_mem_provider: Callable[[int], int] | None = None,
         on_idle_cb: Callable[[int], None] | None = None,
         peer_locks_provider: Callable[[], list["MemorySlackGpuLock"]] | None = None,
+        modality_sticky_enabled: bool = False,
+        resident_alpha_provider: Callable[[int], float] | None = None,
+        modality_sticky_max_streak: int = 4,
+        modality_sticky_ar_urgent_slack_ms: float = 1200.0,
         use_cpp: bool = True,
     ) -> None:
         self.gpu_id, self.mode = int(gpu_id), str(mode)
         self._max_wait_aging_ms, self._max_bypasses = float(max_wait_aging_ms), int(max_bypasses)
         self._free_mem_provider, self._on_idle_cb, self._peer_locks_provider = free_mem_provider, on_idle_cb, peer_locks_provider
+        self._modality_sticky_enabled = bool(modality_sticky_enabled)
+        self._resident_alpha_provider = resident_alpha_provider
+        self._modality_sticky_max_streak = max(1, int(modality_sticky_max_streak))
+        self._modality_sticky_ar_urgent_slack_ms = max(0.0, float(modality_sticky_ar_urgent_slack_ms))
+        self._modality_streak_kind: str | None = None
+        self._modality_streak_count: int = 0
+        self._modality_sticky_boosts_total: int = 0
         self._lib: Any = None
         self._handle = 0
         if use_cpp:
@@ -143,13 +154,91 @@ class MemorySlackGpuLock:
     def has_waiters(self) -> bool:
         return any(not f.done() for _, f in self._waiters)
 
-    def try_claim_for_steal(self, est_exec_ms: float = 0.0) -> bool:
+    @staticmethod
+    def _normalize_op_kind(op_kind: Any) -> str:
+        return "ar" if str(op_kind) == "ar" else "dit"
+
+    def _record_modality_dispatch(self, op_kind: Any) -> None:
+        norm = self._normalize_op_kind(op_kind)
+        if self._modality_streak_kind == norm:
+            self._modality_streak_count += 1
+        else:
+            self._modality_streak_kind = norm
+            self._modality_streak_count = 1
+
+    def _resolve_resident_modality(self) -> str | None:
+        if self._resident_alpha_provider is not None:
+            try:
+                alpha = float(self._resident_alpha_provider(self.gpu_id))
+            except Exception:
+                return None
+            if alpha >= 0.9:
+                return "dit"
+            if alpha <= 0.1:
+                return "ar"
+            return None
+        return self._modality_streak_kind
+
+    def _apply_modality_sticky_priorities(
+        self,
+        waiter_specs: list[dict[str, Any]],
+        now_ms: float,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Apply bounded modality-sticky priority boost matching the GPU's resident expert unless AR EDF is urgent."""
+        if (not self._modality_sticky_enabled) or self.mode == "fcfs" or len(waiter_specs) <= 1:
+            return waiter_specs, None
+        resident_mod = self._resolve_resident_modality()
+        if resident_mod not in ("ar", "dit"):
+            return waiter_specs, None
+
+        matching = [w for w in waiter_specs if self._normalize_op_kind(w.get("op_kind", "dit")) == resident_mod]
+        opposite = [w for w in waiter_specs if self._normalize_op_kind(w.get("op_kind", "dit")) != resident_mod]
+        if not matching or not opposite:
+            return waiter_specs, None
+
+        if self._modality_streak_kind == resident_mod and self._modality_streak_count >= self._modality_sticky_max_streak:
+            return waiter_specs, None
+
+        for w in opposite:
+            waited = max(0.0, now_ms - float(w.get("enqueue_ms", now_ms)))
+            dl = float(w.get("slo_deadline_ms", 0.0))
+            slack = float("inf") if dl <= 0.0 else (dl - now_ms - max(0.0, float(w.get("est_exec_ms", 0.0))))
+            feasible = (dl <= 0.0) or (slack >= 0.0)
+            if self._max_wait_aging_ms > 0.0 and waited >= self._max_wait_aging_ms:
+                return waiter_specs, None
+            if self._max_bypasses > 0 and int(w.get("bypass_count", 0)) >= self._max_bypasses and feasible:
+                return waiter_specs, None
+
+        if resident_mod == "dit":
+            for w in opposite:
+                dl = float(w.get("slo_deadline_ms", 0.0))
+                if dl <= 0.0:
+                    continue
+                slack = dl - now_ms - max(0.0, float(w.get("est_exec_ms", 0.0)))
+                if slack <= self._modality_sticky_ar_urgent_slack_ms and (slack >= 0.0 or bool(w.get("session_slo_intact", True))):
+                    return waiter_specs, None
+
+        boosted = [
+            dict(
+                w,
+                op_priority=(
+                    0
+                    if self._normalize_op_kind(w.get("op_kind", "dit")) == resident_mod
+                    else max(1, int(w.get("op_priority", 1)) + 1)
+                ),
+            )
+            for w in waiter_specs
+        ]
+        return boosted, resident_mod
+
+    def try_claim_for_steal(self, est_exec_ms: float = 0.0, *, op_kind: str = "dit") -> bool:
         """Atomically claim this idle GPU lock on behalf of a stolen waiter from a busy peer."""
         if self._locked or self.has_waiters():
             return False
         self._locked = True
         self._holder_start_ms = float(time.perf_counter() * 1000.0)
         self._holder_est_exec_ms = float(max(0.0, est_exec_ms))
+        self._record_modality_dispatch(op_kind)
         return True
 
     def stealable_waiters(self) -> list[dict[str, Any]]:
@@ -215,8 +304,16 @@ class MemorySlackGpuLock:
 
     def stats(self) -> dict[str, int]:
         if not self._handle or self._lib is None:
-            return {"dispatches_total": 0, "reorders_total": 0, "memory_bypasses_total": 0, "starvation_promotions_total": 0}
-        return {k: int(v) for k, v in gpu_queue_op(self._handle, "stats", lib=self._lib).items()}
+            return {
+                "dispatches_total": 0,
+                "reorders_total": 0,
+                "memory_bypasses_total": 0,
+                "starvation_promotions_total": 0,
+                "modality_sticky_boosts_total": int(self._modality_sticky_boosts_total),
+            }
+        out = {k: int(v) for k, v in gpu_queue_op(self._handle, "stats", lib=self._lib).items()}
+        out["modality_sticky_boosts_total"] = int(self._modality_sticky_boosts_total)
+        return out
 
     async def acquire_with_steal(
         self,
@@ -236,6 +333,7 @@ class MemorySlackGpuLock:
         """Acquire this GPU lock or be atomically stolen onto an idle peer GPU; returns the granted GPU ID."""
         if not self._locked and not self._waiters:
             self._locked, self._holder_start_ms, self._holder_est_exec_ms = True, time.perf_counter() * 1000.0, max(0.0, float(est_exec_ms))
+            self._record_modality_dispatch(op_kind)
             return self.gpu_id
         fut: asyncio.Future[int] = asyncio.get_running_loop().create_future()
         self._seq += 1
@@ -282,11 +380,13 @@ class MemorySlackGpuLock:
         sunk_compute_ms: float = 0.0,
         state_bytes: int = 0,
         src_gpu: int = -1,
+        op_kind: str = "dit",
     ) -> bool:
         await self.acquire_with_steal(
             est_mem_bytes=est_mem_bytes, est_exec_ms=est_exec_ms, slo_deadline_ms=slo_deadline_ms,
             op_priority=op_priority, session_slo_intact=session_slo_intact, completed_turns=completed_turns,
             sunk_compute_ms=sunk_compute_ms, state_bytes=state_bytes, src_gpu=src_gpu, stealable=False,
+            op_kind=op_kind,
         )
         return True
 
@@ -296,6 +396,7 @@ class MemorySlackGpuLock:
         self._waiters = [(s, f) for s, f in self._waiters if not f.done()]
         if not self._waiters:
             self._locked, self._holder_start_ms, self._holder_est_exec_ms = False, 0.0, 0.0
+            self._modality_streak_count = 0
             if self._on_idle_cb is not None:
                 self._on_idle_cb(self.gpu_id)
             return
@@ -306,25 +407,29 @@ class MemorySlackGpuLock:
             except Exception:
                 live_free = 0
         now_ms = float(time.perf_counter() * 1000.0)
+        raw_specs = [s for s, _ in self._waiters]
+        eval_specs, sticky_mod = self._apply_modality_sticky_priorities(raw_specs, now_ms)
         rem_by_id: dict[int, dict[str, Any]] = {}
         if self._handle and self._lib is not None:
-            resp = gpu_queue_op(self._handle, "select", {"waiters": [s for s, _ in self._waiters], "now_ms": now_ms, "live_free_mem_bytes": live_free}, lib=self._lib)
+            resp = gpu_queue_op(self._handle, "select", {"waiters": eval_specs, "now_ms": now_ms, "live_free_mem_bytes": live_free}, lib=self._lib)
             sel = resp.get("selected")
             rem_by_id = {int(w["waiter_id"]): w for w in resp.get("remaining_waiters", [])}
             chosen_wid = int(sel["waiter_id"]) if isinstance(sel, Mapping) else int(self._waiters[0][0]["waiter_id"])
         else:
             chosen_wid = _select_waiter_python_fallback(
-                [s for s, _ in self._waiters],
+                eval_specs,
                 mode=self.mode, now_ms=now_ms, live_free_mem_bytes=live_free,
                 max_wait_aging_ms=self._max_wait_aging_ms, max_bypasses=self._max_bypasses,
             )
         chosen_fut: asyncio.Future[int] | None = None
         chosen_est = 0.0
+        chosen_kind = "dit"
         next_waiters: list[tuple[dict[str, Any], asyncio.Future[int]]] = []
         for s, f in self._waiters:
             wid = int(s["waiter_id"])
             if wid == chosen_wid and chosen_fut is None:
                 chosen_fut, chosen_est = f, max(0.0, float(s.get("est_exec_ms", 0.0)))
+                chosen_kind = str(s.get("op_kind", "dit"))
             else:
                 if wid in rem_by_id:
                     s["bypass_count"] = int(rem_by_id[wid].get("bypass_count", s.get("bypass_count", 0)))
@@ -332,9 +437,13 @@ class MemorySlackGpuLock:
         self._waiters = next_waiters
         if chosen_fut is not None and not chosen_fut.done():
             self._holder_start_ms, self._holder_est_exec_ms = time.perf_counter() * 1000.0, chosen_est
+            self._record_modality_dispatch(chosen_kind)
+            if sticky_mod is not None and self._normalize_op_kind(chosen_kind) == sticky_mod:
+                self._modality_sticky_boosts_total += 1
             chosen_fut.set_result(self.gpu_id)
         else:
             self._locked, self._holder_start_ms, self._holder_est_exec_ms = False, 0.0, 0.0
+            self._modality_streak_count = 0
             if self._on_idle_cb is not None:
                 self._on_idle_cb(self.gpu_id)
 
@@ -417,7 +526,10 @@ class ClusterWorkStealPool:
                         best_score, best_src_lock, best_spec = score, src_lock, spec
             if best_src_lock is None or best_spec is None:
                 return None
-            if not idle_lock.try_claim_for_steal(est_exec_ms=float(best_spec.get("est_exec_ms", 0.0))):
+            if not idle_lock.try_claim_for_steal(
+                est_exec_ms=float(best_spec.get("est_exec_ms", 0.0)),
+                op_kind=str(best_spec.get("op_kind", "dit")),
+            ):
                 return None
             wid = int(best_spec["waiter_id"])
             if best_src_lock.try_steal_waiter(wid, idle_gpu):

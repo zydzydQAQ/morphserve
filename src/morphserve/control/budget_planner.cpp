@@ -309,7 +309,9 @@ nlohmann::json WorkerBudgetPlanner::compute_bagel_quota_overrides(
     };
     const bool is_morphserve_vmm =
         (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute");
-    const bool use_vmm = is_morphserve_vmm || (policy_name == "prism_tetriserve_coloc");
+    const bool is_prism_coloc =
+        (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc");
+    const bool use_vmm = is_morphserve_vmm || is_prism_coloc;
     double vmm_mib = 0.0;
     if (is_morphserve_vmm) {
         const int super_mib = 12544;
@@ -320,8 +322,11 @@ nlohmann::json WorkerBudgetPlanner::compute_bagel_quota_overrides(
         overrides["super_pool_mib"] = super_mib;
         overrides["fine_kv_pool_mib"] = fine_mib;
         overrides["allow_vmm_overflow"] = false;
-    } else if (policy_name == "prism_tetriserve_coloc") {
-        const int fine_mib = (quota_mib >= 32768.0) ? 1024 : 512;
+    } else if (is_prism_coloc) {
+        // At 35 GiB (>= 35840 MiB), grant 2048 MiB fine-KV pool so a single un-deduped 4-turn CFG
+        // session (1,303-1,953 MiB) fits without artificial KV starvation while strictly preserving
+        // `pt_budget_mib + fine_mib + reserve_mib == quota_mib` (<= 35,840 MiB NVML).
+        const int fine_mib = (quota_mib >= 35840.0) ? 2048 : ((quota_mib >= 32768.0) ? 1024 : 512);
         vmm_mib = static_cast<double>(fine_mib);
         overrides["super_pool_mib"] = 0;
         overrides["fine_kv_pool_mib"] = fine_mib;

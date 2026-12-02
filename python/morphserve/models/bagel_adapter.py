@@ -161,6 +161,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self._kv_recompute_total_ms = 0.0
         self._spec_loopback_prewarms = self._spec_loopback_aborts = 0
         self._spec_loopback_vae_hits = self._spec_loopback_vit_hits = self._spec_loopback_evictions = 0
+        self._transient_expert_reloads = 0
+        self._transient_expert_reload_layers = 0
         self._calibrated_ar_step_ms: float | None = None
         self._calibrated_layer_ms_by_hw: dict[tuple[int, int], float] = {}
         self._naive_offload_held_ctx_ids: set[str] = set()
@@ -1018,7 +1020,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 else:
                     eff_super_mib = 0
                     rem_fine = max(64.0, quota_mib - base_pt_mib - 1536.0 - cuda_reserve_mib)
-                    eff_fine_mib = min(max(256, min(1024, eff_fine_mib)) if eff_fine_mib > 0 else 1024, max(64, (int(rem_fine) // 64) * 64))
+                    eff_fine_mib = min(max(256, min(2048, eff_fine_mib)) if eff_fine_mib > 0 else 1024, max(64, (int(rem_fine) // 64) * 64))
                     init_pool_mib = eff_fine_mib
                 pt_cap_mib = max(256.0, quota_mib - float(init_pool_mib) - cuda_reserve_mib)
                 max_pool_b = int(init_pool_mib) * MIB
@@ -1037,12 +1039,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 if aligned_m > 0:
                     eff_super_mib = min(eff_super_mib, aligned_m)
                 enable_40gb_arena2_vae = (
-                    os.environ.get("MORPHSERVE_40GB_ARENA2_VAE", "0").strip().lower() in ("1", "true", "yes")
+                    ((os.environ.get("MORPHSERVE_40GB_ARENA2_VAE") or "").strip() or "1").lower() in ("1", "true", "yes")
                     and self.pager is not None
                     and bool(self.policy.use_scoped_vae)
                 )
                 if enable_40gb_arena2_vae:
-                    pt_reserve_mib = max(2048, int(os.environ.get("MORPHSERVE_40GB_PT_RESERVE_MIB", "3328")))
+                    pt_reserve_mib = max(2048, int(((os.environ.get("MORPHSERVE_40GB_PT_RESERVE_MIB") or "").strip() or "4608")))
                 else:
                     pt_reserve_mib = (6912 if nccl_res > 0 else 7168) if self.pager is not None else 6656
                 headroom_b = (nccl_res + pt_reserve_mib) * MIB
@@ -1053,7 +1055,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     init_pool_mib = eff_super_mib + eff_fine_mib
                     max_pool_b = (init_pool_mib * MIB) if rem_safe <= 8192 else max(init_pool_mib * MIB, avail_drv_b - headroom_b)
                 else:
-                    eff_fine_mib = min(max(eff_fine_mib, 512), rem_safe)
+                    eff_fine_mib = min(max(eff_fine_mib, 1024), rem_safe)
                     init_pool_mib = eff_super_mib + eff_fine_mib
                     max_pool_b = max(init_pool_mib * MIB, avail_drv_b - headroom_b)
                 eff_kv_high_wm, eff_kv_low_wm, eff_kv_min_idle_s, eff_prefer_kv_swap = 1.0, 0.99, 2.0, bool(self.pager is not None)
@@ -1910,6 +1912,34 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             self._save_pil_if_requested(pil_img, save_tmp_path)
         return ((ev0, ev1) if (ev0 is not None and ev1 is not None) else None), wall_ms
 
+    def _check_graceful_admission_dit(self, height: int, width: int, *, session: BagelSessionContext | None = None) -> str | None:
+        if not bool(getattr(self.policy, "enable_graceful_admission_control", False)):
+            return None
+        is_1024 = max(int(height), int(width)) >= 1024
+        if self._is_cuda_device() and bool(getattr(self, "_quota_constrained", False)):
+            import torch
+
+            pt_cap_mib = float((getattr(self, "_memory_plan", None) or {}).get("pytorch_cap_mib") or 0.0)
+            if pt_cap_mib > 0.0:
+                alloc_mib = float(torch.cuda.memory_allocated(self.device)) / MIB
+                pt_headroom_mib = max(0.0, pt_cap_mib - alloc_mib)
+                req_pt_mib = 5632.0 if is_1024 else 1536.0
+                if pt_headroom_mib < req_pt_mib:
+                    return (
+                        f"admission_rejected_vram_quota: dit_{max(height, width)}px "
+                        f"req_pt={int(req_pt_mib)}MiB > pt_headroom={int(pt_headroom_mib)}MiB"
+                    )
+        if self.vmm is not None and bool(getattr(self, "_quota_constrained", False)):
+            avail_kv_b = self.available_kv_bytes(for_dit=True)
+            sess_need_b = int(session.logical_bytes()) if (session is not None and (session.is_swapped or session.is_dropped_for_recompute)) else 0
+            req_kv_b = sess_need_b + ((512 if is_1024 else 256) * MIB)
+            if avail_kv_b < req_kv_b:
+                return (
+                    f"admission_rejected_vram_quota: dit_{max(height, width)}px "
+                    f"req_kv={req_kv_b // MIB}MiB > avail_kv={avail_kv_b // MIB}MiB"
+                )
+        return None
+
     def generate_dit(
         self,
         ctx_id: str,
@@ -1932,6 +1962,16 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         steps, seed, prompt = int(cmd.get("dit_steps", 20)), int(cmd.get("seed", 52)), str(cmd.get("prompt", ""))
         want_pil, save_tmp_path = bool(cmd.get("return_pil", False)), cmd.get("save_tmp_image_path")
         use_idle_kv_swap = bool(getattr(self.policy, "use_idle_kv_swap", False))
+
+        reject_reason = self._check_graceful_admission_dit(height, width, session=self._ctx_store.get(ctx_id))
+        if reject_reason is not None:
+            return {
+                "status": "rejected",
+                "ctx_id": ctx_id,
+                "error": reject_reason,
+                "resident_alpha": self.resident_alpha(),
+                "kv_free_bytes": self.reported_kv_free_bytes(),
+            }
 
         with self._pinned_ctx(ctx_id):
             h2d_weight_ms = float(self._pending_h2d_weight_ms.pop(ctx_id, 0.0))
@@ -2087,9 +2127,27 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             d_h2d_ms, d_lyrs, d_h2d_b = self._vmm_h2d_delta(vmm_st0)
             h2d_weight_ms, loaded_layers, h2d_weight_bytes = h2d_weight_ms + d_h2d_ms, loaded_layers + d_lyrs, h2d_weight_bytes + d_h2d_b
 
+            turn_transient_reloads = 0
+            if self.pager is not None and self.vmm is not None:
+                vmm_st1 = self.vmm.stats_dict()
+                evict_tot = (
+                    int((vmm_st0 or {}).get("expert_auto_evictions_for_transient", 0))
+                    + int((vmm_st0 or {}).get("expert_auto_evictions_for_kv", 0))
+                    + int(vmm_st1.get("expert_auto_evictions_for_transient", 0))
+                    + int(vmm_st1.get("expert_auto_evictions_for_kv", 0))
+                )
+                if evict_tot > 0 and (d_lyrs > 0 or loaded_layers > 0):
+                    self._transient_expert_reloads += 1
+                    self._transient_expert_reload_layers += int(d_lyrs if d_lyrs > 0 else loaded_layers)
+                    turn_transient_reloads += 1
+
             queued_restore = 0
             if (not self._quota_constrained) and self.pager is not None and self.vmm is not None and self.policy.use_scoped_vae and callable(getattr(self.pager, "restore_free_super_layers_async", None)):
                 queued_restore = int(self.pager.restore_free_super_layers_async())
+                if queued_restore > 0:
+                    self._transient_expert_reloads += 1
+                    self._transient_expert_reload_layers += int(queued_restore)
+                    turn_transient_reloads += 1
 
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if vae_decode_ev_pair is not None:
@@ -2109,6 +2167,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 "loaded_layers": int(loaded_layers), "h2d_weight_bytes": int(h2d_weight_bytes), "vae_ms": round(vae_ms, 2),
                 "preempt_yield_ms": round(preempt_yield_ms, 2), "kv_bytes": session.logical_bytes(),
                 "resident_alpha": eff_alpha, "kv_free_bytes": self.reported_kv_free_bytes(), "yield_count": total_yield_count,
+                "transient_expert_reloads": int(turn_transient_reloads),
             }
 
     def prepare_stream_send(self, ctx_id: str, include_cfg_dup: bool = False) -> tuple[dict[str, Any], list[Any]]:
@@ -2122,11 +2181,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             if session is not None and session.is_dropped_for_recompute:
                 raise NeedsMainThreadRecomputeError(ctx_id)
             if session is not None and session.is_swapped:
-                # `ADOPT-3` Direct Swapped-KV Migration (gated strictly on `!kv_vmm_only`):
+                # `ADOPT-3` Direct Swapped-KV Migration (symmetric across all VMM policies, including `kv_vmm_only`):
                 # Stream host-swapped VMM KV directly from Host Pinned DRAM -> `dst_gpu` without swap-in.
                 allow_direct = bool(
                     getattr(self, "vmm", None) is not None
-                    and not getattr(self.policy, "kv_vmm_only", False)
                     and session._swapped_host_bundle is None
                     and session.main_ctx is not None
                     and callable(getattr(session.main_pkv, "collect_direct_stream_views", None))
@@ -2311,6 +2369,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self._kv_recompute_total_ms = 0.0
         self._spec_loopback_prewarms = self._spec_loopback_aborts = 0
         self._spec_loopback_vae_hits = self._spec_loopback_vit_hits = self._spec_loopback_evictions = 0
+        self._transient_expert_reloads = 0
+        self._transient_expert_reload_layers = 0
         super().reset_peak_memory_stats()
 
     def reset_for_new_suite(self) -> float:
@@ -2327,6 +2387,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
     def memory_and_vmm_stats(self) -> dict[str, Any]:
         stats = super().memory_and_vmm_stats()
+        vmm_st = stats.get("vmm_stats") or {}
         stats["swapped_kv_contexts"] = sum(1 for s in self._ctx_store.values() if s.is_swapped)
         stats["kv_host_swap_outs"] = int(stats["kv_host_swap_outs"]) + self._kv_host_swap_outs
         stats["kv_host_swap_ins"] = int(stats["kv_host_swap_ins"]) + self._kv_host_swap_ins
@@ -2339,6 +2400,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         stats["spec_loopback_vae_hits"] = int(self._spec_loopback_vae_hits)
         stats["spec_loopback_vit_hits"] = int(self._spec_loopback_vit_hits)
         stats["spec_loopback_evictions"] = int(self._spec_loopback_evictions)
+        stats["transient_expert_reloads"] = int(self._transient_expert_reloads)
+        stats["vmm_expert_reloads_after_eviction"] = int(self._transient_expert_reloads)
+        stats["vmm_expert_reload_layers"] = max(
+            int(self._transient_expert_reload_layers),
+            int(vmm_st.get("expert_prefetch_layers_completed", 0)),
+        )
+        stats["vmm_expert_h2d_bytes"] = int(vmm_st.get("expert_h2d_bytes_total", 0))
         return stats
 
     def close(self) -> None:

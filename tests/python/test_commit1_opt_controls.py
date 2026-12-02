@@ -292,22 +292,50 @@ def test_adopt7_dit_oom_requeues_innocent_ar_cmds_without_collateral_kill() -> N
     assert sess.rejected_cmds == [deferred_cmd]
 
 
-def test_m4_multimodal_ar_batching_gated_to_layer_chunk() -> None:
-    """M4 multimodal AR batching coalesces non-prepare_for_dit image ARs under `layer_chunk`, NOT under baseline."""
-    acks_m4: list[dict[str, Any]] = []
-    ad_m4 = _FakeAdapter()
-    pol_m4 = SimpleNamespace(preemption_mode="layer_chunk", routing_mode="dual_path", cptg_architecture="tight_mot")
-    rt_m4 = WorkerRuntime(rank=0, policy=pol_m4, adapter=ad_m4, peer_mesh=None, ack_sink=acks_m4.append)
-    rt_m4.enqueue_command({"op": "EXEC_AR", "cmd_id": "mm_1", "ctx_id": "c1", "image_paths": ["a.png"]})
-    rt_m4.enqueue_command({"op": "EXEC_AR", "cmd_id": "mm_2", "ctx_id": "c2", "image_paths": ["b.png"]})
-    rt_m4.enqueue_command(
-        {"op": "EXEC_AR", "cmd_id": "cot_3", "ctx_id": "c3", "image_paths": ["c.png"], "prepare_for_dit": True}
-    )
-    while rt_m4.step_once(timeout_s=0.0):
-        pass
-    assert ad_m4.batch_sizes == [2, 1]
+def test_multimodal_ar_batching_symmetric_across_tight_mot_baselines() -> None:
+    """Non-preemptive multimodal VQA `B<=4` batching applies symmetrically across all `tight_mot` baselines
+    (`layer_chunk`, `step_preemptive`, `non_preemptive`) in both `_collect_ar_batch` and `_drain_late_preempt_cmds`,
+    while `prepare_for_dit=True` stays serial, batches cap at `B<=4`, and `bridge_mllm_dit` stays unbatched."""
+    for pre_mode, route_mode in (
+        ("layer_chunk", "dual_path"),
+        ("step_preemptive", "sticky_least_loaded"),
+        ("non_preemptive", "sticky_least_loaded"),
+        ("non_preemptive", "static_nccl_fission"),
+    ):
+        acks_mm: list[dict[str, Any]] = []
+        ad_mm = _FakeAdapter()
+        pol_mm = SimpleNamespace(preemption_mode=pre_mode, routing_mode=route_mode, cptg_architecture="tight_mot")
+        rt_mm = WorkerRuntime(rank=0, policy=pol_mm, adapter=ad_mm, peer_mesh=None, ack_sink=acks_mm.append)
+        rt_mm.enqueue_command({"op": "EXEC_AR", "cmd_id": "mm_1", "ctx_id": "c1", "image_paths": ["a.png"]})
+        rt_mm.enqueue_command({"op": "EXEC_AR", "cmd_id": "mm_2", "ctx_id": "c2", "image_paths": ["b.png"]})
+        rt_mm.enqueue_command(
+            {"op": "EXEC_AR", "cmd_id": "cot_3", "ctx_id": "c3", "image_paths": ["c.png"], "prepare_for_dit": True}
+        )
+        while rt_mm.step_once(timeout_s=0.0):
+            pass
+        assert ad_mm.batch_sizes == [2, 1], f"expected [2, 1] for ({pre_mode}, {route_mode}), got {ad_mm.batch_sizes}"
 
+        # Cap multimodal VQA batches at B<=4 in both main queue and late-preempt drain.
+        ad_cap = _FakeAdapter()
+        rt_cap = WorkerRuntime(rank=0, policy=pol_mm, adapter=ad_cap, peer_mesh=None, ack_sink=lambda _: None)
+        for idx in range(5):
+            rt_cap.enqueue_command({"op": "EXEC_AR", "cmd_id": f"cap_{idx}", "ctx_id": f"cc_{idx}", "image_paths": ["x.png"]})
+        while rt_cap.step_once(timeout_s=0.0):
+            pass
+        assert ad_cap.batch_sizes == [4, 1]
+
+        ad_late = _FakeAdapter()
+        rt_late = WorkerRuntime(rank=0, policy=pol_mm, adapter=ad_late, peer_mesh=None, ack_sink=lambda _: None)
+        for idx in range(5):
+            rt_late.enqueue_command(
+                {"op": "EXEC_AR_PREEMPT", "cmd_id": f"late_{idx}", "ctx_id": f"lc_{idx}", "image_paths": ["y.png"]}
+            )
+        assert rt_late._drain_late_preempt_cmds() is True
+        assert ad_late.batch_sizes == [4, 1]
+
+    # Already-prefilled multimodal AR coalesces with text AR.
     ad_pref = _FakeAdapter()
+    pol_m4 = SimpleNamespace(preemption_mode="layer_chunk", routing_mode="dual_path", cptg_architecture="tight_mot")
     rt_pref = WorkerRuntime(rank=0, policy=pol_m4, adapter=ad_pref, peer_mesh=None, ack_sink=lambda _: None)
     rt_pref.enqueue_command({"op": "EXEC_AR", "cmd_id": "txt_1", "ctx_id": "t1"})
     rt_pref.enqueue_command(
@@ -317,14 +345,18 @@ def test_m4_multimodal_ar_batching_gated_to_layer_chunk() -> None:
         pass
     assert ad_pref.batch_sizes == [2]
 
-    ad_base = _FakeAdapter()
-    pol_base = SimpleNamespace(preemption_mode="step_preemptive", routing_mode="monolithic", cptg_architecture="tight_mot")
-    rt_base = WorkerRuntime(rank=0, policy=pol_base, adapter=ad_base, peer_mesh=None, ack_sink=lambda _: None)
-    rt_base.enqueue_command({"op": "EXEC_AR", "cmd_id": "mm_1", "ctx_id": "c1", "image_paths": ["a.png"]})
-    rt_base.enqueue_command({"op": "EXEC_AR", "cmd_id": "mm_2", "ctx_id": "c2", "image_paths": ["b.png"]})
-    while rt_base.step_once(timeout_s=0.0):
+    # `bridge_mllm_dit` (InternVL-U) and unconfigured (`policy=None`) workers must keep multimodal ARs unbatched.
+    ad_bridge = _FakeAdapter()
+    pol_bridge = SimpleNamespace(preemption_mode="layer_chunk", routing_mode="dual_path", cptg_architecture="bridge_mllm_dit")
+    rt_bridge = WorkerRuntime(rank=0, policy=pol_bridge, adapter=ad_bridge, peer_mesh=None, ack_sink=lambda _: None)
+    rt_bridge.enqueue_command({"op": "EXEC_AR", "cmd_id": "b_1", "ctx_id": "b1", "image_paths": ["a.png"]})
+    rt_bridge.enqueue_command({"op": "EXEC_AR", "cmd_id": "b_2", "ctx_id": "b2", "image_paths": ["b.png"]})
+    while rt_bridge.step_once(timeout_s=0.0):
         pass
-    assert ad_base.batch_sizes == [1, 1]
+    assert ad_bridge.batch_sizes == [1, 1]
+
+    rt_nopol = WorkerRuntime.__new__(WorkerRuntime)
+    assert rt_nopol._allows_multimodal_ar_batching() is False
 
 
 def test_adopt3_direct_swapped_kv_split_half_and_dedicated_regions(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -404,11 +436,10 @@ def test_adopt3_direct_swapped_kv_split_half_and_dedicated_regions(monkeypatch: 
     got = bytes(chunk.tolist())
     assert got == k0_raw + v0_raw + bytes([0x33] * 256) + bytes([0x44] * 256)
 
-    # Verify BagelCPTGAdapter.prepare_stream_send gates on `!kv_vmm_only`.
+    # Verify BagelCPTGAdapter.prepare_stream_send is symmetric for BOTH `kv_vmm_only=False` and `kv_vmm_only=True`.
     adapter = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
     adapter.device = fake_torch.device("cpu")
     adapter.vmm = vmm
-    adapter.policy = SimpleNamespace(kv_vmm_only=False)
     adapter._ctx_lock = threading.RLock()
     sess = BagelSessionContext(main_ctx={"past_key_values": cache, "kv_lens": [4], "ropes": [4]})
     adapter._ctx_store = {"s1": sess}
@@ -421,16 +452,18 @@ def test_adopt3_direct_swapped_kv_split_half_and_dedicated_regions(monkeypatch: 
     adapter._pending_h2d_weight_bytes = {}
     adapter._naive_offload_held_ctx_ids = set()
 
-    s_meta, s_views = adapter.prepare_stream_send("s1", include_cfg_dup=False)
-    assert s_meta["total_bytes"] == 768
-    assert len(s_views) == 4
-    assert vmm.swap_in_calls == 0
-    adapter.finish_stream_send("s1", release_ctx=False)
-    assert vmm.pinned_calls[-1] == (7, False)
-    assert "s1" not in adapter._direct_swapped_stream_pins
+    for kv_only_flag in (False, True):
+        adapter.policy = SimpleNamespace(kv_vmm_only=kv_only_flag)
+        s_meta, s_views = adapter.prepare_stream_send("s1", include_cfg_dup=False)
+        assert s_meta["total_bytes"] == 768
+        assert len(s_views) == 4
+        assert vmm.swap_in_calls == 0
+        adapter.finish_stream_send("s1", release_ctx=False)
+        assert vmm.pinned_calls[-1] == (7, False)
+        assert "s1" not in adapter._direct_swapped_stream_pins
 
-    # With `kv_vmm_only=True`, must raise `_NeedsMainThreadRecomputeError` (C3 fairness gate).
-    adapter.policy = SimpleNamespace(kv_vmm_only=True)
+    # Without VMM (`vmm is None`), swapped session must fall back to `_NeedsMainThreadRecomputeError`.
+    adapter.vmm = None
     with pytest.raises(bagel_mod._NeedsMainThreadRecomputeError):
         adapter.prepare_stream_send("s1", include_cfg_dup=False)
 
@@ -505,44 +538,46 @@ def test_adopt8_pager_resume_pacer_and_exception_safe_release() -> None:
 
 
 def test_adopt5_dynamic_dit_slack_epoch_guard_and_batched_width() -> None:
-    """`ADOPT-5`: Dynamic slack decrements across preemptions, divides by batched_width, ignores stale gen_tok."""
+    """`ADOPT-5` + P0-4 fairness: Dynamic slack reservation & criticality guard apply symmetrically to
+    BOTH `layer_chunk` (`dual_path`) and `step_preemptive` (`sticky_least_loaded` / Prism+TetriServe)."""
     from morphserve.engine.cluster_engine import MorphServeClusterEngine
     from morphserve.router import topology as topo_mod
 
-    eng = MorphServeClusterEngine.__new__(MorphServeClusterEngine)
-    eng._active_dit_ranks = {0: 1}
-    eng._active_dit_slo_critical = {0: 1}
-    eng._active_dit_slack_budget_ms = {0: 4500.0}
-    eng._active_dit_gen = {0: 1}
-    eng._active_preemptions = {0: 0}
-    eng._gpu_locks = [SimpleNamespace(locked=lambda: True)]
-    eng.router = SimpleNamespace(set_colocated_ar_count=lambda g, c: None)
-
-    pol = SimpleNamespace(
-        routing_mode="dual_path",
-        preemption_mode="layer_chunk",
-        cptg_architecture="tight_mot",
-        model_family="bagel",
-        ar_tpot_slo_ms=101.4,
-        gpu_queue_mode="fcfs",
-        gpu_memory_quota_mib=None,
-        gpu_memory_fraction=None,
-    )
     turn = SimpleNamespace(prompt="hi", image_paths=[], max_ar_tokens=20, height=512, width=512)
-
     orig_prof = topo_mod.default_operator_profile
     fake_prof = SimpleNamespace(ar_prefill_ms=125.0, ar_tpot_ms=50.7)
 
-    async def _fake_rpc(gpu: int, cmd: dict[str, Any]) -> dict[str, Any]:
-        del gpu, cmd
-        await asyncio.sleep(0.01)
-        return {"status": "ok", "preempted_mid_dit": True, "batched_width": 2, "queue_ms": 0.0}
-
-    eng._rpc = _fake_rpc  # type: ignore[assignment]
-    eng._supports_mid_dit_preemption = lambda p: True  # type: ignore[assignment]
-
-    async def _run() -> None:
+    async def _run_for_policy(routing_mode: str, preemption_mode: str) -> None:
         from morphserve.engine import cluster_engine as ce_mod
+
+        eng = MorphServeClusterEngine.__new__(MorphServeClusterEngine)
+        eng._active_dit_ranks = {0: 1}
+        eng._active_dit_slo_critical = {0: 1}
+        eng._active_dit_slack_budget_ms = {0: 4500.0}
+        eng._active_dit_gen = {0: 1}
+        eng._active_preemptions = {0: 0}
+        eng._gpu_locks = [SimpleNamespace(locked=lambda: True)]
+        eng.router = SimpleNamespace(set_colocated_ar_count=lambda g, c: None)
+
+        pol = SimpleNamespace(
+            routing_mode=routing_mode,
+            preemption_mode=preemption_mode,
+            cptg_architecture="tight_mot",
+            model_family="bagel",
+            ar_tpot_slo_ms=101.4,
+            gpu_queue_mode="fcfs",
+            gpu_memory_quota_mib=None,
+            gpu_memory_fraction=None,
+            use_tripool_vmm=True,
+            use_expert_pager=(preemption_mode == "layer_chunk"),
+        )
+
+        async def _fake_rpc(gpu: int, cmd: dict[str, Any]) -> dict[str, Any]:
+            del gpu, cmd
+            await asyncio.sleep(0.01)
+            return {"status": "ok", "preempted_mid_dit": True, "batched_width": 2, "queue_ms": 0.0}
+
+        eng._rpc = _fake_rpc  # type: ignore[assignment]
 
         orig_ce_prof = ce_mod.default_operator_profile
         ce_mod.default_operator_profile = lambda: fake_prof  # type: ignore[assignment]
@@ -584,7 +619,266 @@ def test_adopt5_dynamic_dit_slack_epoch_guard_and_batched_width() -> None:
             ce_mod.default_operator_profile = orig_ce_prof
             topo_mod.default_operator_profile = orig_prof
 
-    asyncio.run(_run())
+    for r_mode, p_mode in (
+        ("dual_path", "layer_chunk"),
+        ("sticky_least_loaded", "step_preemptive"),
+    ):
+        asyncio.run(_run_for_policy(r_mode, p_mode))
+
+    # Non-VMM quota-capped InternVL-U (`Prism+TetriServe`: `use_expert_pager=False`) must NOT pay the
+    # 2400 ms `vmm_handoff_ms` penalty, whereas VMM co-paged MorphServe (`use_expert_pager=True`) must.
+    async def _check_bridge_vmm_handoff(use_pager: bool, expect_mid_preempt: bool) -> None:
+        from morphserve.engine import cluster_engine as ce_mod
+
+        eng = MorphServeClusterEngine.__new__(MorphServeClusterEngine)
+        eng._active_dit_ranks = {0: 1}
+        eng._active_dit_slo_critical = {0: 1}
+        eng._active_dit_slack_budget_ms = {0: 3500.0}
+        eng._active_dit_gen = {0: 1}
+        eng._active_preemptions = {0: 0}
+        eng._gpu_locks = [SimpleNamespace(locked=lambda: False)]
+        eng._inflight_ar_on_gpu = {0: 0}
+        eng._ar_drained_events = [asyncio.Event()]
+        eng.router = SimpleNamespace(
+            set_colocated_ar_count=lambda g, c: None,
+            reserve_ar_queue=lambda g, ms: None,
+            release_ar_queue=lambda g, ms: None,
+        )
+        pol = SimpleNamespace(
+            routing_mode="dual_path" if use_pager else "sticky_least_loaded",
+            preemption_mode="step_preemptive",
+            cptg_architecture="bridge_mllm_dit",
+            model_family="internvl_u",
+            ar_tpot_slo_ms=101.4,
+            gpu_queue_mode="fcfs",
+            gpu_memory_quota_mib=12288.0,
+            gpu_memory_fraction=None,
+            use_tripool_vmm=True,
+            use_expert_pager=use_pager,
+            ar_ttft_slo_for=lambda **kw: 250.0,
+        )
+
+        async def _fake_rpc(gpu: int, cmd: dict[str, Any]) -> dict[str, Any]:
+            del gpu, cmd
+            return {"status": "ok", "preempted_mid_dit": True, "batched_width": 1, "queue_ms": 0.0}
+
+        eng._rpc = _fake_rpc  # type: ignore[assignment]
+        orig_ce_prof = ce_mod.default_operator_profile
+        ce_mod.default_operator_profile = lambda: fake_prof  # type: ignore[assignment]
+        try:
+            _, mid = await eng._execute_ar_phase(pol, 0, "cb", turn, prepare_for_dit=False)
+            assert mid is expect_mid_preempt
+            if not expect_mid_preempt:
+                assert eng._active_dit_slo_critical[0] == 2
+        finally:
+            ce_mod.default_operator_profile = orig_ce_prof
+            topo_mod.default_operator_profile = orig_prof
+
+    asyncio.run(_check_bridge_vmm_handoff(use_pager=False, expect_mid_preempt=True))
+    asyncio.run(_check_bridge_vmm_handoff(use_pager=True, expect_mid_preempt=False))
+
+
+def test_symmetric_nccl_32mib_chunking_and_double_buffered_gpu_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P0-4 fairness: Both `dual_path` and `static_nccl_fission` unlock 32 MiB chunked streaming
+    in `ClusterStateShipper` and double-buffered async GPU-Event NCCL in `WorkerRuntime`."""
+    import sys
+    from morphserve.engine.state_transfer import ClusterStateShipper, MIB
+
+    # 1. `ClusterStateShipper` uses 32 MiB chunks symmetrically for both `dual_path` and `static_nccl_fission`.
+    for route_mode in ("dual_path", "static_nccl_fission"):
+        seen_chunks: list[tuple[str, int]] = []
+
+        async def _rpc(rank: int, cmd: dict[str, Any]) -> dict[str, Any]:
+            del rank
+            op = str(cmd["op"])
+            if "chunk_bytes" in cmd:
+                seen_chunks.append((op, int(cmd["chunk_bytes"])))
+            if op == "PIN_STREAM_CTX":
+                return {"status": "ok", "stream_id": "s_1", "meta": {"total_bytes": 96 * MIB, "logical_bytes": 96 * MIB}}
+            if op == "PREP_STREAM_RECV":
+                return {"status": "ok", "recv_id": "r_1"}
+            if op in ("STREAM_SEND_NCCL", "STREAM_RECV_NCCL"):
+                return {"status": "ok", "ship_ms": 1.0}
+            return {"status": "ok"}
+
+        locks = [SimpleNamespace(release=lambda: None), SimpleNamespace(release=lambda: None)]
+        shipper = ClusterStateShipper(
+            rpc=_rpc,
+            acquire_exclusive_gpu=lambda *a, **kw: asyncio.sleep(0),
+            gpu_locks=locks,
+            xfer_locks=[asyncio.Lock(), asyncio.Lock()],
+            staging_sems=[asyncio.Semaphore(2), asyncio.Semaphore(2)],
+            await_bg_release_ctx=lambda *a, **kw: asyncio.sleep(0),
+            schedule_bg_release_ctx=lambda *a, **kw: None,
+            schedule_bg_unpin_stream_ctx=lambda *a, **kw: None,
+            supports_stream_transfer_fn=lambda _s, _d: True,
+            cptg_architecture="tight_mot",
+            routing_mode=route_mode,
+            stream_threshold_bytes=64 * MIB,
+            stream_chunk_bytes=64 * MIB,
+        )
+
+        async def _run_ship() -> None:
+            async with shipper.nccl_transfer_guard(
+                0, 1, "c_src", "c_dst", False, est_state_bytes=96 * MIB
+            ) as res:
+                assert res["status"] == "ok"
+
+        asyncio.run(_run_ship())
+        assert seen_chunks, f"expected chunked streaming RPCs for {route_mode}"
+        assert all(cb == 32 * MIB for _, cb in seen_chunks), f"expected 32 MiB chunks for {route_mode}, got {seen_chunks}"
+
+    # 2. `WorkerRuntime._stream_send_nccl` & `_stream_recv_nccl` use double-buffered async GPU-Event NCCL
+    #    symmetrically for both `dual_path` and `static_nccl_fission`.
+    class _FakeCudaByteTensor:
+        def __init__(self, data: bytearray | memoryview, device: Any) -> None:
+            self._mv = data if isinstance(data, memoryview) else memoryview(data)
+            self.shape = (len(self._mv),)
+            self.dtype = "torch.uint8"
+            self.device = device
+            self.is_cuda = True
+
+        def numel(self) -> int:
+            return len(self._mv)
+
+        def __getitem__(self, slc: slice) -> "_FakeCudaByteTensor":
+            return _FakeCudaByteTensor(self._mv[slc], self.device)
+
+        def copy_(self, src: "_FakeCudaByteTensor", non_blocking: bool = False) -> None:
+            del non_blocking
+            self._mv[:] = src._mv
+
+        def tobytes(self) -> bytes:
+            return self._mv.tobytes()
+
+    class _FakeEvent:
+        _next_id = 100
+
+        def __init__(self) -> None:
+            _FakeEvent._next_id += 1
+            self.cuda_event = _FakeEvent._next_id
+
+        def record(self, stream: Any = None) -> None:
+            del stream
+
+        def synchronize(self) -> None:
+            return None
+
+    class _FakeStream:
+        def __init__(self, device: Any = None) -> None:
+            self.device = device
+            self.wait_events: list[Any] = []
+
+        def wait_event(self, ev: Any) -> None:
+            self.wait_events.append(ev)
+
+        def record_event(self) -> _FakeEvent:
+            return _FakeEvent()
+
+        def synchronize(self) -> None:
+            return None
+
+        def __enter__(self) -> "_FakeStream":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+    class _FakeCudaTorch:
+        uint8 = "torch.uint8"
+
+        @staticmethod
+        def empty(shape: tuple[int, ...], dtype: str = "torch.uint8", device: Any = None) -> _FakeCudaByteTensor:
+            del dtype
+            n = 1
+            for d in shape:
+                n *= int(d)
+            return _FakeCudaByteTensor(bytearray(n), device=device)
+
+        class cuda:
+            @staticmethod
+            def is_available() -> bool:
+                return True
+
+            @staticmethod
+            def set_device(dev: Any) -> None:
+                del dev
+
+            @staticmethod
+            def Stream(device: Any = None) -> _FakeStream:
+                return _FakeStream(device=device)
+
+            @staticmethod
+            def Event() -> _FakeEvent:
+                return _FakeEvent()
+
+            @staticmethod
+            def stream(s: _FakeStream) -> _FakeStream:
+                return s
+
+            @staticmethod
+            def current_stream(device: Any = None) -> _FakeStream:
+                return _FakeStream(device=device)
+
+            @staticmethod
+            def default_stream(device: Any = None) -> _FakeStream:
+                return _FakeStream(device=device)
+
+    fake_dev = SimpleNamespace(type="cuda", index=0)
+    monkeypatch.setitem(sys.modules, "torch", _FakeCudaTorch)
+
+    for route_mode in ("dual_path", "static_nccl_fission"):
+        gpu_wait_sends: list[bool] = []
+        gpu_wait_recvs: list[bool] = []
+        sent_chunks: list[bytes] = []
+        sync_calls = 0
+
+        class _FakeMesh:
+            def alloc_recv_u8(self, nbytes: int) -> _FakeCudaByteTensor:
+                return _FakeCudaByteTensor(bytearray(nbytes), device=fake_dev)
+
+            def wait_cuda_event(self, ev: Any) -> None:
+                del ev
+
+            def record_cuda_event(self, ev: Any) -> None:
+                del ev
+
+            def sync_transfer_stream(self) -> None:
+                nonlocal sync_calls
+                sync_calls += 1
+
+            def send_u8(self, buf: Any, *, dst_rank: int, sync_stream: bool = True, ready_event: Any = None, use_gpu_wait: bool = False) -> float:
+                del dst_rank, sync_stream, ready_event
+                gpu_wait_sends.append(bool(use_gpu_wait))
+                sent_chunks.append(buf.tobytes())
+                return 0.5
+
+            def recv_u8(self, nbytes: int, *, src_rank: int, sync_stream: bool = True, out_tensor: Any = None, ready_event: Any = None, use_gpu_wait: bool = False) -> tuple[Any, float]:
+                del src_rank, sync_stream, ready_event
+                gpu_wait_recvs.append(bool(use_gpu_wait))
+                chunk = sent_chunks.pop(0)
+                assert len(chunk) == nbytes
+                out_tensor.copy_(_FakeCudaByteTensor(bytearray(chunk), device=fake_dev))
+                return out_tensor, 0.5
+
+        pol = SimpleNamespace(preemption_mode="non_preemptive", routing_mode=route_mode, cptg_architecture="tight_mot")
+        ad = _FakeAdapter()
+        ad.device = fake_dev
+        rt = WorkerRuntime(rank=0, policy=pol, adapter=ad, peer_mesh=_FakeMesh(), ack_sink=lambda _: None)
+
+        payload_src = bytearray((i * 17) & 0xFF for i in range(4096))
+        src_view = _FakeCudaByteTensor(bytearray(payload_src), device=fake_dev)
+        dst_view = _FakeCudaByteTensor(bytearray(4096), device=fake_dev)
+        rt._stream_send_store["st1"] = ("c1", [src_view], None, 4096)
+        rt._stream_recv_store["rv1"] = ("c2", None, [dst_view], {"total_bytes": 4096}, None)
+
+        ack_s = rt._stream_send_nccl({"cmd_id": "s1", "stream_id": "st1", "dst_rank": 1, "chunk_bytes": 1024})
+        ack_r = rt._stream_recv_nccl({"cmd_id": "r1", "recv_id": "rv1", "src_rank": 0, "chunk_bytes": 1024})
+        assert ack_s["status"] == "ok" and ack_r["status"] == "ok"
+        assert gpu_wait_sends == [True, True, True, True], f"expected double-buffered GPU-wait sends for {route_mode}"
+        assert gpu_wait_recvs == [True, True, True, True], f"expected double-buffered GPU-wait recvs for {route_mode}"
+        assert sync_calls == 2
+        assert dst_view.tobytes() == bytes(payload_src)
 
 
 def test_unified_vmm_stats_c_and_config_c_field_alignment() -> None:

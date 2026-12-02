@@ -341,13 +341,14 @@ class WorkerRuntime:
             return False
         return bool(cmd.get("image_paths") or cmd.get("use_prev_image"))
 
-    def _allows_m4_multimodal_batching(self) -> bool:
-        """Gate M4 iteration-level multimodal AR batching strictly to MorphServe `layer_chunk` (C3 fairness)."""
+    def _allows_multimodal_ar_batching(self) -> bool:
+        """Allow non-preemptive multimodal VQA `B<=4` batching symmetrically across all `tight_mot` policies.
+
+        Mid-DiT layer-chunk preemption remains gated strictly to `preemption_mode == "layer_chunk"` in the
+        DiT interceptor and preemptive scheduler.
+        """
         pol = getattr(self, "policy", None)
-        return (
-            getattr(pol, "preemption_mode", "") == "layer_chunk"
-            and getattr(pol, "cptg_architecture", "tight_mot") == "tight_mot"
-        )
+        return pol is not None and getattr(pol, "cptg_architecture", "tight_mot") == "tight_mot"
 
     @staticmethod
     def _is_multimodal_decode_batchable(cmd: dict[str, Any]) -> bool:
@@ -388,7 +389,7 @@ class WorkerRuntime:
             ready_ars.sort(key=_prio)
 
         if self._is_serial_ar_cmd(ready_ars[0]):
-            if self._allows_m4_multimodal_batching() and self._is_multimodal_decode_batchable(ready_ars[0]):
+            if self._allows_multimodal_ar_batching() and self._is_multimodal_decode_batchable(ready_ars[0]):
                 first_bkt, mm_cap = buckets.get(id(ready_ars[0]), 0), min(self.max_ar_batch_size, 4)
                 batch, leftover = [ready_ars[0]], []
                 for c in ready_ars[1:]:
@@ -438,7 +439,7 @@ class WorkerRuntime:
         late = self._poll_preempt_cmds()
         if not late:
             return False
-        allow_mm_batch, mm_cap = self._allows_m4_multimodal_batching(), min(int(getattr(self, "max_ar_batch_size", 8)), 4)
+        allow_mm_batch, mm_cap = self._allows_multimodal_ar_batching(), min(int(getattr(self, "max_ar_batch_size", 8)), 4)
         text_batch: list[dict[str, Any]] = []
         mm_batch: list[dict[str, Any]] = []
 
@@ -574,7 +575,7 @@ class WorkerRuntime:
                     cstream.wait_event(ready_ev)
                 has_gpu_ev_api = (
                     use_tensor_wire
-                    and getattr(self.policy, "routing_mode", "") == "dual_path"
+                    and getattr(self.policy, "routing_mode", "") in ("dual_path", "static_nccl_fission")
                     and total_bytes > chunk_bytes
                     and callable(getattr(self.peer_mesh, "wait_cuda_event", None))
                     and callable(getattr(self.peer_mesh, "record_cuda_event", None))
@@ -663,7 +664,7 @@ class WorkerRuntime:
                 rstream = self._xfer_recv_stream
                 has_gpu_ev_api = (
                     use_tensor_wire
-                    and getattr(self.policy, "routing_mode", "") == "dual_path"
+                    and getattr(self.policy, "routing_mode", "") in ("dual_path", "static_nccl_fission")
                     and total_bytes > chunk_bytes
                     and callable(getattr(self.peer_mesh, "wait_cuda_event", None))
                     and callable(getattr(self.peer_mesh, "record_cuda_event", None))

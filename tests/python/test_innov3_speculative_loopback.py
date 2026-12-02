@@ -275,7 +275,17 @@ def test_worker_runtime_priority5_isolation_and_live_abort():
 def test_c3_fairness_gate_blocks_frozen_baselines(monkeypatch):
     monkeypatch.delenv("MORPHSERVE_SPECULATIVE_LOOPBACK", raising=False)
 
-    p_ms = EnginePolicyConfig(policy_name="morphserve", routing_mode="dual_path", use_module3_cow_loopback=True)
+    # Default `enable_speculative_loopback=False` keeps speculative loopback disabled until explicitly opted in
+    p_ms_default = EnginePolicyConfig(policy_name="morphserve", routing_mode="dual_path", use_module3_cow_loopback=True)
+    assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms_default) is False
+
+    # Opt-in policy flag `enable_speculative_loopback=True` enables Innovation 3 on unconstrained dual-path tight_mot
+    p_ms = EnginePolicyConfig(
+        policy_name="morphserve",
+        routing_mode="dual_path",
+        use_module3_cow_loopback=True,
+        enable_speculative_loopback=True,
+    )
     assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms) is True
 
     # Policy flag `enable_speculative_loopback=False` cleanly disables Innovation 3
@@ -292,6 +302,7 @@ def test_c3_fairness_gate_blocks_frozen_baselines(monkeypatch):
         policy_name="morphserve",
         routing_mode="dual_path",
         use_module3_cow_loopback=True,
+        enable_speculative_loopback=True,
         gpu_memory_quota_mib=35840.0,
     )
     assert MorphServeClusterEngine._speculative_loopback_enabled(p_ms_quota) is False
@@ -302,14 +313,28 @@ def test_c3_fairness_gate_blocks_frozen_baselines(monkeypatch):
 
     # Frozen baselines MUST stay disabled (C3 parity)
     for mode in ("sticky_least_loaded", "twostage_shm", "static_nccl_fission"):
-        p_base = EnginePolicyConfig(policy_name=mode, routing_mode=mode, use_module3_cow_loopback=True)
+        p_base = EnginePolicyConfig(
+            policy_name=mode,
+            routing_mode=mode,
+            use_module3_cow_loopback=True,
+            enable_speculative_loopback=True,
+        )
         assert MorphServeClusterEngine._speculative_loopback_enabled(p_base) is False
 
-    p_no_cow = EnginePolicyConfig(policy_name="ablation", routing_mode="dual_path", use_module3_cow_loopback=False)
+    p_no_cow = EnginePolicyConfig(
+        policy_name="ablation",
+        routing_mode="dual_path",
+        use_module3_cow_loopback=False,
+        enable_speculative_loopback=True,
+    )
     assert MorphServeClusterEngine._speculative_loopback_enabled(p_no_cow) is False
 
     p_bridge = EnginePolicyConfig(
-        policy_name="internvl_ms", model_family="internvl_u", routing_mode="dual_path", use_module3_cow_loopback=True
+        policy_name="internvl_ms",
+        model_family="internvl_u",
+        routing_mode="dual_path",
+        use_module3_cow_loopback=True,
+        enable_speculative_loopback=True,
     )
     assert MorphServeClusterEngine._speculative_loopback_enabled(p_bridge) is False
 

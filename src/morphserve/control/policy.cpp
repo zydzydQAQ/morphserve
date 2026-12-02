@@ -25,6 +25,7 @@ void set_non_morphserve_baseline_defaults(PolicyConfig& cfg, int num_gpus, doubl
     cfg.enable_work_stealing = false;
     cfg.enable_speculative_loopback = false;
     cfg.enable_soft_role_affinity = false;
+    cfg.enable_graceful_admission_control = false;
     cfg.preemption_mode = "non_preemptive";
     cfg.cost_model_mode = "legacy_analytical";
     cfg.gpu_queue_mode = "memory_slack";
@@ -126,6 +127,7 @@ void apply_policy_overrides(PolicyConfig& cfg, const nlohmann::json& j) {
         {"enable_work_stealing", val_setter(&PolicyConfig::enable_work_stealing)},
         {"enable_speculative_loopback", val_setter(&PolicyConfig::enable_speculative_loopback)},
         {"enable_soft_role_affinity", val_setter(&PolicyConfig::enable_soft_role_affinity)},
+        {"enable_graceful_admission_control", val_setter(&PolicyConfig::enable_graceful_admission_control)},
         {"preemption_mode", val_setter(&PolicyConfig::preemption_mode)},
         {"cost_model_mode", val_setter(&PolicyConfig::cost_model_mode)},
         {"gpu_queue_mode", val_setter(&PolicyConfig::gpu_queue_mode)},
@@ -251,6 +253,7 @@ nlohmann::json PolicyConfig::to_json() const {
         {"enable_work_stealing", enable_work_stealing},
         {"enable_speculative_loopback", enable_speculative_loopback},
         {"enable_soft_role_affinity", enable_soft_role_affinity},
+        {"enable_graceful_admission_control", enable_graceful_admission_control},
         {"preemption_mode", preemption_mode},
         {"cost_model_mode", cost_model_mode},
         {"gpu_queue_mode", gpu_queue_mode},
@@ -363,8 +366,9 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.use_idle_kv_swap = true;
         cfg.batch_invariant_decode = false;
         cfg.enable_work_stealing = (cfg.routing_mode == "dual_path");
-        cfg.enable_speculative_loopback = cfg.use_module3_cow_loopback;
+        cfg.enable_speculative_loopback = false;  // Gate 2B empirically proved speculative loopback is net-negative under load (-2.2 pp Turn SLO).
         cfg.enable_soft_role_affinity = false;
+        cfg.enable_graceful_admission_control = false;
         cfg.preemption_mode = (fam == "internvl_u" && is_ivlu_capped) ? "step_preemptive" : "layer_chunk";
         cfg.cost_model_mode = "atlas_3d";
         cfg.gpu_queue_mode = "memory_slack";
@@ -394,7 +398,7 @@ PolicyConfig PolicyConfig::from_preset(
                policy_name == "static_6und_2gen") {
         configure_static_fission_ranks(cfg, policy_name, num_gpus);
         cfg.use_idle_kv_swap = (policy_name == "static_nccl_fission_kvswap");
-    } else if (policy_name == "prism_tetriserve_coloc") {
+    } else if (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc") {
         set_non_morphserve_baseline_defaults(cfg, num_gpus, 1.0);
         cfg.use_tripool_vmm = true;
         cfg.kv_vmm_only = true;
@@ -404,6 +408,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.fine_kv_pool_mib = 256;
         cfg.kv_va_gib = 16;
         cfg.allow_vmm_overflow = !is_bagel_capped;
+        cfg.enable_graceful_admission_control = (policy_name == "graceful_admission_coloc");
     } else {
         set_non_morphserve_baseline_defaults(cfg, num_gpus, 0.0);
         cfg.use_naive_offload = true;

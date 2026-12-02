@@ -89,6 +89,51 @@ def destroy_dist_if_initialized() -> None:
         pass
 
 
+def _count_steady_rejected_sessions(
+    report_dict: dict[str, Any],
+    sessions_list: Sequence[dict[str, Any]],
+) -> int:
+    """Count steady-state rejected sessions matching `MorphControlEngine` / `ReportAggregator` window semantics."""
+    n_out = len(sessions_list)
+    if n_out == 0:
+        return int(report_dict.get("rejected_sessions", 0))
+    win_mode = str(report_dict.get("steady_state_window_mode") or "")
+    has_bounds = (
+        report_dict.get("steady_window_start_s") is not None
+        and report_dict.get("steady_window_end_s") is not None
+    )
+    win_start_s = float(report_dict["steady_window_start_s"]) if has_bounds else 0.0
+    win_end_s = float(report_dict["steady_window_end_s"]) if has_bounds else 0.0
+    if (win_mode == "time" and has_bounds and win_end_s >= win_start_s) or (
+        not win_mode and has_bounds and win_end_s > win_start_s
+    ):
+        return sum(
+            1
+            for s in sessions_list
+            if s.get("status") == "rejected"
+            and (win_start_s - 1e-9) <= float(s.get("arrival_offset_s", 0.0)) <= (win_end_s + 1e-9)
+        )
+    raw_steady_n = report_dict.get("steady_state_sessions")
+    if raw_steady_n is not None:
+        steady_n = int(raw_steady_n)
+        if steady_n == 0:
+            return 0
+        if 0 < steady_n <= n_out and (n_out - steady_n) % 2 == 0:
+            trim = (n_out - steady_n) // 2
+            return sum(1 for s in sessions_list[trim : n_out - trim] if s.get("status") == "rejected")
+    if win_mode != "session_trim":
+        labels = {str(s.get("phase_label") or "") for s in sessions_list}
+        if "steady" in labels and bool(labels & {"warmup", "cooldown"}):
+            return sum(
+                1 for s in sessions_list if s.get("status") == "rejected" and str(s.get("phase_label") or "") == "steady"
+            )
+    trim_frac = float(report_dict.get("steady_state_trim_frac", 0.15))
+    trim = int(n_out * trim_frac) if n_out >= 20 else 0
+    cb = trim if (trim > 0 and trim * 2 < n_out) else 0
+    ce = (n_out - trim) if (trim > 0 and trim * 2 < n_out) else n_out
+    return sum(1 for s in sessions_list[cb:ce] if s.get("status") == "rejected")
+
+
 def compact_report_dict(
     report: Any,
     *,
@@ -138,6 +183,14 @@ def compact_report_dict(
 
     if init_info is not None and "host_shmem_delta_gib" in init_info:
         d["host_shmem_delta_gib"] = init_info["host_shmem_delta_gib"]
+    d.setdefault("rejected_sessions", sum(1 for s in sessions_list if s.get("status") == "rejected"))
+    if d.get("steady_rejected_sessions") is None:
+        d["steady_rejected_sessions"] = (
+            _count_steady_rejected_sessions(d, sessions_list) if sessions_list else int(d["rejected_sessions"])
+        )
+    d.setdefault("transient_expert_reloads", sum(int(s.get("transient_expert_reloads", 0)) for s in sessions_list))
+    d.setdefault("vmm_expert_reload_layers", 0)
+    d.setdefault("vmm_expert_h2d_bytes", 0)
     return d
 
 
@@ -273,6 +326,7 @@ def compute_phase_breakdown(
             "total_sessions": n_tot,
             "completed_sessions": len(ok),
             "oom_sessions": sum(1 for r in rows if r.get("status") == "oom"),
+            "rejected_sessions": sum(1 for r in rows if r.get("status") == "rejected"),
             "error_sessions": sum(1 for r in rows if r.get("status") == "error"),
             "survival_rate_pct": round(100.0 * len(ok) / denom, 1),
             "turn_slo_attainment_pct": round(100.0 * phase_ok_turns / max(1, phase_planned_turns), 1),
@@ -291,6 +345,7 @@ def compute_phase_breakdown(
                 int(r.get("path_b_weight_morphs", r.get("path_b_morphs", 0))) for r in rows
             ),
             "path_b_local_hot": sum(int(r.get("path_b_local_hot", 0)) for r in rows),
+            "transient_expert_reloads": sum(int(r.get("transient_expert_reloads", 0)) for r in rows),
             "total_yields": sum(int(r.get("total_yields", 0)) for r in rows),
         }
     return breakdown
@@ -314,6 +369,7 @@ def compute_quadrant_breakdown(sessions: Sequence[dict[str, Any]]) -> dict[str, 
             "completed_sessions": len(ok),
             "joint_slo_pct": round(100.0 * sum(1 for x in ok if x.get("joint_slo_met")) / max(1, len(items)), 1),
             "oom_count": sum(1 for x in items if x.get("status") == "oom"),
+            "rejected_count": sum(1 for x in items if x.get("status") == "rejected"),
             "error_count": sum(1 for x in items if x.get("status") == "error"),
             "e2e_p50_ms": _pct(e2es, 50),
             "e2e_p95_ms": _pct(e2es, 95),
@@ -384,6 +440,8 @@ def compute_sustainable_qps_summary(sweep_results: Sequence[dict[str, Any]]) -> 
                 "survival_rate_pct": float(r["survival_rate_pct"]),
                 "steady_oom_sessions": int(r["steady_oom_sessions"]),
                 "oom_sessions": int(r["oom_sessions"]),
+                "steady_rejected_sessions": int(r.get("steady_rejected_sessions", 0)),
+                "rejected_sessions": int(r.get("rejected_sessions", 0)),
                 "steady_state_sessions": int(r.get("steady_state_sessions", r["total_sessions"])),
                 "total_sessions": int(r["total_sessions"]),
                 "ar_ttft_p95_ms": float(r.get("ar_ttft_p95_ms", 0.0)),
@@ -393,6 +451,10 @@ def compute_sustainable_qps_summary(sweep_results: Sequence[dict[str, Any]]) -> 
                 "active_jct_p95_ms": r.get("active_jct_p95_ms"),
                 "all_session_active_jct_p95_ms": r.get("all_session_active_jct_p95_ms"),
                 "all_session_e2e_p95_ms": r.get("all_session_e2e_p95_ms"),
+                "path_b_weight_morphs": int(r.get("path_b_weight_morphs", r.get("path_b_morphs", 0))),
+                "transient_expert_reloads": int(r.get("transient_expert_reloads", 0)),
+                "vmm_expert_reload_layers": int(r.get("vmm_expert_reload_layers", 0)),
+                "vmm_expert_evictions_for_transient": int(r.get("vmm_expert_evictions_for_transient", 0)),
                 "kv_host_swap_outs": int(r.get("kv_host_swap_outs", 0)),
                 "kv_host_swap_ins": int(r.get("kv_host_swap_ins", 0)),
                 "vmm_physical_pool_mib": float(r.get("vmm_physical_pool_mib", 0.0)),
@@ -431,6 +493,8 @@ def compute_sustainable_qps_summary(sweep_results: Sequence[dict[str, Any]]) -> 
             "min_survival_rate_pct": min((c["survival_rate_pct"] for c in curve), default=100.0),
             "total_steady_oom_sessions": sum(c["steady_oom_sessions"] for c in curve),
             "total_oom_sessions": sum(c["oom_sessions"] for c in curve),
+            "total_steady_rejected_sessions": sum(c["steady_rejected_sessions"] for c in curve),
+            "total_rejected_sessions": sum(c["rejected_sessions"] for c in curve),
             "max_nvml_peak_used_mib": max((c["peak_nvml_used_mib"] for c in curve), default=0.0),
             "max_nvml_stray_pid_count": max((c["nvml_max_stray_pid_count"] for c in curve), default=0),
             "max_nvml_stray_used_mib": max((c["nvml_max_stray_used_mib"] for c in curve), default=0.0),

@@ -172,6 +172,7 @@ class SessionOutcome:
     path_b_morphs: int = 0
     path_b_weight_morphs: int = 0
     path_b_local_hot: int = 0
+    transient_expert_reloads: int = 0
     cross_node_ships: int = 0
     cross_node_ship_bytes_list: list[int] = field(default_factory=list)
     ship_bytes_list: list[int] = field(default_factory=list)
@@ -349,6 +350,12 @@ class ClusterRunReport:
     nvml_max_stray_used_mib: float = 0.0
     peak_nvml_by_rank_mib: dict[str, float] = field(default_factory=dict)
     work_steals_total: int = 0
+    rejected_sessions: int = 0
+    steady_rejected_sessions: int = 0
+    transient_expert_reloads: int = 0
+    vmm_expert_reload_layers: int = 0
+    vmm_expert_h2d_bytes: int = 0
+    modality_sticky_boosts_total: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -555,6 +562,80 @@ class MorphServeClusterEngine:
         except Exception:
             return 0
 
+    def _resident_alpha_for_gpu(self, gpu: int) -> float:
+        try:
+            return float(self.router.get_worker_state(gpu).expert_alpha)
+        except Exception:
+            return 1.0
+
+    @staticmethod
+    def _modality_sticky_enabled(eff_policy: EnginePolicyConfig) -> bool:
+        """Enable bounded modality-sticky batching / eviction hysteresis under constrained expert co-paging."""
+        env_ov = _env_bool_override("MORPHSERVE_MODALITY_STICKY_BATCHING")
+        if env_ov is not None:
+            return env_ov
+        if eff_policy.gpu_queue_mode == "fcfs":
+            return False
+        return bool(
+            eff_policy.cptg_architecture == "bridge_mllm_dit"
+            and MorphServeClusterEngine._is_quota_constrained(eff_policy)
+            and eff_policy.use_tripool_vmm
+            and eff_policy.use_expert_pager
+        )
+
+    @staticmethod
+    def _estimate_admission_peak_vram_bytes(
+        eff_policy: EnginePolicyConfig,
+        turn: InterleavedTurn,
+        *,
+        kv_bytes: int = 0,
+        has_image: bool = False,
+    ) -> int:
+        """Conservative causal estimate of peak VRAM required to admit `turn` without CUDA OOM."""
+        plan = str(turn.modality_plan)
+        is_bridge = eff_policy.cptg_architecture == "bridge_mllm_dit"
+        max_edge = max(int(turn.height), int(turn.width))
+        if plan == "ar_only":
+            if is_bridge:
+                return (768 if has_image else 384) * MIB
+            return (512 if has_image else 256) * MIB
+        if is_bridge:
+            dit_act_mib = 3072 if max_edge >= 1024 else 1280
+            cot_extra_mib = 384 if plan == "cot_then_dit" else 0
+            return (dit_act_mib + cot_extra_mib) * MIB
+        if max_edge >= 1024:
+            return 5632 * MIB
+        if bool(getattr(eff_policy, "kv_vmm_only", False)):
+            return 768 * MIB
+        return max(0, int(kv_bytes)) + 1536 * MIB
+
+    def _check_graceful_admission_gpu(
+        self,
+        eff_policy: EnginePolicyConfig,
+        gpu: int,
+        est_peak_b: int,
+        *,
+        can_reroute: bool,
+    ) -> tuple[bool, int, int]:
+        """Check if `gpu` (or an eligible peer when `can_reroute`) has remaining safe VRAM >= `est_peak_b`."""
+        avail_b = self._free_mem_bytes_for_gpu(gpu)
+        if avail_b >= est_peak_b:
+            return True, gpu, avail_b
+        if can_reroute:
+            best_g: int | None = None
+            best_avail = -1
+            with self._fut_lock:
+                faulted = set(self._faulted_ranks.keys())
+            for g in range(eff_policy.num_gpus):
+                if g in faulted:
+                    continue
+                g_avail = self._free_mem_bytes_for_gpu(g)
+                if g_avail >= est_peak_b and g_avail > best_avail:
+                    best_g, best_avail = g, g_avail
+            if best_g is not None:
+                return True, best_g, best_avail
+        return False, gpu, avail_b
+
     @staticmethod
     def _is_quota_constrained(eff_policy: EnginePolicyConfig) -> bool:
         return bool(
@@ -639,12 +720,15 @@ class MorphServeClusterEngine:
             if hasattr(lk, "close"):
                 lk.close()
         locks: list[MemorySlackGpuLock] = []
+        sticky_enabled = self._modality_sticky_enabled(eff_policy)
         for g in range(eff_policy.num_gpus):
             locks.append(
                 MemorySlackGpuLock(
                     g, mode=eff_policy.gpu_queue_mode, max_wait_aging_ms=eff_policy.gpu_queue_max_aging_ms,
                     max_bypasses=eff_policy.gpu_queue_max_bypasses, free_mem_provider=self._free_mem_bytes_for_gpu,
                     peer_locks_provider=lambda _locks=locks: _locks,
+                    modality_sticky_enabled=sticky_enabled,
+                    resident_alpha_provider=self._resident_alpha_for_gpu,
                 )
             )
         is_copaged_bridge = (eff_policy.cptg_architecture == "bridge_mllm_dit") and self._is_quota_constrained(eff_policy)
@@ -930,9 +1014,14 @@ class MorphServeClusterEngine:
         }
 
         active_dit_slack = self._active_dit_slack_budget_ms.get(resident_gpu)
-        use_dyn_slack = bool(eff_policy.routing_mode == "dual_path" or eff_policy.preemption_mode == "layer_chunk")
-        is_quota_bridge = bool(eff_policy.cptg_architecture == "bridge_mllm_dit" and self._is_quota_constrained(eff_policy))
-        vmm_handoff_ms = 2400.0 if is_quota_bridge else 0.0
+        use_dyn_slack = bool(self._supports_mid_dit_preemption(eff_policy))
+        is_quota_bridge_vmm = bool(
+            eff_policy.cptg_architecture == "bridge_mllm_dit"
+            and self._is_quota_constrained(eff_policy)
+            and bool(getattr(eff_policy, "use_tripool_vmm", False))
+            and bool(getattr(eff_policy, "use_expert_pager", False))
+        )
+        vmm_handoff_ms = 2400.0 if is_quota_bridge_vmm else 0.0
         dit_slack_ok = True
         if active_dit_slack is not None:
             active_pre = self._active_preemptions.get(resident_gpu, 0)
@@ -997,7 +1086,7 @@ class MorphServeClusterEngine:
         self.router.reserve_ar_queue(resident_gpu, est_ar_ms)
         try:
             if self._gpu_locks[resident_gpu].locked():
-                await self._gpu_locks[resident_gpu].acquire(est_mem_bytes=0, est_exec_ms=est_ar_ms, slo_deadline_ms=t_enq * 1000.0 + _ar_budget_ms(), op_priority=0, session_slo_intact=session_slo_intact)
+                await self._gpu_locks[resident_gpu].acquire(est_mem_bytes=0, est_exec_ms=est_ar_ms, slo_deadline_ms=t_enq * 1000.0 + _ar_budget_ms(), op_priority=0, session_slo_intact=session_slo_intact, op_kind="ar")
                 try:
                     coord_q_ms = max(0.0, (time.perf_counter() - t_enq) * 1000.0)
                     self._inflight_ar_on_gpu[resident_gpu] = self._inflight_ar_on_gpu.get(resident_gpu, 0) + 1
@@ -1037,11 +1126,12 @@ class MorphServeClusterEngine:
         sunk_compute_ms: float = 0.0,
         state_bytes: int = 0,
         src_gpu: int = -1,
+        op_kind: str = "dit",
     ) -> None:
         await self._gpu_locks[gpu].acquire(
             est_mem_bytes=est_mem_bytes, est_exec_ms=est_exec_ms, slo_deadline_ms=slo_deadline_ms,
             op_priority=op_priority, session_slo_intact=session_slo_intact, completed_turns=completed_turns,
-            sunk_compute_ms=sunk_compute_ms, state_bytes=state_bytes, src_gpu=src_gpu,
+            sunk_compute_ms=sunk_compute_ms, state_bytes=state_bytes, src_gpu=src_gpu, op_kind=op_kind,
         )
         try:
             await self._ar_drained_events[gpu].wait()
@@ -1291,7 +1381,7 @@ class MorphServeClusterEngine:
         cross_node_ship_bytes_list: list[int] = []
         ship_bytes_list: list[int] = []
         ship_ms_list: list[float] = []
-        path_a_ships = path_b_morphs = path_b_weight_morphs = path_b_local_hot = cross_node_ships = preempted_ar_turns = total_yields = oom_retries = 0
+        path_a_ships = path_b_morphs = path_b_weight_morphs = path_b_local_hot = transient_expert_reloads = cross_node_ships = preempted_ar_turns = total_yields = oom_retries = 0
         think_time_ms = sess_queue_ms = sess_h2d_weight_ms = sess_kv_transfer_ms = sess_vae_ms = sess_preempt_yield_ms = sess_sunk_compute_ms = 0.0
         is_tight_mot = eff_policy.cptg_architecture == "tight_mot"
         is_quota_constrained = self._is_quota_constrained(eff_policy)
@@ -1315,6 +1405,7 @@ class MorphServeClusterEngine:
                 ar_slo_met=bool(s.get("ar_slo_met", False)), dit_slo_met=bool(s.get("dit_slo_met", False)),
                 joint_slo_met=(bool(s.get("joint_slo_met", False)) if status == "ok" else False),
                 path_a_ships=path_a_ships, path_b_morphs=path_b_morphs, path_b_weight_morphs=path_b_weight_morphs, path_b_local_hot=path_b_local_hot,
+                transient_expert_reloads=transient_expert_reloads,
                 cross_node_ships=cross_node_ships, cross_node_ship_bytes_list=cross_node_ship_bytes_list,
                 ship_bytes_list=ship_bytes_list, ship_ms_list=[round(x, 3) for x in ship_ms_list],
                 preempted_ar_turns=preempted_ar_turns, total_yields=total_yields, oom_retries=oom_retries,
@@ -1370,12 +1461,44 @@ class MorphServeClusterEngine:
                                 resident_gpu = cand_gpu
                     if resident_gpu is None:
                         resident_gpu = self._pick_initial_gpu(eff_policy, plan, session_slo_intact=session_slo_intact)
+                    if bool(getattr(eff_policy, "enable_graceful_admission_control", False)):
+                        est_adm_b = self._estimate_admission_peak_vram_bytes(
+                            eff_policy, turn, kv_bytes=kv_bytes, has_image=turn_has_image
+                        )
+                        admitted, adm_gpu, avail_adm_b = self._check_graceful_admission_gpu(
+                            eff_policy, resident_gpu, est_adm_b, can_reroute=(ti == 0 and not src_ctx_alive)
+                        )
+                        if not admitted:
+                            is_ar_only = plan == "ar_only"
+                            turn_records.append(
+                                _build_turn_record(
+                                    turn_idx=ti, modality_plan=plan, status="rejected",
+                                    height=(0 if is_ar_only else turn.height),
+                                    dit_steps=(0 if is_ar_only else turn.dit_steps),
+                                    kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                                    extra={"slo_met": False, "admission_rejected": True},
+                                )
+                            )
+                            return _make_outcome(
+                                "rejected",
+                                error=f"admission_rejected_vram_quota: est={est_adm_b // MIB}MiB > avail={avail_adm_b // MIB}MiB on gpu={adm_gpu}",
+                            )
+                        resident_gpu = adm_gpu
                     await self._await_bg_release_ctx(resident_gpu, ctx_id)
                     eff_prev_img = (None if (is_tight_mot and src_ctx_alive) else prev_tmp_img) if turn_use_prev_image else None
                     eff_vlm_hist = list(bridge_history) if ((not is_tight_mot) and bridge_history) else None
 
                     if plan == "ar_only":
                         ar_res, did_preempt = await self._execute_ar_phase(eff_policy, resident_gpu, ctx_id, turn, prepare_for_dit=False, use_prev_image=turn_use_prev_image, prev_image_path=eff_prev_img, vlm_history=eff_vlm_hist, session_slo_intact=session_slo_intact)
+                        if ar_res["status"] == "rejected":
+                            turn_records.append(
+                                _build_turn_record(
+                                    turn_idx=ti, modality_plan=plan, status="rejected", height=0, dit_steps=0,
+                                    kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                                    extra={"slo_met": False, "admission_rejected": True},
+                                )
+                            )
+                            return _make_outcome("rejected", error=ar_res.get("error", "admission_rejected"))
                         if ar_res["status"] == "oom":
                             src_ctx_alive = False
                             ok_retry, attempt, oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
@@ -1439,6 +1562,15 @@ class MorphServeClusterEngine:
 
                     if plan == "cot_then_dit":
                         cot_res, did_preempt = await self._execute_ar_phase(eff_policy, resident_gpu, ctx_id, turn, prepare_for_dit=True, use_prev_image=turn_use_prev_image, prev_image_path=eff_prev_img, vlm_history=eff_vlm_hist, session_slo_intact=session_slo_intact)
+                        if cot_res["status"] == "rejected":
+                            turn_records.append(
+                                _build_turn_record(
+                                    turn_idx=ti, modality_plan=plan, status="rejected", height=turn.height, dit_steps=turn.dit_steps,
+                                    kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                                    extra={"slo_met": False, "admission_rejected": True},
+                                )
+                            )
+                            return _make_outcome("rejected", error=cot_res.get("error", "admission_rejected"))
                         if cot_res["status"] == "oom":
                             src_ctx_alive = False
                             ok_retry, attempt, oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
@@ -1484,6 +1616,7 @@ class MorphServeClusterEngine:
                                 est_exec_ms=est_prep_ms, slo_deadline_ms=t_dit0 * 1000.0 + eff_policy.dit_turn_slo_for(turn.height, turn.dit_steps),
                                 op_priority=0 if ((not is_tight_mot) and is_quota_constrained and self.router.get_worker_state(resident_gpu).expert_alpha <= 0.01) else 1,
                                 session_slo_intact=session_slo_intact,
+                                op_kind=("ar" if not is_tight_mot else "dit"),
                             )
                             holding_src_lock, held_src_gpu = True, resident_gpu
                             turn_q_ms += max(0.0, (time.perf_counter() - t_pq0) * 1000.0)
@@ -1500,6 +1633,18 @@ class MorphServeClusterEngine:
                                 raise
                         finally:
                             self.router.release_ar_queue(resident_gpu, est_prep_ms)
+                        if prep_res["status"] == "rejected":
+                            if holding_src_lock:
+                                holding_src_lock = False
+                                self._gpu_locks[held_src_gpu].release()
+                            turn_records.append(
+                                _build_turn_record(
+                                    turn_idx=ti, modality_plan=plan, status="rejected", height=turn.height, dit_steps=turn.dit_steps,
+                                    kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                                    queue_ms=turn_q_ms, extra={"slo_met": False, "admission_rejected": True},
+                                )
+                            )
+                            return _make_outcome("rejected", error=prep_res.get("error", "admission_rejected"))
                         if prep_res["status"] == "oom":
                             if holding_src_lock:
                                 holding_src_lock = False
@@ -1851,6 +1996,21 @@ class MorphServeClusterEngine:
                             if ship_ms_list and ship_mode == "nccl_static":
                                 ship_ms_list[-1] = round(ship_ms_list[-1] + float(ret_ship.get("ship_ms", 0.0)), 3)
 
+                    if dit_res["status"] == "rejected":
+                        turn_records.append(
+                            _build_turn_record(
+                                turn_idx=ti, modality_plan=plan, status="rejected",
+                                ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots, dit_ms=None,
+                                height=turn.height, dit_steps=turn.dit_steps, kv_bytes=kv_bytes,
+                                shipped=turn_shipped, morphed=turn_morphed, has_image=turn_has_image,
+                                num_images=turn_num_images, image_res=turn_image_res,
+                                queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms,
+                                vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
+                                extra={"slo_met": False, "admission_rejected": True},
+                            )
+                        )
+                        return _make_outcome("rejected", error=dit_res.get("error", "admission_rejected"))
+
                     if dit_res["status"] == "oom":
                         src_ctx_alive = False
                         ok_retry, attempt, oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
@@ -1884,6 +2044,8 @@ class MorphServeClusterEngine:
                     turn_q_ms += float(dit_res.get("queue_ms", 0.0))
                     turn_h2d_ms += float(dit_res.get("h2d_weight_ms", 0.0))
                     turn_loaded_layers, turn_h2d_bytes = max(0, int(dit_res.get("loaded_layers", 0))), max(0, int(dit_res.get("h2d_weight_bytes", 0)))
+                    turn_reloads = max(0, int(dit_res.get("transient_expert_reloads", 0)))
+                    transient_expert_reloads += turn_reloads
                     if turn_is_dual_local:
                         if turn_loaded_layers > 0 or turn_h2d_bytes > 0:
                             path_b_weight_morphs += 1
@@ -1919,7 +2081,8 @@ class MorphServeClusterEngine:
                         queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms, vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
                         extra={
                             "local_hot": turn_local_hot, "loaded_layers": turn_loaded_layers,
-                            "h2d_weight_bytes": turn_h2d_bytes, "use_prev_image": bool(turn_use_prev_image),
+                            "h2d_weight_bytes": turn_h2d_bytes, "transient_expert_reloads": turn_reloads,
+                            "use_prev_image": bool(turn_use_prev_image),
                             "slo_met": bool(cot_ar_slo_ok and dit_turn_slo_ok),
                         },
                     ))
@@ -2022,7 +2185,75 @@ class MorphServeClusterEngine:
         agg["queue_reorders_total"] = int(sum(lk.stats().get("reorders_total", 0) for lk in self._gpu_locks))
         agg["queue_memory_bypasses_total"] = int(sum(lk.stats().get("memory_bypasses_total", 0) for lk in self._gpu_locks))
         agg["queue_starvation_promotions_total"] = int(sum(lk.stats().get("starvation_promotions_total", 0) for lk in self._gpu_locks))
+        agg["modality_sticky_boosts_total"] = int(sum(lk.stats().get("modality_sticky_boosts_total", 0) for lk in self._gpu_locks))
         agg["work_steals_total"] = int(self._work_steal_pool.work_steals_total) if self._work_steal_pool is not None else 0
+
+        # Aggregate in-place expert reload telemetry transparently alongside Path-B routing morphs.
+        worker_reloads = 0
+        worker_has_reload_key = False
+        worker_reload_layers = 0
+        worker_h2d_bytes = 0
+        worker_evictions = 0
+        for st_d in stat_res:
+            vs = st_d.get("vmm_stats") if isinstance(st_d.get("vmm_stats"), Mapping) else {}
+            if "transient_expert_reloads" in st_d or "vmm_expert_reloads_after_eviction" in st_d:
+                worker_has_reload_key = True
+                worker_reloads += max(
+                    0,
+                    int(st_d.get("transient_expert_reloads", st_d.get("vmm_expert_reloads_after_eviction", 0)) or 0),
+                )
+            w_layers = max(
+                int(st_d.get("vmm_expert_reload_layers", 0) or 0),
+                int(vs.get("expert_prefetch_layers_completed", 0) or 0),
+            )
+            w_h2d = max(
+                int(st_d.get("vmm_expert_h2d_bytes", 0) or 0),
+                int(vs.get("expert_h2d_bytes_total", 0) or 0),
+            )
+            w_ev = int(vs.get("expert_auto_evictions_for_transient", 0) or 0) + int(vs.get("expert_auto_evictions_for_kv", 0) or 0)
+            worker_reload_layers += max(0, w_layers)
+            worker_h2d_bytes += max(0, w_h2d)
+            worker_evictions += max(0, w_ev)
+        sess_reloads = sum(max(0, int(o.transient_expert_reloads)) for o in outcomes)
+        if worker_has_reload_key:
+            eff_transient_reloads = max(worker_reloads, sess_reloads)
+        elif sess_reloads > 0:
+            eff_transient_reloads = sess_reloads
+        elif worker_reload_layers > 0 and worker_evictions > 0:
+            turn_reload_events = sum(
+                1 for o in outcomes for tr in (o.turn_records or ()) if int(tr.get("loaded_layers", 0) or 0) > 0
+            )
+            eff_transient_reloads = max(1, turn_reload_events)
+        else:
+            eff_transient_reloads = 0
+        agg["transient_expert_reloads"] = int(eff_transient_reloads)
+        agg["vmm_expert_reload_layers"] = int(worker_reload_layers)
+        agg["vmm_expert_h2d_bytes"] = int(worker_h2d_bytes)
+
+        # Account for graceful admission-control rejections separately from OOM and runtime errors,
+        # while preserving C++ steady_turn_slo_attainment_pct & steady_joint_slo_attainment_pct over
+        # ALL offered steady-state sessions (rejected sessions count as SLO misses).
+        rejected_cnt = sum(1 for o in outcomes if o.status == "rejected")
+        win_mode = str(agg.get("steady_state_window_mode", "session_trim"))
+        win_start_s = float(agg.get("steady_window_start_s", 0.0))
+        win_end_s = float(agg.get("steady_window_end_s", 0.0))
+        if win_mode == "time":
+            steady_rejected_cnt = sum(
+                1
+                for o in outcomes
+                if o.status == "rejected" and (win_start_s - 1e-9) <= float(o.arrival_offset_s) <= (win_end_s + 1e-9)
+            )
+        else:
+            n_out = len(outcomes)
+            trim = int(n_out * float(eff_policy.steady_state_trim_frac)) if n_out >= 20 else 0
+            cb = trim if (trim > 0 and trim * 2 < n_out) else 0
+            ce = (n_out - trim) if (trim > 0 and trim * 2 < n_out) else n_out
+            steady_rejected_cnt = sum(1 for o in outcomes[cb:ce] if o.status == "rejected")
+        agg["rejected_sessions"] = int(rejected_cnt)
+        agg["steady_rejected_sessions"] = int(steady_rejected_cnt)
+        agg["error_sessions"] = max(0, int(agg.get("error_sessions", 0)) - int(rejected_cnt))
+        agg["status"] = "ok" if int(agg["error_sessions"]) == 0 else "check_failed"
+
         agg.setdefault("alpha_timeline", alpha_timeline)
         if nvml_apps_by_rank:
             agg.update(nvml_compute_apps_by_rank=nvml_apps_by_rank, nvml_max_stray_pid_count=max_stray_pids, nvml_max_stray_used_mib=round(max_stray_mib, 2))

@@ -728,7 +728,7 @@ class NaiveHostOffloader:
         self.spec, self.device = spec, device
         self._cpu_shadows: list[tuple[Any, Any]] = []
         self._resident_on_gpu, self._hold_depth, self._pinned_host = True, 0, False
-        self.swap_in_count, self.last_h2d_ms, self.total_h2d_ms = 0, 0.0, 0.0
+        self.swap_in_count, self.last_h2d_ms, self.total_h2d_ms, self.total_bytes = 0, 0.0, 0.0, 0
 
     @property
     def is_resident(self) -> bool:
@@ -777,6 +777,7 @@ class NaiveHostOffloader:
         for p in to_empty:
             p.data = torch.empty(0, dtype=p.dtype, device=self.device)
         self._pinned_host, self._resident_on_gpu, self._hold_depth = bool(pinned_all and self._cpu_shadows), False, 0
+        self.total_bytes = int(moved)
         gc.collect()
         if is_cuda:
             torch.cuda.empty_cache()
@@ -788,11 +789,25 @@ class NaiveHostOffloader:
         import torch
 
         is_cuda, t0 = self._is_cuda_device(), time.perf_counter()
-        for p, cpu_t in self._cpu_shadows:
-            if p.numel() == 0:
-                p.data = cpu_t.to(self.device, non_blocking=is_cuda)
-        if is_cuda:
-            torch.cuda.current_stream(self.device).synchronize()
+        try:
+            for p, cpu_t in self._cpu_shadows:
+                if p.numel() == 0:
+                    p.data = cpu_t.to(self.device, non_blocking=is_cuda)
+            if is_cuda:
+                torch.cuda.current_stream(self.device).synchronize()
+        except BaseException:
+            if is_cuda:
+                try:
+                    torch.cuda.current_stream(self.device).synchronize()
+                except Exception:
+                    pass
+            for p, _ in self._cpu_shadows:
+                if p.numel() > 0:
+                    p.data = torch.empty(0, dtype=p.dtype, device=self.device)
+            self._resident_on_gpu = False
+            if is_cuda:
+                torch.cuda.empty_cache()
+            raise
         dt_ms = (time.perf_counter() - t0) * 1000.0
         self.last_h2d_ms, self.total_h2d_ms, self.swap_in_count, self._resident_on_gpu = round(dt_ms, 3), self.total_h2d_ms + dt_ms, self.swap_in_count + 1, True
         return True
@@ -836,5 +851,5 @@ class NaiveHostOffloader:
             self.release_resident(drop_when_zero=drop_on_release)
 
     def close(self) -> None:
-        self._hold_depth, self._resident_on_gpu, self._pinned_host = 0, False, False
+        self._hold_depth, self._resident_on_gpu, self._pinned_host, self.total_bytes = 0, False, False, 0
         self._cpu_shadows.clear()

@@ -38,8 +38,10 @@ from morphserve.engine.config import (
     EnginePolicyConfig,
     MAIN_QPS_POLICIES,
     RunWindowOptions,
+    SELECTABLE_POLICIES,
     WorkerBudgetPlanner,
     build_ablation_configs,
+    is_valid_policy_name,
 )
 from morphserve.engine.workload import build_time_window_suite, hamilton_apportion
 
@@ -219,8 +221,9 @@ def _run_qps_sweep_policies(
                 f"steady_surv={rep.steady_state_survival_pct}% active_jct_p95={rep.active_jct_p95_ms}ms "
                 f"ar_tpot_p95={rep.ar_tpot_p95_ms}ms dit_p95={rep.dit_turn_p95_ms}ms "
                 f"peak_nvml={rep.peak_nvml_used_mib}MiB stray_pids={getattr(rep, 'nvml_max_stray_pid_count', 0)} "
-                f"morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} swaps={rep.kv_host_swap_outs} "
-                f"steady_oom={rep.steady_oom_sessions} oom={rep.oom_sessions} err={rep.error_sessions}"
+                f"morph={rep.path_b_morphs} local_hot={rep.path_b_local_hot} reloads={getattr(rep, 'transient_expert_reloads', 0)} "
+                f"swaps={rep.kv_host_swap_outs} steady_oom={rep.steady_oom_sessions} oom={rep.oom_sessions} "
+                f"rej={getattr(rep, 'rejected_sessions', 0)} err={rep.error_sessions}"
                 + (f" sample_err={errs[0]!r}" if errs else ""),
                 flush=True,
             )
@@ -770,7 +773,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max-sessions", type=int, default=None)
     parser.add_argument("--qps-points", type=str, default=None)
     parser.add_argument("--ablation-qps", type=float, default=1.10)
-    parser.add_argument("--policies", type=str, default=None)
+    parser.add_argument(
+        "--policies",
+        type=str,
+        default=None,
+        help=(
+            "Comma-separated policy presets (e.g., morphserve,monolithic_dp,static_nccl_fission,"
+            "static_nccl_fission_kvswap,prism_tetriserve_coloc,graceful_admission_coloc,morphserve_kv_recompute). "
+            f"Selectable: {','.join(SELECTABLE_POLICIES)}"
+        ),
+    )
     parser.add_argument("--gpu-memory-quota-mib", type=float, default=None)
     parser.add_argument("--skip-ablations", action="store_true")
     parser.add_argument("--think-qps", type=float, default=None)
@@ -788,6 +800,9 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     parsed_qps = tuple(parse_csv_floats(args.qps_points))
     parsed_policies = tuple(parse_csv_strings(args.policies))
+    invalid = [p for p in parsed_policies if not is_valid_policy_name(p)]
+    if invalid:
+        raise ValueError(f"Unsupported policy preset(s) in --policies: {invalid}; valid={SELECTABLE_POLICIES}")
     common = dict(
         model_dir=args.model_dir, bench_root=args.bench_root, output_dir=args.output_dir, num_gpus=args.num_gpus,
         arrival_duration_s=args.arrival_duration_s, warmup_s=args.warmup_s, steady_s=args.steady_s,

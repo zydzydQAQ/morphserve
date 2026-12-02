@@ -29,9 +29,10 @@ inline constexpr std::array<const char*, 3> kStaticSplitPolicies = {
     "static_6und_2gen",
 };
 
-inline constexpr std::array<const char*, 2> kVariantPolicies = {
+inline constexpr std::array<const char*, 3> kVariantPolicies = {
     "morphserve_kv_recompute",
     "static_nccl_fission_kvswap",
+    "graceful_admission_coloc",
 };
 
 bool is_valid_policy_name(const std::string& policy_name) noexcept;
@@ -55,8 +56,9 @@ struct PolicyConfig {
     bool use_idle_kv_swap = false;
     bool batch_invariant_decode = false;
     bool enable_work_stealing = true;
-    bool enable_speculative_loopback = true;
+    bool enable_speculative_loopback = false;
     bool enable_soft_role_affinity = false;
+    bool enable_graceful_admission_control = false;
     std::string preemption_mode = "layer_chunk";
     std::string cost_model_mode = "atlas_3d";  // "atlas_3d" | "pipeline_analytical" | "legacy_analytical"
     std::string gpu_queue_mode = "memory_slack";  // "memory_slack" | "fcfs"

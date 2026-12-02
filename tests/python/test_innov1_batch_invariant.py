@@ -189,3 +189,21 @@ def test_torch_optional_cuda_or_cpu_bit_exact():
         y = batch_invariant_linear(x[:bs], w, b)
         ref = torch.cat(rows[:bs], dim=0)
         assert torch.equal(y, ref)
+
+
+def test_batch_invariant_rmsnorm_bit_exact():
+    from morphserve.kernels import apply_batch_invariant_rmsnorm, batch_invariant_rmsnorm
+
+    torch = pytest.importorskip("torch")
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+    torch.manual_seed(7)
+    x = torch.randn((8, 3584), dtype=dtype, device=device)
+    w = torch.randn((3584,), dtype=dtype, device=device)
+    mod = SimpleNamespace(weight=w, variance_epsilon=1e-6)
+
+    rows = [batch_invariant_rmsnorm(x[i : i + 1], w, eps=1e-6) for i in range(8)]
+    for bs in (1, 2, 4, 8):
+        y = apply_batch_invariant_rmsnorm(mod, x[:bs])
+        ref = torch.cat(rows[:bs], dim=0)
+        assert torch.equal(y, ref)

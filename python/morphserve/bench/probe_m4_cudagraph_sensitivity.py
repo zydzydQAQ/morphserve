@@ -392,6 +392,8 @@ class _StaticKvBagelArRunner:
         import torch.nn.functional as F
 
         bsz = self.batch_size
+        from morphserve.kernels import apply_batch_invariant_rmsnorm
+
         use_bi = self.use_batch_invariant
         hidden = self.lm_model.embed_tokens(self.static_tokens)
         if hidden.dtype != self.dtype:
@@ -401,7 +403,11 @@ class _StaticKvBagelArRunner:
 
         for lidx, decoder_layer in enumerate(self.layers):
             attn_mod = decoder_layer.self_attn
-            normed = decoder_layer.input_layernorm(hidden)
+            normed = (
+                apply_batch_invariant_rmsnorm(decoder_layer.input_layernorm, hidden)
+                if use_bi
+                else decoder_layer.input_layernorm(hidden)
+            )
             qkv = _call_linear_maybe_tuple(attn_mod.qkv_proj, normed, use_batch_invariant=use_bi)
             q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
             q = attn_mod.q_norm(q.view(bsz, self.num_heads, self.head_dim).to(torch.float32))
@@ -420,7 +426,30 @@ class _StaticKvBagelArRunner:
             vc.index_copy_(2, self.static_write_slot, v.unsqueeze(2))
 
             q4 = q.unsqueeze(2)  # [B, H_q, 1, D_h]
-            if self._sdpa_supports_gqa:
+            if use_bi and bsz > 1:
+                row_outs = []
+                for bi in range(bsz):
+                    q_r, k_r, v_r = q4[bi : bi + 1], kc[bi : bi + 1], vc[bi : bi + 1]
+                    if self._sdpa_supports_gqa:
+                        row_outs.append(
+                            F.scaled_dot_product_attention(
+                                q_r, k_r, v_r, dropout_p=0.0, is_causal=False, scale=self.sm_scale, enable_gqa=True
+                            )
+                        )
+                    elif self.use_gqa:
+                        rep = self.num_heads // self.num_kv_heads
+                        row_outs.append(
+                            F.scaled_dot_product_attention(
+                                q_r, k_r.repeat_interleave(rep, dim=1), v_r.repeat_interleave(rep, dim=1),
+                                dropout_p=0.0, is_causal=False, scale=self.sm_scale,
+                            )
+                        )
+                    else:
+                        row_outs.append(
+                            F.scaled_dot_product_attention(q_r, k_r, v_r, dropout_p=0.0, is_causal=False, scale=self.sm_scale)
+                        )
+                attn_out = torch.cat(row_outs, dim=0)
+            elif self._sdpa_supports_gqa:
                 attn_out = F.scaled_dot_product_attention(
                     q4, kc, vc, dropout_p=0.0, is_causal=False, scale=self.sm_scale, enable_gqa=True
                 )
@@ -440,11 +469,15 @@ class _StaticKvBagelArRunner:
             attn_packed = attn_out.squeeze(2).reshape(bsz, self.q_size)
             attn_proj = _call_linear_maybe_tuple(attn_mod.o_proj, attn_packed, use_batch_invariant=use_bi)
             hidden = hidden + attn_proj
-            post_norm = decoder_layer.post_attention_layernorm(hidden)
+            post_norm = (
+                apply_batch_invariant_rmsnorm(decoder_layer.post_attention_layernorm, hidden)
+                if use_bi
+                else decoder_layer.post_attention_layernorm(hidden)
+            )
             mlp_out = _call_mlp_maybe_bi(decoder_layer.mlp, post_norm, use_batch_invariant=use_bi)
             hidden = hidden + mlp_out
 
-        normed_h = self.lm_model.norm(hidden)
+        normed_h = apply_batch_invariant_rmsnorm(self.lm_model.norm, hidden) if use_bi else self.lm_model.norm(hidden)
         logits = _call_lm_head_maybe_bi(self.lm_head, normed_h, use_batch_invariant=use_bi)
         self.static_logits_out.copy_(logits)
         self.static_next_tokens_out.copy_(torch.argmax(logits, dim=-1))

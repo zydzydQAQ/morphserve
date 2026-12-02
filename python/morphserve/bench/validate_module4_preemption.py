@@ -18,6 +18,7 @@ from morphserve.bench.exactness import (
     is_degenerate_mmvet_output,
     percentile as _pct,
     pil_sha256 as _pil_sha256,
+    resolve_local_llm_judge_dir,
     score_mmvet_answer,
     score_mmvet_lexical_proxy,
 )
@@ -380,21 +381,26 @@ def _build_mmvet_report_payload(
     b1_j_pct = b4_j_pct = delta_j_pct = None
     if want_judge:
         if judge_available and b1_j_recs:
-            b1_j_vals = [float(r["score"]) for r in b1_j_recs if r.get("score") is not None]
-            b4_j_vals = [float(r["score"]) for r in b4_j_recs if r.get("score") is not None]
-            b1_j_pct = round(100.0 * sum(b1_j_vals) / max(1, len(b1_j_vals)), 2)
-            b4_j_pct = round(100.0 * sum(b4_j_vals) / max(1, len(b4_j_vals)), 2)
-            delta_j_pct = round(b4_j_pct - b1_j_pct, 2)
+            b1_j_vals = [float(r["score"]) for r in b1_j_recs if r.get("parse_ok") and r.get("score") is not None]
+            b4_j_vals = [float(r["score"]) for r in b4_j_recs if r.get("parse_ok") and r.get("score") is not None]
+            b1_j_pct = round(100.0 * sum(b1_j_vals) / max(1, len(b1_j_vals)), 2) if b1_j_vals else None
+            b4_j_pct = round(100.0 * sum(b4_j_vals) / max(1, len(b4_j_vals)), 2) if b4_j_vals else None
+            delta_j_pct = round(b4_j_pct - b1_j_pct, 2) if (b1_j_pct is not None and b4_j_pct is not None) else None
+            b1_ok_n = sum(1 for r in b1_j_recs if r.get("parse_ok"))
+            b4_ok_n = sum(1 for r in b4_j_recs if r.get("parse_ok"))
             llm_judge_summary = {
                 "scorer_type": MMVET_SCORER_LLM_JUDGE_LOCAL,
                 "available": True,
                 "judge_model_id": judge.judge_model_id if judge is not None else "unknown",
                 "judge_backend": judge.backend if judge is not None else "unknown",
+                "fallback_to_lexical": bool(getattr(judge, "fallback_to_lexical", False)),
                 "b1_mmvet_score_pct": b1_j_pct,
                 "b4_mmvet_score_pct": b4_j_pct,
                 "b4_vs_b1_delta_pct": delta_j_pct,
-                "b1_parse_ok_pct": round(100.0 * sum(1 for r in b1_j_recs if r.get("parse_ok")) / max(1, n_items), 2),
-                "b4_parse_ok_pct": round(100.0 * sum(1 for r in b4_j_recs if r.get("parse_ok")) / max(1, n_items), 2),
+                "b1_parse_ok_pct": round(100.0 * b1_ok_n / max(1, n_items), 2),
+                "b4_parse_ok_pct": round(100.0 * b4_ok_n / max(1, n_items), 2),
+                "b1_parse_fail_count": n_items - b1_ok_n,
+                "b4_parse_fail_count": n_items - b4_ok_n,
                 "b1_fallback_count": sum(1 for r in b1_j_recs if r.get("fallback_used")),
                 "b4_fallback_count": sum(1 for r in b4_j_recs if r.get("fallback_used")),
                 "judge_wall_seconds": judge_wall_s,
@@ -447,21 +453,26 @@ def _build_mmvet_report_payload(
         }
         if want_judge:
             if judge_available and bi_b1_j_recs and bi_b4_j_recs:
-                bi_b1_j_vals = [float(r["score"]) for r in bi_b1_j_recs if r.get("score") is not None]
-                bi_b4_j_vals = [float(r["score"]) for r in bi_b4_j_recs if r.get("score") is not None]
-                bi_b1_j_pct = round(100.0 * sum(bi_b1_j_vals) / max(1, len(bi_b1_j_vals)), 2)
-                bi_b4_j_pct = round(100.0 * sum(bi_b4_j_vals) / max(1, len(bi_b4_j_vals)), 2)
+                bi_b1_j_vals = [float(r["score"]) for r in bi_b1_j_recs if r.get("parse_ok") and r.get("score") is not None]
+                bi_b4_j_vals = [float(r["score"]) for r in bi_b4_j_recs if r.get("parse_ok") and r.get("score") is not None]
+                bi_b1_j_pct = round(100.0 * sum(bi_b1_j_vals) / max(1, len(bi_b1_j_vals)), 2) if bi_b1_j_vals else None
+                bi_b4_j_pct = round(100.0 * sum(bi_b4_j_vals) / max(1, len(bi_b4_j_vals)), 2) if bi_b4_j_vals else None
+                bi_b1_ok_n = sum(1 for r in bi_b1_j_recs if r.get("parse_ok"))
+                bi_b4_ok_n = sum(1 for r in bi_b4_j_recs if r.get("parse_ok"))
                 bi_section["llm_judge"] = {
                     "scorer_type": MMVET_SCORER_LLM_JUDGE_LOCAL,
                     "available": True,
                     "judge_model_id": judge.judge_model_id if judge is not None else "unknown",
+                    "fallback_to_lexical": bool(getattr(judge, "fallback_to_lexical", False)),
                     "bi_b1_mmvet_score_pct": bi_b1_j_pct,
                     "bi_b4_mmvet_score_pct": bi_b4_j_pct,
-                    "bi_b4_vs_b1_delta_pct": round(bi_b4_j_pct - bi_b1_j_pct, 2),
-                    "bi_b1_vs_cublas_b1_delta_pct": round(bi_b1_j_pct - b1_j_pct, 2) if b1_j_pct is not None else None,
-                    "bi_b4_vs_cublas_b1_delta_pct": round(bi_b4_j_pct - b1_j_pct, 2) if b1_j_pct is not None else None,
-                    "bi_b1_parse_ok_pct": round(100.0 * sum(1 for r in bi_b1_j_recs if r.get("parse_ok")) / max(1, n_items), 2),
-                    "bi_b4_parse_ok_pct": round(100.0 * sum(1 for r in bi_b4_j_recs if r.get("parse_ok")) / max(1, n_items), 2),
+                    "bi_b4_vs_b1_delta_pct": round(bi_b4_j_pct - bi_b1_j_pct, 2) if (bi_b1_j_pct is not None and bi_b4_j_pct is not None) else None,
+                    "bi_b1_vs_cublas_b1_delta_pct": round(bi_b1_j_pct - b1_j_pct, 2) if (bi_b1_j_pct is not None and b1_j_pct is not None) else None,
+                    "bi_b4_vs_cublas_b1_delta_pct": round(bi_b4_j_pct - b1_j_pct, 2) if (bi_b4_j_pct is not None and b1_j_pct is not None) else None,
+                    "bi_b1_parse_ok_pct": round(100.0 * bi_b1_ok_n / max(1, n_items), 2),
+                    "bi_b4_parse_ok_pct": round(100.0 * bi_b4_ok_n / max(1, n_items), 2),
+                    "bi_b1_parse_fail_count": n_items - bi_b1_ok_n,
+                    "bi_b4_parse_fail_count": n_items - bi_b4_ok_n,
                 }
             else:
                 bi_section["llm_judge"] = {
@@ -841,7 +852,7 @@ def run_validation(
 
     # ==================== 2c. Live MM-Vet Downstream VQA Accuracy at B=1 vs B=4 (+ Batch-Invariant Arm) ====================
     bi_self_consistency: dict[str, Any] | None = None
-    deferred_mmvet_args: dict[str, Any] | None = None
+    deferred_mmvet_args: tuple[dict[str, Any], Path | None] | None = None
 
     if bench_dir is not None and (bench_dir / "mmvet_questions.json").is_file():
         mmvet_raw = json.loads((bench_dir / "mmvet_questions.json").read_text(encoding="utf-8"))
@@ -917,7 +928,12 @@ def run_validation(
                 )
                 report["test0b_batch_invariant_self_consistency"] = bi_self_consistency
 
-            reuse_loaded_bagel_judge = (judge_model_dir is None) or (Path(judge_model_dir).resolve() == Path(model_dir).resolve())
+            resolved_judge_dir: Path | None = judge_model_dir
+            if resolved_judge_dir is None:
+                auto_dir, _auto_kind = resolve_local_llm_judge_dir(None)
+                if auto_dir is not None:
+                    resolved_judge_dir = auto_dir
+            reuse_loaded_bagel_judge = (resolved_judge_dir is None) or (Path(resolved_judge_dir).resolve() == Path(model_dir).resolve())
             common_mmvet_kw: dict[str, Any] = {
                 "mmvet_subset": mmvet_subset,
                 "total_available_items": len(mmvet_valid),
@@ -940,12 +956,13 @@ def run_validation(
                 inline_judge = LocalLLMJudge(
                     bagel_pipeline=pipeline,
                     judge_model_id=f"{model_dir.name}/qwen2.5-7b-und",
+                    fallback_to_lexical=False,
                 )
                 report["test3_mmvet_batched_ar_accuracy"] = _build_mmvet_report_payload(**common_mmvet_kw, judge=inline_judge)
                 inline_judge.close()
             elif mmvet_scorer in ("both", "llm_judge") and not reuse_loaded_bagel_judge:
                 report["test3_mmvet_batched_ar_accuracy"] = _build_mmvet_report_payload(**common_mmvet_kw, judge=None)
-                deferred_mmvet_args = common_mmvet_kw
+                deferred_mmvet_args = (common_mmvet_kw, resolved_judge_dir)
             else:
                 report["test3_mmvet_batched_ar_accuracy"] = _build_mmvet_report_payload(**common_mmvet_kw, judge=None)
             gc.collect()
@@ -1052,12 +1069,14 @@ def run_validation(
     gc.collect()
     torch.cuda.empty_cache()
 
-    if deferred_mmvet_args is not None and judge_model_dir is not None:
-        ext_judge = LocalLLMJudge(model_dir=judge_model_dir)
-        try:
-            report["test3_mmvet_batched_ar_accuracy"] = _build_mmvet_report_payload(**deferred_mmvet_args, judge=ext_judge)
-        finally:
-            ext_judge.close()
+    if deferred_mmvet_args is not None:
+        deferred_kw, eff_judge_dir = deferred_mmvet_args
+        if eff_judge_dir is not None:
+            ext_judge = LocalLLMJudge(model_dir=eff_judge_dir, fallback_to_lexical=False)
+            try:
+                report["test3_mmvet_batched_ar_accuracy"] = _build_mmvet_report_payload(**deferred_kw, judge=ext_judge)
+            finally:
+                ext_judge.close()
 
     mmvet_b = report.get("test3_mmvet_batched_ar_accuracy")
     mmvet_b_ok = (

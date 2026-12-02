@@ -14,7 +14,9 @@ from morphserve.kernels import (
     SharedPrefixCache,
     apply_batch_invariant_linear,
     apply_batch_invariant_mlp,
+    apply_batch_invariant_rmsnorm,
     env_batch_invariant_decode_enabled,
+    extract_linear_weight_bias,
     shared_prefix_cfg_attention,
 )
 from morphserve.vmm import VmmNaiveCache
@@ -328,7 +330,8 @@ class BagelExecutionInterceptor:
 
         if use_batch_invariant:
             qkv, _ = apply_batch_invariant_linear(attn_mod.qkv_proj, hidden, return_tuple=True)
-            self.batch_invariant_gemm_calls += 1
+            if int(getattr(attn_mod.qkv_proj, "tp_size", 1) or 1) == 1 and extract_linear_weight_bias(attn_mod.qkv_proj) is not None:
+                self.batch_invariant_gemm_calls += 1
         else:
             qkv, _ = attn_mod.qkv_proj(hidden)
         q, k, v = qkv.split([attn_mod.q_size, attn_mod.kv_size, attn_mod.kv_size], dim=-1)
@@ -431,8 +434,13 @@ class BagelExecutionInterceptor:
             attn_mod = decoder_layer.self_attn
             half_d = attn_mod.head_dim // 2
             cos_h, sin_h = (cos_h0, sin_h0) if half_d == first_half_d else (cos[..., :half_d], sin[..., :half_d])
+            in_norm = (
+                apply_batch_invariant_rmsnorm(decoder_layer.input_layernorm, hidden)
+                if use_bi
+                else decoder_layer.input_layernorm(hidden)
+            )
             q, k, v = self._project_und_qkv_rope(
-                attn_mod, decoder_layer.input_layernorm(hidden), cos_h, sin_h, num_rows=batch_size, use_batch_invariant=use_bi
+                attn_mod, in_norm, cos_h, sin_h, num_rows=batch_size, use_batch_invariant=use_bi
             )
             sm_scale, use_gqa = 1.0 / (attn_mod.head_dim**0.5), attn_mod.num_heads != attn_mod.num_kv_heads
 
@@ -448,22 +456,36 @@ class BagelExecutionInterceptor:
 
             if use_bi:
                 attn_proj, _ = apply_batch_invariant_linear(attn_mod.o_proj, attn_packed, return_tuple=True)
-                self.batch_invariant_gemm_calls += 1
+                if int(getattr(attn_mod.o_proj, "tp_size", 1) or 1) == 1 and extract_linear_weight_bias(attn_mod.o_proj) is not None:
+                    self.batch_invariant_gemm_calls += 1
             else:
                 attn_proj, _ = attn_mod.o_proj(attn_packed)
             hidden = hidden + attn_proj
-            post_norm = decoder_layer.post_attention_layernorm(hidden)
+            post_norm = (
+                apply_batch_invariant_rmsnorm(decoder_layer.post_attention_layernorm, hidden)
+                if use_bi
+                else decoder_layer.post_attention_layernorm(hidden)
+            )
             if use_bi:
                 mlp_out = apply_batch_invariant_mlp(decoder_layer.mlp, post_norm)
-                self.batch_invariant_gemm_calls += 2
+                gu = getattr(decoder_layer.mlp, "gate_up_proj", None)
+                dn = getattr(decoder_layer.mlp, "down_proj", None)
+                if (gu is not None and dn is not None and extract_linear_weight_bias(gu) is not None and extract_linear_weight_bias(dn) is not None) or (
+                    extract_linear_weight_bias(getattr(decoder_layer.mlp, "gate_proj", None)) is not None
+                    and extract_linear_weight_bias(getattr(decoder_layer.mlp, "up_proj", None)) is not None
+                    and extract_linear_weight_bias(dn) is not None
+                ):
+                    self.batch_invariant_gemm_calls += 2
             else:
                 mlp_out = decoder_layer.mlp(post_norm)
             hidden = hidden + mlp_out
 
-        normed_h = lm.norm(hidden)
+        normed_h = apply_batch_invariant_rmsnorm(lm.norm, hidden) if use_bi else lm.norm(hidden)
         if use_bi:
-            logits = apply_batch_invariant_linear(self.bagel.language_model.lm_head, normed_h, return_tuple=False)
-            self.batch_invariant_gemm_calls += 1
+            lm_h = self.bagel.language_model.lm_head
+            logits = apply_batch_invariant_linear(lm_h, normed_h, return_tuple=False)
+            if int(getattr(lm_h, "tp_size", 1) or 1) == 1 and extract_linear_weight_bias(lm_h) is not None:
+                self.batch_invariant_gemm_calls += 1
         else:
             logits = self.bagel.language_model.lm_head(normed_h)
         return (logits if return_logits else torch.argmax(logits, dim=-1)), updated_caches

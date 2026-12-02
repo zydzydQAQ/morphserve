@@ -307,9 +307,9 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(rt.gpu_memory_quota_mib.has_value() && std::abs(*rt.gpu_memory_quota_mib - 12288.0) < 1e-9);
     MS_CHECK(rt.max_ar_batch_size == 1);
 
-    // Decoupled 7-mechanism Leave-One-Out M1-M4 + Queue ablation suite & static split suite propagate overrides.
+    // Decoupled 8-mechanism Leave-One-Out M1-M4 + Queue + Work-Stealing ablation suite & static split suite propagate overrides.
     const auto abl = build_ablation_configs(8, {{"dit_slo_scale_k", 3.5}});
-    MS_CHECK(abl.size() == 8);
+    MS_CHECK(abl.size() == 9);
     MS_CHECK(abl[0].first == "full_morphserve" && abl[0].second.use_tripool_vmm && abl[0].second.preemption_mode == "layer_chunk" &&
              abl[0].second.cost_model_mode == "atlas_3d" && abl[0].second.enable_work_stealing &&
              !abl[0].second.enable_speculative_loopback && !abl[0].second.enable_soft_role_affinity);
@@ -327,6 +327,8 @@ void test_policy_presets_and_overrides() {
              abl[6].second.use_tripool_vmm);
     MS_CHECK(abl[7].first == "no_queue_sched" && abl[7].second.gpu_queue_mode == "fcfs" &&
              abl[7].second.use_tripool_vmm && abl[7].second.preemption_mode == "layer_chunk");
+    MS_CHECK(abl[8].first == "no_work_stealing" && !abl[8].second.enable_work_stealing &&
+             abl[8].second.routing_mode == "dual_path" && abl[8].second.use_tripool_vmm);
     for (const auto& [_, cfg] : abl) {
         MS_CHECK(std::abs(cfg.dit_slo_scale_k - 3.5) < 1e-9);
     }

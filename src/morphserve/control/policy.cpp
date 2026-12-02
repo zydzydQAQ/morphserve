@@ -447,6 +447,7 @@ std::vector<std::pair<std::string, PolicyConfig>> build_ablation_configs(
         make_variant("no_m3_cow_loopback", [](PolicyConfig& c) { c.use_module3_cow_loopback = false; c.enable_speculative_loopback = false; }),
         make_variant("no_m4_layer_chunk", [](PolicyConfig& c) { c.preemption_mode = "non_preemptive"; }),
         make_variant("no_queue_sched", [](PolicyConfig& c) { c.gpu_queue_mode = "fcfs"; }),
+        make_variant("no_work_stealing", [](PolicyConfig& c) { c.enable_work_stealing = false; }),
     };
 }
 

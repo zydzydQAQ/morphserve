@@ -363,6 +363,7 @@ def test_policy_presets_ablations_static_splits_and_internvlu_budget(tmp_path: P
         "no_m3_cow_loopback",
         "no_m4_layer_chunk",
         "no_queue_sched",
+        "no_work_stealing",
     ]
     splits = build_static_split_configs(num_gpus=8)
     assert [name for name, _ in splits] == [

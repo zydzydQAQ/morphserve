@@ -109,14 +109,12 @@ def test_local_llm_judge_prompt_builder() -> None:
         prediction="<think>7 + 2 = 9</think>\nThe answer | is 9.",
     )
     assert "<AND>" in prompt and "<OR>" in prompt
-    assert "| 0.0" in prompt and "| 0.5" in prompt and "| 1.0" in prompt
-    # Last line contains sanitized row (pipes replaced, `<think>` stripped)
-    last_line = prompt.splitlines()[-1]
-    assert last_line.endswith("|")
-    assert "What is the result of the second equation? Show value." in last_line
-    assert "7<OR>=7" in last_line
-    assert "The answer / is 9." in last_line
-    assert "<think>" not in last_line
+    assert "Score: 0.0" in prompt and "Score: 0.5" in prompt and "Score: 1.0" in prompt
+    assert "Question: What is the result of the second equation? Show value." in prompt
+    assert "Ground Truth: 7<OR>=7" in prompt
+    assert "Prediction: The answer / is 9." in prompt
+    assert "<think>" not in prompt.split("Prediction:", 1)[1]
+    assert prompt.splitlines()[-1] == "Score:"
 
 
 @pytest.mark.parametrize(

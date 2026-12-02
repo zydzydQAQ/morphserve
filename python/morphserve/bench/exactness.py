@@ -362,29 +362,27 @@ def _sanitize_judge_cell(text: str, *, max_chars: int = 1200) -> str:
 
 
 def build_mmvet_judge_prompt(question: str, ground_truth: str, prediction: str) -> str:
-    """Build the calibrated MM-Vet 0.0-1.0 few-shot grading prompt with `<AND>` / `<OR>` rubric semantics."""
+    """Build the calibrated MM-Vet 0.0-1.0 chat-style grading prompt with `<AND>` / `<OR>` rubric semantics."""
     q_cell = _sanitize_judge_cell(question, max_chars=400)
     gt_cell = _sanitize_judge_cell(ground_truth, max_chars=900)
     pred_cell = _sanitize_judge_cell(_extract_mmvet_final_answer(prediction), max_chars=1200)
     return (
-        "Grade the model prediction against the ground-truth answer on a scale from 0.0 (completely wrong) "
-        "to 1.0 (completely correct) in increments of 0.1 (0.0, 0.1, ..., 1.0).\n"
-        "Rubric rules:\n"
-        "- `<AND>` in Ground Truth means all listed elements are required for 1.0; matching a fraction of elements earns proportional partial credit (e.g., 1 of 2 earns 0.5).\n"
-        "- `<OR>` in Ground Truth means matching any single listed alternative earns 1.0.\n"
-        "- For math or counting questions, grade only the model's final stated answer, not intermediate operands.\n"
-        "- Degenerate, garbled, or endlessly repetitive outputs must receive 0.0.\n"
-        "- Respond with ONLY the single numeric correctness score between 0.0 and 1.0.\n\n"
-        "Question | Ground Truth | Prediction | Score\n"
-        "--- | --- | --- | ---\n"
-        "What is the result of the equation? | 7 <OR> =7 | The equation 7 + 2 equals 9. | 0.0\n"
-        "What are the two roots of the equation? | -1 <AND> -5 | The solution is x = -1. | 0.5\n"
-        "What are the two roots of the equation? | -1 <AND> -5 | The solutions are x = -1 and x = -5. | 1.0\n"
-        "Which fruit is on the right? | orange <OR> tangerine | The fruit on the right is an orange. | 1.0\n"
-        "Why is this poster humorous? | It contrasts a tiny dog with a warning sign meant for a guard dog, creating irony. | The poster shows a small dog next to a sign. | 0.5\n"
-        "Why is this poster humorous? | It contrasts a tiny dog with a warning sign meant for a guard dog, creating irony. | The humor comes from the ironic contrast between a fierce guard-dog warning sign and the tiny puppy standing beneath it. | 1.0\n"
-        "Which sample has higher density? | sample A | 00000000000000000000 | 0.0\n"
-        f"{q_cell} | {gt_cell} | {pred_cell} |"
+        "You are an impartial grading assistant for visual question answering.\n"
+        "Compare the Prediction against the Ground Truth for the given Question and assign a correctness score from 0.0 (completely wrong) to 1.0 (completely correct) in steps of 0.1.\n"
+        "Rules:\n"
+        "- `<AND>` in Ground Truth means ALL listed items are required for 1.0; partial matches receive proportional credit (e.g., 1 of 2 earns 0.5).\n"
+        "- `<OR>` in Ground Truth means matching ANY listed alternative earns 1.0.\n"
+        "- Equivalent numeric forms (e.g., 5/4 and 1.25, or $249.98 and 249.98) earn 1.0. For math or counting questions, grade only the final stated answer, not intermediate operands.\n"
+        "- Incorrect answers, garbled text, or endless repetition receive 0.0.\n"
+        "Examples:\n"
+        "- Question: What are the roots? | Ground Truth: -1<AND>-5 | Prediction: x = -1 and x = -5 -> Score: 1.0\n"
+        "- Question: What are the roots? | Ground Truth: -1<AND>-5 | Prediction: x = -1 -> Score: 0.5\n"
+        "- Question: What is the result? | Ground Truth: 7<OR>=7 | Prediction: 7 + 2 = 9 -> Score: 0.0\n"
+        "Reply with ONLY one line in the exact format: Score: <number>\n\n"
+        f"Question: {q_cell}\n"
+        f"Ground Truth: {gt_cell}\n"
+        f"Prediction: {pred_cell}\n"
+        "Score:"
     )
 
 
@@ -465,8 +463,8 @@ def resolve_local_llm_judge_dir(explicit_dir: Path | str | None = None) -> tuple
         if env_dir := os.environ.get("MORPHSERVE_MMVET_JUDGE_DIR", "").strip():
             candidates.append(Path(env_dir))
         candidates.extend((
-            Path("/shared/data/MORPHSERVE/models/BAGEL-7B-MoT"),
             Path("/shared/data/MORPHSERVE/models/InternVL-U"),
+            Path("/shared/data/MORPHSERVE/models/BAGEL-7B-MoT"),
         ))
     for cand in candidates:
         kind = _detect_local_judge_model_type(cand)
@@ -496,7 +494,7 @@ class LocalLLMJudge:
         judge_model_id: str | None = None,
         device: str | None = None,
         max_new_tokens: int = 24,
-        fallback_to_lexical: bool = True,
+        fallback_to_lexical: bool = False,
     ) -> None:
         self.max_new_tokens = max(4, int(max_new_tokens))
         self.fallback_to_lexical = bool(fallback_to_lexical)
@@ -635,7 +633,17 @@ class LocalLLMJudge:
                         [{"role": "user", "content": prompt}],
                         tokenize=False,
                         add_generation_prompt=True,
+                        enable_thinking=False,
                     )
+                except TypeError:
+                    try:
+                        prompt_text = apply_tpl(
+                            [{"role": "user", "content": prompt}],
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
+                    except Exception:
+                        prompt_text = prompt
                 except Exception:
                     prompt_text = prompt
 

@@ -121,6 +121,28 @@ if _HAS_TRITON:
         y_ptrs = y_ptr + offs_m64[:, None] * stride_ym + offs_n64[None, :] * stride_yn
         _TL.store(y_ptrs, out, mask=m_mask[:, None] & n_mask[None, :])
 
+    @_TRITON.jit
+    def _batch_invariant_rmsnorm_kernel(
+        x_ptr,
+        w_ptr,
+        y_ptr,
+        stride_xm,
+        stride_ym,
+        D,
+        eps,
+        BLOCK_D: _TL.constexpr,
+    ):
+        """Single-CTA per-row fixed-BLOCK_D RMSNorm (`B=1..16` bit-identical reduction tree)."""
+        row = _TL.program_id(axis=0).to(_TL.int64)
+        offs_d = _TL.arange(0, BLOCK_D)
+        d_mask = offs_d < D
+        x_row = _TL.load(x_ptr + row * stride_xm + offs_d, mask=d_mask, other=0.0).to(_TL.float32)
+        w_row = _TL.load(w_ptr + offs_d, mask=d_mask, other=0.0).to(_TL.float32)
+        var = _TL.sum(x_row * x_row, axis=0) / _TL.full((), D, dtype=_TL.float32)
+        inv_rms = _TL.rsqrt(var + eps)
+        y_row = (x_row * inv_rms * w_row).to(y_ptr.dtype.element_ty)
+        _TL.store(y_ptr + row * stride_ym + offs_d, y_row, mask=d_mask)
+
 
 def batch_invariant_linear_ref(
     x: Any,
@@ -383,6 +405,90 @@ def apply_batch_invariant_mlp(mlp_mod: Any, x: Any, *, max_batch_m: int = MAX_BA
     return mlp_mod(x)
 
 
+def batch_invariant_rmsnorm(
+    x: Any,
+    weight: Any,
+    eps: float = 1e-6,
+    *,
+    force_reference: bool = False,
+) -> Any:
+    """Row-independent RMSNorm whose reduction tree depends ONLY on `D` (NEVER on batch size `M`)."""
+    if _TORCH is not None and _TORCH.is_tensor(x):
+        orig_shape = tuple(int(d) for d in x.shape)
+        d_dim = int(orig_shape[-1])
+        x_2d = x.reshape(-1, d_dim).contiguous()
+        m_dim = int(x_2d.shape[0])
+        if m_dim == 0:
+            return _TORCH.empty_like(x)
+        w_1d = weight.reshape(-1).contiguous()
+        if (
+            not force_reference
+            and _HAS_TRITON
+            and x_2d.is_cuda
+            and w_1d.is_cuda
+            and 1 <= d_dim <= 16384
+            and x_2d.dtype in (_TORCH.bfloat16, _TORCH.float16, _TORCH.float32)
+        ):
+            block_d = 1 << (d_dim - 1).bit_length()
+            if block_d < 64:
+                block_d = 64
+            y_2d = _TORCH.empty_like(x_2d)
+            _batch_invariant_rmsnorm_kernel[(m_dim,)](
+                x_2d,
+                w_1d,
+                y_2d,
+                x_2d.stride(0),
+                y_2d.stride(0),
+                d_dim,
+                float(eps),
+                BLOCK_D=block_d,
+                num_warps=4 if block_d <= 4096 else 8,
+            )
+            return y_2d.reshape(orig_shape)
+        # Deterministic per-row FP32 reference fallback
+        out_rows = []
+        w_f = w_1d.to(_TORCH.float32)
+        for i in range(m_dim):
+            rf = x_2d[i].to(_TORCH.float32)
+            inv = _TORCH.rsqrt((rf * rf).mean() + float(eps))
+            out_rows.append((rf * inv * w_f).to(x_2d.dtype))
+        return _TORCH.stack(out_rows, dim=0).reshape(orig_shape)
+
+    if _NP is not None:
+        x_arr = _NP.asarray(x)
+        w_arr = _NP.asarray(weight, dtype=_NP.float32).reshape(-1)
+        x_2d = x_arr.reshape(-1, int(x_arr.shape[-1]))
+        out = _NP.empty_like(x_2d, dtype=_NP.float32)
+        for i in range(x_2d.shape[0]):
+            rf = x_2d[i].astype(_NP.float32)
+            out[i] = rf * (1.0 / _NP.sqrt(_NP.mean(rf * rf) + float(eps))) * w_arr
+        return out.astype(x_arr.dtype).reshape(x_arr.shape)
+    raise RuntimeError("Neither torch nor numpy available for batch_invariant_rmsnorm")
+
+
+def extract_rmsnorm_weight_eps(mod: Any) -> tuple[Any, float] | None:
+    if mod is None:
+        return None
+    w = getattr(mod, "weight", None)
+    if w is None or getattr(w, "ndim", 0) != 1:
+        return None
+    eps_raw = getattr(mod, "variance_epsilon", getattr(mod, "eps", None))
+    eps = 1e-6 if eps_raw is None else float(eps_raw)
+    return w, eps
+
+
+def apply_batch_invariant_rmsnorm(norm_mod: Any, x: Any) -> Any:
+    """Execute an RMSNorm module through `batch_invariant_rmsnorm` when plain 1D weight + eps exist."""
+    we = extract_rmsnorm_weight_eps(norm_mod)
+    if we is None:
+        return norm_mod(x)
+    w, eps = we
+    if _TORCH is not None and _TORCH.is_tensor(x) and _TORCH.is_tensor(w):
+        if int(x.shape[-1]) != int(w.shape[0]):
+            return norm_mod(x)
+    return batch_invariant_rmsnorm(x, w, eps=eps)
+
+
 def env_batch_invariant_decode_enabled() -> bool:
     return os.environ.get("MORPHSERVE_BATCH_INVARIANT_DECODE", "0").strip().lower() in ("1", "true", "yes")
 
@@ -393,10 +499,13 @@ __all__ = [
     "MAX_BATCH_INVARIANT_M",
     "apply_batch_invariant_linear",
     "apply_batch_invariant_mlp",
+    "apply_batch_invariant_rmsnorm",
     "batch_invariant_linear",
     "batch_invariant_linear_ref",
+    "batch_invariant_rmsnorm",
     "env_batch_invariant_decode_enabled",
     "extract_linear_weight_bias",
+    "extract_rmsnorm_weight_eps",
     "has_triton_cuda_backend",
     "select_fixed_block_n",
 ]

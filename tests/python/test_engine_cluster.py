@@ -162,6 +162,7 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
         "no_m3_cow_loopback",
         "no_m4_layer_chunk",
         "no_queue_sched",
+        "no_work_stealing",
     }
     assert ablations["full_morphserve"].use_tripool_vmm is True
     assert ablations["no_m1_tripool_vmm"].use_tripool_vmm is False
@@ -177,6 +178,8 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
     assert ablations["no_m3_cow_loopback"].use_module3_cow_loopback is False
     assert ablations["no_m4_layer_chunk"].preemption_mode != "layer_chunk"
     assert ablations["no_queue_sched"].gpu_queue_mode == "fcfs"
+    assert ablations["no_work_stealing"].enable_work_stealing is False
+    assert ablations["no_work_stealing"].routing_mode == "dual_path"
 
     splits = dict(build_static_split_configs(num_gpus=8))
     assert len(splits["static_2und_6gen"].static_und_ranks) == 2

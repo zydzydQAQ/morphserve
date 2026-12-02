@@ -27,7 +27,6 @@ EXPECTED_CPP_CTEST_TARGETS = (
     "test_tripool_vmm",
     "test_runtime_transport",
     "test_control_engine",
-    "test_cluster_simulator",
     "test_c_api",
 )
 
@@ -107,7 +106,7 @@ def test_cmake_and_build_stage_cpp_source_list_parity() -> None:
     )
 
 
-def test_stage1_gate_covers_all_5_cpp_ctest_targets() -> None:
+def test_stage1_gate_covers_all_4_cpp_ctest_targets() -> None:
     cmake_txt = CMAKE_PATH.read_text(encoding="utf-8")
     gate_txt = STAGE1_GATE_PATH.read_text(encoding="utf-8")
     assert "enable_testing()" in cmake_txt and "add_test(" in cmake_txt
@@ -120,14 +119,13 @@ def test_stage1_gate_covers_all_5_cpp_ctest_targets() -> None:
         assert target in gate_txt, f"16_osdi27_stage1_1gpu_gate.sh missing CTest target {target!r}"
         assert f"[PASS] {target}" in gate_txt, f"16_osdi27_stage1_1gpu_gate.sh missing pass banner '[PASS] {target}'"
 
-    for legacy_target in ("test_vmm_and_runtime", "test_control_and_sim"):
+    for legacy_target in ("test_vmm_and_runtime", "test_control_and_sim", "test_cluster_simulator"):
         assert legacy_target not in cmake_txt, f"legacy CTest target {legacy_target!r} still in CMakeLists.txt"
         assert legacy_target not in gate_txt, f"legacy CTest target {legacy_target!r} still referenced in Stage-1 gate"
 
 
-def test_bench_and_plot_python_modules_compile_cleanly(tmp_path: Path) -> None:
+def test_bench_python_modules_compile_cleanly(tmp_path: Path) -> None:
     py_targets = sorted((REPO_ROOT / "python" / "morphserve" / "bench").glob("*.py"))
-    py_targets.append(REPO_ROOT / "scripts" / "plot_osdi27_slo_and_oom_cdf.py")
     assert py_targets
     for idx, src in enumerate(py_targets):
         py_compile.compile(str(src), cfile=str(tmp_path / f"mod_{idx}.pyc"), doraise=True)

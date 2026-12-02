@@ -96,7 +96,6 @@ typedef struct ms_mem_bus_handle ms_mem_bus_t;
 typedef struct ms_edf_handle ms_edf_t;
 typedef struct ms_router_handle ms_router_t;
 typedef struct ms_ctrl_handle ms_ctrl_t;
-typedef struct ms_ledger_handle ms_ledger_t;
 typedef struct ms_gpu_queue_handle ms_gpu_queue_t;
 
 // Error handling & heap string release
@@ -449,26 +448,6 @@ char* ms_ctrl_aggregate_report_json(
     double host_shmem_delta_gib,
     const char* outcomes_json,
     const char* worker_stats_json);
-
-ms_ledger_t* ms_ledger_create(const char* init_json);
-void ms_ledger_destroy(ms_ledger_t* l);
-int ms_ledger_upsert_kv(ms_ledger_t* l, int sid, double logical_kv_mib);
-double ms_ledger_ensure_resident(ms_ledger_t* l, int sid);
-double ms_ledger_evict_idle_kv(ms_ledger_t* l, double needed_free_mib, int has_excl, int exclude_sid);
-int ms_ledger_exec_dit_vae(
-    ms_ledger_t* l,
-    int height,
-    int has_active_sid,
-    int active_sid,
-    double* out_swapped_mib);
-void ms_ledger_release_session(ms_ledger_t* l, int sid);
-void ms_ledger_set_peak_used_mib(ms_ledger_t* l, double v);
-char* ms_ledger_stats_json(const ms_ledger_t* l);
-
-char* ms_sim_point_json(const char* req_json);
-char* ms_sim_evaluate_real_json(const char* req_json);
-char* ms_sim_h100_study_json(const char* req_json);
-char* ms_sim_sweep_json(const char* req_json);
 
 ms_gpu_queue_t* ms_gpu_queue_create(const char* policy_json);
 void ms_gpu_queue_destroy(ms_gpu_queue_t* q);

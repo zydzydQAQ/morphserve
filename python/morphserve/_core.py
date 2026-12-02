@@ -145,7 +145,7 @@ def resolve_core_so(
         if cand.is_file():
             return cand
 
-    if auto_build:
+    if auto_build and os.environ.get("MORPHSERVE_NO_AUTO_BUILD", "").strip() not in ("1", "true", "yes"):
         with _LOAD_LOCK:
             for cand in candidates:
                 if cand.is_file():
@@ -711,42 +711,6 @@ def _bind_all_symbols(L: ctypes.CDLL) -> None:
         ctypes.c_char_p,
     ]
     L.ms_ctrl_aggregate_report_json.restype = ctypes.c_void_p
-
-    # SimGpuMemoryLedger (`ms_ledger_*`)
-    L.ms_ledger_create.argtypes = [ctypes.c_char_p]
-    L.ms_ledger_create.restype = ctypes.c_void_p
-    L.ms_ledger_destroy.argtypes = [ctypes.c_void_p]
-    L.ms_ledger_destroy.restype = None
-    L.ms_ledger_upsert_kv.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_double]
-    L.ms_ledger_upsert_kv.restype = ctypes.c_int
-    L.ms_ledger_ensure_resident.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    L.ms_ledger_ensure_resident.restype = ctypes.c_double
-    L.ms_ledger_evict_idle_kv.argtypes = [ctypes.c_void_p, ctypes.c_double, ctypes.c_int, ctypes.c_int]
-    L.ms_ledger_evict_idle_kv.restype = ctypes.c_double
-    L.ms_ledger_exec_dit_vae.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double),
-    ]
-    L.ms_ledger_exec_dit_vae.restype = ctypes.c_int
-    L.ms_ledger_release_session.argtypes = [ctypes.c_void_p, ctypes.c_int]
-    L.ms_ledger_release_session.restype = None
-    L.ms_ledger_set_peak_used_mib.argtypes = [ctypes.c_void_p, ctypes.c_double]
-    L.ms_ledger_set_peak_used_mib.restype = None
-    L.ms_ledger_stats_json.argtypes = [ctypes.c_void_p]
-    L.ms_ledger_stats_json.restype = ctypes.c_void_p
-
-    # ClusterSimulator (`ms_sim_*`)
-    L.ms_sim_point_json.argtypes = [ctypes.c_char_p]
-    L.ms_sim_point_json.restype = ctypes.c_void_p
-    L.ms_sim_evaluate_real_json.argtypes = [ctypes.c_char_p]
-    L.ms_sim_evaluate_real_json.restype = ctypes.c_void_p
-    L.ms_sim_h100_study_json.argtypes = [ctypes.c_char_p]
-    L.ms_sim_h100_study_json.restype = ctypes.c_void_p
-    L.ms_sim_sweep_json.argtypes = [ctypes.c_char_p]
-    L.ms_sim_sweep_json.restype = ctypes.c_void_p
 
     # Per-GPU Memory+Slack Queue Scheduler & 3D Performance Atlas (`ms_gpu_queue_*`, `ms_atlas_*`)
     L.ms_gpu_queue_create.argtypes = [ctypes.c_char_p]

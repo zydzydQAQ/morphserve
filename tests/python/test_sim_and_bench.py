@@ -1,4 +1,4 @@
-"""Seam tests for `ClusterSimulator`, `Interleaved-Bench`, `ExactnessEvaluator`, `BenchmarkRunner`, and bench CLIs."""
+"""Seam tests for `Interleaved-Bench`, `ExactnessEvaluator`, `BenchmarkRunner`, and bench CLIs."""
 
 from __future__ import annotations
 
@@ -52,8 +52,6 @@ from morphserve.bench.interleaved_bench import (
 )
 from morphserve.bench import (
     run_phase2_bagel_main,
-    run_phase2_overnight_deep,
-    validate_phase2_engine_smoke,
     validate_phase2_internvl_u,
     validate_phase2_multinode_2x8,
 )
@@ -68,7 +66,6 @@ from morphserve.bench.validate_phase2_multinode_2x8 import (
     _recv_json_on_master,
     evaluate_cross_node_routing_check,
 )
-from morphserve.engine import InProcessWorkerFleet
 from morphserve.engine.config import (
     EnginePolicyConfig,
     RunWindowOptions,
@@ -77,14 +74,6 @@ from morphserve.engine.config import (
 )
 from morphserve.engine.workload import assign_dual_trace_arrivals, build_time_window_suite, hamilton_apportion
 from morphserve.runtime.peer_transport import find_free_tcp_port
-from morphserve.sim.cluster_simulator import (
-    HardwareInterconnectSpec,
-    MeasuredPhysicsProfile,
-    SimGpuMemoryLedger,
-    WorkloadScaleSpec,
-    evaluate_against_real_runs,
-    simulate_cluster_point,
-)
 
 
 def _make_structured_rgb(height: int = 64, width: int = 64, seed: int = 17) -> np.ndarray:
@@ -97,117 +86,7 @@ def _make_structured_rgb(height: int = 64, width: int = 64, seed: int = 17) -> n
     return np.stack([r, g, b], axis=-1).astype(np.uint8)
 
 
-# ==================== 1. ClusterSimulator Public Seam ====================
-
-
-def test_simulator_custom_sessions_public_seam_and_canonical_report_fields() -> None:
-    physics = MeasuredPhysicsProfile()
-    hw_a100 = HardwareInterconnectSpec.presets(physics)[0]
-    custom_sessions = [
-        (0.0, "interleaved_co_creation", (("ar_only", 512), ("dit_t2i", 512), ("ar_only", 512), ("dit_edit", 512))),
-        (350.0, "multiturn_edit", (("dit_edit", 512), ("dit_edit", 512), ("dit_edit", 512))),
-        (700.0, "multi_image_vqa", (("ar_only", 512), ("ar_only", 512))),
-        (1050.0, "visual_cot_highres", (("cot_then_dit", 1024),)),
-        (1400.0, "multiturn_edit", (("dit_edit", 512), ("dit_edit", 512))),
-        (1750.0, "multi_image_vqa", (("ar_only", 512), ("ar_only", 512))),
-    ]
-
-    rep = simulate_cluster_point(
-        "morphserve",
-        num_gpus=8,
-        hw=hw_a100,
-        offered_qps=0.5,
-        num_sessions=len(custom_sessions),
-        seed=2026,
-        physics=physics,
-        workload_scale=WorkloadScaleSpec.bagel_7b_standard(),
-        custom_sessions=custom_sessions,
-    )
-    assert rep["policy_name"] == "morphserve"
-    assert rep["total_sessions"] == len(custom_sessions)
-    assert rep["oom_sessions"] == 0
-    assert rep["joint_slo_goodput_rps"] == rep["steady_joint_slo_goodput_rps"]
-    assert rep["joint_slo_attainment_pct"] == rep["steady_joint_slo_attainment_pct"]
-    assert "full_trace_goodput_rps" in rep
-    assert "full_trace_joint_slo_attainment_pct" in rep
-    assert "vmm_physical_pool_mib" in rep
-    assert "kv_host_swap_ins" in rep
-
-
-def test_sim_gpu_memory_ledger_physical_conservation_and_swap() -> None:
-    physics = MeasuredPhysicsProfile()
-    pol_ms = EnginePolicyConfig.from_preset("morphserve", num_gpus=8)
-    ledger = SimGpuMemoryLedger(
-        gpu_id=0,
-        total_hbm_mib=physics.driver_total_hbm_40g_mib,
-        policy=pol_ms,
-        role="hybrid",
-        resident_expert_layers=14,
-        physics=physics,
-    )
-    assert ledger.free_kv_bytes() > 0
-    for sid in range(1, 6):
-        assert ledger.upsert_session_kv(sid, 1200.0) is True
-    dit_ok, _ = ledger.execute_dit_and_vae(height=1024, active_sid=5)
-    assert dit_ok is True
-    assert ledger.peak_used_mib <= physics.driver_total_hbm_40g_mib + 1e-3
-    # Bringing back an evicted session must account for swap-ins cleanly when swapped.
-    ledger.ensure_session_resident(1)
-    assert ledger.kv_host_swap_outs >= ledger.kv_host_swap_ins
-    for sid in range(1, 6):
-        ledger.release_session(sid)
-    assert ledger.active_kv_mib == 0.0
-
-    # `monolithic_kv_swap` must allow idle-KV eviction while `monolithic_dp` does not.
-    pol_mono = EnginePolicyConfig.from_preset("monolithic_dp", num_gpus=8)
-    pol_mono_swap = EnginePolicyConfig.from_preset("monolithic_kv_swap", num_gpus=8)
-    with SimGpuMemoryLedger(
-        gpu_id=0,
-        total_hbm_mib=physics.driver_total_hbm_40g_mib,
-        policy=pol_mono,
-        role="gen",
-        resident_expert_layers=28,
-        physics=physics,
-    ) as led_mono, SimGpuMemoryLedger(
-        gpu_id=0,
-        total_hbm_mib=physics.driver_total_hbm_40g_mib,
-        policy=pol_mono_swap,
-        role="gen",
-        resident_expert_layers=28,
-        physics=physics,
-    ) as led_swap:
-        assert led_mono.upsert_session_kv(1, 1200.0) is True
-        assert led_mono.upsert_session_kv(2, 1200.0) is True
-        assert led_mono.evict_idle_kv(1000.0, exclude_sid=2) == 0.0
-        assert led_swap.upsert_session_kv(1, 1200.0) is True
-        assert led_swap.upsert_session_kv(2, 1200.0) is True
-        assert led_swap.evict_idle_kv(1000.0, exclude_sid=2) >= 1200.0
-        assert led_swap.kv_host_swap_outs >= 1
-
-    # Strict calibration gate: 0 real runs MUST fail both 8% OOS and 5% gates.
-    empty_val = evaluate_against_real_runs([], physics=physics)
-    assert empty_val.points_checked == 0
-    assert empty_val.within_8pct_oos_gate is False
-    assert empty_val.within_5pct_gate is False
-
-    # Simulator supports `monolithic_kv_swap` end-to-end.
-    hw_a100 = HardwareInterconnectSpec.presets(physics)[0]
-    swap_sim = simulate_cluster_point(
-        "monolithic_kv_swap",
-        num_gpus=8,
-        hw=hw_a100,
-        offered_qps=0.4,
-        num_sessions=8,
-        seed=2026,
-        physics=physics,
-        workload_scale=WorkloadScaleSpec.bagel_7b_standard(),
-        custom_sessions=[
-            (0.0, "interleaved_co_creation", (("ar_only", 512), ("dit_t2i", 512))),
-            (400.0, "multiturn_edit", (("dit_edit", 512), ("dit_edit", 512))),
-        ],
-    )
-    assert swap_sim["policy_name"] == "monolithic_kv_swap"
-    assert swap_sim["total_sessions"] == 2
+# ==================== 1. Cross-Node Routing Check ====================
 
 
 def test_cross_node_routing_check_suppresses_large_tight_mot_ship() -> None:
@@ -930,49 +809,6 @@ def test_phase_quadrant_breakdowns_and_harness_helpers(tmp_path: Path, monkeypat
     assert "sessions" not in comp and comp["error_samples"] == ["synthetic failure"]
 
 
-# ==================== 5. Smoke Validation Seam (Zero Monkey-Patching) ====================
-
-
-def test_run_smoke_validation_with_fleet_factory_seam(tmp_path: Path) -> None:
-    bench_root = tmp_path / "bench"
-    out_dir = tmp_path / "out"
-    smoke_suite = WorkloadSuite(
-        name="smoke_8gpu_12",
-        trace_source="unit",
-        base_qps=1.0,
-        sessions=[
-            InterleavedSession(
-                session_id="smk_ar_0",
-                quadrant="multi_image_vqa",
-                source_dataset="unit",
-                arrival_offset_s=0.0,
-                turns=[InterleavedTurn(turn_idx=0, modality_plan="ar_only", prompt="describe scene", max_ar_tokens=4)],
-            ),
-            InterleavedSession(
-                session_id="smk_dit_1",
-                quadrant="visual_cot_highres",
-                source_dataset="unit",
-                arrival_offset_s=0.05,
-                turns=[InterleavedTurn(turn_idx=0, modality_plan="dit_t2i", prompt="mountain lake", dit_steps=2)],
-            ),
-        ],
-    )
-    smoke_suite.save_json(bench_root / "suites" / "smoke_8gpu_12.json")
-
-    rep = validate_phase2_engine_smoke.run_smoke_validation(
-        model_dir=tmp_path,
-        bench_root=bench_root,
-        output_dir=out_dir,
-        qps=2.0,
-        num_gpus=1,
-        policies=("morphserve", "monolithic_dp"),
-        fleet_factory=lambda pol: InProcessWorkerFleet(pol),
-    )
-    assert rep["status"] == "ok"
-    assert len(rep["results"]) == 2
-    assert (out_dir / "m22-smoke-report.json").is_file()
-
-
 # ==================== 6. Multinode TCP Partial-Chunk & EOF Handling ====================
 
 
@@ -1101,10 +937,6 @@ def test_phase2_cli_arg_parsers_and_deprecated_flag_removal() -> None:
                 ]
             )
 
-    p_deep = run_phase2_overnight_deep.build_arg_parser()
-    a_deep = p_deep.parse_args(["--model-dir", "/m", "--bench-root", "/b", "--output-dir", "/o"])
-    assert a_deep.main_sessions == 96 and a_deep.skew_sessions == 80
-
     p_ivlu = validate_phase2_internvl_u.build_arg_parser()
     a_ivlu = p_ivlu.parse_args(
         ["--model-dir", "/m", "--vendor-dir", "/v", "--output-dir", "/o", "--constrained-gib", "12.0", "--smoke-1gpu"]
@@ -1114,10 +946,6 @@ def test_phase2_cli_arg_parsers_and_deprecated_flag_removal() -> None:
     p_mn = validate_phase2_multinode_2x8.build_arg_parser()
     a_mn = p_mn.parse_args(["--output-dir", "/o", "--mode", "both", "--qps", "1.6", "--synthetic-e2e"])
     assert a_mn.mode == "both" and a_mn.synthetic_e2e is True
-
-    p_smk = validate_phase2_engine_smoke.build_arg_parser()
-    a_smk = p_smk.parse_args(["--model-dir", "/m", "--bench-root", "/b", "--output-dir", "/o", "--num-gpus", "8"])
-    assert a_smk.num_gpus == 8 and a_smk.qps == 0.8
 
 
 def test_mmvet_think_tag_extraction_and_normalization() -> None:
@@ -1137,22 +965,6 @@ def test_mmvet_think_tag_extraction_and_normalization() -> None:
     contradict = "<think>Maybe blue? No, definitely red.</think>\nRed"
     assert score_mmvet_answer(contradict, "red") == 1.0
     assert score_mmvet_answer(contradict, "blue") == 0.0
-
-
-def test_h100_differentiated_scaling_and_oos_atlas_mae() -> None:
-    """Verify H100 uses differentiated compute vs memory-bandwidth scaling and atlas table reports genuine OOS MAE."""
-    from morphserve.bench.run_flashgen_resonator_ablations import run_atlas_prediction_accuracy_table
-
-    ph = MeasuredPhysicsProfile()
-    presets = HardwareInterconnectSpec.presets(ph)
-    h100 = next(h for h in presets if "H100" in h.name)
-    assert h100.compute_speedup_x > h100.effective_mem_bw_speedup_x() > 1.5
-
-    acc = run_atlas_prediction_accuracy_table()
-    assert acc["oos_point_count"] >= 3
-    assert acc["oos_mae_ms"]["pipeline_analytical"] is not None
-    assert acc["oos_mae_ms"]["atlas_3d"] is not None
-    assert acc["oos_mae_ms"]["pipeline_analytical"] < acc["oos_mae_ms"]["legacy_analytical"]
 
 
 def test_vanilla_vllm_omni_baseline_8gpu_dry_run_and_mock(tmp_path: Path) -> None:

@@ -31,10 +31,6 @@ add_library(morphserve_core SHARED
     src/morphserve/control/preempt_edf.cpp
     src/morphserve/control/router.cpp
     src/morphserve/control/morph_controller.cpp
-    src/morphserve/control/sim_memory_ledger.cpp
-    src/morphserve/control/sim_trace_loader.cpp
-    src/morphserve/control/sim_calibration.cpp
-    src/morphserve/control/simulator.cpp
     src/morphserve/c_api.cpp
 )
 target_include_directories(morphserve_core PUBLIC ${MORPHSERVE_INCLUDE_DIRS})
@@ -49,11 +45,6 @@ add_custom_command(TARGET morphserve_core POST_BUILD
         "$<TARGET_FILE_DIR:morphserve_core>/libtripool_pluggable.so"
 )
 
-add_executable(morphserve-sim cmd/morphserve_sim.cpp)
-target_include_directories(morphserve-sim PRIVATE ${MORPHSERVE_INCLUDE_DIRS})
-target_link_libraries(morphserve-sim PRIVATE morphserve_core)
-set_target_properties(morphserve-sim PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
-
 add_executable(tripool_vmm_probe cmd/tripool_vmm_probe.cpp)
 target_include_directories(tripool_vmm_probe PRIVATE ${MORPHSERVE_INCLUDE_DIRS})
 target_link_libraries(tripool_vmm_probe PRIVATE morphserve_core ${CMAKE_DL_LIBS})
@@ -62,7 +53,7 @@ set_target_properties(tripool_vmm_probe PROPERTIES INSTALL_RPATH "$ORIGIN/../lib
 install(TARGETS morphserve_core
     LIBRARY DESTINATION lib
 )
-install(TARGETS morphserve-sim tripool_vmm_probe
+install(TARGETS tripool_vmm_probe
     RUNTIME DESTINATION bin
 )
 install(CODE "
@@ -78,7 +69,6 @@ if(MORPHSERVE_BUILD_TESTS)
         test_tripool_vmm
         test_runtime_transport
         test_control_engine
-        test_cluster_simulator
         test_c_api
     )
         add_executable(${test_name} "tests/cpp/${test_name}.cpp")

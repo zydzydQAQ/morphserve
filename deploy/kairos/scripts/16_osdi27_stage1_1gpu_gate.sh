@@ -346,13 +346,12 @@ else
 fi
 chmod -R u+rwX "${PYTEST_WS}/tests"
 
-# (c.1) Native C++17 CTest (5 seam targets: test_tripool_vmm, test_runtime_transport,
-#       test_control_engine, test_cluster_simulator, test_c_api) -> ${RUN_DIR}/ctest-a100.txt
+# (c.1) Native C++17 CTest (4 seam targets: test_tripool_vmm, test_runtime_transport,
+#       test_control_engine, test_c_api) -> ${RUN_DIR}/ctest-a100.txt
 CTEST_TARGETS=(
   test_tripool_vmm
   test_runtime_transport
   test_control_engine
-  test_cluster_simulator
   test_c_api
 )
 if [ "${MORPHSERVE_SKIP_CTEST:-0}" != "1" ] && [ -f "${PYTEST_WS}/tests/cpp/test_control_engine.cpp" ]; then
@@ -360,14 +359,14 @@ if [ "${MORPHSERVE_SKIP_CTEST:-0}" != "1" ] && [ -f "${PYTEST_WS}/tests/cpp/test
   rm -rf "${CTEST_BUILD}"
   if command -v cmake >/dev/null 2>&1 && command -v ctest >/dev/null 2>&1 && \
      [ -f "${PYTEST_WS}/CMakeLists.txt" ] && [ -f "${PYTEST_WS}/src/morphserve/c_api.cpp" ]; then
-    echo "== [Stage 1 / Step c.1] Building and running 5 C++17 CTest seam targets via cmake/ctest"
+    echo "== [Stage 1 / Step c.1] Building and running 4 C++17 CTest seam targets via cmake/ctest"
     cmake -S "${PYTEST_WS}" -B "${CTEST_BUILD}" -DMORPHSERVE_BUILD_TESTS=ON \
       2>&1 | tee "${RUN_DIR}/ctest-a100.txt"
     cmake --build "${CTEST_BUILD}" --target "${CTEST_TARGETS[@]}" \
       -j"$(nproc 2>/dev/null || echo 4)" 2>&1 | tee -a "${RUN_DIR}/ctest-a100.txt"
     ctest --test-dir "${CTEST_BUILD}" --output-on-failure 2>&1 | tee -a "${RUN_DIR}/ctest-a100.txt"
   else
-    echo "== [Stage 1 / Step c.1] cmake/ctest unavailable; compiling 5 C++17 seam tests directly against libmorphserve_core.so"
+    echo "== [Stage 1 / Step c.1] cmake/ctest unavailable; compiling 4 C++17 seam tests directly against libmorphserve_core.so"
     mkdir -p "${CTEST_BUILD}"
     CXX_BIN="${CXX:-g++}"
     for tgt in "${CTEST_TARGETS[@]}"; do
@@ -436,13 +435,6 @@ python3 -m morphserve.bench.validate_module4_preemption \
   --bench-dir "${BENCH_DIR}" \
   --steps 20 \
   --mmvet-items "${MORPHSERVE_STAGE1_MMVET_ITEMS:-48}"
-
-# (f.2) Calibrated C++17 Simulator Sub-Ablations (Table 3 OOS Atlas MAE + Causal Queue + KV Swap + H100 Scaling)
-echo "== [Stage 1 / Step f.2] Running calibrated C++17 simulator sub-ablations against live Module 1 anchors"
-python3 -m morphserve.bench.run_flashgen_resonator_ablations \
-  --bench-root "${BENCH_DIR}" \
-  --module1-report "${RUN_DIR}/module1/module1-report.json" \
-  --out "${RUN_DIR}/sim_subablations.json"
 
 # (g.1) 1-GPU InternVL-U end-to-end smoke (Multi-Turn VLM_TEXT + Bridge + Decoder + 12 GiB quota + Parity)
 echo "== [Stage 1 / Step g.1] Running 1-GPU InternVL-U end-to-end smoke"
@@ -676,7 +668,6 @@ expected_ctest_banners = (
     "[PASS] test_tripool_vmm",
     "[PASS] test_runtime_transport",
     "[PASS] test_control_engine",
-    "[PASS] test_cluster_simulator",
     "[PASS] test_c_api",
 )
 if ctest_log.is_file():
@@ -783,10 +774,6 @@ gates = {
             else None
         ),
         "report_path": str(run_dir / "module4/module4-report.json"),
-    },
-    "sim_subablations": {
-        "status": "ok" if (run_dir / "sim_subablations.json").is_file() else "check_failed",
-        "report_path": str(run_dir / "sim_subablations.json"),
     },
     "internvlu_1gpu_smoke": {
         "status": "ok" if ivlu_gate_ok else "check_failed",

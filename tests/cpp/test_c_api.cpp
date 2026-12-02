@@ -245,64 +245,6 @@ void test_policy_and_sim_override_forwarding() {
     }
     MS_CHECK(ms_policy_build_static_split_configs_json(3, nullptr) == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
-
-    // 4. `ms_sim_point_json` MUST NOT drop `dit_slo_scale_k` (inside `policy_overrides` or top-level)
-    const nlohmann::json hw = {
-        {"name", "unit_a100_8gpu"},
-        {"gpu_hbm_gib", 40.0},
-        {"compute_speedup_x", 1.0},
-        {"solo_h2d_gbps", 8.755},
-        {"agg_h2d_gbps", 10.348},
-        {"intra_half_p2p_gbps", 10.581},
-        {"inter_socket_p2p_gbps", 9.55},
-        {"inter_node_rdma_gbps", 11.5},
-        {"gpus_per_node", 8},
-    };
-    const nlohmann::json sessions = nlohmann::json::array({
-        {{"arrival_ms", 0.0},
-         {"quadrant", "visual_cot"},
-         {"session_id", "s0"},
-         {"phase_label", "steady"},
-         {"turns", nlohmann::json::array({{{"modality_plan", "dit_t2i"}, {"height", 512}, {"dit_steps", 20}}})}},
-        {{"arrival_ms", 500.0},
-         {"quadrant", "visual_cot"},
-         {"session_id", "s1"},
-         {"phase_label", "steady"},
-         {"turns", nlohmann::json::array({{{"modality_plan", "dit_t2i"}, {"height", 512}, {"dit_steps", 20}}})}},
-    });
-    const nlohmann::json req_tight = {
-        {"policy_name", "morphserve"},
-        {"num_gpus", 4},
-        {"hw", hw},
-        {"offered_qps", 0.5},
-        {"num_sessions", 2},
-        {"seed", 42},
-        {"custom_sessions", sessions},
-        {"policy_overrides",
-         {{"dit_slo_scale_k", 0.1},
-          {"steady_window_mode", "trim"},
-          {"steady_state_trim_frac", 0.0}}},
-    };
-    const nlohmann::json req_loose = {
-        {"policy_name", "morphserve"},
-        {"num_gpus", 4},
-        {"hw", hw},
-        {"offered_qps", 0.5},
-        {"num_sessions", 2},
-        {"seed", 42},
-        {"custom_sessions", sessions},
-        {"dit_slo_scale_k", 20.0},
-        {"steady_window_mode", "trim"},
-        {"steady_state_trim_frac", 0.0},
-    };
-    const auto rep_tight = take_json(ms_sim_point_json(req_tight.dump().c_str()));
-    const auto rep_loose = take_json(ms_sim_point_json(req_loose.dump().c_str()));
-    MS_CHECK(std::fabs(rep_tight.at("slo_config").at("k_dit").get<double>() - 0.1) < 1e-6);
-    MS_CHECK(std::fabs(rep_loose.at("slo_config").at("k_dit").get<double>() - 20.0) < 1e-6);
-    MS_CHECK(rep_tight.at("slo_config").at("dit_512_slo_ms").get<double>() <
-             rep_loose.at("slo_config").at("dit_512_slo_ms").get<double>());
-    MS_CHECK(rep_tight.at("dit_slo_attainment_pct").get<double>() < 1.0);
-    MS_CHECK(rep_loose.at("dit_slo_attainment_pct").get<double>() > 99.0);
 }
 
 void test_router_and_control_engine_c_api() {

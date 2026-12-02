@@ -7,19 +7,13 @@ import asyncio
 import time
 
 from morphserve._core import call_json, encode_json, get_core_lib
-from morphserve.engine.cluster_engine import ClusterRunReport, MemorySlackGpuLock
+from morphserve.engine.cluster_engine import MemorySlackGpuLock
 from morphserve.engine.config import EnginePolicyConfig
 from morphserve.router import (
     CPTGRequestSpec,
     ClusterTopologyProfile,
     DualPathMorphRouter,
     WorkerState,
-)
-from morphserve.sim.cluster_simulator import (
-    HardwareInterconnectSpec,
-    MeasuredPhysicsProfile,
-    WorkloadScaleSpec,
-    simulate_cluster_point,
 )
 
 MIB = 1024**2
@@ -196,33 +190,3 @@ def test_memory_slack_gpu_lock_reorders_and_bounds_starvation():
     assert order[3] == "med_2g_loose"
     assert st["memory_bypasses_total"] >= 2
     assert st["starvation_promotions_total"] >= 1
-
-
-def test_simulator_metrics_and_cluster_report_schema_parity():
-    ph = MeasuredPhysicsProfile()
-    hw = HardwareInterconnectSpec.presets(ph)[0]
-    ws = WorkloadScaleSpec.bagel_7b_standard()
-    raw = simulate_cluster_point(
-        policy_name="morphserve",
-        num_gpus=8,
-        hw=hw,
-        offered_qps=0.6,
-        num_sessions=32,
-        seed=2026,
-        physics=ph,
-        workload_scale=ws,
-        policy_overrides={"steady_window_mode": "session_trim", "steady_state_trim_frac": 0.1},
-    )
-    rep = ClusterRunReport.from_dict(raw)
-    assert rep.cost_model_mode == "pipeline_analytical"
-    assert rep.gpu_queue_mode == "memory_slack"
-    assert rep.kv_eviction_mode == "swap"
-    assert rep.ar_ttft_mean_ms > 0.0
-    assert rep.ar_tpot_mean_ms > 0.0
-    assert rep.dit_turn_mean_ms > 0.0
-    assert rep.session_e2e_mean_ms > 0.0
-    assert rep.active_jct_mean_ms > 0.0
-    assert rep.effective_hbm_util_mean_pct is not None and rep.effective_hbm_util_mean_pct > 0.0
-    assert "all_session_e2e_p99_ms" in raw
-    assert "all_session_dit_p99_ms" in raw
-    assert "all_session_active_jct_p99_ms" in raw

@@ -50,13 +50,6 @@ from morphserve.runtime import (
     TcpByteMesh,
     find_free_tcp_port,
 )
-from morphserve.sim import (
-    HardwareInterconnectSpec,
-    MeasuredPhysicsProfile,
-    SimGpuMemoryLedger,
-    WorkloadScaleSpec,
-    simulate_cluster_point,
-)
 
 
 def _make_multiturn_suite(name: str = "unit_multiturn") -> WorkloadSuite:
@@ -820,59 +813,6 @@ def test_local_node_worker_host_and_multinode_tcp_fleet_end_to_end_and_disconnec
         hub.close()
         d1.join(timeout=10.0)
     assert not daemon_errs
-
-
-# ==================== 7. ClusterSimulator Public Seam & Ledger ====================
-
-
-def test_cluster_simulator_custom_sessions_full_overrides_and_ledger_stats() -> None:
-    ph_zero = MeasuredPhysicsProfile()
-    ph_def = MeasuredPhysicsProfile.default()
-    assert ph_zero == ph_def
-    ph_ov = MeasuredPhysicsProfile(vae_512_ms=ph_def.vae_512_ms + 5.0)
-    assert ph_ov.vae_512_ms == ph_def.vae_512_ms + 5.0
-    with pytest.raises(TypeError):
-        MeasuredPhysicsProfile(nonexistent_physics_field=1.0)
-
-    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=8)
-    with SimGpuMemoryLedger(
-        gpu_id=0,
-        total_hbm_mib=ph_def.driver_total_hbm_40g_mib,
-        policy=pol,
-        role="hybrid",
-        resident_expert_layers=14,
-        physics=ph_def,
-    ) as ledger:
-        st0 = ledger.stats()
-        assert int(st0["free_kv_bytes"]) == ledger.free_kv_bytes()
-        assert ledger.upsert_kv(1, 512.0) is True
-        ok, _ = ledger.exec_dit_vae(512, active_sid=1)
-        assert ok is True
-        st1 = ledger.stats()
-        assert st1["peak_used_mib"] <= ph_def.driver_total_hbm_40g_mib + 1e-3
-        ledger.release_session(1)
-        assert ledger.stats()["active_kv_mib"] == 0.0
-
-    hw = HardwareInterconnectSpec.presets(ph_def)[0]
-    custom = [
-        (0.0, "interleaved_co_creation", (("ar_only", 512), ("dit_t2i", 512))),
-        (500.0, "multiturn_edit", (("dit_edit", 512), ("dit_edit", 512))),
-    ]
-    sim_rep = simulate_cluster_point(
-        "morphserve",
-        num_gpus=8,
-        hw=hw,
-        offered_qps=0.5,
-        num_sessions=len(custom),
-        seed=2026,
-        physics=ph_def,
-        workload_scale=WorkloadScaleSpec.bagel_7b_standard(),
-        custom_sessions=custom,
-        policy_overrides={"allow_cascade_cfg_split": True, "steady_state_trim_frac": 0.0},
-    )
-    assert sim_rep["total_sessions"] == len(custom)
-    assert sim_rep["joint_slo_goodput_rps"] == sim_rep["steady_joint_slo_goodput_rps"]
-    assert sim_rep["joint_slo_attainment_pct"] == sim_rep["steady_joint_slo_attainment_pct"]
 
 
 def test_worker_runtime_recv_ready_event_and_normal_dit_requeues_leftover_preempt() -> None:

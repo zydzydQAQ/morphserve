@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # OSDI '27 Fix Verification 1x1 A100 Acceptance Gate:
 #   (1) Pre-flight /shared < 80% + lazy build of .src-<KAIROS_BUILD> -> immutable builds/<KAIROS_BUILD>
-#   (2) All 5 C++17 CTest seam targets (test_tripool_vmm, test_runtime_transport,
-#       test_control_engine, test_cluster_simulator, test_c_api)
+#   (2) All 4 C++17 CTest seam targets (test_tripool_vmm, test_runtime_transport,
+#       test_control_engine, test_c_api)
 #   (3) Full Python pytest suite (tests/)
 #   (4) Live 1x1 A100 verification across all 7 fixes:
 #       - W4.1 real BurstGPT+GenTD26 trace stationarity across 0.10..1.10 RPS (incl. 0.20 RPS, min_steady=80)
@@ -83,13 +83,12 @@ else
 fi
 chmod -R u+rwX "${PYTEST_WS}/tests"
 
-echo "== [Step 2] Running all 5 C++17 CTest seam targets"
+echo "== [Step 2] Running all 4 C++17 CTest seam targets"
 if [ "${MORPHSERVE_SKIP_CTEST:-0}" != "1" ]; then
 CTEST_TARGETS=(
   test_tripool_vmm
   test_runtime_transport
   test_control_engine
-  test_cluster_simulator
   test_c_api
 )
 CTEST_BUILD="${MORPHSERVE_LOCAL_TMP}/ctest_build"

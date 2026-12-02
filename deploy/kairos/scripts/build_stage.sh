@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build `libmorphserve_core.so`, `morphserve-sim`, and `tripool_vmm_probe`, and stage Python + artifacts.
+# Build `libmorphserve_core.so` and `tripool_vmm_probe`, and stage Python + artifacts.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,10 +45,6 @@ CORE_SRCS=(
   "control/preempt_edf.cpp"
   "control/router.cpp"
   "control/morph_controller.cpp"
-  "control/sim_memory_ledger.cpp"
-  "control/sim_trace_loader.cpp"
-  "control/sim_calibration.cpp"
-  "control/simulator.cpp"
   "c_api.cpp"
 )
 
@@ -85,19 +81,9 @@ ln -sfn "libmorphserve_core.so" "${INSTALL_TMP}/lib/libtripool_vmm.so"
 ln -sfn "libmorphserve_core.so" "${INSTALL_TMP}/lib/libtripool_pluggable.so"
 
 "${CXX_REAL}" "${CXXFLAGS[@]}" "${INCLUDES[@]}" \
-  "${SRC_DIR}/cmd/morphserve_sim.cpp" \
-  -L"${INSTALL_TMP}/lib" -Wl,-rpath,'$ORIGIN/../lib' -lmorphserve_core -ldl \
-  -o "${INSTALL_TMP}/bin/morphserve-sim" &
-PID_SIM=$!
-
-"${CXX_REAL}" "${CXXFLAGS[@]}" "${INCLUDES[@]}" \
   "${SRC_DIR}/cmd/tripool_vmm_probe.cpp" \
   -L"${INSTALL_TMP}/lib" -Wl,-rpath,'$ORIGIN/../lib' -lmorphserve_core -ldl \
-  -o "${INSTALL_TMP}/bin/tripool_vmm_probe" &
-PID_PROBE=$!
-
-wait "${PID_SIM}"
-wait "${PID_PROBE}"
+  -o "${INSTALL_TMP}/bin/tripool_vmm_probe"
 
 # Stage Python data plane (`python/morphserve/`) + compatibility `src -> python` symlink
 rm -rf "${INSTALL_TMP}/python" "${INSTALL_TMP}/src" "${INSTALL_TMP}/cpp_src"
@@ -147,7 +133,6 @@ cat <<EOF > "${INSTALL_TMP}/VMM_BUILD_STATUS.json"
   "compiled": true,
   "cxx": "${CXX_REAL}",
   "core_lib": "lib/libmorphserve_core.so",
-  "sim_bin": "bin/morphserve-sim",
   "probe_bin": "bin/tripool_vmm_probe"
 }
 EOF

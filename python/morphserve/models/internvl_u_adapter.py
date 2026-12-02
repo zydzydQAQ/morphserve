@@ -493,6 +493,9 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 kv_va_gib=int(self.policy.kv_va_gib),
                 allow_overflow=bool(plan["allow_overflow"]),
             )
+            if hasattr(self.vmm, "set_scoped_torch_hooks"):
+                pt_frac = float(plan["pytorch_memory_fraction"]) if plan.get("pytorch_memory_fraction") is not None else None
+                self.vmm.set_scoped_torch_hooks(pt_quota_fraction=pt_frac, pre_scope_hwm_cb=self._update_hwm)
             if self.pager is not None:
                 use_elastic_split = bool(
                     self._quota_constrained and self.vlm_pager is not None
@@ -701,10 +704,11 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         stride = self.pipe.processor.image_gen_processor.merge_size * self.pipe.processor.image_gen_processor.patch_size
         gh = (int(cmd.get("height", 512)) // stride) * stride
         gw = (int(cmd.get("width", 512)) // stride) * stride
-        with self._vlm_execution_scope(), torch.inference_mode():
-            inp = self.pipe.processor(prompt=prompt, image=pil_img, generation_mode="image", padding=True, return_tensors="pt", height=gh, width=gw)
-            inp = {k: (v.to(self.device) if torch.is_tensor(v) else v) for k, v in inp.items()}
-            v_out = self.pipe.vlm.generate_hidden_states(input_ids=inp["input_ids"], attention_mask=inp["attention_mask"], pixel_values=inp.get("pixel_values"))
+        with torch.inference_mode():
+            with self._vlm_execution_scope():
+                inp = self.pipe.processor(prompt=prompt, image=pil_img, generation_mode="image", padding=True, return_tensors="pt", height=gh, width=gw)
+                inp = {k: (v.to(self.device) if torch.is_tensor(v) else v) for k, v in inp.items()}
+                v_out = self.pipe.vlm.generate_hidden_states(input_ids=inp["input_ids"], attention_mask=inp["attention_mask"], pixel_values=inp.get("pixel_values"))
             diff_inp = self.pipe._prepare_diffusion_inputs(
                 input_ids=inp["input_ids"],
                 attention_mask=inp["attention_mask"],

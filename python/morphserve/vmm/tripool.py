@@ -610,7 +610,7 @@ class TriPoolVMM:
         self._scope_depth += 1
         self._raw_transient_frames.append(frame)
         pooled_out = None
-        lifted_frac = mempool_peak_cleared = cloner_ok = False
+        lifted_frac = mempool_peak_cleared = cloner_ok = had_exc = False
         try:
             if self._pt_quota_fraction is not None and self._scope_depth == 1:
                 _TORCH.cuda.set_per_process_memory_fraction(1.0, self.device)
@@ -627,11 +627,11 @@ class TriPoolVMM:
                 safe_out = cloner(pooled_out)
             cloner_ok = True
         except BaseException as exc:
+            had_exc = True
             pooled_out = None
             try:
                 if exc.__traceback__ is not None:
                     traceback.clear_frames(exc.__traceback__)
-                gc.collect()
             except Exception:
                 pass
             raise
@@ -649,10 +649,21 @@ class TriPoolVMM:
             pooled_out = None
             del pool
             try:
-                if int(self._raw_stats().transient_live_allocs) > 0:
-                    gc.collect()
+                live_after_del = int(self._raw_stats().transient_live_allocs)
             except Exception:
+                live_after_del = 1
+            if had_exc or live_after_del > 0:
                 gc.collect()
+                if self._torch_cuda_ready():
+                    try:
+                        _TORCH.cuda.empty_cache()
+                    except Exception:
+                        pass
+                try:
+                    if int(self._raw_stats().transient_live_allocs) > 0:
+                        gc.collect()
+                except Exception:
+                    pass
             if lifted_frac and self._pt_quota_fraction is not None:
                 _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
             if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():

@@ -803,3 +803,97 @@ def test_compact_report_dict_steady_rejected_sessions_fallback() -> None:
         "sessions": [{"status": "rejected", "arrival_offset_s": 10.0}],
     })
     assert c_pre["steady_rejected_sessions"] == 1
+
+
+def test_internvlu_bind_wires_scoped_torch_hooks_and_prepare_turn_unpins_vlm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify 12 GiB InternVL-U binds `set_scoped_torch_hooks` (lifting PT fraction during Arena-2 VAE)
+    and exits `_vlm_execution_scope` before `_prepare_diffusion_inputs`."""
+    from contextlib import contextmanager
+    import morphserve.models.internvl_u_adapter as ivlu_mod
+    from morphserve.models.internvl_u_adapter import InternVLUCPTGAdapter
+
+    hook_calls: list[dict[str, Any]] = []
+
+    class _FakeVmm:
+        def __init__(self, **_kw: Any) -> None:
+            self.res: dict[int, int] = {}
+
+        def set_scoped_torch_hooks(self, *, pt_quota_fraction: float | None = None, pre_scope_hwm_cb: Any = None) -> None:
+            hook_calls.append({"pt_quota_fraction": pt_quota_fraction, "has_cb": callable(pre_scope_hwm_cb)})
+
+        def expert_resident_count(self, eid: int) -> int:
+            return self.res.get(eid, 0)
+
+        def stats_dict(self) -> dict[str, Any]:
+            return {"physical_pool_bytes": 6688 * MIB, "kv_free_bytes": 32 * MIB}
+
+    monkeypatch.setattr(ivlu_mod, "TriPoolVMM", _FakeVmm)
+    monkeypatch.setattr(
+        ivlu_mod,
+        "compute_internvlu_memory_plan",
+        lambda **_kw: {
+            "quota_constrained": True,
+            "quota_mib": 12288.0,
+            "usable_quota_mib": 10752.0,
+            "super_pool_mib": 6656,
+            "fine_kv_pool_mib": 32,
+            "vmm_physical_pool_mib": 6688,
+            "pytorch_cap_mib": 4064.0,
+            "pytorch_memory_fraction": 0.10049,
+            "allow_overflow": False,
+        },
+    )
+
+    ad = InternVLUCPTGAdapter.__new__(InternVLUCPTGAdapter)
+    ad.rank = 0
+    ad.cuda_device_index = 0
+    ad.policy = EnginePolicyConfig.from_preset(
+        "morphserve", num_gpus=8, model_family="internvl_u", gpu_memory_fraction=0.269025,
+    )
+    ad._init_gpu_lifecycle_state()
+    ad.device = "cpu"
+    ad.pager = None
+    ad.vlm_pager = None
+    ad.vlm_naive_offloader = None
+    ad._is_cuda_device = lambda: False  # type: ignore[method-assign]
+
+    ad.bind_runtime_resources()
+    assert len(hook_calls) == 1
+    assert hook_calls[0]["pt_quota_fraction"] == pytest.approx(0.10049, rel=1e-5)
+    assert hook_calls[0]["has_cb"] is True
+
+    # Verify prepare_turn exits _vlm_execution_scope BEFORE _prepare_diffusion_inputs
+    order: list[str] = []
+
+    @contextmanager
+    def _track_vlm_scope():
+        order.append("vlm_enter")
+        try:
+            yield
+        finally:
+            order.append("vlm_exit")
+
+    class _FakeProcessor:
+        image_gen_processor = SimpleNamespace(merge_size=2, patch_size=14)
+
+        def __call__(self, **_kw: Any) -> dict[str, Any]:
+            return {"input_ids": "ids", "attention_mask": "mask", "generation_flags": "flags"}
+
+    class _FakePipe:
+        processor = _FakeProcessor()
+        vlm = SimpleNamespace(
+            generate_hidden_states=lambda **_kw: (order.append("vlm_hidden"), SimpleNamespace(hidden_states="hs"))[1]
+        )
+
+        @staticmethod
+        def _prepare_diffusion_inputs(**_kw: Any) -> dict[str, Any]:
+            order.append("prep_diff")
+            return {"encoder_hidden_states": []}
+
+    ad.pipe = _FakePipe()
+    ad._vlm_execution_scope = _track_vlm_scope  # type: ignore[method-assign]
+    ad._maybe_empty_cache = lambda **_kw: None  # type: ignore[method-assign]
+    ad._update_hwm = lambda: None  # type: ignore[method-assign]
+    ad.prepare_turn("s_edit", {"prompt": "edit lighting", "prepare_for_dit": True, "height": 512, "width": 512})
+    assert order == ["vlm_enter", "vlm_hidden", "vlm_exit", "prep_diff"]
+

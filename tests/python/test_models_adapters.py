@@ -4065,7 +4065,7 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
             {"kv_lens": [16], "ropes": [16], "past_key_values": _SmallSwappedCache(2)}
         )
         drop_sess = BagelSessionContext({"kv_lens": [16], "ropes": [16], "past_key_values": _FallbackNaiveCache(2)})
-        drop_sess._dropped_for_recompute = True
+        drop_sess.is_dropped_for_recompute = True
         ad._ctx_store["dropped_recomp"] = drop_sess
         ad._ctx_store["hot_text"] = BagelSessionContext(
             {"kv_lens": [16], "ropes": [16], "past_key_values": _FallbackNaiveCache(2)}

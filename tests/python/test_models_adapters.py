@@ -2107,10 +2107,10 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     assert plan_q35["quota_constrained"] is True
     assert plan_q35["allow_overflow"] is False
     assert plan_q35["super_pool_mib"] == 12544
-    assert plan_q35["fine_kv_pool_mib"] == 1792
-    assert plan_q35["vmm_physical_pool_mib"] == 14336
+    assert plan_q35["fine_kv_pool_mib"] == 1920
+    assert plan_q35["vmm_physical_pool_mib"] == 14464
     assert plan_q35["cuda_nccl_reserve_mib"] == 1408.0
-    assert plan_q35["pytorch_cap_mib"] == pytest.approx(20096.0, abs=0.1)
+    assert plan_q35["pytorch_cap_mib"] == pytest.approx(19968.0, abs=0.1)
     assert plan_q35["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q35["prefer_kv_swap_over_expert_evict"] is False
     assert ad_q35._should_scope_vae_fn(True) is True
@@ -2119,10 +2119,10 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation() -> None:
     plan_q35_1g, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, quota_gib=35.0, num_gpus=1)
     assert plan_q35_1g["quota_constrained"] is True
     assert plan_q35_1g["super_pool_mib"] == 12544
-    assert plan_q35_1g["fine_kv_pool_mib"] == 1792
-    assert plan_q35_1g["vmm_physical_pool_mib"] == 14336
+    assert plan_q35_1g["fine_kv_pool_mib"] == 1920
+    assert plan_q35_1g["vmm_physical_pool_mib"] == 14464
     assert plan_q35_1g["cuda_nccl_reserve_mib"] == 1216.0
-    assert plan_q35_1g["pytorch_cap_mib"] == pytest.approx(20288.0, abs=0.1)
+    assert plan_q35_1g["pytorch_cap_mib"] == pytest.approx(20160.0, abs=0.1)
 
     plan_q34, vmm_q34, ad_q34 = _run_plan("morphserve", with_pager=True, free_mib=24320, quota_gib=34.0, num_gpus=8)
     assert plan_q34["quota_constrained"] is True
@@ -4210,8 +4210,8 @@ def test_osdi27_r1_quota35g_reset_suite_stats_and_batch_free_pure_python() -> No
         (33.0, 8, 1024, 1408.0, 18816.0),
         (34.0, 1, 1408, 1216.0, 19648.0),
         (34.0, 8, 1408, 1408.0, 19456.0),
-        (35.0, 1, 1792, 1216.0, 20288.0),
-        (35.0, 8, 1792, 1408.0, 20096.0),
+        (35.0, 1, 1920, 1216.0, 20160.0),
+        (35.0, 8, 1920, 1408.0, 19968.0),
     ):
         ov, bud = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=ngpus, constrained_gib=q_gib)
         assert ov["super_pool_mib"] == 12544
@@ -4585,3 +4585,63 @@ def test_osdi27_r1_quota35g_reset_suite_stats_and_batch_free_pure_python() -> No
     assert order.index("coalesce:0") < order.index("set_alpha:1.0")
     last_reset_idx = max(i for i, ev in enumerate(order) if ev == "reset_suite_stats")
     assert last_reset_idx > order.index("set_alpha:1.0")
+
+    # 7. Partially-swapped VmmNaiveCache (`is_swapped == True` with `mapped_bytes > 0`) MUST STILL report
+    #    `has_live_main_kv() == True` and be cleanly evicted by `BagelSessionContext.swap_out()`, while
+    #    fully-swapped (`mapped_bytes == 0`) returns `False` and `(0, False)`.
+    from morphserve.models.bagel_adapter import BagelSessionContext
+
+    swapped_rids: set[int] = {0}
+    mapped_by_rid: dict[int, int] = {0: 0, 1: 4 * MIB_B}
+    flushes: list[int] = []
+
+    class _PartialSwapVmm:
+        is_simulated = True
+        _closed = False
+
+        def kv_session_create(self) -> int:
+            return 7
+
+        def kv_session_destroy(self, _sid: int) -> None:
+            pass
+
+        def kv_region_is_swapped(self, rid: int) -> bool:
+            return int(rid) in swapped_rids
+
+        def kv_region_mapped_bytes(self, rid: int) -> int:
+            return int(mapped_by_rid.get(int(rid), 0))
+
+        def kv_region_swap_out_async(self, rid: int, _valid_b: int, stream_ptr: int = 0) -> int:
+            swapped_rids.add(int(rid))
+            prev_b = mapped_by_rid.get(int(rid), 0)
+            mapped_by_rid[int(rid)] = 0
+            return prev_b // (2 * MIB_B)
+
+        def flush_kv_swaps(self) -> None:
+            flushes.append(1)
+
+        def kv_regions_free_batch(self, _rids: list[int], stream_ptr: int = 0) -> None:
+            pass
+
+    pvmm = _PartialSwapVmm()
+    pcache = VmmNaiveCache(num_layers=1, vmm=pvmm)
+    pcache._region_ids[("k", 0)] = 0
+    pcache._region_ids[("v", 0)] = 1
+    pcache._mapped_bytes[("k", 0)] = 0
+    pcache._mapped_bytes[("v", 0)] = 4 * MIB_B
+    pcache._lengths[("k", 0)] = 16
+    pcache._lengths[("v", 0)] = 16
+    pcache._row_bytes[("k", 0)] = 1024
+    pcache._row_bytes[("v", 0)] = 1024
+    psess = BagelSessionContext({"kv_lens": [16], "ropes": [16], "past_key_values": pcache})
+    assert psess.is_swapped is True
+    assert pcache.mapped_bytes == 4 * MIB_B
+    assert psess.has_live_main_kv() is True
+    recl_b, used_bundle = psess.swap_out(vmm=pvmm, use_cow=True)
+    assert used_bundle is False
+    assert recl_b == 4 * MIB_B
+    assert flushes == [1]
+    assert pcache.mapped_bytes == 0
+    assert psess.has_live_main_kv() is False
+    assert psess.swap_out(vmm=pvmm, use_cow=True) == (0, False)
+    pcache.close()

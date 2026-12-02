@@ -1722,8 +1722,8 @@ def test_honest_path_b_morphs_and_bagel_quota_planner(tmp_path: Path) -> None:
         (33.0, 8, 1024, 1408.0, 18816.0),
         (34.0, 1, 1408, 1216.0, 19648.0),
         (34.0, 8, 1408, 1408.0, 19456.0),
-        (35.0, 1, 1792, 1216.0, 20288.0),
-        (35.0, 8, 1792, 1408.0, 20096.0),
+        (35.0, 1, 1920, 1216.0, 20160.0),
+        (35.0, 8, 1920, 1408.0, 19968.0),
     ):
         ov_q, bud_q = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=ngpus, constrained_gib=q_gib)
         assert ov_q["super_pool_mib"] == 12544

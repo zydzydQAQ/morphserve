@@ -389,8 +389,8 @@ def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False
     Deducting `1,344 MiB` (non-VMM: `+185.6 MiB` margin) / `1,408 MiB` (VMM: `+137.6 MiB` margin) on
     2..8 GPUs (`1,152 / 1,216 MiB` on 1 GPU, `+32 MiB/GPU` above 8 GPUs) keeps hardware NVML strictly
     `<= quota_limit_mib` on every GPU across ALL policies (`morphserve` at 35.0 GiB:
-    `20,096 + 14,336 + 1,270.4 = 35,702.4 <= 35,840 MiB` on 8-GPU and
-    `20,288 + 14,336 + 1,066.4 = 35,690.4 <= 35,840 MiB` on 1-GPU with `1,792 MiB` fine KV).
+    `19,968 + 14,464 + 1,270.4 = 35,702.4 <= 35,840 MiB` on 8-GPU and
+    `20,160 + 14,464 + 1,066.4 = 35,690.4 <= 35,840 MiB` on 1-GPU with `1,920 MiB` fine KV).
     """
     n = max(1, int(num_gpus))
     if n < 2:
@@ -496,12 +496,12 @@ class WorkerBudgetPlanner:
         }
         if policy_name in ("morphserve", "morphserve_kv_recompute"):
             # Exact BAGEL `moe_gen` mirror footprint: 28 layers x 448 MiB = 12,544 MiB (12.25 GiB).
-            # Live 8xA100 physics floor for full 4-turn 1024px `multiturn_edit` (`fd1f8e5` `gate-quota34g-iso`):
-            #   - 4-turn single-session KV (`28.67 MiB/region x 56`) = `1,568 MiB`
-            #   - Base + dynamic PyTorch spikes (`q=0.80`) = `~19,800-20,000 MiB`
+            # Live A100 physics floor for full 4-turn 1024px `multiturn_edit` (`68aac13` `diag-q35b`):
+            #   - 4-turn single-session KV (`32,980` tokens = `17 pages x 56 regions x 2 MiB`) = `1,904 MiB`
+            #   - Base + dynamic PyTorch spikes (`q=0.80`, after MemPool quota fix) = `~19,600-19,900 MiB`
             #   - Live 8-GPU isolated CUDA+NCCL+VMM driver overhead = `1,270.4 MiB` (`1,408 MiB` reserve)
-            #   - >=35 GiB (35,840 MiB): `fine_kv_pool_mib = 1,792` (`28 x 64 MiB`, `+224 MiB` above 4-turn KV;
-            #     `vmm = 14,336 MiB`, `pt_cap = 20,096` on 8-GPU / `20,288` on 1-GPU).
+            #   - >=35 GiB (35,840 MiB): `fine_kv_pool_mib = 1,920` (`30 x 64 MiB` = `960` pages >= `952` pages
+            #     = `1,904 MiB` exact 4-turn floor; `vmm = 14,464 MiB`, `pt_cap = 19,968` on 8-GPU / `20,160` on 1-GPU).
             #   - >=34 GiB (34,816 MiB): `fine_kv_pool_mib = 1,408` (`vmm = 13,952`, `pt_cap = 19,456` on 8-GPU /
             #     `19,648` on 1-GPU).
             #   - >=33 GiB (33,792 MiB): `fine_kv_pool_mib = 1,024` (`vmm = 13,568`, `pt_cap = 18,816` on 8-GPU /
@@ -509,7 +509,7 @@ class WorkerBudgetPlanner:
             #   - <33 GiB (e.g., 32 GiB): `fine_kv_pool_mib = 512` (`vmm = 13,056`).
             super_mib = 12544
             if quota_mib >= 35840.0:
-                fine_mib = 1792
+                fine_mib = 1920
             elif quota_mib >= 34816.0:
                 fine_mib = 1408
             elif quota_mib >= 33792.0:

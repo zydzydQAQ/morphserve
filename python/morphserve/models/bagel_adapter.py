@@ -513,7 +513,18 @@ class BagelSessionContext:
         return _cache_seq_len(self.main_pkv, 0)
 
     def has_live_main_kv(self) -> bool:
-        if self.is_swapped or self.is_dropped_for_recompute or self.main_pkv is None:
+        if self.is_dropped_for_recompute or self._swapped_host_bundle is not None or self.main_pkv is None:
+            return False
+        pkv = self.main_pkv
+        if isinstance(pkv, VmmNaiveCache) or bool(getattr(pkv, "uses_vmm_backing", False)):
+            # Partially swapped VMM caches (where C++ evicted a subset of regions) have `is_swapped == True`
+            # yet still hold live GPU fine pages; check actual mapped VMM bytes so `evict_idle_kv_to_host()`
+            # never strands zombie GPU regions under tight memory quotas.
+            mapped_attr = getattr(pkv, "mapped_bytes", None)
+            if mapped_attr is not None:
+                mapped_b = int(mapped_attr()) if callable(mapped_attr) else int(mapped_attr)
+                return mapped_b > 0
+        if self.is_swapped:
             return False
         return self.main_seq_len() > 0
 
@@ -697,7 +708,7 @@ class BagelSessionContext:
         Returns `(reclaimed_bytes, used_host_bundle)` where `used_host_bundle` is `True` only for
         the non-VMM/aux-branch pinned-host bundle path.
         """
-        if self.is_swapped or self.main_ctx is None or self.main_pkv is None:
+        if self._swapped_host_bundle is not None or self.main_ctx is None or self.main_pkv is None:
             return 0, False
 
         pkv = self.main_pkv
@@ -707,10 +718,20 @@ class BagelSessionContext:
             and self.cfg_img_ctx is None
             and (self.cfg_text_ctx is None or use_cow)
         ):
+            mapped_attr = getattr(pkv, "mapped_bytes", None)
+            if mapped_attr is not None:
+                mapped_b = int(mapped_attr()) if callable(mapped_attr) else int(mapped_attr)
+                if mapped_b <= 0:
+                    return 0, False
+            elif self.is_swapped:
+                return 0, False
             reclaimed = int(pkv.swap_out_async())
             if callable(getattr(vmm, "flush_kv_swaps", None)):
                 vmm.flush_kv_swaps()
             return reclaimed, False
+
+        if self.is_swapped:
+            return 0, False
 
         import torch
 
@@ -3464,8 +3485,15 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             else:
                 est_dit_vae_bytes = int(5120 * MIB) if (height >= 1024 or width >= 1024) else int(3072 * MIB)
             if self.pager is not None and self.vmm is not None:
+                # A deferred 1024px edit turn adds ~493-560 MiB of VMM KV pages (VAE + ViT); reserve
+                # 640 MiB under explicit memory quota so idle sessions swap out before deferral rather
+                # than carving super handles from `moe_gen`.
                 extra_dit_kv = (
-                    (512 * MIB if (height >= 1024 or width >= 1024) else 256 * MIB)
+                    (
+                        (640 * MIB if self._quota_constrained else 512 * MIB)
+                        if (height >= 1024 or width >= 1024)
+                        else 256 * MIB
+                    )
                     if has_pending
                     else (64 * MIB)
                 )

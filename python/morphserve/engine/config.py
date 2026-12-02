@@ -19,7 +19,6 @@ VALID_POLICIES = (
     "prism_tetriserve_coloc",
     "naive_host_offload",
 )
-
 MAIN_QPS_POLICIES = (
     "morphserve",
     "monolithic_dp",
@@ -27,16 +26,14 @@ MAIN_QPS_POLICIES = (
     "static_nccl_fission",
     "prism_tetriserve_coloc",
 )
+STATIC_SPLIT_POLICIES = ("static_2und_6gen", "static_4und_4gen", "static_6und_2gen")
+VARIANT_POLICIES = ("morphserve_kv_recompute", "static_nccl_fission_kvswap")
 
-STATIC_SPLIT_POLICIES = (
-    "static_2und_6gen",
-    "static_4und_4gen",
-    "static_6und_2gen",
-)
-
-VARIANT_POLICIES = (
-    "morphserve_kv_recompute",
-    "static_nccl_fission_kvswap",
+_COERCE_FIELDS: tuple[tuple[type, tuple[str, ...]], ...] = (
+    (bool, ("allow_cascade_cfg_split", "use_idle_kv_swap")),
+    (str, ("think_time_dist", "ar_tpot_slo_mode", "steady_window_mode", "cost_model_mode", "gpu_queue_mode", "kv_eviction_mode")),
+    (float, ("dit_slo_scale_k", "think_time_median_s", "think_time_sigma", "warmup_window_s", "steady_window_s", "cooldown_s", "gpu_queue_max_aging_ms")),
+    (int, ("gpu_queue_max_bypasses",)),
 )
 
 
@@ -55,16 +52,13 @@ def _serialize_overrides(overrides: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _parse_named_policy_list(raw: Any) -> list[tuple[str, "EnginePolicyConfig"]]:
-    out: list[tuple[str, EnginePolicyConfig]] = []
     if isinstance(raw, Mapping):
-        for k, v in raw.items():
-            out.append((str(k), EnginePolicyConfig.from_dict(v)))
-        return out
+        return [(str(k), EnginePolicyConfig.from_dict(v)) for k, v in raw.items()]
+    out: list[tuple[str, EnginePolicyConfig]] = []
     for item in raw:
         if isinstance(item, Mapping):
             name = str(item.get("name") or item.get("label") or item["policy_name"])
-            cfg_d = item.get("config") or item.get("policy") or item
-            out.append((name, EnginePolicyConfig.from_dict(cfg_d)))
+            out.append((name, EnginePolicyConfig.from_dict(item.get("config") or item.get("policy") or item)))
         elif isinstance(item, (list, tuple)) and len(item) == 2:
             out.append((str(item[0]), EnginePolicyConfig.from_dict(item[1])))
     return out
@@ -101,7 +95,6 @@ class EnginePolicyConfig:
     static_gen_ranks: tuple[int, ...] = ()
     initial_alphas: dict[int, float] = field(default_factory=dict)
 
-    # Per-class decoupled k_AR / k_DiT normalized unloaded SLOs (`D1-D5`) & bounded OOM recovery
     slo_scale_k: float = 2.0
     dit_slo_scale_k: float = 3.0
     ar_tpot_slo_ms: float = 101.40
@@ -123,7 +116,6 @@ class EnginePolicyConfig:
     gpu_memory_fraction: float | None = None
     gpu_memory_quota_mib: float | None = None
 
-    # TriPool-VMM physical & virtual sizing
     super_pool_mib: int = 14336
     fine_kv_pool_mib: int = 256
     super_handle_mib: int = 64
@@ -140,27 +132,15 @@ class EnginePolicyConfig:
     def dit_turn_slo_for(self, height: int, steps: int = 20, k: float | None = None) -> float:
         if self.dit_turn_slo_override_ms is not None and k is None:
             return float(self.dit_turn_slo_override_ms)
-        eff_k = self.dit_slo_scale_k if k is None else float(k)
         return default_operator_profile().dit_turn_slo_ms(
-            height=height,
-            k=eff_k,
-            model_family="internvl_u" if self.model_family == "internvl_u" else "bagel",
-            steps=steps,
+            height=height, k=self.dit_slo_scale_k if k is None else float(k),
+            model_family="internvl_u" if self.model_family == "internvl_u" else "bagel", steps=steps,
         )
 
-    def ar_ttft_slo_for(
-        self,
-        has_image: bool,
-        num_images: int = 0,
-        image_res: int = 512,
-        k: float | None = None,
-    ) -> float:
-        eff_k = self.slo_scale_k if k is None else float(k)
+    def ar_ttft_slo_for(self, has_image: bool, num_images: int = 0, image_res: int = 512, k: float | None = None) -> float:
         return default_operator_profile().ar_ttft_slo_for(
-            has_image=has_image,
-            num_images=num_images,
-            image_res=image_res,
-            k=eff_k,
+            has_image=has_image, num_images=num_images, image_res=image_res,
+            k=self.slo_scale_k if k is None else float(k),
             model_family="internvl_u" if self.model_family == "internvl_u" else "bagel",
         )
 
@@ -172,46 +152,25 @@ class EnginePolicyConfig:
         alpha = self.initial_alphas.get(rank, 1.0)
         if alpha >= 0.99:
             return "gen" if not self.use_expert_pager else "hybrid"
-        if alpha <= 0.01:
-            return "und"
-        return "hybrid"
+        return "und" if alpha <= 0.01 else "hybrid"
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize to the canonical C++/wire JSON dictionary schema."""
         raw = asdict(self)
         raw["initial_alphas"] = {str(k): float(v) for k, v in self.initial_alphas.items()}
         raw["static_und_ranks"] = [int(x) for x in self.static_und_ranks]
         raw["static_gen_ranks"] = [int(x) for x in self.static_gen_ranks]
-        raw["inter_turn_think_s_range"] = [
-            float(self.inter_turn_think_s_range[0]),
-            float(self.inter_turn_think_s_range[1]),
-        ]
-        raw["allow_cascade_cfg_split"] = bool(self.allow_cascade_cfg_split)
-        raw["use_idle_kv_swap"] = bool(self.use_idle_kv_swap)
-        raw["think_time_dist"] = str(self.think_time_dist)
-        raw["think_time_median_s"] = float(self.think_time_median_s)
-        raw["think_time_sigma"] = float(self.think_time_sigma)
-        raw["ar_tpot_slo_mode"] = str(self.ar_tpot_slo_mode)
-        raw["steady_window_mode"] = str(self.steady_window_mode)
-        raw["warmup_window_s"] = float(self.warmup_window_s)
-        raw["steady_window_s"] = float(self.steady_window_s)
-        raw["cooldown_s"] = float(self.cooldown_s)
+        raw["inter_turn_think_s_range"] = [float(self.inter_turn_think_s_range[0]), float(self.inter_turn_think_s_range[1])]
         return raw
 
     def to_json(self) -> str:
-        """Serialize to compact UTF-8 JSON matching C++ `PolicyConfig::from_json`."""
         return json.dumps(self.to_dict(), separators=(",", ":"), ensure_ascii=False)
 
     @classmethod
     def from_json(cls, raw: str) -> "EnginePolicyConfig":
-        """Deserialize from UTF-8 JSON produced by `to_json()` or C++ `PolicyConfig::to_json()`."""
         return cls.from_dict(json.loads(raw))
 
     def with_overrides(self, **overrides: Any) -> "EnginePolicyConfig":
-        """Return a new `EnginePolicyConfig` with field overrides applied without mutating `self`."""
-        if not overrides:
-            return self
-        return replace(self, **overrides)
+        return replace(self, **overrides) if overrides else self
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "EnginePolicyConfig":
@@ -220,48 +179,14 @@ class EnginePolicyConfig:
         d["static_und_ranks"] = tuple(int(x) for x in (d.get("static_und_ranks") or ()))
         d["static_gen_ranks"] = tuple(int(x) for x in (d.get("static_gen_ranks") or ()))
         tr = d.get("inter_turn_think_s_range")
-        if tr is None:
-            d["inter_turn_think_s_range"] = (2.0, 25.0)
-        else:
-            d["inter_turn_think_s_range"] = (float(tr[0]), float(tr[1]))
-        for bool_key in ("allow_cascade_cfg_split", "use_idle_kv_swap"):
-            if bool_key in d:
-                if d[bool_key] is None:
-                    d.pop(bool_key)
-                else:
-                    d[bool_key] = bool(d[bool_key])
-        for str_key in (
-            "think_time_dist",
-            "ar_tpot_slo_mode",
-            "steady_window_mode",
-            "cost_model_mode",
-            "gpu_queue_mode",
-            "kv_eviction_mode",
-        ):
-            if str_key in d:
-                if d[str_key] is None:
-                    d.pop(str_key)
-                else:
-                    d[str_key] = str(d[str_key])
-        for flt_key in (
-            "dit_slo_scale_k",
-            "think_time_median_s",
-            "think_time_sigma",
-            "warmup_window_s",
-            "steady_window_s",
-            "cooldown_s",
-            "gpu_queue_max_aging_ms",
-        ):
-            if flt_key in d:
-                if d[flt_key] is None:
-                    d.pop(flt_key)
-                else:
-                    d[flt_key] = float(d[flt_key])
-        if "gpu_queue_max_bypasses" in d:
-            if d["gpu_queue_max_bypasses"] is None:
-                d.pop("gpu_queue_max_bypasses")
-            else:
-                d["gpu_queue_max_bypasses"] = int(d["gpu_queue_max_bypasses"])
+        d["inter_turn_think_s_range"] = (2.0, 25.0) if tr is None else (float(tr[0]), float(tr[1]))
+        for cast, keys in _COERCE_FIELDS:
+            for k in keys:
+                if k in d:
+                    if d[k] is None:
+                        d.pop(k)
+                    else:
+                        d[k] = cast(d[k])
         if "max_ar_batch_size" in d:
             if d["max_ar_batch_size"] is None:
                 d.pop("max_ar_batch_size")
@@ -270,23 +195,12 @@ class EnginePolicyConfig:
         return cls(**d)
 
     @classmethod
-    def from_preset(
-        cls,
-        policy_name: str,
-        num_gpus: int = 8,
-        **overrides: Any,
-    ) -> "EnginePolicyConfig":
+    def from_preset(cls, policy_name: str, num_gpus: int = 8, **overrides: Any) -> "EnginePolicyConfig":
         from morphserve._core import control_rpc
 
-        out = control_rpc(
-            "policy.from_preset",
-            {
-                "policy_name": str(policy_name),
-                "num_gpus": int(num_gpus),
-                "overrides": _serialize_overrides(overrides),
-            },
+        return cls.from_dict(
+            control_rpc("policy.from_preset", {"policy_name": str(policy_name), "num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)})
         )
-        return cls.from_dict(out)
 
 
 @dataclass(frozen=True)
@@ -307,88 +221,51 @@ class RunWindowOptions:
     ar_tpot_slo_mode: str | None = None
 
     def apply_to_policy(self, policy: EnginePolicyConfig) -> EnginePolicyConfig:
-        """Return an updated `EnginePolicyConfig` copy applying non-None run window options."""
         updates: dict[str, Any] = {}
         if self.inter_turn_think_s_range is not None:
-            updates["inter_turn_think_s_range"] = (
-                float(self.inter_turn_think_s_range[0]),
-                float(self.inter_turn_think_s_range[1]),
-            )
-        if self.think_time_dist is not None:
-            updates["think_time_dist"] = str(self.think_time_dist)
-        if self.think_time_median_s is not None:
-            updates["think_time_median_s"] = float(self.think_time_median_s)
-        if self.think_time_sigma is not None:
-            updates["think_time_sigma"] = float(self.think_time_sigma)
-        if self.steady_window_mode is not None:
-            updates["steady_window_mode"] = str(self.steady_window_mode)
-        if self.warmup_window_s is not None:
-            updates["warmup_window_s"] = float(self.warmup_window_s)
-        if self.steady_window_s is not None:
-            updates["steady_window_s"] = float(self.steady_window_s)
-        if self.cooldown_s is not None:
-            updates["cooldown_s"] = float(self.cooldown_s)
-        if self.steady_state_trim_frac is not None:
-            updates["steady_state_trim_frac"] = float(self.steady_state_trim_frac)
-        if self.ar_tpot_slo_mode is not None:
-            updates["ar_tpot_slo_mode"] = str(self.ar_tpot_slo_mode)
-
+            updates["inter_turn_think_s_range"] = (float(self.inter_turn_think_s_range[0]), float(self.inter_turn_think_s_range[1]))
+        for k, cast in (
+            ("think_time_dist", str), ("think_time_median_s", float), ("think_time_sigma", float),
+            ("steady_window_mode", str), ("warmup_window_s", float), ("steady_window_s", float),
+            ("cooldown_s", float), ("steady_state_trim_frac", float), ("ar_tpot_slo_mode", str),
+        ):
+            v = getattr(self, k)
+            if v is not None:
+                updates[k] = cast(v)
         fam = "internvl_u" if policy.model_family == "internvl_u" else "bagel"
         if self.slo_scale_k is not None:
             k_ar = float(self.slo_scale_k)
-            ar_slos = default_operator_profile().slo_thresholds_ms(k=k_ar, model_family=fam)
-            updates["slo_scale_k"] = k_ar
-            updates["ar_ttft_slo_ms"] = ar_slos["ar_ttft_slo_ms"]
-            updates["ar_tpot_slo_ms"] = ar_slos["ar_tpot_slo_ms"]
+            slos = default_operator_profile().slo_thresholds_ms(k=k_ar, model_family=fam)
+            updates.update(slo_scale_k=k_ar, ar_ttft_slo_ms=slos["ar_ttft_slo_ms"], ar_tpot_slo_ms=slos["ar_tpot_slo_ms"])
         if self.dit_slo_scale_k is not None:
             k_dit = float(self.dit_slo_scale_k)
-            dit_slos = default_operator_profile().slo_thresholds_ms(k=k_dit, model_family=fam)
-            updates["dit_slo_scale_k"] = k_dit
-            updates["dit_512_slo_ms"] = dit_slos["dit_512_slo_ms"]
-            updates["dit_1024_slo_ms"] = dit_slos["dit_1024_slo_ms"]
-
+            slos = default_operator_profile().slo_thresholds_ms(k=k_dit, model_family=fam)
+            updates.update(dit_slo_scale_k=k_dit, dit_512_slo_ms=slos["dit_512_slo_ms"], dit_1024_slo_ms=slos["dit_1024_slo_ms"])
         return replace(policy, **updates) if updates else policy
 
 
 def build_ablation_configs(num_gpus: int = 8, **overrides: Any) -> list[tuple[str, EnginePolicyConfig]]:
-    """Build Leave-One-Out M1-M4 ablation configs via C++17 `build_ablation_configs`."""
     from morphserve._core import control_rpc
 
-    raw = control_rpc("policy.ablations", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)})
-    return _parse_named_policy_list(raw)
+    return _parse_named_policy_list(control_rpc("policy.ablations", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)}))
 
 
 def build_static_split_configs(num_gpus: int = 8, **overrides: Any) -> list[tuple[str, EnginePolicyConfig]]:
-    """Build elastic + static split-ratio sensitivity configs (`2:6`, `4:4`, `6:2`) via C++17."""
     from morphserve._core import control_rpc
 
-    raw = control_rpc("policy.static_splits", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)})
-    return _parse_named_policy_list(raw)
+    return _parse_named_policy_list(control_rpc("policy.static_splits", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)}))
 
 
 def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:
-    """Empirically grounded non-PyTorch CUDA/cuBLAS/cuDNN/NCCL + pinned-DMA/VMM reserve for BAGEL quotas.
-
-    Exact decomposition of live A100 hardware NVML peaks:
-      - 7-worker GPU-0 stray context bloat (eliminated by `CUDA_VISIBLE_DEVICES` isolation): `3,476.9 MiB`.
-      - 1-GPU CUDA/cuBLAS/cuDNN + TriPool-VMM (`15ba57e` 33-34 GiB live probe): `1,066.4 MiB` (`1,040.4 MiB` non-VMM).
-      - Live 8-GPU isolated CUDA+NCCL non-VMM overhead (`fd1f8e5` `gate-quota34g-iso`): `1,158.4 MiB`.
-      - Live 8-GPU isolated CUDA+NCCL+TriPool-VMM overhead (`fd1f8e5` `gate-quota34g-iso`): `1,270.4 MiB`.
-    Deducting `1,344 MiB` (non-VMM: `+185.6 MiB` margin) / `1,408 MiB` (VMM: `+137.6 MiB` margin) on
-    2..8 GPUs (`1,152 / 1,216 MiB` on 1 GPU, `+32 MiB/GPU` above 8 GPUs) keeps hardware NVML strictly
-    `<= quota_limit_mib` on every GPU across ALL policies (`morphserve` at 35.0 GiB:
-    `19,968 + 14,464 + 1,270.4 = 35,702.4 <= 35,840 MiB` on 8-GPU and
-    `20,160 + 14,464 + 1,066.4 = 35,690.4 <= 35,840 MiB` on 1-GPU with `1,920 MiB` fine KV).
-    """
+    """Empirically grounded non-PyTorch CUDA/cuBLAS/cuDNN/NCCL + pinned-DMA/VMM reserve for BAGEL quotas."""
     n = max(1, int(num_gpus))
     if n < 2:
         return 1216.0 if use_tripool_vmm else 1152.0
-    base = 1408.0 if use_tripool_vmm else 1344.0
-    return float(base + 32.0 * max(0, n - 8))
+    return float((1408.0 if use_tripool_vmm else 1344.0) + 32.0 * max(0, n - 8))
 
 
 class WorkerBudgetPlanner:
-    """Public Python adapter over C++17 `morphserve::control::WorkerBudgetPlanner` (`ms_budget_*`)."""
+    """Public Python adapter over C++17 `morphserve::control::WorkerBudgetPlanner` (`budget.*` RPCs)."""
 
     @staticmethod
     def compute_internvlu_memory_plan(
@@ -435,132 +312,54 @@ class WorkerBudgetPlanner:
 
         out = control_rpc(
             "budget.internvlu_quota_overrides",
-            {
-                "policy_name": str(policy_name),
-                "num_gpus": int(num_gpus),
-                "vendor_dir": str(vendor_dir),
-                "constrained_gib": float(constrained_gib),
-                "total_gpu_gib": float(total_gpu_gib),
-            },
+            {"policy_name": str(policy_name), "num_gpus": int(num_gpus), "vendor_dir": str(vendor_dir), "constrained_gib": float(constrained_gib), "total_gpu_gib": float(total_gpu_gib)},
         )
         ov = dict(out["overrides"])
         tr = ov.get("inter_turn_think_s_range")
         if isinstance(tr, list) and len(tr) == 2:
             ov["inter_turn_think_s_range"] = (float(tr[0]), float(tr[1]))
-        if "initial_alphas" in ov and isinstance(ov["initial_alphas"], Mapping):
+        if isinstance(ov.get("initial_alphas"), Mapping):
             ov["initial_alphas"] = {int(k): float(v) for k, v in ov["initial_alphas"].items()}
-        budget = dict(out.get("budget") or out["budget_plan"])
-        return ov, budget
+        return ov, dict(out.get("budget") or out["budget_plan"])
 
     @staticmethod
-    def verify_internvlu_memory_quota(
-        run_result: Mapping[str, Any],
-        policy: EnginePolicyConfig,
-        *,
-        constrained_gib: float = 12.0,
-    ) -> dict[str, Any]:
+    def verify_internvlu_memory_quota(run_result: Mapping[str, Any], policy: EnginePolicyConfig, *, constrained_gib: float = 12.0) -> dict[str, Any]:
         from morphserve._core import control_rpc
 
-        return control_rpc(
-            "budget.verify_internvlu_quota",
-            {
-                "run_result": dict(run_result),
-                "policy": policy.to_dict(),
-                "constrained_gib": float(constrained_gib),
-            },
-        )
+        return control_rpc("budget.verify_internvlu_quota", {"run_result": dict(run_result), "policy": policy.to_dict(), "constrained_gib": float(constrained_gib)})
 
     @staticmethod
-    def compute_bagel_quota_overrides(
-        policy_name: str,
-        num_gpus: int,
-        *,
-        constrained_gib: float = 32.0,
-    ) -> tuple[dict[str, Any], dict[str, float]]:
+    def compute_bagel_quota_overrides(policy_name: str, num_gpus: int, *, constrained_gib: float = 32.0) -> tuple[dict[str, Any], dict[str, float]]:
         """Compute honest per-GPU quota overrides for constrained-memory BAGEL experiments."""
         quota_mib = round(float(constrained_gib) * 1024.0, 2)
-        overrides: dict[str, Any] = {
-            "model_family": "bagel",
-            "gpu_memory_quota_mib": quota_mib,
-        }
+        overrides: dict[str, Any] = {"model_family": "bagel", "gpu_memory_quota_mib": quota_mib}
+        use_vmm = policy_name in ("morphserve", "morphserve_kv_recompute", "prism_tetriserve_coloc")
         if policy_name in ("morphserve", "morphserve_kv_recompute"):
-            # Exact BAGEL `moe_gen` mirror footprint: 28 layers x 448 MiB = 12,544 MiB (12.25 GiB).
-            # Live A100 physics floor for full 4-turn 1024px `multiturn_edit` (`68aac13` `diag-q35b`):
-            #   - 4-turn single-session KV (`32,980` tokens = `17 pages x 56 regions x 2 MiB`) = `1,904 MiB`
-            #   - Base + dynamic PyTorch spikes (`q=0.80`, after MemPool quota fix) = `~19,600-19,900 MiB`
-            #   - Live 8-GPU isolated CUDA+NCCL+VMM driver overhead = `1,270.4 MiB` (`1,408 MiB` reserve)
-            #   - >=35 GiB (35,840 MiB): `fine_kv_pool_mib = 1,920` (`30 x 64 MiB` = `960` pages >= `952` pages
-            #     = `1,904 MiB` exact 4-turn floor; `vmm = 14,464 MiB`, `pt_cap = 19,968` on 8-GPU / `20,160` on 1-GPU).
-            #   - >=34 GiB (34,816 MiB): `fine_kv_pool_mib = 1,408` (`vmm = 13,952`, `pt_cap = 19,456` on 8-GPU /
-            #     `19,648` on 1-GPU).
-            #   - >=33 GiB (33,792 MiB): `fine_kv_pool_mib = 1,024` (`vmm = 13,568`, `pt_cap = 18,816` on 8-GPU /
-            #     `19,008` on 1-GPU).
-            #   - <33 GiB (e.g., 32 GiB): `fine_kv_pool_mib = 512` (`vmm = 13,056`).
             super_mib = 12544
-            if quota_mib >= 35840.0:
-                fine_mib = 1920
-            elif quota_mib >= 34816.0:
-                fine_mib = 1408
-            elif quota_mib >= 33792.0:
-                fine_mib = 1024
-            else:
-                fine_mib = 512
+            fine_mib = 1920 if quota_mib >= 35840.0 else (1408 if quota_mib >= 34816.0 else (1024 if quota_mib >= 33792.0 else 512))
             vmm_mib = float(super_mib + fine_mib)
-            reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=True)
-            pt_budget_mib = round(max(0.0, quota_mib - vmm_mib - reserve_mib), 2)
-            overrides["super_pool_mib"] = super_mib
-            overrides["fine_kv_pool_mib"] = fine_mib
-            overrides["allow_vmm_overflow"] = False
-            budget = {
-                "quota_limit_mib": quota_mib,
-                "vmm_physical_pool_mib": vmm_mib,
-                "cuda_nccl_reserve_mib": round(reserve_mib, 2),
-                "runtime_pytorch_budget_mib": pt_budget_mib,
-                "runtime_combined_budget_mib": round(pt_budget_mib + vmm_mib, 2),
-                "runtime_total_nvml_budget_mib": quota_mib,
-            }
-            return overrides, budget
-        if policy_name == "prism_tetriserve_coloc":
+            overrides.update(super_pool_mib=super_mib, fine_kv_pool_mib=fine_mib, allow_vmm_overflow=False)
+        elif policy_name == "prism_tetriserve_coloc":
             fine_mib = 1024 if quota_mib >= 32768.0 else 512
-            reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=True)
-            pt_budget_mib = round(max(0.0, quota_mib - float(fine_mib) - reserve_mib), 2)
-            overrides["super_pool_mib"] = 0
-            overrides["fine_kv_pool_mib"] = fine_mib
-            overrides["allow_vmm_overflow"] = False
-            budget = {
-                "quota_limit_mib": quota_mib,
-                "vmm_physical_pool_mib": float(fine_mib),
-                "cuda_nccl_reserve_mib": round(reserve_mib, 2),
-                "runtime_pytorch_budget_mib": pt_budget_mib,
-                "runtime_combined_budget_mib": round(pt_budget_mib + float(fine_mib), 2),
-                "runtime_total_nvml_budget_mib": quota_mib,
-            }
-            return overrides, budget
-        reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=False)
-        pt_budget_mib = round(max(0.0, quota_mib - reserve_mib), 2)
+            vmm_mib = float(fine_mib)
+            overrides.update(super_pool_mib=0, fine_kv_pool_mib=fine_mib, allow_vmm_overflow=False)
+        else:
+            vmm_mib = 0.0
+        reserve_mib = bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=use_vmm)
+        pt_budget_mib = round(max(0.0, quota_mib - vmm_mib - reserve_mib), 2)
         budget = {
             "quota_limit_mib": quota_mib,
-            "vmm_physical_pool_mib": 0.0,
+            "vmm_physical_pool_mib": vmm_mib,
             "cuda_nccl_reserve_mib": round(reserve_mib, 2),
             "runtime_pytorch_budget_mib": pt_budget_mib,
-            "runtime_combined_budget_mib": pt_budget_mib,
+            "runtime_combined_budget_mib": round(pt_budget_mib + vmm_mib, 2),
             "runtime_total_nvml_budget_mib": quota_mib,
         }
         return overrides, budget
 
     @staticmethod
-    def verify_bagel_memory_quota(
-        run_result: Mapping[str, Any],
-        policy: EnginePolicyConfig,
-        *,
-        constrained_gib: float = 32.0,
-    ) -> dict[str, Any]:
-        """Audit observed `combined_physical_mib <= quota_limit_mib` AND `peak_nvml_used_mib <= quota_limit_mib`."""
-        return WorkerBudgetPlanner.verify_internvlu_memory_quota(
-            run_result=run_result,
-            policy=policy,
-            constrained_gib=float(constrained_gib),
-        )
+    def verify_bagel_memory_quota(run_result: Mapping[str, Any], policy: EnginePolicyConfig, *, constrained_gib: float = 32.0) -> dict[str, Any]:
+        return WorkerBudgetPlanner.verify_internvlu_memory_quota(run_result=run_result, policy=policy, constrained_gib=float(constrained_gib))
 
 
 __all__ = [

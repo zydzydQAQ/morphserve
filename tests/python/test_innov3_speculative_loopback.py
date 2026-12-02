@@ -397,7 +397,7 @@ def test_torch_optional_end_to_end_vae_vit_exact_order(monkeypatch):
         main_ctx, img, update_vae=True, update_vit=True, speculative_cache=sess.speculative_loopback
     )
     assert vae_encode_calls == 1 and vit_forward_calls == 1
-    assert ops_log == ["vae:(1, 3):2", "vit:(4, 1):3"]
+    assert ops_log == ["vae:(1, 3):2", "vit:(256, 1):3"]
     assert adapter._spec_loopback_vae_hits == 1
     assert adapter._spec_loopback_vit_hits == 1
 
@@ -408,6 +408,6 @@ def test_torch_optional_end_to_end_vae_vit_exact_order(monkeypatch):
         vqa_ctx, img, update_vae=False, update_vit=True, speculative_cache=sess.speculative_loopback
     )
     assert vit_forward_calls == 1
-    assert ops_log == ["vit:(4, 1):9"]
+    assert ops_log == ["vit:(256, 1):9"]
     assert vqa_ctx["past_key_values"].key_cache[0] is None
     assert vqa_ctx["past_key_values"].value_cache[0] is not None

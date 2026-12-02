@@ -21,12 +21,11 @@ def _record_cuda_timing_event(device: Any) -> Any | None:
         return None
     if not torch.cuda.is_available():
         return None
-    if device is not None:
-        if isinstance(device, int):
-            if device < 0:
-                return None
-        elif not (str(device).startswith("cuda") or getattr(device, "type", None) == "cuda"):
-            return None
+    if device is not None and (
+        (isinstance(device, int) and device < 0)
+        or (not isinstance(device, int) and not (str(device).startswith("cuda") or getattr(device, "type", None) == "cuda"))
+    ):
+        return None
     ev = torch.cuda.Event(enable_timing=True)
     ev.record(torch.cuda.current_stream(device))
     return ev
@@ -38,8 +37,8 @@ class ArDecodeTask:
 
     req_id: str
     kv_cache: Any
-    curr_tokens: Any  # LongTensor [1]
-    pos_ids: Any  # LongTensor [1]
+    curr_tokens: Any
+    pos_ids: Any
     max_tokens: int
     end_token_id: int | None
     tpot_slo_ms: float
@@ -56,17 +55,10 @@ class ArDecodeTask:
         return base + (self.tpot_slo_ms / 1000.0)
 
     def inter_token_latencies_ms(self) -> list[float]:
-        if len(self.token_timestamps_s) < 2:
-            return []
-        return [
-            (self.token_timestamps_s[i] - self.token_timestamps_s[i - 1]) * 1000.0
-            for i in range(1, len(self.token_timestamps_s))
-        ]
+        return [(self.token_timestamps_s[i] - self.token_timestamps_s[i - 1]) * 1000.0 for i in range(1, len(self.token_timestamps_s))]
 
     def ttft_ms(self) -> float:
-        if not self.token_timestamps_s:
-            return 0.0
-        return max(0.0, (self.token_timestamps_s[0] - self.arrival_time_s) * 1000.0)
+        return max(0.0, (self.token_timestamps_s[0] - self.arrival_time_s) * 1000.0) if self.token_timestamps_s else 0.0
 
 
 def _peek_cache_seq_len(cache: Any) -> int:
@@ -88,8 +80,7 @@ def _rollback_cache_seq_len(cache: Any, target_seq_len: int) -> None:
         cache.truncate(target_seq_len)
         return
     target = max(0, int(target_seq_len))
-    num_layers = int(getattr(cache, "num_layers", 0))
-    for lidx in range(num_layers):
+    for lidx in range(int(getattr(cache, "num_layers", 0))):
         for slot_map in (cache.key_cache, cache.value_cache):
             cur = dict.get(slot_map, lidx) if isinstance(slot_map, dict) else slot_map[lidx]
             if target == 0:
@@ -102,20 +93,13 @@ def _is_oom_err(exc: BaseException) -> bool:
     if isinstance(exc, MemoryError) or type(exc).__name__ == "OutOfMemoryError":
         return True
     low = str(exc).lower()
-    return (
-        "out of memory" in low
-        or "out of vmm memory" in low
-        or "cudaerrormemoryallocation" in low
-        or ("torch_call_dispatcher" in low and "aten::new_empty" in low)
+    return any(tok in low for tok in ("out of memory", "out of vmm memory", "cudaerrormemoryallocation")) or (
+        "torch_call_dispatcher" in low and "aten::new_empty" in low
     )
 
 
 class UnifiedPreemptiveScheduler:
-    """Single-process AR+DiT EDF scheduler (`non_preemptive`, `step_preemptive`, `layer_chunk`).
-
-    C++17 `PreemptEdfController` (`_edf_handle`) is the sole authoritative owner of EMA latencies,
-    SLO/guard configuration, adaptive `layer_chunk` bounds, and slack-coalesced microbatch selection.
-    """
+    """Single-process AR+DiT EDF scheduler (`non_preemptive`, `step_preemptive`, `layer_chunk`) backed by C++ `PreemptEdfController`."""
 
     def __init__(
         self,
@@ -135,46 +119,24 @@ class UnifiedPreemptiveScheduler:
     ) -> None:
         if mode not in ("non_preemptive", "step_preemptive", "layer_chunk"):
             raise ValueError(f"unsupported scheduler mode: {mode}")
-        self.pipeline = pipeline
-        self.bagel = pipeline.bagel
-        self.lm_model = pipeline.bagel.language_model.model
-        self.lm_head = pipeline.bagel.language_model.lm_head
-        self.mode = mode
-        self.max_ar_tokens_per_yield = int(max_ar_tokens_per_yield)
-        self.pager = pager
-        self.external_arrival_poll = external_arrival_poll
-        self.on_task_complete = on_task_complete
-        self._step_executor = step_executor
-        self.on_oom_reclaim = on_oom_reclaim
+        self.pipeline, self.bagel = pipeline, pipeline.bagel
+        self.lm_model, self.lm_head = pipeline.bagel.language_model.model, pipeline.bagel.language_model.lm_head
+        self.mode, self.max_ar_tokens_per_yield = mode, int(max_ar_tokens_per_yield)
+        self.pager, self.external_arrival_poll, self.on_task_complete = pager, external_arrival_poll, on_task_complete
+        self._step_executor, self.on_oom_reclaim = step_executor, on_oom_reclaim
 
-        # Config mirror used strictly on property setter writes into C++ `PreemptEdfController`.
-        self._tpot_slo_ms = float(tpot_slo_ms)
-        self._guard_ms = float(guard_ms)
-        self._max_microbatch_cap = max(1, int(max_microbatch_cap))
-
+        self._tpot_slo_ms, self._guard_ms, self._max_microbatch_cap = float(tpot_slo_ms), float(guard_ms), max(1, int(max_microbatch_cap))
         self.active_ar_tasks: deque[ArDecodeTask] = deque()
         self.completed_ar_tasks: list[ArDecodeTask] = []
         self._pending_arrivals: list[tuple[float, ArDecodeTask]] = []
-        self._run_t0_s: float = 0.0
-        self._last_sync_s: float = 0.0
-        self._queued_gpu_ms: float = 0.0
-        self._layers_since_sync: int = 0
-        self._last_sync_is_true_sync: bool = True
-        self._pace_anchor_event: Any | None = None
-        self._pace_pending_event: Any | None = None
-        self._pace_pending_layers: int = 0
-        self._pace_layers_accum: int = 0
-        self._step0_h2d_streaming: bool = False
-        self._layer_calibrated: bool = False
-        self._ar_yield_depth: int = 0
-        # Split per-layer DiT EMA by CFG branch count (`num_branches`: e.g. 2/3 during CFG vs 1 during
-        # non-CFG tail steps under `cfg_interval=[0.4, 1.0]`) so fast non-CFG tail steps never pollute
-        # CFG-active `ema_layer_ms` or Eq. (3) adaptive chunk sizing `k`.
-        self._primary_branches: int = 1
-        self._last_num_branches: int | None = None
+        self._run_t0_s = self._last_sync_s = self._queued_gpu_ms = 0.0
+        self._layers_since_sync = self._pace_pending_layers = self._pace_layers_accum = self._ar_yield_depth = 0
+        self._last_sync_is_true_sync = True
+        self._pace_anchor_event = self._pace_pending_event = None
+        self._step0_h2d_streaming = self._layer_calibrated = False
+        self._primary_branches, self._last_num_branches = 1, None
         self._ema_layer_ms_by_branches: dict[int, float] = {}
-        self._cfg_layer_samples: int = 0
-        self._nocfg_layer_samples: int = 0
+        self._cfg_layer_samples = self._nocfg_layer_samples = 0
 
         self._lib = get_core_lib()
         self._edf_handle = int(
@@ -189,12 +151,8 @@ class UnifiedPreemptiveScheduler:
             or 0
         )
 
-        # Telemetry
-        self.yield_count: int = 0
-        self.ar_steps_executed: int = 0
-        self.ar_compute_total_ms: float = 0.0
-        self.batched_ar_yields: int = 0
-        self.max_microbatch_size: int = 0
+        self.yield_count = self.ar_steps_executed = self.batched_ar_yields = self.max_microbatch_size = 0
+        self.ar_compute_total_ms = 0.0
         self.ar_batch_width_step_counts: dict[int, int] = {}
         self.layer_times_ms: list[float] = []
         self.step_times_ms: list[float] = []
@@ -210,14 +168,9 @@ class UnifiedPreemptiveScheduler:
                 pass
 
     def _get_cpp_emas(self) -> tuple[float, float]:
-        ema_l = ctypes.c_double(0.0)
-        ema_ar = ctypes.c_double(0.0)
+        ema_l, ema_ar = ctypes.c_double(0.0), ctypes.c_double(0.0)
         if self._edf_handle:
-            self._lib.ms_edf_get_emas(
-                ctypes.c_void_p(self._edf_handle),
-                ctypes.byref(ema_l),
-                ctypes.byref(ema_ar),
-            )
+            self._lib.ms_edf_get_emas(ctypes.c_void_p(self._edf_handle), ctypes.byref(ema_l), ctypes.byref(ema_ar))
         return float(ema_l.value), float(ema_ar.value)
 
     def _write_cpp_state(self, *, ema_layer_ms: float | None = None, ema_ar_step_ms: float | None = None) -> None:
@@ -284,9 +237,16 @@ class UnifiedPreemptiveScheduler:
     def in_ar_yield(self) -> bool:
         return self._ar_yield_depth > 0
 
+    @property
+    def ema_layer_ms_nocfg(self) -> float | None:
+        return float(self._ema_layer_ms_by_branches[1]) if (self._primary_branches >= 2 and 1 in self._ema_layer_ms_by_branches) else None
+
+    @property
+    def interceptor(self) -> BagelExecutionInterceptor:
+        return BagelExecutionInterceptor.for_pipeline(self.pipeline)
+
     @contextmanager
     def ar_yield_guard(self):
-        """Re-entrant guard marking that execution is servicing preempted AR work (suppresses DiT hooks)."""
         self._ar_yield_depth += 1
         try:
             yield self
@@ -294,42 +254,30 @@ class UnifiedPreemptiveScheduler:
             self._ar_yield_depth = max(0, self._ar_yield_depth - 1)
 
     def _reset_pacing(self, *, record_anchor: bool = False) -> None:
-        self._pace_anchor_event = (
-            _record_cuda_timing_event(getattr(self.pipeline, "device", None)) if record_anchor else None
-        )
+        self._pace_anchor_event = _record_cuda_timing_event(getattr(self.pipeline, "device", None)) if record_anchor else None
         self._pace_pending_event = None
-        self._pace_pending_layers = 0
-        self._pace_layers_accum = 0
+        self._pace_pending_layers = self._pace_layers_accum = 0
+
+    def _mark_sync_checkpoint(self, now_s: float, *, true_sync: bool = True) -> None:
+        self._last_sync_s = now_s
+        self._queued_gpu_ms = 0.0
+        self._layers_since_sync = 0
+        self._last_sync_is_true_sync = true_sync
 
     def reset_telemetry(self, *, preserve_layer_calibration: bool = False) -> None:
-        self.yield_count = 0
-        self.ar_steps_executed = 0
+        self.yield_count = self.ar_steps_executed = self.batched_ar_yields = self.max_microbatch_size = 0
         self.ar_compute_total_ms = 0.0
-        self.batched_ar_yields = 0
-        self.max_microbatch_size = 0
-        self.ar_batch_width_step_counts = {}
-        self._primary_branches = 1
-        self._last_num_branches = None
-        self._cfg_layer_samples = 0
-        self._nocfg_layer_samples = 0
+        self.ar_batch_width_step_counts, self.step_times_ms = {}, []
+        self._primary_branches, self._last_num_branches = 1, None
+        self._cfg_layer_samples = self._nocfg_layer_samples = 0
         if not preserve_layer_calibration:
-            self.layer_times_ms = []
-            self._layer_calibrated = False
-            self._ema_layer_ms_by_branches = {}
-        self.step_times_ms = []
+            self.layer_times_ms, self._layer_calibrated, self._ema_layer_ms_by_branches = [], False, {}
         self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
         self.active_ar_tasks.clear()
         self.completed_ar_tasks.clear()
         self._pending_arrivals.clear()
-        self._layers_since_sync = 0
-        self._last_sync_is_true_sync = True
+        self._layers_since_sync, self._last_sync_is_true_sync = 0, True
         self._reset_pacing(record_anchor=False)
-
-    @property
-    def ema_layer_ms_nocfg(self) -> float | None:
-        if self._primary_branches >= 2 and 1 in self._ema_layer_ms_by_branches:
-            return float(self._ema_layer_ms_by_branches[1])
-        return None
 
     def _active_layer_ema_ms(self, num_branches: int) -> float:
         nb = max(1, int(num_branches))
@@ -344,8 +292,7 @@ class UnifiedPreemptiveScheduler:
             return
         nb = max(1, int(num_branches))
         if nb >= self._primary_branches:
-            if nb > self._primary_branches:
-                self._primary_branches = nb
+            self._primary_branches = nb
             self._lib.ms_edf_record_layer(ctypes.c_void_p(self._edf_handle), ctypes.c_double(obs_ms))
             self._ema_layer_ms_by_branches[nb] = float(self.ema_layer_ms)
             self._cfg_layer_samples += 1
@@ -355,47 +302,32 @@ class UnifiedPreemptiveScheduler:
             self._ema_layer_ms_by_branches[nb] = obs_ms if prev is None else (0.7 * prev + 0.3 * obs_ms)
             self._nocfg_layer_samples += 1
 
-    @property
-    def interceptor(self) -> BagelExecutionInterceptor:
-        return BagelExecutionInterceptor.for_pipeline(self.pipeline)
-
     def begin_session_clock(self) -> float:
         now = time.perf_counter()
         self._run_t0_s = now
-        self._last_sync_s = now
-        self._queued_gpu_ms = 0.0
-        self._layers_since_sync = 0
-        self._last_sync_is_true_sync = True
-        self._primary_branches = 1
-        self._last_num_branches = None
+        self._mark_sync_checkpoint(now, true_sync=True)
+        self._primary_branches, self._last_num_branches = 1, None
         self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
         streaming = False
         if self.pager is not None and getattr(self.pager, "vmm", None) is not None:
-            res_alpha_fn = getattr(self.pager, "resident_alpha", None)
-            if callable(res_alpha_fn):
-                # Minor tail evictions (alpha >= 0.70, e.g. 1-8 layers restoring asynchronously after
-                # Scoped VAE) are completely hidden behind Step 0's resident prefix layers; only
-                # enable conservative 24 ms H2D pacing when a deep cold prefix (< 70% resident) exists.
-                streaming = float(res_alpha_fn()) < 0.70
+            res_alpha = getattr(self.pager, "resident_alpha", None)
+            if callable(res_alpha):
+                streaming = float(res_alpha()) < 0.70
             elif callable(getattr(self.pager.vmm, "expert_resident_count", None)):
-                n_lyrs = max(1, int(self.pager.num_layers))
-                streaming = (int(self.pager.vmm.expert_resident_count(self.pager.expert_id)) / float(n_lyrs)) < 0.70
+                streaming = (int(self.pager.vmm.expert_resident_count(self.pager.expert_id)) / float(max(1, int(self.pager.num_layers)))) < 0.70
         self._step0_h2d_streaming = streaming
         self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
         return now
 
     def schedule_ar_arrival(self, offset_ms: float, task: ArDecodeTask) -> None:
-        """Register an AR decode task to arrive `offset_ms` after the mixed run starts."""
         self._pending_arrivals.append((float(offset_ms) / 1000.0, task))
         self._pending_arrivals.sort(key=lambda pair: pair[0])
 
     def admit_due_arrivals(self, now_s: float) -> int:
-        """Admit scheduled and externally polled AR arrivals due at or before `now_s`; return count admitted."""
         admitted = 0
         while self._pending_arrivals and (self._run_t0_s + self._pending_arrivals[0][0]) <= now_s:
             rel_s, task = self._pending_arrivals.pop(0)
-            task.arrival_time_s = self._run_t0_s + rel_s
-            task.last_step_time_s = task.arrival_time_s
+            task.arrival_time_s = task.last_step_time_s = self._run_t0_s + rel_s
             self.active_ar_tasks.append(task)
             admitted += 1
         if self.external_arrival_poll is not None and not self.in_ar_yield:
@@ -408,13 +340,7 @@ class UnifiedPreemptiveScheduler:
                 admitted += 1
         return admitted
 
-    def _earliest_deadline_s(self) -> float | None:
-        if not self.active_ar_tasks:
-            return None
-        return min(t.next_deadline_s() for t in self.active_ar_tasks)
-
     def compute_adaptive_chunk_layers(self, tpot_slo_ms: float | None = None) -> int:
-        """Analytical layer-chunk bound `k >= 1` evaluated directly by C++ `PreemptEdfController`."""
         ovr = -1.0 if tpot_slo_ms is None else float(tpot_slo_ms)
         return int(self._lib.ms_edf_adaptive_chunk_layers(ctypes.c_void_p(self._edf_handle), ctypes.c_double(ovr)))
 
@@ -422,14 +348,10 @@ class UnifiedPreemptiveScheduler:
         self.admit_due_arrivals(now_s)
         if not self.active_ar_tasks:
             return False
-        earliest = self._earliest_deadline_s()
-        assert earliest is not None
+        earliest = min(t.next_deadline_s() for t in self.active_ar_tasks)
         return bool(
             self._lib.ms_edf_should_yield(
-                ctypes.c_void_p(self._edf_handle),
-                ctypes.c_double(now_s),
-                ctypes.c_double(earliest),
-                ctypes.c_double(next_unit_ms),
+                ctypes.c_void_p(self._edf_handle), ctypes.c_double(now_s), ctypes.c_double(earliest), ctypes.c_double(next_unit_ms)
             )
         )
 
@@ -445,61 +367,61 @@ class UnifiedPreemptiveScheduler:
         else:
             self.active_ar_tasks.append(task)
 
+    def _record_ar_batch_stats(self, live_tasks: list[ArDecodeTask], batch_ms: float | None) -> int:
+        n_served = len(live_tasks)
+        for t in live_tasks:
+            if n_served > t.max_batch_width:
+                t.max_batch_width = n_served
+        if n_served > 1:
+            self.batched_ar_yields += 1
+        self.max_microbatch_size = max(self.max_microbatch_size, n_served)
+        self.ar_batch_width_step_counts[n_served] = self.ar_batch_width_step_counts.get(n_served, 0) + 1
+        self.ar_steps_executed += n_served
+        if batch_ms is not None:
+            self.ar_compute_total_ms += batch_ms
+            self._lib.ms_edf_record_ar_batch(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms))
+            self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
+        return n_served
+
     def _execute_packed_ar_tasks(self, live_tasks: list[ArDecodeTask], sync_gpu: bool = True) -> int:
         if not live_tasks:
             return 0
-        interceptor = BagelExecutionInterceptor.for_pipeline(self.pipeline)
+        ic = BagelExecutionInterceptor.for_pipeline(self.pipeline)
         if self.pager is not None:
-            interceptor.bind_pager(self.pager)
-
+            ic.bind_pager(self.pager)
         cur_tok_vals = [
-            task._curr_tok_int
-            if task._curr_tok_int is not None
-            else (
-                int(task.curr_tokens.reshape(-1)[0].item())
-                if hasattr(task.curr_tokens, "reshape")
-                else int(task.curr_tokens)
-            )
-            for task in live_tasks
+            t._curr_tok_int if t._curr_tok_int is not None else (int(t.curr_tokens.reshape(-1)[0].item()) if hasattr(t.curr_tokens, "reshape") else int(t.curr_tokens))
+            for t in live_tasks
         ]
-        prev_lens = [_peek_cache_seq_len(task.kv_cache) for task in live_tasks]
-
+        prev_lens = [_peek_cache_seq_len(t.kv_cache) for t in live_tasks]
         t0 = time.perf_counter()
         with self.ar_yield_guard():
+            def _call_batch():
+                return ic.forward_ar_step_batch([t.curr_tokens for t in live_tasks], [t.pos_ids for t in live_tasks], [t.kv_cache for t in live_tasks])
+
             try:
-                next_tokens, updated_caches = interceptor.forward_ar_step_batch(
-                    [t.curr_tokens for t in live_tasks],
-                    [t.pos_ids for t in live_tasks],
-                    [t.kv_cache for t in live_tasks],
-                )
+                next_tokens, updated_caches = _call_batch()
             except BaseException as exc:
-                for task, plen in zip(live_tasks, prev_lens):
-                    _rollback_cache_seq_len(task.kv_cache, plen)
+                for t, plen in zip(live_tasks, prev_lens):
+                    _rollback_cache_seq_len(t.kv_cache, plen)
                 if _is_oom_err(exc) and self.on_oom_reclaim is not None and self.on_oom_reclaim(live_tasks) > 0:
-                    for task in live_tasks:
-                        if callable(getattr(task.kv_cache, "set_fast_ar_mode", None)):
-                            task.kv_cache.set_fast_ar_mode(True, reserve_tokens=max(16, task.max_tokens + 4))
+                    for t in live_tasks:
+                        if callable(getattr(t.kv_cache, "set_fast_ar_mode", None)):
+                            t.kv_cache.set_fast_ar_mode(True, reserve_tokens=max(16, t.max_tokens + 4))
                     try:
-                        next_tokens, updated_caches = interceptor.forward_ar_step_batch(
-                            [t.curr_tokens for t in live_tasks],
-                            [t.pos_ids for t in live_tasks],
-                            [t.kv_cache for t in live_tasks],
-                        )
+                        next_tokens, updated_caches = _call_batch()
                     except BaseException:
-                        for task, plen in zip(live_tasks, prev_lens):
-                            _rollback_cache_seq_len(task.kv_cache, plen)
+                        for t, plen in zip(live_tasks, prev_lens):
+                            _rollback_cache_seq_len(t.kv_cache, plen)
                         raise
                 else:
                     raise
 
-            # Single compact D2H copy of [B] int64 token IDs also synchronizes stream completion cleanly.
-            raw_tok_iter = next_tokens.detach().cpu().tolist() if hasattr(next_tokens, "detach") else list(next_tokens)
-            next_ids = [int(x) for x in raw_tok_iter]
+            raw_iter = next_tokens.detach().cpu().tolist() if hasattr(next_tokens, "detach") else list(next_tokens)
+            next_ids = [int(x) for x in raw_iter]
             if sync_gpu and not bool(getattr(next_tokens, "is_cuda", False)):
                 _sync_cuda_if_present(getattr(self.pipeline, "device", None))
             now_s = time.perf_counter()
-            batch_ms = (now_s - t0) * 1000.0
-
             for idx, task in enumerate(live_tasks):
                 nxt_id = next_ids[idx]
                 task.generated_token_ids.append(cur_tok_vals[idx])
@@ -509,81 +431,48 @@ class UnifiedPreemptiveScheduler:
                 task.pos_ids = task.pos_ids + 1
                 task.token_timestamps_s.append(now_s)
                 task.last_step_time_s = now_s
-                reached_len = len(task.generated_token_ids) >= task.max_tokens
-                hit_eos = task.end_token_id is not None and nxt_id == int(task.end_token_id)
-                if reached_len or hit_eos:
+                if len(task.generated_token_ids) >= task.max_tokens or (task.end_token_id is not None and nxt_id == int(task.end_token_id)):
                     task.finished = True
-
-            n_served = len(live_tasks)
-            for task in live_tasks:
-                if n_served > task.max_batch_width:
-                    task.max_batch_width = n_served
-            if n_served > 1:
-                self.batched_ar_yields += 1
-            self.max_microbatch_size = max(self.max_microbatch_size, n_served)
-            self.ar_batch_width_step_counts[n_served] = self.ar_batch_width_step_counts.get(n_served, 0) + 1
-            self.ar_steps_executed += n_served
-            self.ar_compute_total_ms += batch_ms
-            self._lib.ms_edf_record_ar_batch(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms))
-            self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
-            return n_served
+            return self._record_ar_batch_stats(live_tasks, (now_s - t0) * 1000.0)
 
     def _run_ar_microbatch(self, tasks: list[ArDecodeTask]) -> int:
-        """Advance a microbatch of active AR tasks in `[B, D]` packed GEMM yield windows."""
         live = [t for t in tasks if not t.finished]
         if not live:
             return 0
         if self._step_executor is not None:
-            n_served = len(live)
             for t in live:
-                if n_served > t.max_batch_width:
-                    t.max_batch_width = n_served
                 self._step_executor(t)
-            if n_served > 1:
-                self.batched_ar_yields += 1
-            self.max_microbatch_size = max(self.max_microbatch_size, n_served)
-            self.ar_batch_width_step_counts[n_served] = self.ar_batch_width_step_counts.get(n_served, 0) + 1
-            self.ar_steps_executed += n_served
-            return n_served
+            return self._record_ar_batch_stats(live, None)
         cap = max(1, self._max_microbatch_cap)
-        served_total = 0
-        for off in range(0, len(live), cap):
-            served_total += self._execute_packed_ar_tasks(live[off : off + cap], sync_gpu=True)
-        return served_total
+        return sum(self._execute_packed_ar_tasks(live[off : off + cap], sync_gpu=True) for off in range(0, len(live), cap))
 
-    def service_one_step_round(self) -> int:
-        """Serve one AR decode token across all active tasks at a DiT step boundary."""
-        self.admit_due_arrivals(time.perf_counter())
-        batch_len = len(self.active_ar_tasks)
-        if batch_len == 0:
-            return 0
-        batch: list[ArDecodeTask] = []
-        for _ in range(batch_len):
-            if not self.active_ar_tasks:
-                break
-            batch.append(self.active_ar_tasks.popleft())
+    def _finish_batch(self, batch: list[ArDecodeTask], *, count_yield: bool) -> int:
         served = self._run_ar_microbatch(batch)
         for task in batch:
             self._finalize_task_if_done(task)
         self.admit_due_arrivals(time.perf_counter())
-        if served > 0:
+        if count_yield and served > 0:
             self.yield_count += 1
         return served
 
+    def service_one_step_round(self) -> int:
+        self.admit_due_arrivals(time.perf_counter())
+        if not self.active_ar_tasks:
+            return 0
+        batch = [self.active_ar_tasks.popleft() for _ in range(len(self.active_ar_tasks))]
+        return self._finish_batch(batch, count_yield=True)
+
     def service_due_ar_tasks(self, force_all_urgent: bool = False) -> int:
-        """Execute urgent AR decode steps (EDF order, `[B, D]` microbatched) via C++ `PreemptEdfController`."""
         now_s = time.perf_counter()
         self.admit_due_arrivals(now_s)
         if not self.active_ar_tasks:
             return 0
-        tasks_snapshot = list(self.active_ar_tasks)
+        snap = list(self.active_ar_tasks)
         self.active_ar_tasks.clear()
-        n = len(tasks_snapshot)
-        dls = (ctypes.c_double * n)(*(t.next_deadline_s() for t in tasks_snapshot))
-        due_idx = (ctypes.c_size_t * n)()
-        def_idx = (ctypes.c_size_t * n)()
-        due_cnt = ctypes.c_size_t(0)
-        def_cnt = ctypes.c_size_t(0)
+        n = len(snap)
+        dls = (ctypes.c_double * n)(*(t.next_deadline_s() for t in snap))
+        due_idx, def_idx = (ctypes.c_size_t * n)(), (ctypes.c_size_t * n)()
+        due_cnt, def_cnt = ctypes.c_size_t(0), ctypes.c_size_t(0)
         self._lib.ms_edf_select_microbatch(
             ctypes.c_void_p(self._edf_handle),
             ctypes.c_double(now_s),
@@ -595,60 +484,49 @@ class UnifiedPreemptiveScheduler:
             def_idx,
             ctypes.byref(def_cnt),
         )
-        due = [tasks_snapshot[int(due_idx[i])] for i in range(int(due_cnt.value))]
         for i in range(int(def_cnt.value)):
-            self.active_ar_tasks.append(tasks_snapshot[int(def_idx[i])])
+            self.active_ar_tasks.append(snap[int(def_idx[i])])
+        return self._finish_batch([snap[int(due_idx[i])] for i in range(int(due_cnt.value))], count_yield=True)
 
-        served = self._run_ar_microbatch(due)
-        for task in due:
-            self._finalize_task_if_done(task)
-        self.admit_due_arrivals(time.perf_counter())
-        if served > 0:
-            self.yield_count += 1
-        return served
+    def _service_due_with_recheck(self, next_unit_ms: float) -> None:
+        self.service_due_ar_tasks(force_all_urgent=False)
+        if self.active_ar_tasks:
+            recheck_now = time.perf_counter()
+            min_slack_ms = min((t.next_deadline_s() - recheck_now) * 1000.0 for t in self.active_ar_tasks)
+            if min_slack_ms < 0.85 * self.tpot_slo_ms and self._should_yield_now(recheck_now, next_unit_ms=next_unit_ms):
+                self.service_due_ar_tasks(force_all_urgent=False)
+        self._mark_sync_checkpoint(time.perf_counter(), true_sync=True)
 
     def drain_remaining_ar_tasks(self) -> None:
-        """Finish any remaining or not-yet-arrived AR tasks after DiT completes via `[B, D]` packed GEMMs."""
         while self._pending_arrivals or self.active_ar_tasks:
             now_s = time.perf_counter()
             self.admit_due_arrivals(now_s)
             if not self.active_ar_tasks and self._pending_arrivals:
                 rel_s, task = self._pending_arrivals.pop(0)
-                task.arrival_time_s = max(now_s, self._run_t0_s + rel_s)
-                task.last_step_time_s = task.arrival_time_s
+                task.arrival_time_s = task.last_step_time_s = max(now_s, self._run_t0_s + rel_s)
                 self.active_ar_tasks.append(task)
             if self.active_ar_tasks:
                 batch = list(self.active_ar_tasks)
                 self.active_ar_tasks.clear()
-                self._run_ar_microbatch(batch)
-                for task in batch:
-                    self._finalize_task_if_done(task)
-                self.admit_due_arrivals(time.perf_counter())
+                self._finish_batch(batch, count_yield=False)
 
-    def on_gen_layer_complete(
-        self,
-        layer_idx: int,
-        num_layers: int,
-        t_layer_start_s: float,
-        *,
-        num_branches: int | None = None,
-    ) -> None:
-        """Invoked by `BagelExecutionInterceptor` after each `mode='gen'` decoder block."""
+    def _record_elapsed_layers_if_true_sync(self, now_s: float, branches: int) -> None:
+        if self._last_sync_is_true_sync and self._layers_since_sync > 0 and not self._step0_h2d_streaming and self._last_sync_s > 0.0:
+            self._record_layer_obs((now_s - self._last_sync_s) * 1000.0 / float(self._layers_since_sync), branches)
+
+    def on_gen_layer_complete(self, layer_idx: int, num_layers: int, t_layer_start_s: float, *, num_branches: int | None = None) -> None:
         dev = getattr(self.pipeline, "device", None)
-        eff_branches = max(1, int(num_branches)) if num_branches is not None else self._primary_branches
-        if eff_branches > self._primary_branches:
-            self._primary_branches = eff_branches
-        if self._last_num_branches is not None and eff_branches != self._last_num_branches:
-            # Never straddle a CFG -> non-CFG branch transition inside a single CUDA-event or sync timing span.
+        eff_b = max(1, int(num_branches)) if num_branches is not None else self._primary_branches
+        self._primary_branches = max(self._primary_branches, eff_b)
+        if self._last_num_branches is not None and eff_b != self._last_num_branches:
             self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
-            self._layers_since_sync = 0
-            self._last_sync_is_true_sync = False
-        self._last_num_branches = eff_branches
+            self._layers_since_sync, self._last_sync_is_true_sync = 0, False
+        self._last_num_branches = eff_b
 
         if (
             not self._layer_calibrated
             and not self._step0_h2d_streaming
-            and eff_branches >= self._primary_branches
+            and eff_b >= self._primary_branches
             and len(self.layer_times_ms) < num_layers
             and not self.active_ar_tasks
             and not self._pending_arrivals
@@ -657,175 +535,93 @@ class UnifiedPreemptiveScheduler:
             now_s = time.perf_counter()
             dt_l = (now_s - t_layer_start_s) * 1000.0
             self.layer_times_ms.append(dt_l)
-            self._record_layer_obs(dt_l, eff_branches)
+            self._record_layer_obs(dt_l, eff_b)
             if len(self.layer_times_ms) >= num_layers:
                 self._layer_calibrated = True
-            self._last_sync_s = now_s
-            self._queued_gpu_ms = 0.0
-            self._layers_since_sync = 0
-            self._last_sync_is_true_sync = True
+            self._mark_sync_checkpoint(now_s, true_sync=True)
             self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
             return
 
-        cur_ema_layer_ms = self._active_layer_ema_ms(eff_branches)
-        eff_layer_ms = max(cur_ema_layer_ms, 24.0) if self._step0_h2d_streaming else cur_ema_layer_ms
-        self._queued_gpu_ms += eff_layer_ms
+        cur_ema = self._active_layer_ema_ms(eff_b)
+        eff_ms = max(cur_ema, 24.0) if self._step0_h2d_streaming else cur_ema
+        self._queued_gpu_ms += eff_ms
         self._layers_since_sync += 1
         self._pace_layers_accum += 1
-        est_gpu_s = max(time.perf_counter(), self._last_sync_s + self._queued_gpu_ms / 1000.0)
-        should_yield = self._should_yield_now(est_gpu_s, next_unit_ms=eff_layer_ms)
+        should_yield = self._should_yield_now(max(time.perf_counter(), self._last_sync_s + self._queued_gpu_ms / 1000.0), next_unit_ms=eff_ms)
 
-        # Bubble-free 1-chunk CUDA Event pacing in `layer_chunk` mode: keep at most 1 chunk (~38 ms)
-        # ahead in the GPU stream while waiting on the previous chunk's completion event so uncontended
-        # DiT steps never run 10+ seconds ahead of CPU arrival polling (bounds AR TTFT < 100 ms with 0 GPU bubble).
         if not should_yield and self.mode == "layer_chunk" and not self.active_ar_tasks:
-            pace_chunk = max(1, min(4, int(round(38.0 / max(1.0, cur_ema_layer_ms)))))
+            pace_chunk = max(1, min(4, int(round(38.0 / max(1.0, cur_ema)))))
             if self._pace_layers_accum >= pace_chunk:
                 ev_cur = _record_cuda_timing_event(dev)
                 if ev_cur is not None:
                     if self._pace_pending_event is not None:
                         self._pace_pending_event.synchronize()
-                        if (
-                            not self._step0_h2d_streaming
-                            and self._pace_anchor_event is not None
-                            and self._pace_pending_layers > 0
-                        ):
+                        if not self._step0_h2d_streaming and self._pace_anchor_event is not None and self._pace_pending_layers > 0:
                             try:
-                                obs_l = float(
-                                    self._pace_anchor_event.elapsed_time(self._pace_pending_event)
-                                ) / float(self._pace_pending_layers)
+                                obs_l = float(self._pace_anchor_event.elapsed_time(self._pace_pending_event)) / float(self._pace_pending_layers)
                             except Exception:
                                 obs_l = 0.0
-                            self._record_layer_obs(obs_l, eff_branches)
-                        self._pace_anchor_event = self._pace_pending_event
-                        self._pace_pending_event = ev_cur
-                        self._pace_pending_layers = self._pace_layers_accum
-                        self._pace_layers_accum = 0
+                            self._record_layer_obs(obs_l, eff_b)
+                        self._pace_anchor_event, self._pace_pending_event = self._pace_pending_event, ev_cur
+                        self._pace_pending_layers, self._pace_layers_accum = self._pace_layers_accum, 0
                         now_p = time.perf_counter()
                         self._last_sync_s = now_p
-                        self._queued_gpu_ms = float(self._pace_pending_layers) * eff_layer_ms
-                        self._layers_since_sync = self._pace_pending_layers
-                        self._last_sync_is_true_sync = False
-                        should_yield = self._should_yield_now(
-                            now_p + self._queued_gpu_ms / 1000.0,
-                            next_unit_ms=eff_layer_ms,
-                        )
+                        self._queued_gpu_ms = float(self._pace_pending_layers) * eff_ms
+                        self._layers_since_sync, self._last_sync_is_true_sync = self._pace_pending_layers, False
+                        should_yield = self._should_yield_now(now_p + self._queued_gpu_ms / 1000.0, next_unit_ms=eff_ms)
                     else:
                         if self._pace_anchor_event is None:
                             self._pace_anchor_event = ev_cur
-                        self._pace_pending_event = ev_cur
-                        self._pace_pending_layers = self._pace_layers_accum
-                        self._pace_layers_accum = 0
+                        self._pace_pending_event, self._pace_pending_layers, self._pace_layers_accum = ev_cur, self._pace_layers_accum, 0
 
         if should_yield:
             _sync_cuda_if_present(dev)
             real_now = time.perf_counter()
-            if (
-                self._last_sync_is_true_sync
-                and self._layers_since_sync > 0
-                and not self._step0_h2d_streaming
-                and self._last_sync_s > 0.0
-            ):
-                obs_layer_ms = (real_now - self._last_sync_s) * 1000.0 / float(self._layers_since_sync)
-                self._record_layer_obs(obs_layer_ms, eff_branches)
-            self._last_sync_s = real_now
-            self._queued_gpu_ms = 0.0
-            self._layers_since_sync = 0
-            self._last_sync_is_true_sync = True
+            self._record_elapsed_layers_if_true_sync(real_now, eff_b)
+            self._mark_sync_checkpoint(real_now, true_sync=True)
             self._reset_pacing(record_anchor=False)
             self.admit_due_arrivals(real_now)
             if self.active_ar_tasks:
-                self.service_due_ar_tasks(force_all_urgent=False)
-                # Bounded 1x immediate post-admit re-check: if a new AR arrival just finished text prefill
-                # during `service_due_ar_tasks` and tightened earliest deadline below 1 DiT layer (strictly
-                # below 0.85*tpot_slo_ms so freshly-stepped 1024^2 tasks don't trigger redundant double-steps),
-                # pack and service it once before resuming DiT.
-                if self.active_ar_tasks:
-                    recheck_now = time.perf_counter()
-                    min_slack_ms = min((t.next_deadline_s() - recheck_now) * 1000.0 for t in self.active_ar_tasks)
-                    if min_slack_ms < 0.85 * self.tpot_slo_ms and self._should_yield_now(
-                        recheck_now, next_unit_ms=eff_layer_ms
-                    ):
-                        self.service_due_ar_tasks(force_all_urgent=False)
-                self._last_sync_s = time.perf_counter()
-                self._queued_gpu_ms = 0.0
-                self._layers_since_sync = 0
-                self._last_sync_is_true_sync = True
+                self._service_due_with_recheck(eff_ms)
             self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
 
     def on_dit_step_complete(self, step_start_s: float, ar_compute_before_ms: float) -> None:
-        """Invoked by `BagelExecutionInterceptor` after each `bagel.forward` denoising step."""
         dev = getattr(self.pipeline, "device", None)
-        step_branches = self._last_num_branches if self._last_num_branches is not None else self._primary_branches
+        step_b = self._last_num_branches if self._last_num_branches is not None else self._primary_branches
         if self.mode in ("step_preemptive", "layer_chunk"):
             self.admit_due_arrivals(time.perf_counter())
-            need_sync = bool(
-                self.active_ar_tasks
-                or self._pending_arrivals
-                or self._step0_h2d_streaming
-                or len(self.step_times_ms) < 2
-            )
-            if not need_sync:
+            if not (self.active_ar_tasks or self._pending_arrivals or self._step0_h2d_streaming or len(self.step_times_ms) < 2):
                 now_s = time.perf_counter()
                 self._step0_h2d_streaming = False
                 if self.mode != "layer_chunk":
-                    self._last_sync_s = now_s
-                    self._queued_gpu_ms = 0.0
-                    self._layers_since_sync = 0
-                    self._last_sync_is_true_sync = False
-                pure_step_ms = (now_s - step_start_s) * 1000.0 - (self.ar_compute_total_ms - ar_compute_before_ms)
-                self.step_times_ms.append(pure_step_ms)
+                    self._mark_sync_checkpoint(now_s, true_sync=False)
+                self.step_times_ms.append((now_s - step_start_s) * 1000.0 - (self.ar_compute_total_ms - ar_compute_before_ms))
                 return
 
         _sync_cuda_if_present(dev)
         now_s = time.perf_counter()
-        if (
-            self._last_sync_is_true_sync
-            and self._layers_since_sync > 0
-            and not self._step0_h2d_streaming
-            and self._last_sync_s > 0.0
-        ):
-            obs_layer_ms = (now_s - self._last_sync_s) * 1000.0 / float(self._layers_since_sync)
-            self._record_layer_obs(obs_layer_ms, step_branches)
-        self._last_sync_s = now_s
-        self._queued_gpu_ms = 0.0
-        self._layers_since_sync = 0
-        self._last_sync_is_true_sync = True
+        self._record_elapsed_layers_if_true_sync(now_s, step_b)
+        self._mark_sync_checkpoint(now_s, true_sync=True)
         self._reset_pacing(record_anchor=False)
         self._step0_h2d_streaming = False
-        pure_step_ms = (now_s - step_start_s) * 1000.0 - (self.ar_compute_total_ms - ar_compute_before_ms)
-        self.step_times_ms.append(pure_step_ms)
+        self.step_times_ms.append((now_s - step_start_s) * 1000.0 - (self.ar_compute_total_ms - ar_compute_before_ms))
 
         if self.mode in ("step_preemptive", "layer_chunk"):
             self.admit_due_arrivals(now_s)
             if self.active_ar_tasks:
                 if self.mode == "step_preemptive":
                     self.service_one_step_round()
-                    self._last_sync_s = time.perf_counter()
-                    self._queued_gpu_ms = 0.0
-                    self._layers_since_sync = 0
-                    self._last_sync_is_true_sync = True
-                elif self._should_yield_now(now_s, next_unit_ms=1.6 * self._active_layer_ema_ms(step_branches)):
-                    self.service_due_ar_tasks(force_all_urgent=False)
-                    if self.active_ar_tasks:
-                        recheck_now = time.perf_counter()
-                        min_slack_ms = min((t.next_deadline_s() - recheck_now) * 1000.0 for t in self.active_ar_tasks)
-                        if min_slack_ms < 0.85 * self.tpot_slo_ms and self._should_yield_now(
-                            recheck_now, next_unit_ms=1.6 * self._active_layer_ema_ms(step_branches)
-                        ):
-                            self.service_due_ar_tasks(force_all_urgent=False)
-                    self._last_sync_s = time.perf_counter()
-                    self._queued_gpu_ms = 0.0
-                    self._layers_since_sync = 0
-                    self._last_sync_is_true_sync = True
+                    self._mark_sync_checkpoint(time.perf_counter(), true_sync=True)
+                elif self._should_yield_now(now_s, next_unit_ms=1.6 * self._active_layer_ema_ms(step_b)):
+                    self._service_due_with_recheck(1.6 * self._active_layer_ema_ms(step_b))
         self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
 
     @contextmanager
     def run_session(self):
-        interceptor = BagelExecutionInterceptor.for_pipeline(self.pipeline)
+        ic = BagelExecutionInterceptor.for_pipeline(self.pipeline)
         if self.pager is not None:
-            interceptor.bind_pager(self.pager)
-        with interceptor.generation_session(scheduler=self):
+            ic.bind_pager(self.pager)
+        with ic.generation_session(scheduler=self):
             yield self
 
 
@@ -854,35 +650,25 @@ class PreemptionSession:
         init_ar_step_ms: float | None = None,
     ) -> None:
         self.scheduler = scheduler
-        self._poll_cmds = poll_cmds
-        self._admit_cmd = admit_cmd
-        self._on_complete = on_complete
-        self._on_abort = on_abort
-        self._on_abort_deferred = on_abort_deferred
-        self._on_abort_cmd = on_abort_cmd
+        self._poll_cmds, self._admit_cmd, self._on_complete = poll_cmds, admit_cmd, on_complete
+        self._on_abort, self._on_abort_deferred, self._on_abort_cmd = on_abort, on_abort_deferred, on_abort_cmd
         self._on_oom_reclaim = on_oom_reclaim
         self._is_heavy_cmd = is_heavy_cmd or (lambda cmd: bool(cmd.get("image_paths") or cmd.get("use_prev_image")))
-        self._can_poll_cmds = can_poll_cmds
-        self._can_admit_cmd = can_admit_cmd
+        self._can_poll_cmds, self._can_admit_cmd = can_poll_cmds, can_admit_cmd
         self._enforce_admit_gate_on_drain = bool(enforce_admit_gate_on_drain)
-        self._should_defer_admit_oom = should_defer_admit_oom
-        self._drain_context_factory = drain_context_factory
-        self._init_layer_ms = init_layer_ms
-        self._preserve_layer_calibration = bool(preserve_layer_calibration)
-        self._init_ar_step_ms = init_ar_step_ms
+        self._should_defer_admit_oom, self._drain_context_factory = should_defer_admit_oom, drain_context_factory
+        self._init_layer_ms, self._preserve_layer_calibration, self._init_ar_step_ms = init_layer_ms, bool(preserve_layer_calibration), init_ar_step_ms
 
         self._inflight: dict[int, Any] = {}
         self._deferred_cmds: list[dict[str, Any]] = []
         self._deferred_since_s: dict[int, float] = {}
         self.rejected_cmds: list[dict[str, Any]] = []
-        self._draining: bool = False
+        self._draining = False
         self._prev_oom_reclaim: Any = None
 
     @property
     def calibrated_layer_ms(self) -> float | None:
-        if self.scheduler is not None and (
-            self.scheduler.layer_calibrated or self.scheduler._cfg_layer_samples >= 4
-        ):
+        if self.scheduler is not None and (self.scheduler.layer_calibrated or self.scheduler._cfg_layer_samples >= 4):
             return float(self.scheduler.ema_layer_ms)
         return None
 
@@ -899,12 +685,8 @@ class PreemptionSession:
     def _poll_external(self, now_s: float) -> list[ArDecodeTask]:
         if self.scheduler is None or self._admit_cmd is None:
             return []
-        allow_poll_new = (
-            self._poll_cmds is not None
-            and (
-                (not self._draining and (self._can_poll_cmds is None or self._can_poll_cmds()))
-                or (self._draining and self._can_poll_cmds is None)
-            )
+        allow_poll_new = self._poll_cmds is not None and (
+            (not self._draining and (self._can_poll_cmds is None or self._can_poll_cmds())) or (self._draining and self._can_poll_cmds is None)
         )
         if not allow_poll_new and not self._deferred_cmds:
             return []
@@ -920,57 +702,25 @@ class PreemptionSession:
         existing_active = list(self.scheduler.active_ar_tasks)
         has_live_ar = bool(existing_active)
         min_dl_s = min((t.next_deadline_s() for t in existing_active), default=0.0)
-        tight_thresh_ms = min(
-            float(self.scheduler.ema_ar_step_ms) + float(self.scheduler.guard_ms) + 28.0,
-            0.90 * float(self.scheduler.tpot_slo_ms),
-        )
-        # Writer-starvation-free barrier for heavy AR turns (image VQA / swapped KV): if a deferred
-        # heavy command has waited >= 400 ms while light AR turns keep arriving, stop letting new
-        # light ARs bypass it so the current active batch finishes cleanly (preserving 100% TPOT)
-        # and the waiting heavy AR enters immediately instead of starving until DiT drain().
-        heavy_waiting_aged = any(
-            self._is_heavy_cmd(m) and ((now_s - self._deferred_since_s.get(id(m), now_s)) >= 0.40)
-            for m in incoming
-        )
+        tight_thresh_ms = min(float(self.scheduler.ema_ar_step_ms) + float(self.scheduler.guard_ms) + 28.0, 0.90 * float(self.scheduler.tpot_slo_ms))
+        heavy_aged = [m for m in incoming if self._is_heavy_cmd(m) and ((now_s - self._deferred_since_s.get(id(m), now_s)) >= 0.40)]
+        heavy_waiting_aged = bool(heavy_aged)
         if heavy_waiting_aged and not has_live_ar:
-            aged_heavy = [
-                m
-                for m in incoming
-                if self._is_heavy_cmd(m) and ((now_s - self._deferred_since_s.get(id(m), now_s)) >= 0.40)
-            ]
-            aged_ids = {id(m) for m in aged_heavy}
-            incoming = aged_heavy + [m for m in incoming if id(m) not in aged_ids]
+            aged_ids = {id(m) for m in heavy_aged}
+            incoming = heavy_aged + [m for m in incoming if id(m) not in aged_ids]
 
         tasks: list[ArDecodeTask] = []
         admitted_while_active = 0
-        for idx, ar_msg in enumerate(incoming):
-            if (
-                (not self._draining or self._enforce_admit_gate_on_drain)
-                and self._can_admit_cmd is not None
-                and (not self._can_admit_cmd(ar_msg))
-            ):
-                # Leave command un-acked so WorkerRuntime re-queues it immediately after EXEC_DIT ACKs,
-                # preserving the enclosing DiT turn's SLO / strict VMM headroom without aborting the AR turn.
+        for ar_msg in incoming:
+            if (not self._draining or self._enforce_admit_gate_on_drain) and self._can_admit_cmd is not None and (not self._can_admit_cmd(ar_msg)):
                 self._deferred_since_s.pop(id(ar_msg), None)
                 self.rejected_cmds.append(ar_msg)
                 continue
             is_heavy = bool(self._is_heavy_cmd(ar_msg))
             cur_now = time.perf_counter() if admitted_while_active > 0 else now_s
             if has_live_ar:
-                if existing_active:
-                    earliest_slack_ms = (min_dl_s - cur_now) * 1000.0
-                    tight_active_slack = earliest_slack_ms < tight_thresh_ms
-                else:
-                    tight_active_slack = False
-                # Never stall an active AR stream's TPOT clock with a heavy ViT/swap prefill,
-                # >1 light prefill per yield boundary, a tight active deadline, or by bypassing
-                # an aged waiting heavy AR turn.
-                if (
-                    is_heavy
-                    or tight_active_slack
-                    or admitted_while_active >= 1
-                    or (heavy_waiting_aged and (not is_heavy))
-                ):
+                tight_active_slack = bool(existing_active) and (((min_dl_s - cur_now) * 1000.0) < tight_thresh_ms)
+                if is_heavy or tight_active_slack or admitted_while_active >= 1 or (heavy_waiting_aged and not is_heavy):
                     self._deferred_since_s.setdefault(id(ar_msg), cur_now)
                     self._deferred_cmds.append(ar_msg)
                     continue
@@ -993,20 +743,11 @@ class PreemptionSession:
                         except BaseException as retry_exc:
                             exc = retry_exc
                 if not recovered:
-                    if (
-                        self._should_defer_admit_oom is not None
-                        and _is_oom_err(exc)
-                        and self._should_defer_admit_oom(ar_msg, exc)
-                    ):
-                        # Defense-in-depth: defer un-admitted AR command (0 tokens emitted) to
-                        # `rejected_cmds` so `WorkerRuntime` re-queues it right after `EXEC_DIT`
-                        # unpins `moe_gen` and the enclosing DiT KV instead of killing the session.
+                    if self._should_defer_admit_oom is not None and _is_oom_err(exc) and self._should_defer_admit_oom(ar_msg, exc):
                         self._deferred_since_s.pop(id(ar_msg), None)
                         self.rejected_cmds.append(ar_msg)
-                        continue
-                    # Isolate admission failure strictly to this single AR command so the enclosing
-                    # DiT turn and all sibling polled commands (`incoming[idx+1:]`) are never orphaned.
-                    self._emit_cmd_abort(ar_msg, exc)
+                    else:
+                        self._emit_cmd_abort(ar_msg, exc)
                     continue
             self._inflight[id(task)] = handle
             tasks.append(task)
@@ -1025,12 +766,10 @@ class PreemptionSession:
                 self._on_complete(task, handle)
 
     def drain(self, *, stop_polling_after: bool = False) -> None:
-        """Drain all active and deferred mid-DiT AR tasks cleanly and emit completion callbacks."""
         if self.scheduler is None:
             return
         self.flush_completed()
-        ctx_factory = self._drain_context_factory or nullcontext
-        prev_draining = self._draining
+        ctx_factory, prev_draining = (self._drain_context_factory or nullcontext), self._draining
         self._draining = True
         try:
             while self._deferred_cmds or self.scheduler.active_ar_tasks:
@@ -1047,21 +786,17 @@ class PreemptionSession:
             self.scheduler.external_arrival_poll = None
 
     def abort_all(self, exc: BaseException | None = None) -> None:
-        """Abort any uncompleted inflight or deferred AR commands cleanly."""
         if self._inflight:
             handles = list(self._inflight.values())
             self._inflight.clear()
             if self._on_abort is not None:
                 for handle in handles:
                     self._on_abort(handle, exc)
-        if self._deferred_cmds:
-            deferred = list(self._deferred_cmds)
-            self._deferred_cmds.clear()
-            self._deferred_since_s.clear()
-            for cmd in deferred:
-                self._emit_cmd_abort(cmd, exc)
-        else:
-            self._deferred_since_s.clear()
+        deferred = list(self._deferred_cmds)
+        self._deferred_cmds.clear()
+        self._deferred_since_s.clear()
+        for cmd in deferred:
+            self._emit_cmd_abort(cmd, exc)
         if self.scheduler is not None:
             self.scheduler.active_ar_tasks.clear()
             self.scheduler.completed_ar_tasks.clear()
@@ -1085,12 +820,7 @@ class PreemptionSession:
         if self.scheduler is None:
             return
         try:
-            if (
-                self._inflight
-                or self._deferred_cmds
-                or self.scheduler.active_ar_tasks
-                or self.scheduler.completed_ar_tasks
-            ):
+            if self._inflight or self._deferred_cmds or self.scheduler.active_ar_tasks or self.scheduler.completed_ar_tasks:
                 try:
                     self.drain(stop_polling_after=True)
                 except Exception as ar_exc:

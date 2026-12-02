@@ -13,7 +13,6 @@ from morphserve._core import get_core_lib, last_error
 
 
 def find_free_tcp_port(host: str = "127.0.0.1") -> int:
-    """Bind an ephemeral TCP port on `host` and return the free port number."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind((str(host), 0))
         return int(sock.getsockname()[1])
@@ -25,8 +24,7 @@ def _nccl_hint_path(hint_lib_path: str | Path | None = None) -> bytes | None:
     try:
         import torch
 
-        torch_dir = os.path.dirname(torch.__file__)
-        cand = os.path.join(os.path.dirname(torch_dir), "nvidia", "nccl", "lib", "libnccl.so.2")
+        cand = os.path.join(os.path.dirname(os.path.dirname(torch.__file__)), "nvidia", "nccl", "lib", "libnccl.so.2")
         if os.path.exists(cand):
             return cand.encode("utf-8")
     except Exception:
@@ -35,11 +33,9 @@ def _nccl_hint_path(hint_lib_path: str | Path | None = None) -> bytes | None:
 
 
 def generate_nccl_unique_id(hint_lib_path: str | Path | None = None) -> bytes:
-    """Generate a 128-byte `ncclUniqueId` via C++17 `NcclPeerAdapter::generate_unique_id`."""
     L = get_core_lib()
     uid_arr = (ctypes.c_uint8 * 128)()
-    rc = int(L.ms_nccl_generate_uid(_nccl_hint_path(hint_lib_path), uid_arr))
-    if rc != 0:
+    if int(L.ms_nccl_generate_uid(_nccl_hint_path(hint_lib_path), uid_arr)) != 0:
         raise RuntimeError(f"ms_nccl_generate_uid failed: {last_error(L)}")
     return bytes(uid_arr)
 
@@ -54,10 +50,7 @@ class PeerByteTransport:
     def __init__(self, rank: int, world_size: int, handle: int, lib: ctypes.CDLL) -> None:
         if handle == 0:
             raise RuntimeError(f"{self._transport_kind} handle must be non-null")
-        self.rank = int(rank)
-        self.world_size = int(world_size)
-        self._lib = lib
-        self._handle = int(handle)
+        self.rank, self.world_size, self._lib, self._handle = int(rank), int(world_size), lib, int(handle)
 
     def __del__(self) -> None:
         try:
@@ -68,7 +61,7 @@ class PeerByteTransport:
     def __enter__(self) -> "PeerByteTransport":
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, *_exc: Any) -> None:
         self.close()
 
     def _ensure_open(self) -> int:
@@ -77,19 +70,10 @@ class PeerByteTransport:
             raise self._send_error_cls(f"{self._transport_kind} transport is closed")
         return h
 
-    def _send_ptr(
-        self,
-        src_ptr: int,
-        nbytes: int,
-        dst_rank: int,
-        *,
-        cuda_stream: int = 0,
-        sync_stream: bool = True,
-    ) -> float:
-        h = self._ensure_open()
+    def _send_ptr(self, src_ptr: int, nbytes: int, dst_rank: int, *, cuda_stream: int = 0, sync_stream: bool = True) -> float:
         elapsed = float(
             self._lib.ms_transport_send(
-                ctypes.c_void_p(h),
+                ctypes.c_void_p(self._ensure_open()),
                 ctypes.c_void_p(int(src_ptr)),
                 ctypes.c_size_t(int(nbytes)),
                 ctypes.c_int(int(dst_rank)),
@@ -98,26 +82,14 @@ class PeerByteTransport:
             )
         )
         if elapsed < 0.0:
-            raise self._send_error_cls(
-                f"ms_transport_send({self._transport_kind}) failed: {last_error(self._lib)}"
-            )
+            raise self._send_error_cls(f"ms_transport_send({self._transport_kind}) failed: {last_error(self._lib)}")
         return round(elapsed, 3)
 
-    def _recv_ptr(
-        self,
-        dst_ptr: int,
-        nbytes: int,
-        src_rank: int,
-        *,
-        cuda_stream: int = 0,
-        sync_stream: bool = True,
-    ) -> tuple[int, float]:
-        h = self._ensure_open()
-        actual = ctypes.c_size_t(0)
-        elapsed = ctypes.c_double(0.0)
+    def _recv_ptr(self, dst_ptr: int, nbytes: int, src_rank: int, *, cuda_stream: int = 0, sync_stream: bool = True) -> tuple[int, float]:
+        actual, elapsed = ctypes.c_size_t(0), ctypes.c_double(0.0)
         rc = int(
             self._lib.ms_transport_recv(
-                ctypes.c_void_p(h),
+                ctypes.c_void_p(self._ensure_open()),
                 ctypes.c_void_p(int(dst_ptr)),
                 ctypes.c_size_t(int(nbytes)),
                 ctypes.c_int(int(src_rank)),
@@ -128,55 +100,25 @@ class PeerByteTransport:
             )
         )
         if rc != 0:
-            raise self._recv_error_cls(
-                f"ms_transport_recv({self._transport_kind}) failed: {last_error(self._lib)}"
-            )
+            raise self._recv_error_cls(f"ms_transport_recv({self._transport_kind}) failed: {last_error(self._lib)}")
         return int(actual.value), round(float(elapsed.value), 3)
 
     def alloc_recv_u8(self, nbytes: int) -> Any:
         return bytearray(max(0, int(nbytes)))
 
-    def send_u8(
-        self,
-        payload: Any,
-        dst_rank: int,
-        sync_stream: bool = True,
-        *,
-        ready_event: Any = None,
-        cuda_stream: int | None = None,
-    ) -> float:
+    def send_u8(self, payload: Any, dst_rank: int, sync_stream: bool = True, *, ready_event: Any = None, cuda_stream: int | None = None) -> float:
         del ready_event
         raw = bytes(payload)
         buf = ctypes.create_string_buffer(raw, len(raw)) if raw else None
-        src_ptr = ctypes.addressof(buf) if buf is not None else 0
-        return self._send_ptr(
-            src_ptr,
-            len(raw),
-            int(dst_rank),
-            cuda_stream=int(cuda_stream or 0),
-            sync_stream=sync_stream,
-        )
+        return self._send_ptr(ctypes.addressof(buf) if buf is not None else 0, len(raw), int(dst_rank), cuda_stream=int(cuda_stream or 0), sync_stream=sync_stream)
 
     def recv_u8(
-        self,
-        nbytes: int,
-        src_rank: int,
-        sync_stream: bool = True,
-        *,
-        out_tensor: Any = None,
-        ready_event: Any = None,
-        cuda_stream: int | None = None,
+        self, nbytes: int, src_rank: int, sync_stream: bool = True, *, out_tensor: Any = None, ready_event: Any = None, cuda_stream: int | None = None
     ) -> tuple[Any, float]:
+        del ready_event
         nb = max(0, int(nbytes))
         c_buf = (ctypes.c_uint8 * max(1, nb))()
-        dst_ptr = ctypes.addressof(c_buf) if nb > 0 else 0
-        actual, elapsed_ms = self._recv_ptr(
-            dst_ptr,
-            nb,
-            int(src_rank),
-            cuda_stream=int(cuda_stream or 0),
-            sync_stream=sync_stream,
-        )
+        actual, elapsed_ms = self._recv_ptr(ctypes.addressof(c_buf) if nb > 0 else 0, nb, int(src_rank), cuda_stream=int(cuda_stream or 0), sync_stream=sync_stream)
         got = min(nb, actual)
         sliced = ctypes.string_at(ctypes.addressof(c_buf), got) if got > 0 else b""
         if isinstance(out_tensor, (bytearray, memoryview)):
@@ -198,18 +140,8 @@ class NcclPeerAdapter(PeerByteTransport):
     """Multi-rank NCCL P2P byte communicator backed by C++17 `NcclPeerAdapter` & its internal CUDA transfer stream."""
 
     _transport_kind = "nccl"
-    _send_error_cls = RuntimeError
-    _recv_error_cls = RuntimeError
 
-    def __init__(
-        self,
-        rank: int,
-        world_size: int,
-        uid_bytes: bytes,
-        device_index: int,
-        *,
-        hint_lib_path: str | Path | None = None,
-    ) -> None:
+    def __init__(self, rank: int, world_size: int, uid_bytes: bytes, device_index: int, *, hint_lib_path: str | Path | None = None) -> None:
         import torch
 
         if len(uid_bytes) != 128:
@@ -217,19 +149,9 @@ class NcclPeerAdapter(PeerByteTransport):
         self.device_index = int(device_index)
         self.device = torch.device(f"cuda:{self.device_index}")
         torch.cuda.set_device(self.device)
-
         L = get_core_lib()
         uid_arr = (ctypes.c_uint8 * 128).from_buffer_copy(uid_bytes)
-        h = int(
-            L.ms_nccl_create(
-                ctypes.c_int(int(rank)),
-                ctypes.c_int(int(world_size)),
-                uid_arr,
-                ctypes.c_int(self.device_index),
-                _nccl_hint_path(hint_lib_path),
-            )
-            or 0
-        )
+        h = int(L.ms_nccl_create(ctypes.c_int(int(rank)), ctypes.c_int(int(world_size)), uid_arr, ctypes.c_int(self.device_index), _nccl_hint_path(hint_lib_path)) or 0)
         if h == 0:
             raise RuntimeError(f"ms_nccl_create failed: {last_error(L)}")
         super().__init__(rank=rank, world_size=world_size, handle=h, lib=L)
@@ -244,19 +166,11 @@ class NcclPeerAdapter(PeerByteTransport):
         torch.cuda.set_device(self.device)
         return torch.empty((max(0, int(nbytes)),), dtype=torch.uint8, device=self.device)
 
-    def send_u8(
-        self,
-        tensor_u8: Any,
-        dst_rank: int,
-        sync_stream: bool = True,
-        *,
-        ready_event: Any = None,
-        cuda_stream: int | None = None,
-    ) -> float:
+    def send_u8(self, tensor_u8: Any, dst_rank: int, sync_stream: bool = True, *, ready_event: Any = None, cuda_stream: int | None = None) -> float:
         import torch
 
         torch.cuda.set_device(self.device)
-        nbytes = int(tensor_u8.numel()) * int(tensor_u8.element_size()) if hasattr(tensor_u8, "element_size") else int(tensor_u8.numel())
+        nbytes = int(tensor_u8.numel()) * (int(tensor_u8.element_size()) if hasattr(tensor_u8, "element_size") else 1)
         if nbytes <= 0:
             return 0.0
         stream_ptr = int(cuda_stream) if cuda_stream is not None else 0
@@ -264,24 +178,10 @@ class NcclPeerAdapter(PeerByteTransport):
             ready_event.synchronize()
         elif stream_ptr == 0 and getattr(tensor_u8, "is_cuda", False):
             torch.cuda.current_stream(self.device).synchronize()
-        # Passing `cuda_stream=0` uses C++ `NcclPeerAdapter::transfer_stream_` & `comm_mu_` directly.
-        return self._send_ptr(
-            int(tensor_u8.data_ptr()),
-            nbytes,
-            int(dst_rank),
-            cuda_stream=stream_ptr,
-            sync_stream=sync_stream,
-        )
+        return self._send_ptr(int(tensor_u8.data_ptr()), nbytes, int(dst_rank), cuda_stream=stream_ptr, sync_stream=sync_stream)
 
     def recv_u8(
-        self,
-        nbytes: int,
-        src_rank: int,
-        sync_stream: bool = True,
-        *,
-        out_tensor: Any = None,
-        ready_event: Any = None,
-        cuda_stream: int | None = None,
+        self, nbytes: int, src_rank: int, sync_stream: bool = True, *, out_tensor: Any = None, ready_event: Any = None, cuda_stream: int | None = None
     ) -> tuple[Any, float]:
         import torch
 
@@ -296,64 +196,27 @@ class NcclPeerAdapter(PeerByteTransport):
         if nb <= 0:
             return flat, 0.0
         stream_ptr = int(cuda_stream) if cuda_stream is not None else 0
-        # Ensure any prior default-stream kernel that previously owned `flat`'s recycled
-        # CUDACachingAllocator block has completed before `ncclRecv` writes on `transfer_stream_`.
         if ready_event is not None:
             ready_event.synchronize()
         elif stream_ptr == 0 and getattr(flat, "is_cuda", False):
             torch.cuda.default_stream(self.device).synchronize()
-        _, elapsed_ms = self._recv_ptr(
-            int(flat.data_ptr()),
-            nb,
-            int(src_rank),
-            cuda_stream=stream_ptr,
-            sync_stream=sync_stream,
-        )
+        _, elapsed_ms = self._recv_ptr(int(flat.data_ptr()), nb, int(src_rank), cuda_stream=stream_ptr, sync_stream=sync_stream)
         return flat, elapsed_ms
 
-    def send_tensor(
-        self,
-        tensor: Any,
-        dst_rank: int,
-        sync_stream: bool = True,
-        *,
-        ready_event: Any = None,
-        cuda_stream: int | None = None,
-    ) -> float:
+    def send_tensor(self, tensor: Any, dst_rank: int, sync_stream: bool = True, *, ready_event: Any = None, cuda_stream: int | None = None) -> float:
         import torch
 
-        t_c = tensor.to(self.device).contiguous()
-        flat_u8 = t_c.view(torch.uint8).reshape(-1)
-        return self.send_u8(
-            flat_u8,
-            dst_rank=dst_rank,
-            sync_stream=sync_stream,
-            ready_event=ready_event,
-            cuda_stream=cuda_stream,
-        )
+        flat_u8 = tensor.to(self.device).contiguous().view(torch.uint8).reshape(-1)
+        return self.send_u8(flat_u8, dst_rank=dst_rank, sync_stream=sync_stream, ready_event=ready_event, cuda_stream=cuda_stream)
 
-    def recv_tensor(
-        self,
-        shape: Sequence[int],
-        dtype: Any,
-        src_rank: int,
-        sync_stream: bool = True,
-        *,
-        cuda_stream: int | None = None,
-    ) -> tuple[Any, float]:
+    def recv_tensor(self, shape: Sequence[int], dtype: Any, src_rank: int, sync_stream: bool = True, *, cuda_stream: int | None = None) -> tuple[Any, float]:
         import torch
 
         out = torch.empty(tuple(int(d) for d in shape), dtype=dtype, device=self.device)
         nbytes = int(out.numel() * out.element_size())
         if nbytes <= 0:
             return out, 0.0
-        _, elapsed_ms = self.recv_u8(
-            nbytes,
-            src_rank=src_rank,
-            sync_stream=sync_stream,
-            out_tensor=out.view(torch.uint8).reshape(-1),
-            cuda_stream=cuda_stream,
-        )
+        _, elapsed_ms = self.recv_u8(nbytes, src_rank=src_rank, sync_stream=sync_stream, out_tensor=out.view(torch.uint8).reshape(-1), cuda_stream=cuda_stream)
         return out, elapsed_ms
 
 
@@ -370,14 +233,7 @@ class TcpPeerEndpoint(PeerByteTransport):
     def __init__(self, rank: int, world_size: int, bind_host: str = "127.0.0.1") -> None:
         self.bind_host = str(bind_host)
         L = get_core_lib()
-        h = int(
-            L.ms_tcp_create(
-                ctypes.c_int(int(rank)),
-                ctypes.c_int(int(world_size)),
-                self.bind_host.encode("utf-8"),
-            )
-            or 0
-        )
+        h = int(L.ms_tcp_create(ctypes.c_int(int(rank)), ctypes.c_int(int(world_size)), self.bind_host.encode("utf-8")) or 0)
         if h == 0:
             raise OSError(f"ms_tcp_create failed: {last_error(L)}")
         super().__init__(rank=rank, world_size=world_size, handle=h, lib=L)
@@ -387,17 +243,8 @@ class TcpPeerEndpoint(PeerByteTransport):
         h = self._ensure_open()
         for r, hp in directory.items():
             rk = int(r)
-            if rk != self.rank:
-                rc = int(
-                    self._lib.ms_tcp_set_peer(
-                        ctypes.c_void_p(h),
-                        ctypes.c_int(rk),
-                        str(hp[0]).encode("utf-8"),
-                        ctypes.c_int(int(hp[1])),
-                    )
-                )
-                if rc != 0:
-                    raise OSError(f"ms_tcp_set_peer({rk}) failed: {last_error(self._lib)}")
+            if rk != self.rank and int(self._lib.ms_tcp_set_peer(ctypes.c_void_p(h), ctypes.c_int(rk), str(hp[0]).encode("utf-8"), ctypes.c_int(int(hp[1])))) != 0:
+                raise OSError(f"ms_tcp_set_peer({rk}) failed: {last_error(self._lib)}")
 
 
 class TcpByteMesh:
@@ -413,7 +260,7 @@ class TcpByteMesh:
     def __enter__(self) -> "TcpByteMesh":
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, *_exc: Any) -> None:
         self.close()
 
     def endpoint_for(self, rank: int) -> TcpPeerEndpoint:
@@ -444,7 +291,7 @@ class InMemoryByteBus:
     def __enter__(self) -> "InMemoryByteBus":
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(self, *_exc: Any) -> None:
         self.close()
 
     def endpoint_for(self, rank: int) -> "InMemoryPeerMesh":
@@ -453,26 +300,13 @@ class InMemoryByteBus:
     def put_shm(self, name: str, data: bytes) -> None:
         raw = bytes(data)
         buf = ctypes.create_string_buffer(raw, len(raw)) if raw else None
-        rc = int(
-            self._lib.ms_mem_bus_put_shm(
-                ctypes.c_void_p(self._handle),
-                name.encode("utf-8"),
-                ctypes.cast(buf, ctypes.c_void_p) if buf is not None else ctypes.c_void_p(0),
-                ctypes.c_size_t(len(raw)),
-            )
-        )
+        rc = int(self._lib.ms_mem_bus_put_shm(ctypes.c_void_p(self._handle), name.encode("utf-8"), ctypes.cast(buf, ctypes.c_void_p) if buf is not None else ctypes.c_void_p(0), ctypes.c_size_t(len(raw))))
         if rc != 0:
             raise RuntimeError(f"ms_mem_bus_put_shm failed: {last_error(self._lib)}")
 
     def pop_shm(self, name: str) -> bytes:
         out_ptr = ctypes.c_void_p(0)
-        sz = int(
-            self._lib.ms_mem_bus_pop_shm_size(
-                ctypes.c_void_p(self._handle),
-                name.encode("utf-8"),
-                ctypes.byref(out_ptr),
-            )
-        )
+        sz = int(self._lib.ms_mem_bus_pop_shm_size(ctypes.c_void_p(self._handle), name.encode("utf-8"), ctypes.byref(out_ptr)))
         if sz <= 0 or not out_ptr.value:
             return b""
         try:
@@ -491,7 +325,6 @@ class InMemoryPeerMesh(PeerByteTransport):
     """In-process pairwise byte endpoint backed by C++17 `InMemoryPeerAdapter`."""
 
     _transport_kind = "mem"
-    _send_error_cls = RuntimeError
     _recv_error_cls = TimeoutError
 
     def __init__(self, bus: InMemoryByteBus, rank: int) -> None:

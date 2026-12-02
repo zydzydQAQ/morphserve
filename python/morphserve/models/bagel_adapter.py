@@ -2118,9 +2118,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 free_drv_now = int(torch.cuda.mem_get_info(self.device)[0])
                                 if free_drv_now < need_drv:
                                     self._release_vmm_overflow_to_driver(need_drv - free_drv_now)
-                                    if int(torch.cuda.mem_get_info(self.device)[0]) < need_drv and self._cuda_unused_reserved_bytes() >= 384 * MIB:
-                                        self._update_hwm()
-                                        torch.cuda.empty_cache()
+                            if int(torch.cuda.mem_get_info(self.device)[0]) < need_drv and self._cuda_unused_reserved_bytes() >= 384 * MIB:
+                                self._update_hwm()
+                                torch.cuda.empty_cache()
 
                     for vae_attempt in range(3):
                         try:

@@ -2126,7 +2126,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
         assert ad_ms_leg._should_scope_vae_fn(False) is False
         torch.cuda.mem_get_info = lambda dev=None: (3071 * MIB, 40442 * MIB)  # type: ignore[assignment]
         assert ad_ms_leg._should_scope_vae_fn(False) is True
-        assert ad_ms_leg1._should_scope_vae_fn(True) is True
+        assert ad_ms1._should_scope_vae_fn(True) is True
     finally:
         torch.cuda.mem_get_info = orig_mem_info  # type: ignore[assignment]
         torch.cuda.memory_allocated = orig_alloc  # type: ignore[assignment]
@@ -3229,10 +3229,12 @@ def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
         )
         monkeypatch.setattr(torch, "autocast", lambda **_kw: nullcontext())
         sess_ex.pending_deferral = None
+        adapter._quota_constrained = True
         res_1024 = adapter.generate_dit(
             "s_def",
             {"ctx_id": "s_def", "prompt": "1024 decode", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 10},
         )
+        adapter._quota_constrained = False
         assert res_1024["status"] == "ok"
         assert (6144 * MIB, True) in headroom_reqs
 

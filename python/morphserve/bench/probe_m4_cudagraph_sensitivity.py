@@ -821,8 +821,8 @@ def _run_check_b_for_resolution(
             with torch.inference_mode():
                 return pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling, prepare_only=True)
 
-        # Warmup 1 step so FlashAttention / cuBLAS shapes for this resolution are cached
-        prep_warm = _make_prep(1)
+        # Warmup 2 steps (BAGEL requires num_inference_steps >= 2) so FlashAttention / cuBLAS shapes are cached
+        prep_warm = _make_prep(2)
         _ = _run_dit_denoise_steps(pipeline, prep_warm, device)
         del prep_warm
         gc.collect()

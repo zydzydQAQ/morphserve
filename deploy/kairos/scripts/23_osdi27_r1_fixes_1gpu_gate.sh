@@ -163,6 +163,15 @@ python3 -m morphserve.bench.probe_osdi27_r1_fixes \
   --ctx-len 1024 \
   --output-json "${RUN_DIR}/r1-vmm-cudagraph-overhead.json"
 
+# (e) Native 40 GB lazy NumaMemfdMirror SHM footprint + on-demand materialization exactness
+echo "== [Wave-A / Step e] Native 40 GB lazy NumaMemfdMirror SHM footprint + on-demand materialization"
+python3 -m morphserve.bench.probe_osdi27_r1_fixes \
+  --mode lazy-mirror-shm \
+  --bagel-dir "${BAGEL_DIR}" \
+  --bench-root "${BENCH_DIR}" \
+  --steps 4 \
+  --output-json "${RUN_DIR}/r1-lazy-mirror-shm.json"
+
 # Consolidate Wave-A gate summary
 python3 - "${RUN_DIR}" <<'PY'
 import json
@@ -176,6 +185,7 @@ summary = {
     "morph_exactness": json.loads((run_dir / "r1-morph-exactness.json").read_text(encoding="utf-8")),
     "coalesce_pingpong": json.loads((run_dir / "r1-coalesce-pingpong.json").read_text(encoding="utf-8")),
     "vmm_cudagraph_overhead": json.loads((run_dir / "r1-vmm-cudagraph-overhead.json").read_text(encoding="utf-8")),
+    "lazy_mirror_shm": json.loads((run_dir / "r1-lazy-mirror-shm.json").read_text(encoding="utf-8")),
 }
 (run_dir / "r1-fixes-gate-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 print(f"[Wave-A] Consolidated summary written to {run_dir / 'r1-fixes-gate-summary.json'}", flush=True)

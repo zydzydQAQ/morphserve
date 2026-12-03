@@ -498,8 +498,21 @@ void test_router_and_control_engine_c_api() {
         R"({"num_gpus":2,"routing_mode":"dual_path","preemption_mode":"layer_chunk","modality_plan":"ar_only","gpu_busy":{"0":true,"1":true},"active_dit_ranks":{"0":1,"1":1},"active_preemptions":{"0":0,"1":0},"active_dit_slo_critical":{"0":true,"1":false}})"));
     MS_CHECK(sel_bool.at("gpu_id").get<int>() == 1);
 
-    nlohmann::json par_req = trans_req;
-    par_req["feasible_queue_wait_ms"] = {{"0", 5000.0}, {"1", 0.0}};
+    const nlohmann::json par_req = {
+        {"routing_mode", "dual_path"},
+        {"est_dit_ms", 4200.0},
+        {"now_ms", 100.0},
+        {"feasible_queue_wait_ms", {{"0", 5000.0}, {"1", 0.0}}},
+        {"req",
+         {{"req_id", "r_par"},
+          {"src_gpu", 0},
+          {"architecture", "tight_mot"},
+          {"kv_bytes", 128LL * kMiB},
+          {"gen_expert_bytes", 12446LL * kMiB},
+          {"dit_step1_ms", 500.0},
+          {"dit_total_steps", 20},
+          {"resolution", 512}}},
+    };
     const auto par_res = take_json(ms_router_op_json(router, "plan_and_reserve", par_req.dump().c_str()));
     MS_CHECK(par_res.at("decision").at("dst_gpu").get<int>() == 1);
 

@@ -543,9 +543,148 @@ def run_vmm_cudagraph_overhead_probe(
         vmm.shutdown()
 
 
+def run_lazy_mirror_shm_probe(
+    *,
+    bagel_dir: Path,
+    bench_root: Path,
+    steps: int = 4,
+    seed: int = 52,
+) -> dict[str, Any]:
+    """Verify native 40 GB lazy `NumaMemfdMirror` keeps host SHM delta ~0 GiB and materializes on demand."""
+    import torch
+    from PIL import Image
+
+    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.engine.worker_proc import should_use_lazy_host_mirror
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter
+    from morphserve.telemetry import read_shmem_kib
+
+    prompt = "A red ceramic teapot resting on a wooden table in soft morning light."
+    ar_prompt = "Summarize the scene in one concise sentence."
+    pol_1g = EnginePolicyConfig.from_preset("morphserve", num_gpus=1)
+    pol_8g = EnginePolicyConfig.from_preset("morphserve", num_gpus=8)
+    lazy_1g = bool(should_use_lazy_host_mirror(pol_1g))
+    lazy_8g = bool(should_use_lazy_host_mirror(pol_8g))
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    shm_before_kib = int(read_shmem_kib())
+
+    tmp_lazy = Path("/tmp/ms_r1_lazy_init.png")
+    tmp_reloaded = Path("/tmp/ms_r1_lazy_reloaded.png")
+    adapter = BagelCPTGAdapter(rank=0, policy=pol_1g, model_dir=bagel_dir, bench_root=bench_root, device_index=0)
+    try:
+        # Mirror `worker_proc.py`: do NOT call `attach_expert_mirror()` when `should_use_lazy_host_mirror(pol)` is True.
+        bind_info = adapter.bind_runtime_resources()
+        assert adapter.pager is not None and adapter.vmm is not None
+        shm_after_bind_kib = int(read_shmem_kib())
+        mirror_none_after_bind = adapter.pager.mirror is None
+        lazy_flag = bool((getattr(adapter, "_memory_plan", None) or {}).get("lazy_host_mirror", False))
+        alpha_after_bind = float(adapter.resident_alpha())
+
+        # Run live 512px DiT + AR on native 40 GB without ever allocating the 12.3/24.6 GiB host memfd mirror.
+        adapter.prepare_turn("lazy_dit", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
+        lazy_dit = adapter.generate_dit(
+            "lazy_dit",
+            {"ctx_id": "lazy_dit", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_lazy)},
+        )
+        img_lazy = Image.open(tmp_lazy).convert("RGB")
+        img_lazy.load()
+        adapter.prepare_turn("lazy_ar", {"prompt": ar_prompt, "prepare_for_dit": False})
+        lazy_ar = adapter.decode_ar("lazy_ar", max_tokens=8)
+        adapter.release_context("lazy_dit")
+        adapter.release_context("lazy_ar")
+        shm_after_infer_kib = int(read_shmem_kib())
+        mirror_none_after_infer = adapter.pager.mirror is None
+
+        # Verify on-demand lazy host-mirror materialization when an eviction is explicitly requested.
+        t_mat0 = time.perf_counter()
+        adapter.pager.set_residency_alpha(0.5)
+        materialize_ms = round((time.perf_counter() - t_mat0) * 1000.0, 2)
+        shm_after_mat_kib = int(read_shmem_kib())
+        mirror_present_after_evict = adapter.pager.mirror is not None
+        mirror_nbytes_gib = round(float(adapter.pager.mirror.nbytes) / (1024.0**3), 3) if adapter.pager.mirror is not None else 0.0
+        alpha_after_evict = float(adapter.resident_alpha())
+
+        # Reload from lazily materialized mirror and assert bit-exact image match.
+        adapter.prepare_turn("lazy_reload", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
+        reload_dit = adapter.generate_dit(
+            "lazy_reload",
+            {"ctx_id": "lazy_reload", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_reloaded)},
+        )
+        img_reloaded = Image.open(tmp_reloaded).convert("RGB")
+        img_reloaded.load()
+        adapter.release_context("lazy_reload")
+        cmp_reload = _image_exactness(img_lazy, img_reloaded)
+    finally:
+        for p in (tmp_lazy, tmp_reloaded):
+            p.unlink(missing_ok=True)
+        adapter.close()
+        del adapter
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    shm_after_close_kib = int(read_shmem_kib())
+    kib_to_gib = 1024.0 * 1024.0
+    bind_shm_delta_gib = round((shm_after_bind_kib - shm_before_kib) / kib_to_gib, 4)
+    infer_shm_delta_gib = round((shm_after_infer_kib - shm_before_kib) / kib_to_gib, 4)
+    mat_shm_delta_gib = round((shm_after_mat_kib - shm_before_kib) / kib_to_gib, 4)
+    close_shm_delta_gib = round((shm_after_close_kib - shm_before_kib) / kib_to_gib, 4)
+
+    passed = bool(
+        lazy_1g
+        and lazy_8g
+        and lazy_flag
+        and mirror_none_after_bind
+        and mirror_none_after_infer
+        and alpha_after_bind == 1.0
+        and int(lazy_dit.get("loaded_layers", 0)) == 0
+        and bind_shm_delta_gib < 1.0
+        and infer_shm_delta_gib < 1.0
+        and mirror_present_after_evict
+        and mirror_nbytes_gib >= 11.0
+        and abs(alpha_after_evict - 0.5) < 0.05
+        and int(reload_dit.get("loaded_layers", 0)) > 0
+        and cmp_reload["max_abs_diff"] == 0
+        and cmp_reload["ssim"] == 1.0
+        and cmp_reload["sha256_match"]
+    )
+    return {
+        "schema": "morphserve.r1_fixes.lazy_mirror_shm.v1",
+        "status": "ok" if passed else "failed",
+        "passed": passed,
+        "should_use_lazy_host_mirror_1gpu": lazy_1g,
+        "should_use_lazy_host_mirror_8gpu": lazy_8g,
+        "memory_plan_lazy_host_mirror": lazy_flag,
+        "mirror_is_none_after_bind": mirror_none_after_bind,
+        "mirror_is_none_after_infer": mirror_none_after_infer,
+        "alpha_after_bind": alpha_after_bind,
+        "lazy_dit_loaded_layers": int(lazy_dit.get("loaded_layers", 0)),
+        "lazy_ar_tokens": int(lazy_ar.get("tokens", 0)),
+        "shm_before_gib": round(shm_before_kib / kib_to_gib, 4),
+        "shm_delta_after_bind_gib": bind_shm_delta_gib,
+        "shm_delta_after_infer_gib": infer_shm_delta_gib,
+        "on_demand_materialize_ms": materialize_ms,
+        "mirror_present_after_evict": mirror_present_after_evict,
+        "materialized_mirror_nbytes_gib": mirror_nbytes_gib,
+        "shm_delta_after_materialize_gib": mat_shm_delta_gib,
+        "shm_delta_after_close_gib": close_shm_delta_gib,
+        "alpha_after_evict": alpha_after_evict,
+        "reload_loaded_layers": int(reload_dit.get("loaded_layers", 0)),
+        "reload_exactness": cmp_reload,
+        "bind_info_reserved_mib": float(bind_info.get("reserved_mib", 0.0)),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="OSDI '27 R1 Fixes Wave-A 1xA100 Verification Probes")
-    parser.add_argument("--mode", required=True, choices=("morph-exactness", "coalesce-pingpong", "vmm-cudagraph-overhead"))
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=("morph-exactness", "coalesce-pingpong", "vmm-cudagraph-overhead", "lazy-mirror-shm"),
+    )
     parser.add_argument("--bagel-dir", type=str, default="/shared/data/MORPHSERVE/models/BAGEL-7B-MoT")
     parser.add_argument("--ivlu-dir", type=str, default="/shared/data/MORPHSERVE/models/InternVL-U")
     parser.add_argument("--vendor-dir", type=str, default="/shared/data/MORPHSERVE/vendor/internvlu_pkg")
@@ -565,6 +704,10 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.mode == "coalesce-pingpong":
         res = run_coalesce_pingpong_probe(bagel_dir=Path(args.bagel_dir), steps=max(12, args.steps))
+    elif args.mode == "lazy-mirror-shm":
+        res = run_lazy_mirror_shm_probe(
+            bagel_dir=Path(args.bagel_dir), bench_root=Path(args.bench_root), steps=max(4, min(args.steps, 8))
+        )
     else:
         res = run_vmm_cudagraph_overhead_probe(bagel_dir=Path(args.bagel_dir), ctx_len=args.ctx_len)
 

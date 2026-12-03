@@ -362,7 +362,7 @@ void test_router_seams() {
     const double xover_default = DualPathMorphRouter(topo).analytical_crossover_kv_mib(0.50, 0, 0.0, 0, 1);
     MS_CHECK(xover_custom > 0.0 && xover_custom < xover_default);
 
-    // `plan_transition_readonly` MUST cause ZERO pacer mutation and ZERO worker mutation.
+    // Calling `plan_and_reserve_transition` reserves both pacer DMA slot and queue wait.
     router.init_workers(
         2,
         [](int) { return "hybrid"; },
@@ -370,7 +370,7 @@ void test_router_seams() {
         {{0, 16 * kGiB}, {1, 16 * kMiB}});  // GPU 1 lacks free KV -> forces `in_place_morph` on GPU 0.
 
     CPTGRequestSpec req_morph;
-    req_morph.req_id = "ro_morph";
+    req_morph.req_id = "mut_morph";
     req_morph.src_gpu = 0;
     req_morph.architecture = "tight_mot";
     req_morph.kv_bytes = 400 * kMiB;
@@ -379,15 +379,8 @@ void test_router_seams() {
     req_morph.dit_total_steps = 20;
 
     MS_CHECK(pacer->predicted_wait_ms(0, 0.0) == 0.0);
-    const auto ro_morph = router.plan_transition_readonly("dual_path", {}, {}, req_morph, 5000.0, nullptr, {}, 0.0);
-    MS_CHECK(ro_morph.first.path == "in_place_morph" && ro_morph.first.dst_gpu == 0 && ro_morph.second == "none");
-    MS_CHECK(pacer->predicted_wait_ms(0, 0.0) == 0.0);
-    MS_CHECK(router.get_worker_state(0).queue_wait_ms == 0.0);
-    MS_CHECK(router.get_worker_state(0).kv_free_bytes == 16 * kGiB);
-
-    // Calling mutating `plan_and_reserve_transition` reserves both pacer DMA slot and queue wait.
     const auto mut_morph = router.plan_and_reserve_transition("dual_path", {}, {}, req_morph, 5000.0, nullptr, {}, true, 0.0);
-    MS_CHECK(mut_morph.first.path == "in_place_morph");
+    MS_CHECK(mut_morph.first.path == "in_place_morph" && mut_morph.first.dst_gpu == 0 && mut_morph.second == "none");
     MS_CHECK(pacer->predicted_wait_ms(0, 0.0) > 0.0);
     MS_CHECK(std::abs(router.get_worker_state(0).queue_wait_ms - 5000.0) < 1e-6);
     router.release_dit_reservation(0, 5000.0);
@@ -401,7 +394,7 @@ void test_router_seams() {
     router.release_ar_queue(0, 500.0);
     MS_CHECK(std::abs(router.get_worker_state(0).queue_wait_ms - 0.0) < 1e-6);
 
-    // Read-only `state_ship` check & `select_static_gen_gpu` & `route_batch`.
+    // `select_static_gen_gpu`, `route_batch`, and `state_ship` reservation checks.
     DualPathMorphRouter router_ship(topo);
     router_ship.init_workers(
         4,
@@ -416,11 +409,6 @@ void test_router_seams() {
     req_ship.kv_bytes = 400 * kMiB;
     req_ship.dit_step1_ms = 280.0;
     req_ship.dit_total_steps = 20;
-
-    const auto ro_ship = router_ship.plan_transition_readonly("dual_path", {}, {}, req_ship, 50.0);
-    MS_CHECK(ro_ship.first.path == "state_ship" && ro_ship.first.dst_gpu == 1 && ro_ship.second == "nccl_dual");
-    MS_CHECK(router_ship.get_worker_state(1).kv_free_bytes == 600 * kMiB);
-    MS_CHECK(router_ship.get_worker_state(1).queue_wait_ms == 0.0);
 
     MS_CHECK(
         router_ship.select_static_gen_gpu("static_nccl_fission", {0, 2}, {1, 3}, 0, nullptr, {}, 256 * kMiB) == 1);
@@ -866,7 +854,7 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
 
     const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
 
-    // 1. `plan_turn_transition_readonly` vs `plan_turn_transition` on `tight_mot` & `bridge_mllm_dit`.
+    // 1. `plan_turn_transition` on `tight_mot` & `bridge_mllm_dit`.
     const PolicyConfig pol_fission = PolicyConfig::from_preset("static_nccl_fission", 8);
     auto r_fission = std::make_shared<DualPathMorphRouter>(topo);
     r_fission->init_workers(
@@ -877,23 +865,16 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
          {4, 16 * kGiB}, {5, 16 * kGiB}, {6, 16 * kGiB}, {7, 16 * kGiB}});
     MorphControlEngine eng_fission(pol_fission, topo, r_fission);
 
-    const auto ro_plan = eng_fission.plan_turn_transition_readonly(
-        "sess_f0", "ctx_f0", 0, 0, 0, 320 * kMiB, "dit_edit", 512, 20, 0.0);
-    MS_CHECK(ro_plan.ship_mode == "nccl_static");
-    // Pure causal cold Laplace prior: p_edit_hat = 0.5 -> gamma = 1.5
-    MS_CHECK(std::abs(ro_plan.interleaved_roundtrip_gamma - 1.5) < 1e-9);
-    MS_CHECK(ro_plan.needs_return_ship == true);
-    MS_CHECK(ro_plan.ephemeral_gen_ctx == true);
-    MS_CHECK(ro_plan.release_src_on_fwd == true);
-    MS_CHECK(ro_plan.include_cfg_dup_on_wire == false);
-    MS_CHECK(ro_plan.dit_ctx_id == "ctx_f0_gen_t0");
-    // Read-only plan must leave destination worker untouched.
-    MS_CHECK(r_fission->get_worker_state(ro_plan.dst_gpu).queue_wait_ms == 0.0);
-    MS_CHECK(r_fission->get_worker_state(ro_plan.dst_gpu).kv_free_bytes == 16 * kGiB);
-
     const auto mut_plan = eng_fission.plan_turn_transition(
         "sess_f0", "ctx_f0", 0, 0, 0, 320 * kMiB, "dit_edit", 512, 20, 0.0);
-    MS_CHECK(mut_plan.dst_gpu == ro_plan.dst_gpu);
+    MS_CHECK(mut_plan.ship_mode == "nccl_static");
+    // Pure causal cold Laplace prior: p_edit_hat = 0.5 -> gamma = 1.5
+    MS_CHECK(std::abs(mut_plan.interleaved_roundtrip_gamma - 1.5) < 1e-9);
+    MS_CHECK(mut_plan.needs_return_ship == true);
+    MS_CHECK(mut_plan.ephemeral_gen_ctx == true);
+    MS_CHECK(mut_plan.release_src_on_fwd == true);
+    MS_CHECK(mut_plan.include_cfg_dup_on_wire == false);
+    MS_CHECK(mut_plan.dit_ctx_id == "ctx_f0_gen_t0");
     MS_CHECK(r_fission->get_worker_state(mut_plan.dst_gpu).queue_wait_ms > 0.0);
     MS_CHECK(r_fission->get_worker_state(mut_plan.dst_gpu).kv_free_bytes < 16 * kGiB);
 
@@ -918,7 +899,7 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
         {{0, 16 * kGiB}, {1, 16 * kGiB}, {2, 16 * kGiB}, {3, 16 * kGiB},
          {4, 16 * kGiB}, {5, 16 * kGiB}, {6, 16 * kGiB}, {7, 16 * kGiB}});
     MorphControlEngine eng_shm(pol_shm, topo, r_shm);
-    const auto shm_plan = eng_shm.plan_turn_transition_readonly(
+    const auto shm_plan = eng_shm.plan_turn_transition(
         "sess_shm", "ctx_shm", 1, 0, 0, 320 * kMiB, "dit_edit", 512, 20, 0.0);
     MS_CHECK(shm_plan.ship_mode == "shm_static");
     MS_CHECK(shm_plan.include_cfg_dup_on_wire == false);
@@ -938,7 +919,7 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
         {{0, 16 * kGiB}, {1, 16 * kGiB}, {2, 16 * kGiB}, {3, 16 * kGiB},
          {4, 16 * kGiB}, {5, 16 * kGiB}, {6, 16 * kGiB}, {7, 16 * kGiB}});
     MorphControlEngine eng_ivl(pol_ivl, topo, r_ivl);
-    const auto bridge_plan = eng_ivl.plan_turn_transition_readonly(
+    const auto bridge_plan = eng_ivl.plan_turn_transition(
         "sess_ivl", "ctx_ivl", 0, 0, 0, 16 * kMiB, "dit_t2i", 1024, 16, 0.0);
     MS_CHECK(bridge_plan.decision.path == "state_ship");
     MS_CHECK(bridge_plan.ship_mode == "nccl_dual");
@@ -957,7 +938,7 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
         {{0, 16 * kGiB}, {1, 16 * kGiB}, {2, 16 * kGiB}, {3, 16 * kGiB},
          {4, 16 * kGiB}, {5, 16 * kGiB}, {6, 16 * kGiB}, {7, 16 * kGiB}});
     MorphControlEngine eng_ivl_fis(pol_ivl_fis, topo, r_ivl_fis);
-    const auto bridge_fis = eng_ivl_fis.plan_turn_transition_readonly(
+    const auto bridge_fis = eng_ivl_fis.plan_turn_transition(
         "sess_ivl_f", "ctx_ivl_f", 2, 0, 0, 16 * kMiB, "dit_t2i", 1024, 16, 0.0);
     MS_CHECK(bridge_fis.ship_mode == "nccl_static");
     MS_CHECK(bridge_fis.ephemeral_gen_ctx == true);
@@ -965,7 +946,7 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
     MS_CHECK(bridge_fis.release_src_on_fwd == false);
     MS_CHECK(bridge_fis.dit_ctx_id == "ctx_ivl_f_gen_t2");
 
-    // 2. `deterministic_think_dist_s` & `deterministic_think_dist_ms_sim` shared helper checks.
+    // 2. `deterministic_think_dist_s` shared helper checks.
     std::set<int> distinct_tenths;
     for (int i = 0; i < 32; ++i) {
         const std::string sid = "sess_think_" + std::to_string(i);
@@ -978,9 +959,6 @@ void test_morph_control_engine_transitions_slos_and_aggregation() {
     MS_CHECK(distinct_tenths.size() >= 10);
     MS_CHECK(std::abs(MorphControlEngine::deterministic_think_dist_s("s", 1, 2.0, 25.0, "constant", 6.0, 0.75) - 6.0) < 1e-12);
     MS_CHECK(MorphControlEngine::deterministic_think_dist_s("s", 1, 0.0, 0.0, "lognormal", 6.0, 0.75) == 0.0);
-    const double sim_ms = MorphControlEngine::deterministic_think_dist_ms_sim(7, 2, 2.0, 25.0, "lognormal", 6.0, 0.75);
-    MS_CHECK(sim_ms >= 2000.0 && sim_ms <= 25000.0);
-    MS_CHECK(std::abs(MorphControlEngine::deterministic_think_dist_ms_sim(7, 2, 2.0, 25.0, "constant", 6.0, 0.75) - 6000.0) < 1e-9);
 
     // 3. `evaluate_session_slos`: `"strict_max"` MUST behave identically to `"token_max"`.
     std::vector<double> tpots_1_outlier(19, 50.0);

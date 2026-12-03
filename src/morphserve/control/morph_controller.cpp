@@ -49,10 +49,7 @@ PreparedTransition prepare_transition_request(
     int64_t state_bytes,
     int height,
     int dit_steps,
-    double causal_gamma,
-    std::optional<int64_t> gen_expert_bytes_override,
-    std::optional<double> dit_step1_ms_override,
-    std::optional<double> est_dit_ms_override) {
+    double causal_gamma) {
     PreparedTransition prep;
     const std::string arch = policy.cptg_architecture();
     prep.is_tight_mot = (arch == "tight_mot");
@@ -63,8 +60,8 @@ PreparedTransition prepare_transition_request(
     prep.req.src_gpu = src_gpu;
     prep.req.architecture = arch;
     prep.req.model_family = fam;
-    prep.req.gen_expert_bytes = gen_expert_bytes_override.value_or(op_prof.expert_bytes(fam));
-    prep.req.dit_step1_ms = dit_step1_ms_override.value_or(op_prof.step_ms(fam, height));
+    prep.req.gen_expert_bytes = op_prof.expert_bytes(fam);
+    prep.req.dit_step1_ms = op_prof.step_ms(fam, height);
     prep.req.dit_total_steps = dit_steps;
     prep.req.resolution = height;
     prep.req.interleaved_roundtrip_gamma = prep.gamma;
@@ -74,7 +71,7 @@ PreparedTransition prepare_transition_request(
         prep.req.kv_bytes = std::max<int64_t>(state_bytes, 1LL * kMiB);
     }
     const std::string est_fam = (policy.model_family == "internvl_u") ? "internvl_u" : "bagel";
-    prep.est_dit_ms = est_dit_ms_override.value_or(op_prof.unloaded_dit_turn_ms(est_fam, height, dit_steps));
+    prep.est_dit_ms = op_prof.unloaded_dit_turn_ms(est_fam, height, dit_steps);
     return prep;
 }
 
@@ -180,20 +177,10 @@ double MorphControlEngine::deterministic_think_s(const std::string& session_id, 
     return sample_think_dist_s(session_id + ":" + std::to_string(turn_idx), lo_s, hi_s, "uniform", 0.0, 0.0);
 }
 
-double MorphControlEngine::deterministic_think_ms_sim(int sid, int turn_idx, double lo_s, double hi_s) {
-    return sample_think_dist_s("sim_" + std::to_string(sid) + "_" + std::to_string(turn_idx), lo_s, hi_s, "uniform", 0.0, 0.0) * 1000.0;
-}
-
 double MorphControlEngine::deterministic_think_dist_s(
     const std::string& session_id, int turn_idx, double lo_s, double hi_s,
     const std::string& dist, double median_s, double sigma) {
     return sample_think_dist_s(session_id + ":" + std::to_string(turn_idx), lo_s, hi_s, dist, median_s, sigma);
-}
-
-double MorphControlEngine::deterministic_think_dist_ms_sim(
-    int sid, int turn_idx, double lo_s, double hi_s,
-    const std::string& dist, double median_s, double sigma) {
-    return sample_think_dist_s("sim_" + std::to_string(sid) + "_" + std::to_string(turn_idx), lo_s, hi_s, dist, median_s, sigma) * 1000.0;
 }
 
 TurnTransitionPlan MorphControlEngine::plan_turn_transition(
@@ -213,7 +200,7 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition(
     if (attempt == 0) observe_dit_turn(session_id, modality_plan);
     PreparedTransition prep = prepare_transition_request(
         policy_, router_->operator_profile(), session_id, turn_idx, attempt, src_gpu, state_bytes,
-        height, dit_steps, causal_roundtrip_gamma(), std::nullopt, std::nullopt, std::nullopt);
+        height, dit_steps, causal_roundtrip_gamma());
     if (src_lock_held) {
         prep.req.src_hold_credit_ms = prep.est_dit_ms;
         prep.req.src_lock_held = true;
@@ -221,31 +208,6 @@ TurnTransitionPlan MorphControlEngine::plan_turn_transition(
     auto [dec, ship_mode] = router_->plan_and_reserve_transition(
         policy_.routing_mode, policy_.static_und_ranks, policy_.static_gen_ranks,
         prep.req, prep.est_dit_ms, nullptr, gpu_busy, policy_.use_h2d_pacer, now_ms, feasible_queue_wait_ms);
-    return finalize_transition_plan(std::move(dec), ship_mode, prep, base_ctx_id, turn_idx, src_gpu);
-}
-
-TurnTransitionPlan MorphControlEngine::plan_turn_transition_readonly(
-    const std::string& session_id,
-    const std::string& base_ctx_id,
-    int turn_idx,
-    int attempt,
-    int src_gpu,
-    int64_t state_bytes,
-    const std::string& /*modality_plan*/,
-    int height,
-    int dit_steps,
-    double now_ms,
-    const std::map<int, WorkerState>* ext_workers,
-    const std::map<int, bool>& gpu_busy,
-    std::optional<int64_t> gen_expert_bytes_override,
-    std::optional<double> dit_step1_ms_override,
-    std::optional<double> est_dit_ms_override) const {
-    const PreparedTransition prep = prepare_transition_request(
-        policy_, router_->operator_profile(), session_id, turn_idx, attempt, src_gpu, state_bytes,
-        height, dit_steps, causal_roundtrip_gamma(), gen_expert_bytes_override, dit_step1_ms_override, est_dit_ms_override);
-    auto [dec, ship_mode] = router_->plan_transition_readonly(
-        policy_.routing_mode, policy_.static_und_ranks, policy_.static_gen_ranks,
-        prep.req, prep.est_dit_ms, ext_workers, gpu_busy, now_ms);
     return finalize_transition_plan(std::move(dec), ship_mode, prep, base_ctx_id, turn_idx, src_gpu);
 }
 

@@ -1,0 +1,50 @@
+{
+  "name": "ms-w2-3cd8760-mot-hbm-1g",
+  "image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "workers": 1,
+  "gpus_per_worker": 1,
+  "mount_shared": true,
+  "command": "bash /shared/data/MORPHSERVE/scripts/mot_probe/20_osdi27_mot_concurrency_1gpu.sh",
+  "env": [
+    {
+      "name": "KAIROS_PROJECT",
+      "value": "MORPHSERVE"
+    },
+    {
+      "name": "KAIROS_RUN_ID",
+      "value": "ms-w2-3cd8760-mot-hbm-1g"
+    },
+    {
+      "name": "KAIROS_BUILD",
+      "value": "3cd8760"
+    },
+    {
+      "name": "KAIROS_REQUIRE_BUILD",
+      "value": "1"
+    },
+    {
+      "name": "KAIROS_EXECUTION_IMAGE",
+      "value": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2"
+    },
+    {
+      "name": "MORPHSERVE_PROBE_DIR",
+      "value": "/shared/data/MORPHSERVE/scripts/mot_probe"
+    },
+    {
+      "name": "MORPHSERVE_CONCURRENCY_LIST",
+      "value": "1,2,4,8,12,16,24"
+    },
+    {
+      "name": "MORPHSERVE_TURNS",
+      "value": "4"
+    },
+    {
+      "name": "MORPHSERVE_VAE_RES",
+      "value": "1024"
+    },
+    {
+      "name": "MORPHSERVE_VAE_BATCH",
+      "value": "2"
+    }
+  ]
+}

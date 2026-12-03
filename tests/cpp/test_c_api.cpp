@@ -344,29 +344,7 @@ void test_router_and_control_engine_c_api() {
     const auto after_ar = take_json(ms_router_op_json(router, "get_workers", "{}"));
     MS_CHECK(std::fabs(after_ar.at("0").at("queue_wait_ms").get<double>() - q0_before) < 1e-6);
 
-    // 3. `plan_transition_readonly` has ZERO worker or pacer side effects
-    const nlohmann::json trans_req = {
-        {"routing_mode", "dual_path"},
-        {"est_dit_ms", 4200.0},
-        {"now_ms", 100.0},
-        {"req",
-         {{"req_id", "r_ro"},
-          {"src_gpu", 0},
-          {"architecture", "tight_mot"},
-          {"kv_bytes", 128LL * kMiB},
-          {"gen_expert_bytes", 12446LL * kMiB},
-          {"dit_step1_ms", 500.0},
-          {"dit_total_steps", 20},
-          {"resolution", 512}}},
-    };
-    const double pacer_wait_before = ms_pacer_predicted_wait_ms(pacer, 0, 100.0);
-    const auto ro_plan = take_json(ms_router_op_json(router, "plan_transition_readonly", trans_req.dump().c_str()));
-    MS_CHECK(ro_plan.contains("decision") && ro_plan.contains("ship_mode"));
-    const auto after_ro_ws = take_json(ms_router_op_json(router, "get_workers", "{}"));
-    MS_CHECK(after_ro_ws == after_ar);
-    MS_CHECK(std::fabs(ms_pacer_predicted_wait_ms(pacer, 0, 100.0) - pacer_wait_before) < 1e-9);
-
-    // 4. `ms_ctrl_create`, `ms_ctrl_op_json`
+    // 3. `ms_ctrl_create`, `ms_ctrl_op_json`
     const auto pol_j = take_json(ms_control_rpc_json("policy.from_preset", R"({"policy_name":"morphserve","num_gpus":8})"));
     const std::string pol_s = pol_j.dump();
     ms_ctrl_t* ctrl = ms_ctrl_create(pol_s.c_str(), topo_s.c_str(), router);
@@ -389,15 +367,10 @@ void test_router_and_control_engine_c_api() {
         {"dit_steps", 10},
         {"now_ms", 200.0},
     };
-    const auto ctrl_ro = take_json(ms_ctrl_op_json(ctrl, "plan_turn_transition_readonly", turn_req.dump().c_str()));
-    // Custom operator profile: 10 * 500 + 300 + 100 = 5400 ms (proves `ms_router_create` parsed `operator_profile`!)
-    MS_CHECK(std::fabs(ctrl_ro.at("est_dit_ms").get<double>() - 5400.0) < 1e-6);
-    MS_CHECK(std::fabs(ctrl_ro.at("interleaved_roundtrip_gamma").get<double>() - 1.5) < 1e-6);
-    const auto ws_after_ctrl_ro = take_json(ms_router_op_json(router, "get_workers", "{}"));
-    MS_CHECK(ws_after_ctrl_ro == after_ar);
-
     const auto ctrl_res = take_json(ms_ctrl_op_json(ctrl, "plan_turn_transition", turn_req.dump().c_str()));
+    // Custom operator profile: 10 * 500 + 300 + 100 = 5400 ms (proves `ms_router_create` parsed `operator_profile`!)
     MS_CHECK(std::fabs(ctrl_res.at("est_dit_ms").get<double>() - 5400.0) < 1e-6);
+    MS_CHECK(std::fabs(ctrl_res.at("interleaved_roundtrip_gamma").get<double>() - 1.5) < 1e-6);
     take_json(ms_ctrl_op_json(ctrl, "observe_session_end", R"({"session_id":"sess_42"})"));
     MS_CHECK(take_json(ms_ctrl_op_json(ctrl, "causal_roundtrip_gamma", "{}")).at("gamma").get<double>() < 1.5);
     const int dst_gpu = ctrl_res.at("dst_gpu").get<int>();
@@ -406,8 +379,6 @@ void test_router_and_control_engine_c_api() {
 
     // Null-handle guard on `ms_ctrl_op_json`
     MS_CHECK(ms_ctrl_op_json(nullptr, "plan_turn_transition", "{}") == nullptr);
-    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
-    MS_CHECK(ms_ctrl_op_json(nullptr, "plan_turn_transition_readonly", "{}") == nullptr);
     MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
 
     // 5. `ctrl.evaluate_session_slos`

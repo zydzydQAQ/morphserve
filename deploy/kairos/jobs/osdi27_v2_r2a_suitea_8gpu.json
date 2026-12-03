@@ -4,7 +4,7 @@
   "workers": 1,
   "gpus_per_worker": 8,
   "mount_shared": true,
-  "command": "bash /shared/data/MORPHSERVE/scripts/v2/10_phase2_m23_suite_a.sh",
+  "command": "bash /shared/data/MORPHSERVE/scripts/10_phase2_m23_suite_a.sh",
   "env": [
     {
       "name": "KAIROS_PROJECT",

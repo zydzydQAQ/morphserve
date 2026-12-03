@@ -33,7 +33,7 @@ EXPECTED_CPP_CTEST_TARGETS = (
 
 def test_all_kairos_scripts_pass_bash_syntax_and_clean_cli_contracts() -> None:
     scripts = sorted(SCRIPTS_DIR.glob("*.sh"))
-    assert len(scripts) >= 15
+    assert len(scripts) >= 12
 
     forbidden_tokens = (
         "--low-sessions",
@@ -50,7 +50,7 @@ def test_all_kairos_scripts_pass_bash_syntax_and_clean_cli_contracts() -> None:
 
 def test_kairos_job_specs_dns1035_and_schema_compliance() -> None:
     job_files = sorted(JOBS_DIR.glob("*.json"))
-    assert len(job_files) >= 10
+    assert len(job_files) >= 7
 
     dns_re = re.compile(r"^[a-z][a-z0-9-]{0,50}[a-z0-9]$")
     script_re = re.compile(r"/shared/data/MORPHSERVE/scripts/([^\s\"']+\.sh)")

@@ -15,7 +15,6 @@ from .bagel_context import (
     unpack_bagel_multi_context,
 )
 from .bagel_loader import (
-    apply_vllm_omni_mm_limit,
     build_bagel_expert_partition,
     load_bagel_pipeline,
 )
@@ -55,7 +54,6 @@ __all__ = [
     "SpeculativeLoopbackCache",
     "SyntheticCPTGAdapter",
     "SyntheticOutOfMemoryError",
-    "apply_vllm_omni_mm_limit",
     "bagel_ctx_nbytes",
     "build_bagel_expert_partition",
     "build_internvlu_decoder_partition",

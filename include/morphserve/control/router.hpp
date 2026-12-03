@@ -161,17 +161,6 @@ public:
         const std::map<int, WorkerState>* ext_workers = nullptr,
         const std::map<int, bool>& gpu_busy = {}) const;
 
-    // Pure read-only transition planner with zero pacer side effects and zero worker mutation.
-    std::pair<RouteDecision, std::string> plan_transition_readonly(
-        const std::string& routing_mode,
-        const std::vector<int>& static_und_ranks,
-        const std::vector<int>& static_gen_ranks,
-        const CPTGRequestSpec& req,
-        double est_dit_ms,
-        const std::map<int, WorkerState>* ext_workers = nullptr,
-        const std::map<int, bool>& gpu_busy = {},
-        double now_ms = 0.0) const;
-
     std::pair<RouteDecision, std::string> plan_and_reserve_transition(
         const std::string& routing_mode,
         const std::vector<int>& static_und_ranks,

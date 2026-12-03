@@ -131,7 +131,7 @@ public:
         const std::vector<int>& ar_turn_image_res = {},
         double ar_tpot_time_scale = -1.0);
 
-    // Single canonical report aggregator shared by live `MorphServeClusterEngine` and `ClusterSimulator`.
+    // Single canonical report aggregator for live `MorphServeClusterEngine` runs.
     static nlohmann::json aggregate_cluster_run_report(
         const PolicyConfig& policy,
         const std::string& suite_name,

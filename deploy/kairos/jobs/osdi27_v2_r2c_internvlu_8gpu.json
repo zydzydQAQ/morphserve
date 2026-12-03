@@ -4,7 +4,7 @@
   "workers": 1,
   "gpus_per_worker": 8,
   "mount_shared": true,
-  "command": "bash /shared/data/MORPHSERVE/scripts/v2/12_phase2_m24_internvl_u_8gpu.sh",
+  "command": "bash /shared/data/MORPHSERVE/scripts/12_phase2_m24_internvl_u_8gpu.sh",
   "env": [
     {
       "name": "KAIROS_PROJECT",

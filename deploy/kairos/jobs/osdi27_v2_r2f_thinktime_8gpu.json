@@ -4,7 +4,7 @@
   "workers": 1,
   "gpus_per_worker": 8,
   "mount_shared": true,
-  "command": "bash /shared/data/MORPHSERVE/scripts/v2/18_osdi27_v2_thinktime_8gpu.sh",
+  "command": "bash /shared/data/MORPHSERVE/scripts/18_osdi27_v2_thinktime_8gpu.sh",
   "env": [
     {
       "name": "KAIROS_PROJECT",

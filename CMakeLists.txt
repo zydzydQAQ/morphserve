@@ -41,9 +41,6 @@ add_custom_command(TARGET morphserve_core POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E create_symlink
         $<TARGET_FILE_NAME:morphserve_core>
         "$<TARGET_FILE_DIR:morphserve_core>/libtripool_vmm.so"
-    COMMAND ${CMAKE_COMMAND} -E create_symlink
-        $<TARGET_FILE_NAME:morphserve_core>
-        "$<TARGET_FILE_DIR:morphserve_core>/libtripool_pluggable.so"
 )
 
 add_executable(tripool_vmm_probe cmd/tripool_vmm_probe.cpp)
@@ -59,7 +56,6 @@ install(TARGETS tripool_vmm_probe
 )
 install(CODE "
     execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink libmorphserve_core.so \"\${CMAKE_INSTALL_PREFIX}/lib/libtripool_vmm.so\")
-    execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink libmorphserve_core.so \"\${CMAKE_INSTALL_PREFIX}/lib/libtripool_pluggable.so\")
 ")
 
 option(MORPHSERVE_BUILD_TESTS "Build MorphServe native C++17 CTest suites" ON)

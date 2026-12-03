@@ -4,7 +4,7 @@
   "workers": 1,
   "gpus_per_worker": 1,
   "mount_shared": true,
-  "command": "bash /shared/data/MORPHSERVE/scripts/v2/16_osdi27_stage1_1gpu_gate.sh",
+  "command": "bash /shared/data/MORPHSERVE/scripts/16_osdi27_stage1_1gpu_gate.sh",
   "env": [
     {
       "name": "KAIROS_PROJECT",

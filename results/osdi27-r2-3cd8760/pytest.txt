@@ -1,0 +1,40 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.3, pytest-9.1.1, pluggy-1.6.0
+cachedir: /tmp/morphserve-osdi27-r2-3cd8760-gate-1g/pytest_cache
+rootdir: /tmp/morphserve-osdi27-r2-3cd8760-gate-1g/pytest_ws
+configfile: pyproject.toml
+plugins: anyio-4.15.1
+collected 218 items
+
+tests/python/test_branch2_3_probes.py ...........                        [  5%]
+tests/python/test_branch5_mmvet_judge.py ........................        [ 16%]
+tests/python/test_claude_review_branch1.py .............                 [ 22%]
+tests/python/test_commit1_opt_controls.py .........                      [ 26%]
+tests/python/test_deploy_contracts.py .....                              [ 28%]
+tests/python/test_engine_cluster.py ........................             [ 39%]
+tests/python/test_flashgen_resonator_upgrades.py ...                     [ 40%]
+tests/python/test_innov1_batch_invariant.py ......................       [ 50%]
+tests/python/test_innov3_speculative_loopback.py ......                  [ 53%]
+tests/python/test_innov4_work_stealing_utility.py ........               [ 57%]
+tests/python/test_innov5_copaging_affinity.py ....                       [ 59%]
+tests/python/test_kernels_cfg_loopback.py ...................            [ 67%]
+tests/python/test_models_adapters.py .................................   [ 83%]
+tests/python/test_sim_and_bench.py ................                      [ 90%]
+tests/python/test_vmm_and_pager.py ..........                            [ 94%]
+tests/python/test_worker_preemption.py ...........                       [100%]
+
+=============================== warnings summary ===============================
+tests/python/test_branch5_mmvet_judge.py::test_exactness_evaluator_attaches_optional_local_llm_judge
+  /usr/local/lib/python3.12/dist-packages/transformers/models/clip/tokenization_clip.py:79: DeprecationWarning: Deprecated in 0.9.0: BPE.__init__ will not create from files anymore, try `BPE.from_file` instead
+    BPE(
+
+tests/python/test_innov3_speculative_loopback.py: 14 warnings
+  /usr/local/lib/python3.12/dist-packages/torch/jit/_script.py:365: DeprecationWarning: `torch.jit.script_method` is deprecated. Please switch to `torch.compile` or `torch.export`.
+    warnings.warn(
+
+tests/python/test_innov3_speculative_loopback.py::test_torch_optional_end_to_end_vae_vit_exact_order
+  /usr/local/lib/python3.12/dist-packages/flashinfer/cute_dsl/availability.py:135: DeprecationWarning: Arch from arch.py is deprecated. Use Arch from enums.py instead.
+    from cutlass.base_dsl.arch import Arch
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+================= 218 passed, 16 warnings in 154.07s (0:02:34) =================

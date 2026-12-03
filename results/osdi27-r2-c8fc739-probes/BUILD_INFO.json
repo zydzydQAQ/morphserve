@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "c8fc739dc1eccf4d2fd4d5c7983eb7554c65a69f",
+  "short_commit": "c8fc739",
+  "subject": "fix(internvl_u): guard optional vlm_naive_offloader via getattr in _vlm_execution_scope",
+  "built_utc": "2026-12-02T14:25:25+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 262,
+  "bytes": 19328736
+}

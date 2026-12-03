@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "7f4dfb7b2e69b1f4147c00b9085bcc46493f9bbb",
+  "short_commit": "7f4dfb7",
+  "subject": "fix(vmm,probe,test): align 1024px empty_cache guard, Branch-3 warmup steps=2, and 40GB elastic VMM unit tests",
+  "built_utc": "2026-12-02T16:01:21+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 262,
+  "bytes": 19329001
+}

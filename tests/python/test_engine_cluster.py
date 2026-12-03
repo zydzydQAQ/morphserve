@@ -1,4 +1,4 @@
-"""Seam tests for `MorphServeClusterEngine`, `WorkerFleet`, `DualPathMorphRouter`, `PeerByteTransport`, `EnginePolicyConfig`, and `ClusterSimulator`."""
+"""Seam tests for `MorphServeClusterEngine`, `WorkerFleet`, `DualPathMorphRouter`, `PeerByteTransport`, and `EnginePolicyConfig`."""
 
 from __future__ import annotations
 
@@ -324,29 +324,16 @@ def test_topology_defaults_and_router_operator_profile_readonly_and_telemetry_se
         r_default.update_worker_telemetry(1, kv_free_bytes=15 * (1024**3), telemetry_seq=11)
         assert r_default.get_worker_state(1).kv_free_bytes == 15 * (1024**3)
 
-        # Readonly transition plan must NOT mutate worker queue or KV reservations!
+        # Mutating plan_and_reserve must pick a valid path and reserve queue wait.
         snap_before = r_default.worker_states_snapshot()
         req = CPTGRequestSpec(
-            req_id="ro_test",
+            req_id="reserve_test",
             src_gpu=0,
             kv_bytes=16 * (1024**2),
             dit_step1_ms=280.0,
             dit_total_steps=20,
             resolution=512,
         )
-        dec_ro, ship_ro = r_default.plan_transition_readonly(
-            routing_mode="dual_path",
-            static_und_ranks=(),
-            static_gen_ranks=(),
-            req=req,
-            est_dit_ms=5000.0,
-            now_ms=0.0,
-        )
-        snap_after = r_default.worker_states_snapshot()
-        assert snap_after[dec_ro.dst_gpu].queue_wait_ms == snap_before[dec_ro.dst_gpu].queue_wait_ms
-        assert snap_after[dec_ro.dst_gpu].kv_free_bytes == snap_before[dec_ro.dst_gpu].kv_free_bytes
-
-        # Mutating plan_and_reserve must match decision and actually reserve queue wait.
         dec_mut, ship_mut = r_default.plan_and_reserve_transition(
             routing_mode="dual_path",
             static_und_ranks=(),
@@ -355,9 +342,8 @@ def test_topology_defaults_and_router_operator_profile_readonly_and_telemetry_se
             est_dit_ms=5000.0,
             now_ms=0.0,
         )
-        assert dec_mut.path == dec_ro.path
-        assert dec_mut.dst_gpu == dec_ro.dst_gpu
-        assert ship_mut == ship_ro
+        assert dec_mut.path in ("state_ship", "in_place_morph")
+        assert ship_mut in ("none", "nccl_dual")
         assert r_default.get_worker_state(dec_mut.dst_gpu).queue_wait_ms >= snap_before[dec_mut.dst_gpu].queue_wait_ms + 4999.0
 
         # Fair load-balanced `twostage_shm` gen selection (no rigid 2k -> 2k+1 pairing bottleneck)

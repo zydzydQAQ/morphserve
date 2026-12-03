@@ -743,21 +743,6 @@ RouteDecision DualPathMorphRouter::decide(
     return decide_unlocked(*this, topology_, req, ext_workers ? *ext_workers : worker_states_, now_ms);
 }
 
-std::pair<RouteDecision, std::string> DualPathMorphRouter::plan_transition_readonly(
-    const std::string& routing_mode,
-    const std::vector<int>& /*static_und_ranks*/,
-    const std::vector<int>& static_gen_ranks,
-    const CPTGRequestSpec& req,
-    double /*est_dit_ms*/,
-    const std::map<int, WorkerState>* ext_workers,
-    const std::map<int, bool>& gpu_busy,
-    double now_ms) const {
-    std::lock_guard<std::mutex> lock(mu_);
-    return plan_transition_unlocked(
-        *this, topology_, routing_mode, static_gen_ranks, req,
-        ext_workers ? *ext_workers : worker_states_, gpu_busy, now_ms);
-}
-
 std::pair<RouteDecision, std::string> DualPathMorphRouter::plan_and_reserve_transition(
     const std::string& routing_mode,
     const std::vector<int>& /*static_und_ranks*/,

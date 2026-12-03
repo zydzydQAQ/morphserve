@@ -49,7 +49,7 @@ public:
     const ClusterTopologyProfile& topology() const noexcept { return topology_; }
     std::shared_ptr<DualPathMorphRouter> router() const noexcept { return router_; }
 
-    // Canonical `PreemptEdfController` constructor shared across live workers and `ClusterSimulator`
+    // Canonical `PreemptEdfController` constructor for live workers
     // (aligned with live `bagel_adapter.py`: `guard_ms = 12.0 * time_scale`).
     static PreemptEdfController make_edf_controller(
         int num_layers,
@@ -66,17 +66,8 @@ public:
     double causal_roundtrip_gamma() const noexcept { return 1.0 + estimated_edit_continuation_prob(); }
 
     static double deterministic_think_s(const std::string& session_id, int turn_idx, double lo_s, double hi_s);
-    static double deterministic_think_ms_sim(int sid, int turn_idx, double lo_s, double hi_s);
     static double deterministic_think_dist_s(
         const std::string& session_id,
-        int turn_idx,
-        double lo_s,
-        double hi_s,
-        const std::string& dist = "lognormal",
-        double median_s = 6.0,
-        double sigma = 0.75);
-    static double deterministic_think_dist_ms_sim(
-        int sid,
         int turn_idx,
         double lo_s,
         double hi_s,
@@ -101,24 +92,6 @@ public:
         bool src_lock_held = false,
         const std::map<int, double>& feasible_queue_wait_ms = {});
 
-    // Read-only transition plan with zero router or pacer mutation (used by `ClusterSimulator` prior to dispatch).
-    TurnTransitionPlan plan_turn_transition_readonly(
-        const std::string& session_id,
-        const std::string& base_ctx_id,
-        int turn_idx,
-        int attempt,
-        int src_gpu,
-        int64_t state_bytes,
-        const std::string& modality_plan,
-        int height,
-        int dit_steps,
-        double now_ms,
-        const std::map<int, WorkerState>* ext_workers = nullptr,
-        const std::map<int, bool>& gpu_busy = {},
-        std::optional<int64_t> gen_expert_bytes_override = std::nullopt,
-        std::optional<double> dit_step1_ms_override = std::nullopt,
-        std::optional<double> est_dit_ms_override = std::nullopt) const;
-
     static nlohmann::json evaluate_session_slos(
         const PolicyConfig& policy,
         const std::vector<double>& ar_ttfts_ms,
@@ -133,7 +106,7 @@ public:
         const std::vector<int>& ar_turn_image_res = {},
         double ar_tpot_time_scale = -1.0);
 
-    // Single canonical report aggregator shared by live `MorphServeClusterEngine` and `ClusterSimulator`.
+    // Single canonical report aggregator for live `MorphServeClusterEngine` runs.
     static nlohmann::json aggregate_cluster_run_report(
         const PolicyConfig& policy,
         const std::string& suite_name,

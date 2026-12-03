@@ -121,12 +121,8 @@ source /dev/shm/jjj_morphserve/env_a800.sh
 
 ### Step 2.3: Pull Branch `A800` and Build Native C++17 Core
 
-**Primary (GitHub HTTPS clone/pull)**:
-
 ```bash
-# If the repository is private, export your GitHub PAT or use credential helper (never commit tokens):
-#   git clone -b A800 "https://<USER>:<PAT>@github.com/zydzydQAQ/morphserve.git" "${MS_REPO}"
-# For public / interactively authenticated clone:
+# For private repos, configure a credential helper or PAT (never commit tokens):
 if [ ! -d "${MS_REPO}/.git" ]; then
   git clone -b A800 https://github.com/zydzydQAQ/morphserve.git "${MS_REPO}"
 else
@@ -135,18 +131,9 @@ fi
 git -C "${MS_REPO}" log -n 3 --oneline
 ```
 
-**Offline Fallback (Local WSL `git bundle` → `tosutil` → `17501`)**:
+*(Offline fallback if GitHub auth is unavailable: create a local `git bundle` on branch `A800`, upload via `tosutil` to `${TOS_MS_ROOT}/bundles/`, and `git clone` from the bundle.)*
 
-```bash
-# [Run on LOCAL WSL only if GitHub auth is inconvenient on 17501]
-# git -C /mnt/e/000_code/zyd-2026/morphserve bundle create /mnt/d/Transfer/MORPHSERVE/morphserve_A800.bundle A800
-# /home/maxjay/tosutil cp /mnt/d/Transfer/MORPHSERVE/morphserve_A800.bundle tos://tos-vasp/jjj/morphserve/bundles/
-#
-# [Then on 17501]
-# git clone -b A800 "${TOS_MS_ROOT}/bundles/morphserve_A800.bundle" "${MS_REPO}"
-```
-
-**Compile `libmorphserve_core.so`, `morphserve-sim`, and `tripool_vmm_probe` (Pure C++17, Zero `nvcc`)**:
+**Compile `libmorphserve_core.so` and `tripool_vmm_probe` (Pure C++17, Zero `nvcc`)**:
 
 ```bash
 MAX_JOBS=16 bash "${MS_REPO}/deploy/kairos/scripts/build_stage.sh"
@@ -284,32 +271,7 @@ else
 fi
 ```
 
-*(Note: If `hf-mirror.com` throttles, you can also pull via `modelscope` on `17501` using `uv pip install modelscope` and `modelscope download`, then verify file sizes against `MODEL_MANIFEST.json`, or use the local WSL fallback below.)*
-
-#### Fallback Path: Local WSL Download → `tosutil cp` → Verify on `17501`
-
-> **Local WSL Disk Guardrail**: Local `D:` has ~`52 GiB` free (`E:` has ~`23 GiB` free). Stage **one model at a time** under `/mnt/d/Transfer/MORPHSERVE/`, upload with `/home/maxjay/tosutil cp -r`, SHA256-verify on `17501`, and **only then** delete the local staging copy before downloading the next model.
-
-```bash
-# [Run on LOCAL WSL — check D: space first, require >= 35 GiB free for BAGEL]
-df -h /mnt/d
-mkdir -p /mnt/d/Transfer/MORPHSERVE/BAGEL-7B-MoT
-PYTHONPATH=/mnt/e/000_code/zyd-2026/morphserve/python python3 -m morphserve.tools.fetch_hf \
-  --repo-id "ByteDance-Seed/BAGEL-7B-MoT" \
-  --revision "5019f57d168e5816e8f3f701b17cc816bb7cf24b" \
-  --dest /mnt/d/Transfer/MORPHSERVE/BAGEL-7B-MoT \
-  --endpoint "https://hf-mirror.com" \
-  --max-workers 8
-
-# Upload to isolated TOS subdir
-/home/maxjay/tosutil cp -r -u /mnt/d/Transfer/MORPHSERVE/BAGEL-7B-MoT tos://tos-vasp/jjj/morphserve/models/
-
-# Verify on 17501 BEFORE deleting local copy:
-#   ssh 17501 'source /dev/shm/jjj_morphserve/env_a800.sh && python -m morphserve.tools.verify_model --dest /tos-vasp/jjj/morphserve/models/BAGEL-7B-MoT --revision 5019f57d168e5816e8f3f701b17cc816bb7cf24b'
-# Only after verification prints status ok:
-#   rm -rf /mnt/d/Transfer/MORPHSERVE/BAGEL-7B-MoT
-# Then repeat the same steps for InternVL-U/InternVL-U (f012d760e69712bb47f7d3d09a24280f346cee01).
-```
+*(Fallback if `hf-mirror.com` throttles: use `modelscope download` on `17501`, or stage one model at a time via `/mnt/d/Transfer/MORPHSERVE/` → `tosutil cp -r` → `verify_model` on `17501` before deleting the local staging copy.)*
 
 ---
 
@@ -394,7 +356,7 @@ rsync -a "${MS_RESULTS}/stage1/" "${TOS_MS_ROOT}/results/stage1/"
 rsync -a "${MS_CAL}/" "${TOS_MS_ROOT}/results/calibration/"
 ```
 
-> **Checkpoint**: Confirm `echo "$MORPHSERVE_TOPOLOGY_JSON"` and `echo "$MORPHSERVE_OP_PROFILE_JSON"` are now populated before starting Stage 2. Every Stage 2 & 3 runner below automatically applies the real measured NVLink topology and A800 $2\times$ AR / $3\times$ DiT SLO anchors symmetrically across all policies (including standalone `vLLM-Omni`).
+> **Checkpoint**: Confirm `echo "$MORPHSERVE_TOPOLOGY_JSON"` and `echo "$MORPHSERVE_OP_PROFILE_JSON"` are populated before starting Stage 2. Every Stage 2 BAGEL runner (including standalone `vLLM-Omni`) automatically applies the measured NVLink topology and A800 $2\times$ AR / $3\times$ DiT SLO anchors symmetrically across all policies. Note that Step 1f above omits `--internvlu-*` flags, so Stage 3 InternVL-U applies the measured NVLink topology while retaining A100 default InternVL-U SLO anchors unless InternVL-U solo latencies are also passed to `calibrate_hw_profile`.
 
 ---
 
@@ -420,11 +382,12 @@ mkdir -p "${MS_RESULTS}/stage2a_suite_a" "${MS_RESULTS}/stage2a_vllm_omni"
 rsync -a "${MS_RESULTS}/stage2a_suite_a/" "${TOS_MS_ROOT}/results/stage2a_suite_a/"
 
 # 2a-2) Standalone zero-hook upstream vLLM-Omni 0.30.0 baseline across the exact same QPS grid
+# (Uses main_mix_80.json shipped in morphserve_data_v1.tar.zst; switch to main_mix_v2_80.json if rebuilt.)
 for qps in 0.15 0.20 0.25 0.40 0.80 1.10 1.40 1.80; do
   qtag="qps$(echo "${qps}" | tr '.' '_')"
   echo "== [Stage 2a vLLM-Omni 8xA800] offered_qps=${qps}"
   "${MS_VENV}/bin/python" -m morphserve.bench.run_vllm_omni_baseline_8gpu \
-    --suite "${MS_DATA}/interleaved-bench-v1/suites/main_mix_v2_80.json" \
+    --suite "${MS_DATA}/interleaved-bench-v1/suites/main_mix_80.json" \
     --model-dir "${MS_MODELS}/BAGEL-7B-MoT" \
     --bench-root "${MS_DATA}/interleaved-bench-v1" \
     --num-gpus 8 \

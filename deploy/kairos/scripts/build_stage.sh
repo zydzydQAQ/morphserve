@@ -79,7 +79,6 @@ done
 
 "${CXX_REAL}" "${CXXFLAGS[@]}" -shared "${OBJS[@]}" -o "${INSTALL_TMP}/lib/libmorphserve_core.so" -ldl
 ln -sfn "libmorphserve_core.so" "${INSTALL_TMP}/lib/libtripool_vmm.so"
-ln -sfn "libmorphserve_core.so" "${INSTALL_TMP}/lib/libtripool_pluggable.so"
 
 "${CXX_REAL}" "${CXXFLAGS[@]}" "${INCLUDES[@]}" \
   "${SRC_DIR}/cmd/tripool_vmm_probe.cpp" \
@@ -94,8 +93,8 @@ find "${INSTALL_TMP}/python" \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev
 ln -sfn "python" "${INSTALL_TMP}/src"
 cp -R "${SRC_DIR}/src" "${INSTALL_TMP}/cpp_src"
 
-# Stage C++17 headers/entrypoints, tests, deploy scripts, helper scripts, docs, and configs
-for sub in include cmd configs docs deploy scripts tests; do
+# Stage C++17 headers/entrypoints, tests, deploy scripts, and docs
+for sub in include cmd docs deploy tests; do
   if [ -d "${SRC_DIR}/${sub}" ]; then
     rm -rf "${INSTALL_TMP}/${sub}"
     cp -R "${SRC_DIR}/${sub}" "${INSTALL_TMP}/${sub}"
@@ -104,7 +103,7 @@ for sub in include cmd configs docs deploy scripts tests; do
 done
 chmod +x "${INSTALL_TMP}"/deploy/kairos/scripts/*.sh 2>/dev/null || true
 
-for top_doc in CMakeLists.txt README.md pyproject.toml GLOSSARY.md; do
+for top_doc in CMakeLists.txt README.md pyproject.toml; do
   if [ -f "${SRC_DIR}/${top_doc}" ]; then
     cp -f "${SRC_DIR}/${top_doc}" "${INSTALL_TMP}/${top_doc}"
   fi

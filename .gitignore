@@ -3,7 +3,6 @@ __pycache__/
 *.so
 *.o
 *.a
-/build/
 build/
 dist/
 *.egg-info/

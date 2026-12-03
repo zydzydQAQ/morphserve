@@ -2,7 +2,7 @@
 # OSDI '27 Vanilla Upstream vLLM-Omni 8-GPU End-to-End Baseline Sweep (Interleaved-Bench v2).
 # Runs stock vllm_omni BAGEL workers across 8 GPUs with ZERO MorphServe VMM/CoW/preemption hooks.
 # Usage (submit as an 8xA100 Kairos job with KAIROS_BUILD=<sha> and MOUNT_SHARED=true):
-#   bash /shared/data/MORPHSERVE/scripts/v2/19_osdi27_v2_vllm_omni_8gpu.sh
+#   bash /shared/data/MORPHSERVE/scripts/19_osdi27_v2_vllm_omni_8gpu.sh
 set -euo pipefail
 
 export KAIROS_MAX_PERCENT="${KAIROS_MAX_PERCENT:-80}"
@@ -28,6 +28,25 @@ fi
 
 OUT_BASE="${RUN_DIR}/vanilla_vllm_omni_8gpu"
 mkdir -p "${OUT_BASE}"
+
+python3 /shared/data/MORPHSERVE/scripts/kairos_runtime_audit.py \
+  --output "${RUN_DIR}/runtime-facts.json" \
+  --model-dir "bagel=${BAGEL_DIR}"
+
+python3 /shared/data/MORPHSERVE/scripts/kairos_runtime_audit.py \
+  --memory-summary "${RUN_DIR}/memory-summary.json" &
+SAMPLER_PID=$!
+
+_cleanup() {
+  if [ -n "${SAMPLER_PID:-}" ] && kill -0 "$SAMPLER_PID" 2>/dev/null; then
+    kill -TERM "$SAMPLER_PID" 2>/dev/null || true
+    wait "$SAMPLER_PID" 2>/dev/null || true
+  fi
+  SAMPLER_PID=""
+  rm -rf "$MORPHSERVE_LOCAL_TMP" /dev/shm/ms_shm_* 2>/dev/null || true
+  _kairos_cleanup
+}
+trap _cleanup EXIT
 
 for qps in ${QPS_LIST}; do
   kairos_check_shared_storage

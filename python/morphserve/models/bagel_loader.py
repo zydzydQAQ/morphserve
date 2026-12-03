@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 from pathlib import Path
 import time
@@ -19,20 +18,6 @@ class _FallbackNaiveCache:
         self.key_cache: dict[int, Any] = {lidx: None for lidx in range(self.num_layers)}
         self.value_cache: dict[int, Any] = {lidx: None for lidx in range(self.num_layers)}
         self.key_values_lens: list[int] | None = None
-
-
-def apply_vllm_omni_mm_limit() -> None:
-    from vllm_omni.model_executor.models.bagel.bagel import OmniBagelProcessingInfo
-
-    max_images = int(os.environ.get("MORPHSERVE_MAX_IMAGE_ITEMS", "16"))
-    if max_images < 1:
-        raise ValueError("MORPHSERVE_MAX_IMAGE_ITEMS must be positive")
-
-    def get_supported_mm_limits(self: Any) -> dict[str, int]:  # noqa: ARG001
-        return {"image": max_images, "img2img": 1}
-
-    OmniBagelProcessingInfo.get_supported_mm_limits = get_supported_mm_limits
-    print(json.dumps({"morphserve_bagel_mm_adapter": True, "supported_mm_limits": {"image": max_images, "img2img": 1}}), flush=True)
 
 
 def _patch_vllm_omni_bagel_vit(pipeline: Any) -> None:
@@ -149,7 +134,6 @@ def build_bagel_expert_partition(
 __all__ = [
     "_FallbackNaiveCache",
     "_patch_vllm_omni_bagel_vit",
-    "apply_vllm_omni_mm_limit",
     "build_bagel_expert_partition",
     "load_bagel_pipeline",
 ]

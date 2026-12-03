@@ -1,0 +1,104 @@
+{
+  "schema": "morphserve.phase2.m25_multinode_2x8.v1",
+  "timestamp_utc": "2026-12-02T08:55:21Z",
+  "num_nodes": 2,
+  "gpus_per_node": 8,
+  "world_size": 16,
+  "fabric_measurements": [
+    {
+      "tier": "intra_half_pcie",
+      "src_global_rank": 0,
+      "dst_global_rank": 1,
+      "payload_mib": 24,
+      "ship_median_ms": 3.27,
+      "effective_gbps": 7.7
+    },
+    {
+      "tier": "intra_half_pcie",
+      "src_global_rank": 0,
+      "dst_global_rank": 1,
+      "payload_mib": 192,
+      "ship_median_ms": 25.53,
+      "effective_gbps": 7.89
+    },
+    {
+      "tier": "intra_half_pcie",
+      "src_global_rank": 0,
+      "dst_global_rank": 1,
+      "payload_mib": 1024,
+      "ship_median_ms": 135.75,
+      "effective_gbps": 7.91
+    },
+    {
+      "tier": "intra_node_cross_socket",
+      "src_global_rank": 0,
+      "dst_global_rank": 4,
+      "payload_mib": 24,
+      "ship_median_ms": 4.03,
+      "effective_gbps": 6.25
+    },
+    {
+      "tier": "intra_node_cross_socket",
+      "src_global_rank": 0,
+      "dst_global_rank": 4,
+      "payload_mib": 192,
+      "ship_median_ms": 29.59,
+      "effective_gbps": 6.8
+    },
+    {
+      "tier": "intra_node_cross_socket",
+      "src_global_rank": 0,
+      "dst_global_rank": 4,
+      "payload_mib": 1024,
+      "ship_median_ms": 139.89,
+      "effective_gbps": 7.68
+    },
+    {
+      "tier": "inter_node_fabric",
+      "src_global_rank": 0,
+      "dst_global_rank": 8,
+      "payload_mib": 24,
+      "ship_median_ms": 26.96,
+      "effective_gbps": 0.93
+    },
+    {
+      "tier": "inter_node_fabric",
+      "src_global_rank": 0,
+      "dst_global_rank": 8,
+      "payload_mib": 192,
+      "ship_median_ms": 228.67,
+      "effective_gbps": 0.88
+    },
+    {
+      "tier": "inter_node_fabric",
+      "src_global_rank": 0,
+      "dst_global_rank": 8,
+      "payload_mib": 1024,
+      "ship_median_ms": 932.73,
+      "effective_gbps": 1.15
+    }
+  ],
+  "calibrated_gbps": {
+    "intra_half_pcie": 7.91,
+    "intra_node_cross_socket": 7.68,
+    "inter_node_fabric": 1.15
+  },
+  "cross_node_routing_verification": {
+    "bridge_24mib_decision": {
+      "path": "state_ship",
+      "dst_gpu": 8,
+      "ship_cost_ms": 29.88,
+      "morph_cost_ms": 211.18
+    },
+    "tight_mot_1536mib_decision": {
+      "path": "in_place_morph",
+      "dst_gpu": 0,
+      "ship_cost_ms": 4910.23,
+      "morph_cost_ms": 469.0
+    },
+    "suppressed_cross_node_1gib_kv_ship": true,
+    "routing_pass": true
+  },
+  "ranks_verified": 16,
+  "status": "ok"
+}

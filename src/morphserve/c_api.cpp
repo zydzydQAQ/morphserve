@@ -611,19 +611,6 @@ json dispatch_router_op(ctrl::DualPathMorphRouter& router, const std::string& op
         const auto req = ctrl::CPTGRequestSpec::from_json(j.at("req"));
         return router.decide(req, has_ext ? &ext : nullptr, j.value("now_ms", 0.0)).to_json();
     }
-    if (op == "plan_transition_readonly") {
-        const auto req = ctrl::CPTGRequestSpec::from_json(j.at("req"));
-        const auto [dec, ship_mode] = router.plan_transition_readonly(
-            j.value("routing_mode", std::string("dual_path")),
-            j.value("static_und_ranks", std::vector<int>{}),
-            j.value("static_gen_ranks", std::vector<int>{}),
-            req,
-            j.value("est_dit_ms", 0.0),
-            has_ext ? &ext : nullptr,
-            parse_int_map_t<bool>(j, "gpu_busy"),
-            j.value("now_ms", 0.0));
-        return {{"decision", dec.to_json()}, {"ship_mode", ship_mode}};
-    }
     if (op == "plan_and_reserve") {
         const auto req = ctrl::CPTGRequestSpec::from_json(j.at("req"));
         const auto [dec, ship_mode] = router.plan_and_reserve_transition(
@@ -676,28 +663,6 @@ json dispatch_ctrl_op(ctrl::MorphControlEngine& eng, const std::string& op, cons
                       parse_int_map_t<bool>(j, "gpu_busy"),
                       j.value("src_lock_held", false),
                       parse_int_map_t<double>(j, "feasible_queue_wait_ms"))
-            .to_json();
-    }
-    if (op == "plan_turn_transition_readonly") {
-        const std::string sid = j.value("session_id", std::string(""));
-        const bool has_ext = j.contains("workers") && j["workers"].is_object();
-        const auto ext = has_ext ? parse_ext_workers(j["workers"]) : std::map<int, ctrl::WorkerState>{};
-        return eng.plan_turn_transition_readonly(
-                      sid,
-                      j.value("base_ctx_id", sid),
-                      j.value("turn_idx", 0),
-                      j.value("attempt", 0),
-                      j.value("src_gpu", 0),
-                      j.value("state_bytes", int64_t{0}),
-                      j.value("modality_plan", std::string("dit_t2i")),
-                      j.value("height", 512),
-                      j.value("dit_steps", 20),
-                      j.value("now_ms", 0.0),
-                      has_ext ? &ext : nullptr,
-                      parse_int_map_t<bool>(j, "gpu_busy"),
-                      opt_field<int64_t>(j, "gen_expert_bytes_override"),
-                      opt_field<double>(j, "dit_step1_ms_override"),
-                      opt_field<double>(j, "est_dit_ms_override"))
             .to_json();
     }
     throw std::invalid_argument("ms_ctrl_op_json: unknown op: " + op);

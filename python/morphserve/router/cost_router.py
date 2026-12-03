@@ -409,30 +409,6 @@ class DualPathMorphRouter:
         chosen = int(self._op_with_workers("select_oom_retry_gpu", req, workers, gpu_busy or {})["gpu_id"])
         return int(failed_gpu) if chosen < 0 else chosen
 
-    def plan_transition_readonly(
-        self,
-        *,
-        routing_mode: str,
-        static_und_ranks: Sequence[int],
-        static_gen_ranks: Sequence[int],
-        req: CPTGRequestSpec,
-        est_dit_ms: float = 0.0,
-        workers: Mapping[int, WorkerState] | None = None,
-        gpu_busy: Mapping[int, bool] | None = None,
-        now_ms: float = 0.0,
-    ) -> tuple[RouteDecision, str]:
-        _ = req.effective_state_bytes()
-        payload = {
-            "routing_mode": str(routing_mode),
-            "static_und_ranks": [int(x) for x in static_und_ranks],
-            "static_gen_ranks": [int(x) for x in static_gen_ranks],
-            "req": req.to_dict(),
-            "est_dit_ms": float(est_dit_ms),
-            "now_ms": float(now_ms),
-        }
-        out = self._op_with_workers("plan_transition_readonly", payload, workers, gpu_busy or {})
-        return RouteDecision.from_dict(out["decision"]), str(out["ship_mode"])
-
     def plan_and_reserve_transition(
         self,
         *,

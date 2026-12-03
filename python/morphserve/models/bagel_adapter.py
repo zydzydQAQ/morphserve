@@ -56,7 +56,6 @@ from .bagel_context import (
 from .bagel_loader import (
     _FallbackNaiveCache,
     _patch_vllm_omni_bagel_vit,
-    apply_vllm_omni_mm_limit,
     build_bagel_expert_partition,
     load_bagel_pipeline,
 )

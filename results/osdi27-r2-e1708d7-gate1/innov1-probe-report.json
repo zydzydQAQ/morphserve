@@ -1,0 +1,271 @@
+{
+  "gpu_name": "NVIDIA A100-PCIE-40GB",
+  "triton_cuda_backend": true,
+  "dtype": "bfloat16",
+  "all_b1_to_b8_bit_exact": true,
+  "cublas_batch_drifts_detected": 11,
+  "step_28layer_summary": {
+    "B=1": {
+      "triton_step_ms": 15.586,
+      "cublas_step_ms": 12.571,
+      "step_latency_tax_pct": 23.99
+    },
+    "B=2": {
+      "triton_step_ms": 15.591,
+      "cublas_step_ms": 12.918,
+      "step_latency_tax_pct": 20.7
+    },
+    "B=4": {
+      "triton_step_ms": 13.945,
+      "cublas_step_ms": 12.035,
+      "step_latency_tax_pct": 15.87
+    },
+    "B=8": {
+      "triton_step_ms": 14.049,
+      "cublas_step_ms": 12.802,
+      "step_latency_tax_pct": 9.74
+    }
+  },
+  "layers": [
+    {
+      "layer": "qkv_proj",
+      "N": 4608,
+      "K": 3584,
+      "has_bias": true,
+      "batches": {
+        "B=1": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 52.81,
+          "cublas_us": 34.42,
+          "latency_tax_pct": 53.44
+        },
+        "B=2": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.015625,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.0,
+          "triton_us": 53.56,
+          "cublas_us": 38.84,
+          "latency_tax_pct": 37.9
+        },
+        "B=4": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.015625,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.0,
+          "triton_us": 51.67,
+          "cublas_us": 38.75,
+          "latency_tax_pct": 33.33
+        },
+        "B=8": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.015625,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.0,
+          "triton_us": 52.51,
+          "cublas_us": 38.63,
+          "latency_tax_pct": 35.94
+        }
+      }
+    },
+    {
+      "layer": "o_proj",
+      "N": 3584,
+      "K": 3584,
+      "has_bias": false,
+      "batches": {
+        "B=1": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.001953,
+          "triton_us": 52.02,
+          "cublas_us": 32.38,
+          "latency_tax_pct": 60.64
+        },
+        "B=2": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.001953,
+          "triton_us": 51.3,
+          "cublas_us": 32.13,
+          "latency_tax_pct": 59.67
+        },
+        "B=4": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0078125,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.007812,
+          "triton_us": 51.92,
+          "cublas_us": 30.46,
+          "latency_tax_pct": 70.49
+        },
+        "B=8": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0078125,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.007812,
+          "triton_us": 52.94,
+          "cublas_us": 47.43,
+          "latency_tax_pct": 11.63
+        }
+      }
+    },
+    {
+      "layer": "gate_up_proj",
+      "N": 37888,
+      "K": 3584,
+      "has_bias": false,
+      "batches": {
+        "B=1": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 209.27,
+          "cublas_us": 222.4,
+          "latency_tax_pct": -5.9
+        },
+        "B=2": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.015625,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 209.36,
+          "cublas_us": 230.17,
+          "latency_tax_pct": -9.04
+        },
+        "B=4": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.015625,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 210.61,
+          "cublas_us": 225.51,
+          "latency_tax_pct": -6.6
+        },
+        "B=8": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.03125,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 212.86,
+          "cublas_us": 233.3,
+          "latency_tax_pct": -8.76
+        }
+      }
+    },
+    {
+      "layer": "down_proj",
+      "N": 3584,
+      "K": 18944,
+      "has_bias": false,
+      "batches": {
+        "B=1": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 214.41,
+          "cublas_us": 132.7,
+          "latency_tax_pct": 61.57
+        },
+        "B=2": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.015625,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.007812,
+          "triton_us": 214.34,
+          "cublas_us": 133.03,
+          "latency_tax_pct": 61.13
+        },
+        "B=4": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.015625,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 155.44,
+          "cublas_us": 107.77,
+          "latency_tax_pct": 44.23
+        },
+        "B=8": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.015625,
+          "cublas_b1_bit_exact": false,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 154.65,
+          "cublas_us": 110.16,
+          "latency_tax_pct": 40.39
+        }
+      }
+    },
+    {
+      "layer": "lm_head",
+      "N": 152064,
+      "K": 3584,
+      "has_bias": false,
+      "batches": {
+        "B=1": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.007812,
+          "triton_us": 788.02,
+          "cublas_us": 757.83,
+          "latency_tax_pct": 3.98
+        },
+        "B=2": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 791.55,
+          "cublas_us": 760.78,
+          "latency_tax_pct": 4.04
+        },
+        "B=4": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 795.55,
+          "cublas_us": 765.57,
+          "latency_tax_pct": 3.92
+        },
+        "B=8": {
+          "triton_b1_max_abs_diff": 0.0,
+          "triton_b1_bit_exact": true,
+          "cublas_b1_max_abs_diff": 0.0,
+          "cublas_b1_bit_exact": true,
+          "triton_vs_cublas_max_abs_diff": 0.015625,
+          "triton_us": 806.42,
+          "cublas_us": 775.27,
+          "latency_tax_pct": 4.02
+        }
+      }
+    }
+  ]
+}

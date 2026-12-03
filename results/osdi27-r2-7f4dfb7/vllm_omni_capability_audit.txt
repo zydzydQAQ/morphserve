@@ -1,0 +1,117 @@
+INFO 12-02 16:04:51 [import_utils.py:499] DeepEP v2 requires NCCL >= 2.30.4 but found 2.29.7. deepep_v2 backend will not be available.
+INFO 12-02 16:04:51 [patch.py:253] NVFP4 W4A4 weight_scale NaN-clamp: skipped — upstream serves ModelOpt linears through the generic ModelOptLinearMethod and rejects any NaN weight_scale (unloaded-scale sentinel), so a load-time error replaces the `!!!!` decode-time collapse.
+INFO 12-02 16:04:52 [patch.py:565] inductor factorable-divisibility patch: installed.
+INFO 12-02 16:04:52 [patch.py:630] [cumem-cuda] CuMemAllocator._python_free_callback patched: asleep guard extended to all platforms.
+vllm_omni version: 0.30.0 root: /usr/local/lib/python3.12/dist-packages/vllm_omni
+FILE: deploy/bagel.yaml
+FILE: deploy/bagel_single_stage.yaml
+FILE: deploy/bagel_think.yaml
+FILE: diffusion/models/bagel
+FILE: diffusion/models/bagel/__pycache__/bagel_transformer.cpython-312.pyc
+FILE: diffusion/models/bagel/__pycache__/pipeline_bagel.cpython-312.pyc
+FILE: diffusion/models/bagel/bagel_transformer.py
+FILE: diffusion/models/bagel/pipeline_bagel.py
+FILE: model_executor/models/bagel
+FILE: model_executor/models/bagel/bagel.py
+FILE: model_executor/stage_input_processors/bagel.py
+FILE: model_extras/bagel.py
+=== YAML: deploy/bagel.yaml ===
+# BAGEL-7B-MoT deploy: CUDA defaults, verified on NVIDIA A100 (80GB).
+#
+# Stage 0 (Thinker) and Stage 1 (DiT) share a single GPU by default.
+# For dual-GPU setups, set stage 1 devices to "1".
+#
+# Fields omitted from a stage fall back to StageDeployConfig dataclass
+# defaults (see vllm_omni/config/stage_config.py).
+
+async_chunk: false
+
+stages:
+  - stage_id: 0
+    max_num_batched_tokens: 32768
+    max_num_seqs: 3
+    gpu_memory_utilization: 0.45
+    trust_remote_code: true
+    enable_prefix_caching: false
+    devices: "0"
+    default_sampling_params:
+      temperature: 0.4
+      top_p: 0.9
+      top_k: 1
+      max_tokens: 2048
+      seed: 52
+      detokenize: true
+      repetition_penalty: 1.05
+
+  - stage_id: 1
+    max_num_batched_tokens: 32768
+    max_num_seqs: 1
+    enforce_eager: true
+    trust_remote_code: true
+    enable_prefix_caching: false
+    devices: "0"
+    input_connectors:
+      from_stage_0: shared_memory_connector
+    default_sampling_params:
+      seed: 52
+
+connectors:
+  shared_memory_connector:
+    name: SharedMemoryConnector
+
+  rdma_connector:
+    name: MooncakeTransferEngineConnector
+    extra:
+      host: "auto"
+      zmq_port: 50051
+      protocol: "rdma"
+      device_name: ""
+      memory_pool_size: 4294967296
+      memory_pool_device: "cpu"
+
+=== YAML: deploy/bagel_single_stage.yaml ===
+# BAGEL-7B-MoT single-stage deploy: all modalities handled by the DiT stage.
+#
+# The DiT stage contains a full LLM (Qwen2-MoT), ViT, VAE, and tokenizer,
+# so it supports text2img, img2img, img2text, text2text, and think mode
+# without a separate Thinker (AR) stage.
+#
+# Select this topology via:
+#   vllm serve ByteDance-Seed/BAGEL-7B-MoT --omni \
+#       --deploy-config vllm_omni/deploy/bagel_single_stage.yaml
+#
+# Or programmatically:
+#   Omni(model="...", deploy_config="vllm_omni/deploy/bagel_single_stage.yaml")
+
+pipeline: bagel_single_stage
+async_chunk: false
+
+stages:
+  - stage_id: 0
+    max_num_batched_tokens: 32768
+    max_num_seqs: 1
+    enforce_eager: true
+    trust_remote_code: true
+    enable_prefix_caching: false
+    devices: "0"
+    default_sampling_params:
+      seed: 52
+
+=== YAML: deploy/bagel_think.yaml ===
+# BAGEL-7B-MoT think-mode deploy.
+#
+# Inherits all settings from bagel.yaml; only overrides the pipeline to
+# bagel_think which uses expand_cfg_prompts_think and omits
+# kv_transfer_criteria so the Thinker decodes <think> tokens before
+# transferring KV to DiT.
+#
+# Select this topology via:
+#   python end2end.py --model ByteDance-Seed/BAGEL-7B-MoT --think
+#
+# Or explicitly:
+#   vllm serve ByteDance-Seed/BAGEL-7B-MoT --omni \
+#       --deploy-config vllm_omni/deploy/bagel_think.yaml
+
+base_config: bagel.yaml
+pipeline: bagel_think
+

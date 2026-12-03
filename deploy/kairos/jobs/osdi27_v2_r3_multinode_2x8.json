@@ -4,7 +4,7 @@
   "workers": 2,
   "gpus_per_worker": 8,
   "mount_shared": true,
-  "command": "bash /shared/data/MORPHSERVE/scripts/v2/13_phase2_m25_multinode_2x8.sh",
+  "command": "bash /shared/data/MORPHSERVE/scripts/13_phase2_m25_multinode_2x8.sh",
   "env": [
     {
       "name": "KAIROS_PROJECT",

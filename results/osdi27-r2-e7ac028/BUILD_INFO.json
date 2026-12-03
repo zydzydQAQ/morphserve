@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "e7ac028881e9380657865afbee4a6fdb89ed0f97",
+  "short_commit": "e7ac028",
+  "subject": "fix(internvl-u): wire VMM scoped torch hooks for 12GiB Arena-2 VAE, unpin VLM before diff-prep, harden transient exception cleanup",
+  "built_utc": "2026-12-02T17:11:20+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 262,
+  "bytes": 19333415
+}

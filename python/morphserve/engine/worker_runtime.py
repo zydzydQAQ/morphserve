@@ -215,7 +215,10 @@ class WorkerRuntime:
         return self._has_live_main_work() or (not self.spec_cmd_q.empty())
 
     def _current_kv_free_bytes(self) -> int:
-        return max(0, int(getattr(self.adapter, "reported_kv_free_bytes", self.adapter.available_kv_bytes)()))
+        fn = getattr(self.adapter, "reported_kv_free_bytes", None)
+        if not callable(fn):
+            fn = self.adapter.available_kv_bytes
+        return max(0, int(fn()))
 
     def _telemetry_snapshot(self, *, resident_alpha: float | None = None) -> dict[str, Any]:
         with self._telemetry_lock:

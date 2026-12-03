@@ -992,7 +992,9 @@ def test_bagel_graceful_admission_separate_pt_and_kv_gates_and_scoped_ctrl_reset
             return [{"text": "ok", "tokens": 1, "ttft_ms": 1.0, "tpots_ms": [1.0]} for _ in cmds]
 
     emitted_acks: list[dict[str, Any]] = []
-    rt = WorkerRuntime(rank=0, policy=pol, adapter=_StubArAdapter(), ack_sink=emitted_acks.append, max_ar_batch_size=1)
+    rt = WorkerRuntime(
+        rank=0, policy=pol, adapter=_StubArAdapter(), peer_mesh=None, ack_sink=emitted_acks.append, max_ar_batch_size=1
+    )
     rt._execute_ar_cmds_and_ack([{"op": "EXEC_AR", "cmd_id": "c_rej", "ctx_id": "s1", "reject_me": True}])
     assert emitted_acks[-1]["status"] == "rejected" and emitted_acks[-1]["cmd_id"] == "c_rej"
 

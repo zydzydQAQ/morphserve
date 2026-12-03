@@ -1020,9 +1020,11 @@ def test_bagel_graceful_admission_separate_pt_and_kv_gates_and_scoped_ctrl_reset
     assert len(empty_calls) == 1
 
     # Verify `no_ar_coalesce` wires `max_ar_batch_size=1` into `BagelCPTGAdapter.sched._max_microbatch_cap`.
-    pol_no_coal = EnginePolicyConfig.from_preset(
-        "no_ar_coalesce", num_gpus=1, use_tripool_vmm=False, use_expert_pager=False
-    )
+    from morphserve.engine.config import build_ablation_configs
+
+    pol_no_coal = dict(
+        build_ablation_configs(num_gpus=1, use_tripool_vmm=False, use_expert_pager=False)
+    )["no_ar_coalesce"]
     assert pol_no_coal.max_ar_batch_size == 1
     ad_nc = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
     ad_nc.policy = pol_no_coal

@@ -310,7 +310,8 @@ nlohmann::json WorkerBudgetPlanner::compute_bagel_quota_overrides(
     const bool is_morphserve_vmm =
         (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute");
     const bool is_prism_coloc =
-        (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc");
+        (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc" ||
+         policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_cow");
     const bool use_vmm = is_morphserve_vmm || is_prism_coloc;
     double vmm_mib = 0.0;
     if (is_morphserve_vmm) {

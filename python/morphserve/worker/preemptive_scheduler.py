@@ -99,7 +99,7 @@ def _is_oom_err(exc: BaseException) -> bool:
 
 
 class UnifiedPreemptiveScheduler:
-    """Single-process AR+DiT EDF scheduler (`non_preemptive`, `step_preemptive`, `layer_chunk`) backed by C++ `PreemptEdfController`."""
+    """Single-process AR+DiT EDF scheduler (`non_preemptive`, `step_preemptive`, `step_preemptive_whole_turn`, `layer_chunk`) backed by C++ `PreemptEdfController`."""
 
     def __init__(
         self,
@@ -118,7 +118,7 @@ class UnifiedPreemptiveScheduler:
         on_oom_reclaim: Callable[[list[ArDecodeTask]], int] | None = None,
         on_dit_step_done: Callable[[], None] | None = None,
     ) -> None:
-        if mode not in ("non_preemptive", "step_preemptive", "layer_chunk"):
+        if mode not in ("non_preemptive", "step_preemptive", "step_preemptive_whole_turn", "layer_chunk"):
             raise ValueError(f"unsupported scheduler mode: {mode}")
         self.pipeline, self.bagel = pipeline, pipeline.bagel
         self.lm_model, self.lm_head = pipeline.bagel.language_model.model, pipeline.bagel.language_model.lm_head
@@ -482,6 +482,23 @@ class UnifiedPreemptiveScheduler:
         batch = [self.active_ar_tasks.popleft() for _ in range(len(self.active_ar_tasks))]
         return self._finish_batch(batch, count_yield=True)
 
+    def service_whole_turn_round(self) -> int:
+        """Drain all waiting/active AR decode turn(s) to completion at a DiT step boundary."""
+        self.admit_due_arrivals(time.perf_counter())
+        if not self.active_ar_tasks:
+            return 0
+        total_served = 0
+        yielded = False
+        while self.active_ar_tasks:
+            batch = [self.active_ar_tasks.popleft() for _ in range(len(self.active_ar_tasks))]
+            served = self._finish_batch(batch, count_yield=(not yielded))
+            if served > 0:
+                yielded = True
+                total_served += served
+            else:
+                break
+        return total_served
+
     def service_due_ar_tasks(self, force_all_urgent: bool = False) -> int:
         now_s = time.perf_counter()
         self.admit_due_arrivals(now_s)
@@ -608,7 +625,7 @@ class UnifiedPreemptiveScheduler:
     def on_dit_step_complete(self, step_start_s: float, ar_compute_before_ms: float) -> None:
         dev = getattr(self.pipeline, "device", None)
         step_b = self._last_num_branches if self._last_num_branches is not None else self._primary_branches
-        if self.mode in ("step_preemptive", "layer_chunk"):
+        if self.mode in ("step_preemptive", "step_preemptive_whole_turn", "layer_chunk"):
             self.admit_due_arrivals(time.perf_counter())
             if not (self.active_ar_tasks or self._pending_arrivals or self._step0_h2d_streaming or len(self.step_times_ms) < 2):
                 now_s = time.perf_counter()
@@ -628,11 +645,14 @@ class UnifiedPreemptiveScheduler:
         self._step0_h2d_streaming = False
         self.step_times_ms.append((now_s - step_start_s) * 1000.0 - (self.ar_compute_total_ms - ar_compute_before_ms))
 
-        if self.mode in ("step_preemptive", "layer_chunk"):
+        if self.mode in ("step_preemptive", "step_preemptive_whole_turn", "layer_chunk"):
             self.admit_due_arrivals(now_s)
             if self.active_ar_tasks:
                 if self.mode == "step_preemptive":
                     self.service_one_step_round()
+                    self._mark_sync_checkpoint(time.perf_counter(), true_sync=True)
+                elif self.mode == "step_preemptive_whole_turn":
+                    self.service_whole_turn_round()
                     self._mark_sync_checkpoint(time.perf_counter(), true_sync=True)
                 elif self._should_yield_now(now_s, next_unit_ms=1.6 * self._active_layer_ema_ms(step_b)):
                     self._service_due_with_recheck(1.6 * self._active_layer_ema_ms(step_b))

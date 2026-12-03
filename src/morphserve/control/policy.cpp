@@ -18,6 +18,9 @@ void set_non_morphserve_baseline_defaults(PolicyConfig& cfg, int num_gpus, doubl
     cfg.use_shared_numa_mirror = false;
     cfg.use_h2d_pacer = false;
     cfg.use_module3_cow_loopback = false;
+    cfg.use_cow_cfg.reset();
+    cfg.use_gpu_loopback.reset();
+    cfg.lazy_host_mirror.reset();
     cfg.use_naive_offload = false;
     cfg.kv_vmm_only = false;
     cfg.use_idle_kv_swap = false;
@@ -119,6 +122,9 @@ void apply_policy_overrides(PolicyConfig& cfg, const nlohmann::json& j) {
         {"use_shared_numa_mirror", val_setter(&PolicyConfig::use_shared_numa_mirror)},
         {"use_h2d_pacer", val_setter(&PolicyConfig::use_h2d_pacer)},
         {"use_module3_cow_loopback", val_setter(&PolicyConfig::use_module3_cow_loopback)},
+        {"use_cow_cfg", opt_setter(&PolicyConfig::use_cow_cfg)},
+        {"use_gpu_loopback", opt_setter(&PolicyConfig::use_gpu_loopback)},
+        {"lazy_host_mirror", opt_setter(&PolicyConfig::lazy_host_mirror)},
         {"allow_cascade_cfg_split", val_setter(&PolicyConfig::allow_cascade_cfg_split)},
         {"use_naive_offload", val_setter(&PolicyConfig::use_naive_offload)},
         {"kv_vmm_only", val_setter(&PolicyConfig::kv_vmm_only)},
@@ -245,6 +251,9 @@ nlohmann::json PolicyConfig::to_json() const {
         {"use_shared_numa_mirror", use_shared_numa_mirror},
         {"use_h2d_pacer", use_h2d_pacer},
         {"use_module3_cow_loopback", use_module3_cow_loopback},
+        {"use_cow_cfg", opt_to_json(use_cow_cfg)},
+        {"use_gpu_loopback", opt_to_json(use_gpu_loopback)},
+        {"lazy_host_mirror", opt_to_json(lazy_host_mirror)},
         {"allow_cascade_cfg_split", allow_cascade_cfg_split},
         {"use_naive_offload", use_naive_offload},
         {"kv_vmm_only", kv_vmm_only},
@@ -398,12 +407,18 @@ PolicyConfig PolicyConfig::from_preset(
                policy_name == "static_6und_2gen") {
         configure_static_fission_ranks(cfg, policy_name, num_gpus);
         cfg.use_idle_kv_swap = (policy_name == "static_nccl_fission_kvswap");
-    } else if (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc") {
+    } else if (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc" ||
+               policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_cow") {
         set_non_morphserve_baseline_defaults(cfg, num_gpus, 1.0);
         cfg.use_tripool_vmm = true;
         cfg.kv_vmm_only = true;
         cfg.use_idle_kv_swap = true;
-        cfg.preemption_mode = "step_preemptive";
+        const bool is_whole_turn =
+            (policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_cow");
+        cfg.preemption_mode = is_whole_turn ? "step_preemptive_whole_turn" : "step_preemptive";
+        if (policy_name == "prism_tetriserve_cow") {
+            cfg.use_module3_cow_loopback = (fam != "internvl_u");
+        }
         cfg.super_pool_mib = 0;
         cfg.fine_kv_pool_mib = 256;
         cfg.kv_va_gib = 16;
@@ -422,7 +437,7 @@ PolicyConfig PolicyConfig::from_preset(
     }
     const bool has_spec_ov = has_ov && overrides.contains("enable_speculative_loopback") &&
                              !overrides["enable_speculative_loopback"].is_null();
-    if (!has_spec_ov && !cfg.use_module3_cow_loopback) {
+    if (!has_spec_ov && !cfg.eff_use_gpu_loopback()) {
         cfg.enable_speculative_loopback = false;
     }
     return cfg;
@@ -448,6 +463,9 @@ std::vector<std::pair<std::string, PolicyConfig>> build_ablation_configs(
         make_variant("no_m4_layer_chunk", [](PolicyConfig& c) { c.preemption_mode = "non_preemptive"; }),
         make_variant("no_queue_sched", [](PolicyConfig& c) { c.gpu_queue_mode = "fcfs"; }),
         make_variant("no_work_stealing", [](PolicyConfig& c) { c.enable_work_stealing = false; }),
+        make_variant("no_cow_only", [](PolicyConfig& c) { c.use_cow_cfg = false; c.use_gpu_loopback = true; }),
+        make_variant("no_loopback_only", [](PolicyConfig& c) { c.use_cow_cfg = true; c.use_gpu_loopback = false; c.enable_speculative_loopback = false; }),
+        make_variant("no_ar_coalesce", [](PolicyConfig& c) { c.max_ar_batch_size = 1; }),
     };
 }
 

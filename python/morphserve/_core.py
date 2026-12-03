@@ -71,6 +71,7 @@ class UnifiedVmmStatsC(ctypes.Structure):
         ("kv_swap_in_sessions_total", ctypes.c_uint64),
         ("kv_swap_in_us_total", ctypes.c_double),
         ("kv_swap_in_p95_us", ctypes.c_double),
+        ("expert_wait_us", ctypes.c_uint64),
     ]
 
     def to_dict(self) -> dict[str, Any]:
@@ -175,6 +176,7 @@ _BINDINGS: dict[str, tuple[list[Any], Any]] = {
     "ms_vmm_expert_layer_stride_bytes": ([_P, _I], _SZ),
     "ms_vmm_expert_layer_stride_bytes_at": ([_P, _I, _I], _SZ),
     "ms_vmm_expert_set_pinned": ([_P, _I, _I], _I),
+    "ms_vmm_expert_set_host_mirror": ([_P, _I, _P, _SZ], _I),
     "ms_vmm_expert_set_layer_used_bytes": ([_P, _I, _I, _SZ], _I),
     "ms_vmm_expert_load_layers_sync": ([_P, _I, _I, _I], _I),
     "ms_vmm_expert_prefetch_async": ([_P, _I, _I, _I], _I),

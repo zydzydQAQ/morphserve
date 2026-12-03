@@ -911,6 +911,11 @@ int ms_vmm_expert_set_pinned(ms_vmm_t* h, int expert_id, int pinned) {
         return v.expert_set_pinned(expert_id, pinned);
     });
 }
+int ms_vmm_expert_set_host_mirror(ms_vmm_t* h, int expert_id, void* host_pinned_base, size_t host_bytes) {
+    return capi_handle(h, "ms_vmm_expert_set_host_mirror: null handle", -1, [&](auto& v) {
+        return v.expert_set_host_mirror(expert_id, host_pinned_base, host_bytes);
+    });
+}
 int ms_vmm_expert_set_layer_used_bytes(ms_vmm_t* h, int expert_id, int layer_idx, size_t used_bytes) {
     return capi_handle(h, "ms_vmm_expert_set_layer_used_bytes: null handle", -1, [&](auto& v) {
         return v.expert_set_layer_used_bytes(expert_id, layer_idx, used_bytes);

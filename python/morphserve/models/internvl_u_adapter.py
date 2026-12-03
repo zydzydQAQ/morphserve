@@ -483,10 +483,17 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             self._quota_constrained = bool(plan["quota_constrained"])
             if is_cuda and plan["pytorch_memory_fraction"] is not None:
                 torch.cuda.set_per_process_memory_fraction(float(plan["pytorch_memory_fraction"]), self.device)
+            lazy_d2d = bool(
+                self.pager is not None
+                and self.vlm_pager is None
+                and bool(plan["allow_overflow"])
+                and callable(getattr(self.pager, "needs_lazy_d2d_migration", None))
+                and self.pager.needs_lazy_d2d_migration()
+            )
             self._vmm_initial_pool_mib = float(plan["vmm_physical_pool_mib"])
             self.vmm = TriPoolVMM(
                 device=self.cuda_device_index,
-                super_pool_mib=int(plan["super_pool_mib"]),
+                super_pool_mib=(0 if lazy_d2d else int(plan["super_pool_mib"])),
                 fine_kv_pool_mib=int(plan["fine_kv_pool_mib"]),
                 super_handle_mib=int(self.policy.super_handle_mib),
                 transient_va_gib=int(self.policy.transient_va_gib),
@@ -512,6 +519,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     init_alpha = min(init_alpha, min(1.0, float(max_fit) / float(max(1, self.pager.num_layers))))
                 self._initial_bound_alpha = float(init_alpha)
                 self.pager.bind_vmm(self.vmm, initial_alpha=init_alpha)
+                if lazy_d2d and callable(getattr(self.vmm, "reset_suite_stats", None)):
+                    self.vmm.reset_suite_stats()
             if self.vlm_pager is not None:
                 vlm_fit = self.vlm_pager.layers_fitting_bytes(int(plan["super_pool_mib"]) * MIB)
                 vlm_init = 0.0 if float(getattr(self, "_initial_bound_alpha", 0.0)) > 0.0 else min(1.0, float(vlm_fit) / float(max(1, self.vlm_pager.num_layers)))

@@ -886,10 +886,11 @@ def test_unified_vmm_stats_c_and_config_c_field_alignment() -> None:
     from morphserve._core import MsVmmConfigC, UnifiedVmmStatsC
 
     stat_names = [f[0] for f in UnifiedVmmStatsC._fields_]
-    assert stat_names[-3:] == [
+    assert stat_names[-4:] == [
         "kv_swap_in_sessions_total",
         "kv_swap_in_us_total",
         "kv_swap_in_p95_us",
+        "expert_wait_us",
     ]
     cfg_names = [f[0] for f in MsVmmConfigC._fields_]
     assert cfg_names[-1] == "kv_vmm_only"

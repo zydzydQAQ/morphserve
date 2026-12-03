@@ -226,7 +226,7 @@ class TriPoolVMM:
         "transient_scope_flushes", "transient_map_us", "transient_unmap_us", "expert_prefetch_layers_completed",
         "expert_wait_calls", "expert_wait_stalls", "expert_manual_evictions", "expert_auto_evictions_for_transient",
         "expert_auto_evictions_for_kv", "expert_h2d_bytes_total", "expert_map_us", "expert_unmap_us",
-        "expert_h2d_submit_us", "overflow_creates", "kv_swap_outs_total", "kv_swap_ins_total",
+        "expert_h2d_submit_us", "expert_wait_us", "overflow_creates", "kv_swap_outs_total", "kv_swap_ins_total",
         "kv_swap_d2h_bytes_total", "kv_swap_h2d_bytes_total", "kv_swap_in_sessions_total", "kv_swap_in_us_total",
     )
 
@@ -682,18 +682,21 @@ class TriPoolVMM:
         return safe_out
 
     # --- Arena 3: Opportunistic Expert Cache ---
-    def register_expert(self, num_layers: int, layer_stride_mib: int, mirror: NumaMemfdMirror, *, mirror_offset: int = 0, mirror_nbytes: int | None = None) -> int:
-        mirror.pin_cuda(self)
-        off = max(0, int(mirror_offset))
-        rem = max(0, int(mirror.nbytes) - off)
-        eff = rem if mirror_nbytes is None else min(rem, max(0, int(mirror_nbytes)))
-        base_ptr = (int(mirror.ptr) + off) if int(mirror.ptr) != 0 else 0
+    def register_expert(self, num_layers: int, layer_stride_mib: int, mirror: NumaMemfdMirror | None, *, mirror_offset: int = 0, mirror_nbytes: int | None = None) -> int:
+        if mirror is not None:
+            mirror.pin_cuda(self)
+            off = max(0, int(mirror_offset))
+            rem = max(0, int(mirror.nbytes) - off)
+            eff = rem if mirror_nbytes is None else min(rem, max(0, int(mirror_nbytes)))
+            base_ptr = (int(mirror.ptr) + off) if int(mirror.ptr) != 0 else 0
+        else:
+            base_ptr, eff = 0, 0
         return self._check_nonneg(int(self.lib.ms_vmm_expert_register(self._hp, int(num_layers), ctypes.c_size_t(int(layer_stride_mib)), ctypes.c_void_p(base_ptr), ctypes.c_size_t(eff))), "ms_vmm_expert_register")
 
     def register_expert_variable(
         self,
         layer_strides_mib: Sequence[int],
-        mirror: NumaMemfdMirror,
+        mirror: NumaMemfdMirror | None,
         *,
         mirror_offset: int = 0,
         mirror_nbytes: int | None = None,
@@ -702,15 +705,39 @@ class TriPoolVMM:
         strides = [max(1, int(s)) for s in layer_strides_mib]
         if not strides:
             raise ValueError("layer_strides_mib must be non-empty")
-        mirror.pin_cuda(self)
-        off = max(0, int(mirror_offset))
-        rem = max(0, int(mirror.nbytes) - off)
-        eff = rem if mirror_nbytes is None else min(rem, max(0, int(mirror_nbytes)))
-        base_ptr = (int(mirror.ptr) + off) if int(mirror.ptr) != 0 else 0
+        if mirror is not None:
+            mirror.pin_cuda(self)
+            off = max(0, int(mirror_offset))
+            rem = max(0, int(mirror.nbytes) - off)
+            eff = rem if mirror_nbytes is None else min(rem, max(0, int(mirror_nbytes)))
+            base_ptr = (int(mirror.ptr) + off) if int(mirror.ptr) != 0 else 0
+        else:
+            base_ptr, eff = 0, 0
         arr = (ctypes.c_size_t * len(strides))(*strides)
         return self._check_nonneg(
             int(self.lib.ms_vmm_expert_register_variable(self._hp, int(len(strides)), arr, ctypes.c_void_p(base_ptr), ctypes.c_size_t(eff))),
             "ms_vmm_expert_register_variable",
+        )
+
+    def set_expert_host_mirror(
+        self,
+        expert_id: int,
+        mirror: NumaMemfdMirror | None,
+        *,
+        mirror_offset: int = 0,
+        mirror_nbytes: int | None = None,
+    ) -> None:
+        if mirror is not None:
+            mirror.pin_cuda(self)
+            off = max(0, int(mirror_offset))
+            rem = max(0, int(mirror.nbytes) - off)
+            eff = rem if mirror_nbytes is None else min(rem, max(0, int(mirror_nbytes)))
+            base_ptr = (int(mirror.ptr) + off) if int(mirror.ptr) != 0 else 0
+        else:
+            base_ptr, eff = 0, 0
+        self._check_rc(
+            int(self.lib.ms_vmm_expert_set_host_mirror(self._hp, int(expert_id), ctypes.c_void_p(base_ptr), ctypes.c_size_t(eff))),
+            "ms_vmm_expert_set_host_mirror",
         )
 
     def expert_layer_va(self, expert_id: int, layer_idx: int) -> int:

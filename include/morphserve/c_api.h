@@ -72,6 +72,7 @@ typedef struct UnifiedVmmStatsC {
     uint64_t kv_swap_in_sessions_total;
     double kv_swap_in_us_total;
     double kv_swap_in_p95_us;
+    uint64_t expert_wait_us;
 } UnifiedVmmStatsC;
 
 typedef struct MsVmmConfigC {
@@ -176,6 +177,7 @@ uint64_t ms_vmm_expert_layer_va(ms_vmm_t* h, int expert_id, int layer_idx);
 size_t ms_vmm_expert_layer_stride_bytes(ms_vmm_t* h, int expert_id);
 size_t ms_vmm_expert_layer_stride_bytes_at(ms_vmm_t* h, int expert_id, int layer_idx);
 int ms_vmm_expert_set_pinned(ms_vmm_t* h, int expert_id, int pinned);
+int ms_vmm_expert_set_host_mirror(ms_vmm_t* h, int expert_id, void* host_pinned_base, size_t host_bytes);
 int ms_vmm_expert_set_layer_used_bytes(ms_vmm_t* h, int expert_id, int layer_idx, size_t used_bytes);
 int ms_vmm_expert_load_layers_sync(ms_vmm_t* h, int expert_id, int start_layer, int end_layer_exclusive);
 int ms_vmm_expert_prefetch_async(ms_vmm_t* h, int expert_id, int start_layer, int end_layer_exclusive);

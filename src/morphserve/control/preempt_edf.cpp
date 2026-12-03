@@ -34,6 +34,12 @@ double PreemptEdfController::predicted_ar_step_ms(int batch_width) const noexcep
     return ema_ar_base_ms_ + ema_ar_per_extra_ms_ * static_cast<double>(extra);
 }
 
+double PreemptEdfController::coalesce_window_ms(int cand_batch_width) const noexcept {
+    const int width = std::max(1, cand_batch_width);
+    const int k_eff = std::max(1, compute_adaptive_chunk_layers(-1.0, width));
+    return predicted_ar_step_ms(width) + static_cast<double>(k_eff) * ema_layer_ms_ + guard_ms_;
+}
+
 int PreemptEdfController::compute_adaptive_chunk_layers(
     double override_tpot_slo_ms,
     int active_batch_width) const noexcept {
@@ -113,9 +119,10 @@ void PreemptEdfController::select_edf_microbatch(
         }
         const int cand_width = static_cast<int>(out_due_indices.size()) + 1;
         const double pred_cand_ms = predicted_ar_step_ms(cand_width);
-        const double coalesce_window_ms = 2.0 * pred_cand_ms + ema_layer_ms_ + guard_ms_;
+        // Eq. (4) non-vacuous coalescing window: w_coal(B, k) = t_ar(B) + k_eff * t_lay + t_grd < D_ar.
+        const double w_coal_ms = coalesce_window_ms(cand_width);
         const bool breaks_leader = earliest_feasible_solo && (pred_cand_ms > earliest_slack_ms);
-        if (slack_ms <= coalesce_window_ms && !breaks_leader) {
+        if (slack_ms <= w_coal_ms && !breaks_leader) {
             out_due_indices.push_back(orig_idx);
         } else {
             out_deferred_indices.push_back(orig_idx);

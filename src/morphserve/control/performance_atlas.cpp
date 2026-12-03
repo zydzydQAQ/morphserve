@@ -60,11 +60,11 @@ PerformanceAtlas PerformanceAtlas::a100_default() {
     constexpr double kRawFull = 1182.22;
     constexpr double kMapFull = 11.41;
 
-    // Live Stage-1 v2 A100 sparse anchor points: BAGEL 1024^2 steady.
-    // alpha=0.00 -> 371.46 ms (68.6% hidden); alpha=0.50 -> 0.00 ms (100% hidden).
+    // Live Wave-2 A100 sparse anchor points (`module1-report.json`): BAGEL 1024^2 steady.
+    // alpha=0.00 -> 194.30 ms (83.6% hidden); alpha=0.50 -> 48.46 ms; alpha=1.00 -> 0.00 ms.
     // Intermediate points alpha in {0.25, 0.625, 0.75} are strictly held out for out-of-sample (OOS) evaluation.
-    atlas.add_morph_entry({"bagel", 1024, 0.00, false, kRawFull, 371.46, kMapFull});
-    atlas.add_morph_entry({"bagel", 1024, 0.50, false, 0.50 * kRawFull, 0.00, 0.50 * kMapFull});
+    atlas.add_morph_entry({"bagel", 1024, 0.00, false, kRawFull, 194.30, kMapFull});
+    atlas.add_morph_entry({"bagel", 1024, 0.50, false, 0.50 * kRawFull, 48.46, 0.50 * kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 1.00, false, 0.00, 0.00, 0.00});
 
     // Live Stage-1 v2 A100 measurements: BAGEL 1024^2 post-eviction.
@@ -74,12 +74,12 @@ PerformanceAtlas PerformanceAtlas::a100_default() {
     atlas.add_morph_entry({"bagel", 1024, 0.75, true, 0.25 * kRawFull, 280.90, 0.25 * kMapFull});
     atlas.add_morph_entry({"bagel", 1024, 1.00, true, 0.00, 0.00, 0.00});
 
-    // Live Stage-1 v2 A100 sparse anchor points: BAGEL 512^2 steady.
-    // alpha=0.75 -> 116.10 ms, alpha=0.50 -> 459.39 ms, alpha=0.00 -> 1223.18 ms.
+    // Live Wave-2 A100 sparse anchor points (`module1-report.json`): BAGEL 512^2 steady.
+    // alpha=0.75 -> 37.84 ms, alpha=0.50 -> 339.13 ms, alpha=0.00 -> 967.46 ms.
     // Intermediate points alpha in {0.625, 0.375, 0.25} are strictly held out for OOS evaluation.
-    atlas.add_morph_entry({"bagel", 512, 0.00, false, kRawFull, 1223.18, kMapFull});
-    atlas.add_morph_entry({"bagel", 512, 0.50, false, 0.50 * kRawFull, 459.39, 0.50 * kMapFull});
-    atlas.add_morph_entry({"bagel", 512, 0.75, false, 0.25 * kRawFull, 116.10, 0.25 * kMapFull});
+    atlas.add_morph_entry({"bagel", 512, 0.00, false, kRawFull, 967.46, kMapFull});
+    atlas.add_morph_entry({"bagel", 512, 0.50, false, 0.50 * kRawFull, 339.13, 0.50 * kMapFull});
+    atlas.add_morph_entry({"bagel", 512, 0.75, false, 0.25 * kRawFull, 37.84, 0.25 * kMapFull});
     atlas.add_morph_entry({"bagel", 512, 1.00, false, 0.00, 0.00, 0.00});
 
     // Post-eviction 512^2 conservative zero-overlap curve.
@@ -199,22 +199,20 @@ MorphStallEstimate PerformanceAtlas::estimate_pipeline_analytical(
     const double eff_bw = std::max(0.1, bw_h2d_gbps);
     const double raw_h2d_ms = (missing_bytes / 1e9) / eff_bw * 1000.0;
     const double map_ms = std::max(0.0, map_overhead_ms_full) * (1.0 - alpha);
-    if (is_post_evict) {
-        // Post-eviction VMM remap/TLB serialization exposes full H2D latency.
-        return MorphStallEstimate{raw_h2d_ms, raw_h2d_ms, map_ms, 0.0, false};
-    }
-    // First-principles L-layer pipelined DMA+compute induction with H2D-bound contention scaling:
-    // Prefix p = alpha*L resident layers give initial compute lead p*c_eff; each streamed layer j
-    // overlaps layer j+1's H2D with effective overlap efficiency min(1, c_eff / h) so H2D-bound
-    // 512^2 steps (where c_eff << h) do not overestimate DMA/compute concurrency.
     const double L = static_cast<double>(std::max(1, num_layers));
     const double p = alpha * L;
     const double m = (1.0 - alpha) * L;
+    if (is_post_evict && p < 1.0) {
+        // Cold post-eviction remap with zero resident prefix (p < 1) exposes full H2D latency.
+        // When alpha > 0 (p >= 1), retained prefix layers 0..p-1 still hide H2D per exact flow-shop.
+        return MorphStallEstimate{raw_h2d_ms, raw_h2d_ms, map_ms, 0.0, false};
+    }
+    // Exact 2-stage flow-shop recurrence for m >= 1 (m == 0 returns above):
+    // retained prefix layers 0..p-1 and streamed layers 0..m-2 overlap H2D with zero heuristic scaling.
     const double h = raw_h2d_ms / std::max(1e-6, m);
     const double c_eff = std::max(0.0, overlap_efficiency) * (std::max(0.0, dit_step1_ms) / L);
     const double stall_head = h - p * c_eff;
-    const double stream_ov_eff = (h > 1e-6) ? std::min(1.0, c_eff / h) : 1.0;
-    const double overlap_ms = p * c_eff + std::max(0.0, m - 1.0) * c_eff * stream_ov_eff;
+    const double overlap_ms = (p + std::max(0.0, m - 1.0)) * c_eff;
     const double stall_tail = m * h - overlap_ms;
     const double exposed_stall_ms = std::max({0.0, stall_head, stall_tail});
     const double hidden_frac = (raw_h2d_ms > 1e-9) ? std::clamp(1.0 - exposed_stall_ms / raw_h2d_ms, 0.0, 1.0) : 1.0;

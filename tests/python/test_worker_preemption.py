@@ -970,3 +970,52 @@ def test_preemption_session_strict_drain_gates_deferred_and_worker_separates_ser
     assert executed_batches == [["t1", "t2"], ["img1"], ["img2"], ["t3"]]
     assert [a["cmd_id"] for a in acks] == ["t1", "t2", "img1", "img2", "t3"]
     assert all(a["status"] == "ok" and a["preempted_mid_dit"] is False for a in acks)
+
+
+def test_step_preemptive_whole_turn_drains_ar_at_dit_step_boundary() -> None:
+    """Verify `step_preemptive_whole_turn` drains waiting AR turn(s) to completion at a DiT step boundary
+    instead of advancing only 1 token per DiT step."""
+    from types import SimpleNamespace
+
+    executed: list[tuple[str, int]] = []
+    completed: list[str] = []
+
+    def _step_exec(task: ArDecodeTask) -> None:
+        tok = len(task.generated_token_ids) + 1
+        task.generated_token_ids.append(tok)
+        executed.append((task.req_id, tok))
+
+    fake_pipe = SimpleNamespace(
+        device="cpu",
+        bagel=SimpleNamespace(
+            language_model=SimpleNamespace(
+                model=SimpleNamespace(layers=[object() for _ in range(28)]),
+                lm_head=object(),
+            )
+        ),
+    )
+    sched = UnifiedPreemptiveScheduler(
+        fake_pipe,
+        mode="step_preemptive_whole_turn",
+        tpot_slo_ms=101.4,
+        step_executor=_step_exec,
+        on_task_complete=lambda t: completed.append(t.req_id),
+    )
+    t0 = sched.begin_session_clock()
+    t_ar = ArDecodeTask(
+        req_id="ar_whole_1",
+        kv_cache=None,
+        curr_tokens=None,
+        pos_ids=None,
+        max_tokens=4,
+        end_token_id=None,
+        tpot_slo_ms=101.4,
+        arrival_time_s=t0,
+        last_step_time_s=t0,
+    )
+    sched.schedule_ar_arrival(0.0, t_ar)
+    sched.on_dit_step_complete(step_start_s=t0, ar_compute_before_ms=0.0)
+    assert completed == ["ar_whole_1"]
+    assert len(executed) == 4
+    assert sched.yield_count == 1
+    assert not sched.active_ar_tasks

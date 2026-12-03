@@ -438,23 +438,49 @@ size_t TriPoolVMM::missing_expert_handles_locked() const noexcept {
     return missing;
 }
 
+void TriPoolVMM::carve_one_super_handle_locked() {
+    const uint64_t super_h = free_super_handles_.back();
+    free_super_handles_.pop_back();
+    backend_->release_phys_handle(super_h, super_bytes_);
+    --super_pool_total_;
+    std::vector<uint64_t> created;
+    created.reserve(sub_pages_);
+    try {
+        for (size_t i = 0; i < sub_pages_; ++i) {
+            created.push_back(backend_->create_phys_handle(min_gran_));
+        }
+    } catch (...) {
+        for (const uint64_t fh : created) {
+            backend_->release_phys_handle(fh, min_gran_);
+        }
+        try {
+            const uint64_t restored = backend_->create_phys_handle(super_bytes_);
+            free_super_handles_.push_back(restored);
+            ++super_pool_total_;
+        } catch (...) {
+            // Leave pool totals exact (`super_pool_total_` already decremented, `fine_pool_total_` unchanged).
+        }
+        throw;
+    }
+    for (const uint64_t fh : created) {
+        free_fine_handles_.push_back(fh);
+    }
+    fine_pool_total_ += created.size();
+    ++sc_.super_to_fine_carves;
+}
+
 uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::mutex>* opt_lock, int32_t exclude_region_id) {
+    bool evicted_expert_for_kv = false;
     while (free_fine_handles_.empty()) {
         if (drain_one_queued_swap_out_locked()) continue;
         const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
         const bool can_grow_fine =
             cfg_.allow_overflow && cfg_.max_pool_bytes > 0 && (cur_pool_b + min_gran_) <= cfg_.max_pool_bytes;
         const size_t reserved_super = missing_expert_handles_locked();
-        if (!free_super_handles_.empty() && (free_super_handles_.size() > reserved_super || !can_grow_fine)) {
-            const uint64_t super_h = free_super_handles_.back();
-            free_super_handles_.pop_back();
-            backend_->release_phys_handle(super_h, super_bytes_);
-            --super_pool_total_;
-            for (size_t i = 0; i < sub_pages_; ++i) {
-                free_fine_handles_.push_back(backend_->create_phys_handle(min_gran_));
-                ++fine_pool_total_;
-            }
-            ++sc_.super_to_fine_carves;
+        // Never bypass `reserved_super` via `!can_grow_fine`: KV must NOT steal super-handles reserved
+        // for missing expert layers under `allow_overflow == false`.
+        if (!free_super_handles_.empty() && free_super_handles_.size() > reserved_super) {
+            carve_one_super_handle_locked();
             break;
         }
         if (opt_lock && has_finishing_swap_locked()) {
@@ -468,15 +494,29 @@ uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::
             ++sc_.overflow_creates;
             break;
         }
-        if (cfg_.prefer_kv_swap_over_expert_evict) {
+        if (evicted_expert_for_kv && !free_super_handles_.empty()) {
+            carve_one_super_handle_locked();
+            break;
+        }
+        if (cfg_.prefer_kv_swap_over_expert_evict || !free_super_handles_.empty()) {
             if (evict_one_thinking_kv_region_locked(stream, exclude_region_id)) continue;
-            if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) continue;
+            if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) {
+                evicted_expert_for_kv = true;
+                continue;
+            }
         } else {
-            if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) continue;
+            if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) {
+                evicted_expert_for_kv = true;
+                continue;
+            }
             if (evict_one_thinking_kv_region_locked(stream, exclude_region_id)) continue;
         }
         const uint64_t post_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
         const bool over_cap = (cfg_.max_pool_bytes > 0) && ((post_b + min_gran_) > cfg_.max_pool_bytes);
+        if (cfg_.allow_overflow && over_cap && !free_super_handles_.empty()) {
+            carve_one_super_handle_locked();
+            break;
+        }
         if (!cfg_.allow_overflow || over_cap) {
             throw VmmOutOfMemoryError(
                 over_cap ? "TriPool physical pool reached max_pool_bytes cap for KV page"
@@ -1365,6 +1405,15 @@ int TriPoolVMM::expert_set_pinned(int expert_id, int pinned) {
     return 0;
 }
 
+int TriPoolVMM::expert_set_host_mirror(int expert_id, void* host_pinned_base, size_t host_bytes) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) return -1;
+    auto& bank = experts_[static_cast<size_t>(expert_id)];
+    bank.host_pinned_base = static_cast<uint8_t*>(host_pinned_base);
+    bank.host_bytes = host_bytes;
+    return 0;
+}
+
 int TriPoolVMM::expert_set_layer_used_bytes(int expert_id, int layer_idx, size_t used_bytes) {
     std::lock_guard<std::mutex> lock(mu_);
     if (expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) return -1;
@@ -1398,13 +1447,23 @@ int TriPoolVMM::expert_load_layers_sync(int expert_id, int start_layer, int end_
         if (stop_streamer_ || streamer_error_) return -2;
         for (int i = start_layer; i < end_layer_exclusive; ++i) bank.layers[static_cast<size_t>(i)].clear_error();
 
+        bool any_loaded = false;
         for (int l = start_layer; l < end_layer_exclusive;) {
             while (l < end_layer_exclusive && bank.layers[static_cast<size_t>(l)].state != LayerState::EVICTED) ++l;
             const int run_start = l;
             while (l < end_layer_exclusive && bank.layers[static_cast<size_t>(l)].state == LayerState::EVICTED) ++l;
-            if (l > run_start) map_and_submit_contiguous_locked(bank, run_start, l, &lock);
+            if (l > run_start) {
+                map_and_submit_contiguous_locked(bank, run_start, l, &lock);
+                any_loaded = true;
+            }
         }
+        const auto tw_sync0 = std::chrono::steady_clock::now();
         backend_->sync_stream(h2d_stream_);
+        if (any_loaded && bank.host_pinned_base != nullptr) {
+            const auto sync_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tw_sync0).count();
+            if (sync_us > 0) sc_.expert_wait_us += static_cast<uint64_t>(sync_us);
+        }
         for (int i = start_layer; i < end_layer_exclusive; ++i) bank.layers[static_cast<size_t>(i)].needs_stream_wait = false;
         return 0;
     } catch (const VmmOutOfMemoryError&) {
@@ -1459,10 +1518,14 @@ int TriPoolVMM::expert_wait_layer(int expert_id, int layer_idx, void* compute_st
     }
     if (lyr.state != LayerState::RESIDENT) {
         ++sc_.expert_wait_stalls;
+        const auto tw0 = std::chrono::steady_clock::now();
         cv_ready_.wait(lock, [&] {
             return lyr.state == LayerState::RESIDENT || lyr.state == LayerState::EVICTED ||
                    lyr.failed || stop_streamer_ || streamer_error_;
         });
+        const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - tw0).count();
+        if (wait_us > 0) sc_.expert_wait_us += static_cast<uint64_t>(wait_us);
         if (lyr.failed) {
             const bool is_oom = lyr.failed_oom;
             const std::string msg = lyr.failed_msg;
@@ -1489,6 +1552,7 @@ int TriPoolVMM::expert_wait_layer(int expert_id, int layer_idx, void* compute_st
 }
 
 int TriPoolVMM::expert_sync_h2d(int expert_id) {
+    const auto tw0 = std::chrono::steady_clock::now();
     void* ev = nullptr;
     {
         std::unique_lock<std::mutex> lock(mu_);
@@ -1510,7 +1574,12 @@ int TriPoolVMM::expert_sync_h2d(int expert_id) {
             return -2;
         }
         ev = bank.last_h2d_event;
-        if (!ev) return 0;
+        if (!ev) {
+            const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - tw0).count();
+            if (wait_us > 0) sc_.expert_wait_us += static_cast<uint64_t>(wait_us);
+            return 0;
+        }
         ++active_h2d_syncs_;
     }
     int rc = 0;
@@ -1520,8 +1589,11 @@ int TriPoolVMM::expert_sync_h2d(int expert_id) {
     } catch (...) {
         rc = -3;
     }
+    const auto total_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - tw0).count();
     {
         std::lock_guard<std::mutex> lock(mu_);
+        if (total_wait_us > 0) sc_.expert_wait_us += static_cast<uint64_t>(total_wait_us);
         if (active_h2d_syncs_ > 0) --active_h2d_syncs_;
         cv_ready_.notify_all();
     }
@@ -1772,6 +1844,7 @@ void TriPoolVMM::get_stats(UnifiedVmmStatsPod* out) {
     } else {
         out->kv_swap_in_p95_us = 0.0;
     }
+    out->expert_wait_us = sc_.expert_wait_us;
 }
 
 void TriPoolVMM::reset_suite_stats() {
@@ -2208,7 +2281,7 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
         }
         if (try_grow_super_handle_locked(grown)) return grown;
         if (for_transient && free_fine_handles_.size() >= sub_pages_) return pop_fine_bundle_locked();
-        if (for_transient && cfg_.allow_overflow &&
+        if (for_transient &&
             (free_fine_handles_.size() + total_evictable_thinking_pages_locked() >= sub_pages_) &&
             evict_one_thinking_kv_region_locked(stream, -1)) {
             continue;
@@ -2323,16 +2396,14 @@ void TriPoolVMM::extend_transient_mapped_locked(size_t add_handles, void* stream
 
     auto compute_avail_before_expert_evict = [&]() -> size_t {
         size_t avail = free_super_handles_.size() + (free_fine_handles_.size() / sub_pages_);
-        if (cfg_.allow_overflow) {
-            if (cfg_.max_pool_bytes > 0) {
-                const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
-                if (cfg_.max_pool_bytes > cur_pool_b) {
-                    avail += static_cast<size_t>((cfg_.max_pool_bytes - cur_pool_b) / super_bytes_);
-                }
+        if (cfg_.allow_overflow && cfg_.max_pool_bytes > 0) {
+            const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
+            if (cfg_.max_pool_bytes > cur_pool_b) {
+                avail += static_cast<size_t>((cfg_.max_pool_bytes - cur_pool_b) / super_bytes_);
             }
-            const size_t rem_fine = free_fine_handles_.size() % sub_pages_;
-            avail += (rem_fine + total_evictable_thinking_pages_locked()) / sub_pages_;
         }
+        const size_t rem_fine = free_fine_handles_.size() % sub_pages_;
+        avail += (rem_fine + total_evictable_thinking_pages_locked()) / sub_pages_;
         return avail;
     };
 

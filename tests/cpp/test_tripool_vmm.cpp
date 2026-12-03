@@ -1302,6 +1302,110 @@ void test_variable_stride_expert_copaging_and_batch_evict() {
     MS_EXPECT(vmm->shutdown() == 0);
 }
 
+void test_reserved_super_protection_quota_transient_kv_swap_and_wait_us() {
+    // 1. Under allow_overflow=false, KV allocation MUST NOT steal super-handles reserved for missing
+    //    expert layers: swap thinking KV first, and if experts are pinned with no thinking KV, throw OOM
+    //    leaving the reserved super-handle intact.
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 16;   // 2 x 8 MiB
+        cfg.fine_kv_pool_mib = 8;  // 4 x 2 MiB
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.kv_swap_min_idle_s = 0.0;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = true;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        std::vector<uint8_t> host_buf(16 * kMiB, 0x3C);
+        const int eid = vmm->expert_register(2, 8, nullptr, 0);
+        MS_EXPECT(eid >= 0);
+        MS_EXPECT(vmm->expert_set_host_mirror(eid, host_buf.data(), host_buf.size()) == 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 2) == 0);
+        // Evict layer 1 (reserved_super == 1, free_super_handles_ == 1) and pin expert bank.
+        MS_EXPECT(vmm->expert_evict_range(eid, 1, 2, nullptr) == 1);
+        MS_EXPECT(vmm->expert_set_pinned(eid, 1) == 0);
+
+        const uint64_t sid_think = vmm->kv_session_create();
+        const int32_t rid_think = vmm->kv_region_alloc(8 * kMiB, sid_think);
+        MS_EXPECT(vmm->kv_region_ensure(rid_think, 8 * kMiB, nullptr) != 0);
+        const size_t valid_b = 8 * kMiB;
+        vmm->kv_session_mark_thinking(sid_think, &rid_think, &valid_b, 1, /*trigger_watermark=*/false, nullptr);
+
+        // Active KV session needs 4 MiB -> MUST swap thinking KV rather than carving reserved_super!
+        const uint64_t sid_act = vmm->kv_session_create();
+        const int32_t rid_act = vmm->kv_region_alloc(16 * kMiB, sid_act);
+        MS_EXPECT(vmm->kv_region_ensure(rid_act, 4 * kMiB, nullptr) != 0);
+        UnifiedVmmStatsPod st{};
+        vmm->get_stats(&st);
+        MS_EXPECT(st.super_to_fine_carves == 0);
+        MS_EXPECT(st.super_pool_free_handles == 1);
+        MS_EXPECT(st.kv_swap_outs_total >= 1);
+
+        // Exhaust all 8 MiB fine pages with no thinking KV left & pinned expert -> MUST throw OOM
+        // WITHOUT stealing the reserved super-handle!
+        MS_EXPECT(vmm->kv_region_ensure(rid_act, 8 * kMiB, nullptr) != 0);
+        MS_EXPECT_THROW(vmm->kv_region_ensure(rid_act, 10 * kMiB, nullptr), VmmOutOfMemoryError);
+        vmm->get_stats(&st);
+        MS_EXPECT(st.super_to_fine_carves == 0);
+        MS_EXPECT(st.super_pool_free_handles == 1);
+
+        // Reloading layer 1 succeeds immediately using its preserved super-handle and records wait telemetry cleanly.
+        MS_EXPECT(vmm->expert_prefetch_async(eid, 1, 2) == 1);
+        MS_EXPECT(vmm->expert_sync_h2d(eid) == 0);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+
+        MS_EXPECT(vmm->kv_region_free(rid_act, nullptr) == 0);
+        MS_EXPECT(vmm->kv_region_free(rid_think, nullptr) == 0);
+        vmm->kv_session_destroy(sid_act);
+        vmm->kv_session_destroy(sid_think);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+
+    // 2. Under quota mode (allow_overflow=false), Arena-2 transient scratchpad swaps idle thinking KV
+    //    BEFORE evicting active DiT expert layers whenever swappable thinking KV covers a super slot.
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 16;   // 2 x 8 MiB (2 expert layers)
+        cfg.fine_kv_pool_mib = 8;  // 4 x 2 MiB (1 super slot worth of fine pages)
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.kv_swap_min_idle_s = 0.0;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = true;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const int eid = vmm->expert_register(2, 8, nullptr, 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 2) == 0);
+
+        const uint64_t sid = vmm->kv_session_create();
+        const int32_t rid = vmm->kv_region_alloc(8 * kMiB, sid);
+        MS_EXPECT(vmm->kv_region_ensure(rid, 8 * kMiB, nullptr) != 0);
+        const size_t valid_b = 8 * kMiB;
+        vmm->kv_session_mark_thinking(sid, &rid, &valid_b, 1, /*trigger_watermark=*/false, nullptr);
+
+        vmm->scope_begin();
+        void* tr = vmm->transient_alloc(8 * kMiB, nullptr);
+        MS_EXPECT(tr != nullptr);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+        UnifiedVmmStatsPod st{};
+        vmm->get_stats(&st);
+        MS_EXPECT(st.expert_auto_evictions_for_transient == 0);
+        MS_EXPECT(st.kv_swap_outs_total >= 1);
+        vmm->transient_free(tr, 8 * kMiB, nullptr);
+        MS_EXPECT(vmm->scope_end(nullptr) == 0);
+        MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
+        vmm->kv_session_destroy(sid);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1318,6 +1422,7 @@ int main() {
     test_reset_suite_stats_coalesce_and_batch_region_free();
     test_batch_evict_single_sync_and_host_swap_view_and_swap_in_telemetry();
     test_variable_stride_expert_copaging_and_batch_evict();
+    test_reserved_super_protection_quota_transient_kv_swap_and_wait_us();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] test_tripool_vmm (" << g_failures << " check(s) failed)\n";

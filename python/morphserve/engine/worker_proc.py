@@ -83,6 +83,31 @@ def _instantiate_gpu_adapter(
     return cls(rank=rank, policy=policy, model_dir=model_dir, bench_root=bench_root, numa_node=numa_node, device_index=eff_dev)
 
 
+def should_use_lazy_host_mirror(policy: EnginePolicyConfig) -> bool:
+    """Defer 24.6 GiB host memfd mirror on native 40 GB (`allow_vmm_overflow=True`, `initial_alpha=1.0`)."""
+    if not bool(getattr(policy, "use_expert_pager", False)):
+        return False
+    raw_env = os.environ.get("MORPHSERVE_LAZY_HOST_MIRROR", "").strip().lower()
+    if raw_env in ("0", "false", "no", "off"):
+        return False
+    if raw_env in ("1", "true", "yes", "on"):
+        return True
+    explicit = getattr(policy, "lazy_host_mirror", None)
+    if explicit is not None:
+        return bool(explicit)
+    if not bool(getattr(policy, "allow_vmm_overflow", True)):
+        return False
+    if getattr(policy, "gpu_memory_quota_mib", None) is not None or getattr(policy, "gpu_memory_fraction", None) is not None:
+        return False
+    if str(getattr(policy, "model_family", "")) == "synthetic":
+        return False
+    alphas = getattr(policy, "initial_alphas", None) or {}
+    for r in range(max(1, int(getattr(policy, "num_gpus", 1)))):
+        if float(alphas.get(r, 1.0)) < 0.999:
+            return False
+    return True
+
+
 def run_worker_process(
     rank: int,
     policy: EnginePolicyConfig,
@@ -119,7 +144,8 @@ def run_worker_process(
     try:
         adapter = _instantiate_gpu_adapter(rank=rank, policy=policy, model_dir=Path(model_dir_str), bench_root=Path(bench_root_str), numa_node=numa_node, device_index=local_dev)
 
-        if policy.use_expert_pager:
+        lazy_mirror = should_use_lazy_host_mirror(policy)
+        if policy.use_expert_pager and not lazy_mirror:
             if policy.use_shared_numa_mirror and len(grp.gpu_ids) >= 2:
                 is_leader = rank == grp.gpu_ids[0]
                 if is_leader:
@@ -164,9 +190,11 @@ def run_worker_process(
 
         inbox_thread = threading.Thread(target=_inbox_pump, name=f"ms_inbox_r{rank}", daemon=True)
         inbox_thread.start()
+        pt_free_fn = getattr(adapter, "reported_pt_free_bytes", None)
         ack_q.put({
             "op": "WORKER_READY", "rank": rank, "resident_alpha": adapter.resident_alpha(),
             "kv_free_bytes": max(0, int(getattr(adapter, "reported_kv_free_bytes", adapter.available_kv_bytes)())),
+            "pt_free_bytes": (int(pt_free_fn()) if callable(pt_free_fn) else None),
             "reserved_mib": st.get("peak_reserved_mib", bind_info.get("reserved_mib", 0.0)),
             "mirror_inode": shared_mirror.inode if shared_mirror is not None else None,
             "supports_stream_transfer": bool(adapter.supports_stream_transfer()) if callable(getattr(adapter, "supports_stream_transfer", None)) else False,
@@ -282,7 +310,7 @@ class LocalNodeWorkerHost:
         return collected
 
     def _setup_inproc_mirror(self, adapter: CPTGModelAdapter, grp: PcieHalfGroup) -> int | None:
-        if not self.policy.use_expert_pager:
+        if not self.policy.use_expert_pager or should_use_lazy_host_mirror(self.policy):
             return None
         if self.policy.use_shared_numa_mirror and len(grp.gpu_ids) >= 2:
             shared_m = self._shared_mirrors.get(grp.group_id)
@@ -330,7 +358,7 @@ class LocalNodeWorkerHost:
                 self._procs[gr] = proc
 
             sample_grp = self.topology.half_group_of(self.global_ranks[0])
-            if self.policy.use_shared_numa_mirror and self.policy.use_expert_pager and len(sample_grp.gpu_ids) >= 2:
+            if (not should_use_lazy_host_mirror(self.policy)) and self.policy.use_shared_numa_mirror and self.policy.use_expert_pager and len(sample_grp.gpu_ids) >= 2:
                 leaders: dict[str, dict[str, Any]] = {}
                 for m in self._drain_local_mp_acks("INIT_LEADER_MIRROR/FOLLOWER").values():
                     if m.get("op") == "INIT_LEADER_MIRROR":
@@ -364,9 +392,11 @@ class LocalNodeWorkerHost:
                     peer_mesh = self._mem_bus.endpoint_for(gr)
             self._adapters.append(adapter)
             self._runtimes[gr] = WorkerRuntime(rank=gr, policy=self.policy, adapter=adapter, peer_mesh=peer_mesh, ack_sink=self.on_ack, shm_bus=self._mem_bus, max_ar_batch_size=max(1, int(getattr(self.policy, "max_ar_batch_size", 8))))
+            pt_free_fn = getattr(adapter, "reported_pt_free_bytes", None)
             self._ready_by_rank[gr] = {
                 "rank": gr, "resident_alpha": info.get("resident_alpha", self.policy.initial_alphas.get(gr, 1.0)),
                 "kv_free_bytes": max(0, int(getattr(adapter, "reported_kv_free_bytes", adapter.available_kv_bytes)())),
+                "pt_free_bytes": (int(pt_free_fn()) if callable(pt_free_fn) else None),
                 "reserved_mib": info.get("reserved_mib", 0.0), "mirror_inode": mirror_inode,
                 "supports_stream_transfer": bool(adapter.supports_stream_transfer()) if callable(getattr(adapter, "supports_stream_transfer", None)) else False,
             }

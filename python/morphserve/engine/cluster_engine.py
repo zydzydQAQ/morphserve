@@ -448,9 +448,8 @@ class MorphServeClusterEngine:
 
     @contextmanager
     def _scoped_ctrl_handle(self, eff_policy: EnginePolicyConfig) -> Iterator[int]:
-        if eff_policy == self.policy:
-            yield self._ctrl_handle
-            return
+        # Always instantiate a fresh MorphControlEngine handle per suite/QPS run so causal
+        # edit-continuation windows and active-DiT state never carry over across Suite-A points.
         h = self._create_ctrl_handle(eff_policy)
         try:
             yield h
@@ -496,6 +495,12 @@ class MorphServeClusterEngine:
         t_seq = int(msg["telemetry_seq"]) if "telemetry_seq" in msg else None
         if alpha is not None or kv_free is not None:
             self.router.update_worker_telemetry(int(rank), expert_alpha=alpha, kv_free_bytes=kv_free, telemetry_seq=t_seq)
+        if "pt_free_bytes" in msg and msg["pt_free_bytes"] is not None:
+            pt_map = getattr(self, "_worker_pt_free_bytes", None)
+            if pt_map is None:
+                pt_map = {}
+                self._worker_pt_free_bytes = pt_map
+            pt_map[int(rank)] = max(0, int(msg["pt_free_bytes"]))
 
     def _init_router_workers_from_acks(
         self,
@@ -507,10 +512,15 @@ class MorphServeClusterEngine:
         alphas, kv_frees = {}, {}
         if reset_capabilities:
             self._rank_supports_stream_transfer = {}
+            self._worker_pt_free_bytes = {}
+        elif not hasattr(self, "_worker_pt_free_bytes"):
+            self._worker_pt_free_bytes = {}
         for rank in range(n):
             info = workers_info.get(rank) or workers_info.get(str(rank)) or {}
             alphas[rank] = float(info.get("resident_alpha", self.policy.initial_alphas.get(rank, 1.0)))
             kv_frees[rank] = int(info.get("kv_free_bytes", free_est))
+            if info.get("pt_free_bytes") is not None:
+                self._worker_pt_free_bytes[rank] = max(0, int(info["pt_free_bytes"]))
             if "supports_stream_transfer" in info:
                 self._rank_supports_stream_transfer[rank] = bool(info["supports_stream_transfer"])
             elif reset_capabilities:
@@ -585,6 +595,39 @@ class MorphServeClusterEngine:
         )
 
     @staticmethod
+    def _estimate_admission_peak_vram_split(
+        eff_policy: EnginePolicyConfig,
+        turn: InterleavedTurn,
+        *,
+        kv_bytes: int = 0,
+        has_image: bool = False,
+    ) -> tuple[int, int]:
+        """Separate conservative estimates `(est_kv_bytes, est_pt_bytes)` for VMM Arena-1 KV vs PyTorch cap."""
+        plan = str(turn.modality_plan)
+        is_bridge = eff_policy.cptg_architecture == "bridge_mllm_dit"
+        max_edge = max(int(turn.height), int(turn.width))
+        if plan == "ar_only":
+            if is_bridge:
+                req = (768 if has_image else 384) * MIB
+                return req, req
+            return (512 if has_image else 256) * MIB, (768 if has_image else 384) * MIB
+        if is_bridge:
+            dit_act_mib = 3072 if max_edge >= 1024 else 1280
+            cot_extra_mib = 384 if plan == "cot_then_dit" else 0
+            req = (dit_act_mib + cot_extra_mib) * MIB
+            return req, req
+        # tight_mot (BAGEL): separate Arena-1 KV increment from PyTorch cap (activations + non-CoW cfg_text_ctx clone).
+        use_cow = bool(getattr(eff_policy, "eff_use_cow_cfg", getattr(eff_policy, "use_module3_cow_loopback", False)))
+        img_kv_delta_b = (384 * MIB) if has_image else 0
+        est_kv_b = ((512 if max_edge >= 1024 else 256) * MIB) + img_kv_delta_b
+        cfg_clone_pt_b = 0 if use_cow else (max(0, int(kv_bytes)) + img_kv_delta_b + 128 * MIB)
+        act_pt_b = (5632 if max_edge >= 1024 else 1536) * MIB
+        est_pt_b = act_pt_b + cfg_clone_pt_b
+        if not bool(getattr(eff_policy, "use_tripool_vmm", False)):
+            return est_pt_b, est_pt_b
+        return est_kv_b, est_pt_b
+
+    @staticmethod
     def _estimate_admission_peak_vram_bytes(
         eff_policy: EnginePolicyConfig,
         turn: InterleavedTurn,
@@ -593,22 +636,18 @@ class MorphServeClusterEngine:
         has_image: bool = False,
     ) -> int:
         """Conservative causal estimate of peak VRAM required to admit `turn` without CUDA OOM."""
-        plan = str(turn.modality_plan)
-        is_bridge = eff_policy.cptg_architecture == "bridge_mllm_dit"
-        max_edge = max(int(turn.height), int(turn.width))
-        if plan == "ar_only":
-            if is_bridge:
-                return (768 if has_image else 384) * MIB
-            return (512 if has_image else 256) * MIB
-        if is_bridge:
-            dit_act_mib = 3072 if max_edge >= 1024 else 1280
-            cot_extra_mib = 384 if plan == "cot_then_dit" else 0
-            return (dit_act_mib + cot_extra_mib) * MIB
-        if max_edge >= 1024:
-            return 5632 * MIB
-        if bool(getattr(eff_policy, "kv_vmm_only", False)):
-            return 768 * MIB
-        return max(0, int(kv_bytes)) + 1536 * MIB
+        est_kv_b, est_pt_b = MorphServeClusterEngine._estimate_admission_peak_vram_split(
+            eff_policy, turn, kv_bytes=kv_bytes, has_image=has_image
+        )
+        if eff_policy.cptg_architecture == "bridge_mllm_dit":
+            return est_kv_b
+        return max(est_kv_b, est_pt_b)
+
+    def _pt_free_mem_bytes_for_gpu(self, gpu: int) -> int | None:
+        pt_map = getattr(self, "_worker_pt_free_bytes", None)
+        if not pt_map or int(gpu) not in pt_map:
+            return None
+        return max(0, int(pt_map[int(gpu)]))
 
     def _check_graceful_admission_gpu(
         self,
@@ -617,10 +656,21 @@ class MorphServeClusterEngine:
         est_peak_b: int,
         *,
         can_reroute: bool,
+        est_pt_b: int | None = None,
     ) -> tuple[bool, int, int]:
-        """Check if `gpu` (or an eligible peer when `can_reroute`) has remaining safe VRAM >= `est_peak_b`."""
-        avail_b = self._free_mem_bytes_for_gpu(gpu)
-        if avail_b >= est_peak_b:
+        """Check if `gpu` (or an eligible peer when `can_reroute`) has safe VMM KV AND PyTorch cap headroom."""
+        def _fits(g: int) -> tuple[bool, int]:
+            kv_avail = self._free_mem_bytes_for_gpu(g)
+            pt_avail = self._pt_free_mem_bytes_for_gpu(g)
+            if est_pt_b is not None and pt_avail is not None:
+                ok = (kv_avail >= est_peak_b) and (pt_avail >= est_pt_b)
+                bottleneck = pt_avail if pt_avail < est_pt_b else kv_avail
+                return ok, bottleneck
+            req = max(est_peak_b, est_pt_b) if (est_pt_b is not None and not bool(getattr(eff_policy, "kv_vmm_only", False))) else est_peak_b
+            return kv_avail >= req, kv_avail
+
+        ok0, avail_b = _fits(gpu)
+        if ok0:
             return True, gpu, avail_b
         if can_reroute:
             best_g: int | None = None
@@ -630,8 +680,8 @@ class MorphServeClusterEngine:
             for g in range(eff_policy.num_gpus):
                 if g in faulted:
                     continue
-                g_avail = self._free_mem_bytes_for_gpu(g)
-                if g_avail >= est_peak_b and g_avail > best_avail:
+                ok_g, g_avail = _fits(g)
+                if ok_g and g_avail > best_avail:
                     best_g, best_avail = g, g_avail
             if best_g is not None:
                 return True, best_g, best_avail
@@ -649,8 +699,8 @@ class MorphServeClusterEngine:
 
     @staticmethod
     def _speculative_loopback_enabled(eff_policy: EnginePolicyConfig) -> bool:
-        """Gate Innovation 3 strictly to unconstrained MorphServe `tight_mot` + `dual_path` + `use_module3_cow_loopback`."""
-        if eff_policy.cptg_architecture != "tight_mot" or eff_policy.routing_mode != "dual_path" or not bool(eff_policy.use_module3_cow_loopback):
+        """Gate Innovation 3 strictly to unconstrained MorphServe `tight_mot` + `dual_path` + GPU loopback."""
+        if eff_policy.cptg_architecture != "tight_mot" or eff_policy.routing_mode != "dual_path" or not bool(eff_policy.eff_use_gpu_loopback):
             return False
         if MorphServeClusterEngine._is_quota_constrained(eff_policy):
             return False
@@ -1463,11 +1513,15 @@ class MorphServeClusterEngine:
                     if resident_gpu is None:
                         resident_gpu = self._pick_initial_gpu(eff_policy, plan, session_slo_intact=session_slo_intact)
                     if bool(getattr(eff_policy, "enable_graceful_admission_control", False)):
-                        est_adm_b = self._estimate_admission_peak_vram_bytes(
+                        est_kv_adm_b, est_pt_adm_b = self._estimate_admission_peak_vram_split(
                             eff_policy, turn, kv_bytes=kv_bytes, has_image=turn_has_image
                         )
                         admitted, adm_gpu, avail_adm_b = self._check_graceful_admission_gpu(
-                            eff_policy, resident_gpu, est_adm_b, can_reroute=(ti == 0 and not src_ctx_alive)
+                            eff_policy,
+                            resident_gpu,
+                            est_kv_adm_b,
+                            can_reroute=(ti == 0 and not src_ctx_alive),
+                            est_pt_b=est_pt_adm_b,
                         )
                         if not admitted:
                             is_ar_only = plan == "ar_only"
@@ -1482,7 +1536,7 @@ class MorphServeClusterEngine:
                             )
                             return _make_outcome(
                                 "rejected",
-                                error=f"admission_rejected_vram_quota: est={est_adm_b // MIB}MiB > avail={avail_adm_b // MIB}MiB on gpu={adm_gpu}",
+                                error=f"admission_rejected_vram_quota: est_kv={est_kv_adm_b // MIB}MiB est_pt={est_pt_adm_b // MIB}MiB avail={avail_adm_b // MIB}MiB on gpu={adm_gpu}",
                             )
                         resident_gpu = adm_gpu
                     await self._await_bg_release_ctx(resident_gpu, ctx_id)

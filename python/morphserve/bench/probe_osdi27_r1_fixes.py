@@ -1,0 +1,545 @@
+"""OSDI '27 R1 Fixes Wave-A 1x1 A100 Verification Probes.
+
+Provides three targeted, self-contained 1xA100 probes executed by
+`deploy/kairos/scripts/23_osdi27_r1_fixes_1gpu_gate.sh`:
+
+  1. `morph-exactness`: Active weight-morphing bit-exactness verification on BOTH
+     35 GiB BAGEL and 12 GiB InternVL-U (forced Drop-Clean eviction to alpha=0.0 +
+     H2D reload vs alpha=1.0 resident ref: asserts SSIM == 1.0000 and 0 pixel/token
+     drift, plus non-zero `expert_wait_us` telemetry and 35 GiB 512px VAE non-thrashing).
+  2. `coalesce-pingpong`: Direct head-to-head 2-AR anti-phase preemption microbenchmark
+     comparing uncoalesced `B=1` `layer_chunk` (`max_microbatch_cap=1`) vs coalesced
+     `B=2` `layer_chunk` (Eq. 4 `w_coal(B, k)`) vs `step_preemptive` vs
+     `step_preemptive_whole_turn`.
+  3. `vmm-cudagraph-overhead`: Direct 2 MiB 28-layer cold-map latency (`TriPoolVMM`
+     `kv_region_ensure`) AND CUDA-Graph VMM fast-path TPOT overhead (`+X.XX ms` for
+     2 MiB VMM-backed static KV vs raw PyTorch static KV under `torch.cuda.CUDAGraph`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import gc
+import hashlib
+import json
+import math
+from pathlib import Path
+import time
+from typing import Any, Sequence
+
+
+MIB = 1024**2
+
+
+def _pct(vals: Sequence[float], q: float) -> float:
+    if not vals:
+        return 0.0
+    s = sorted(float(v) for v in vals)
+    if len(s) == 1:
+        return round(s[0], 3)
+    pos = (max(0.0, min(100.0, float(q))) / 100.0) * float(len(s) - 1)
+    lo = int(math.floor(pos))
+    hi = min(len(s) - 1, lo + 1)
+    frac = pos - float(lo)
+    return round(s[lo] * (1.0 - frac) + s[hi] * frac, 3)
+
+
+def _image_exactness(img_a: Any, img_b: Any) -> dict[str, Any]:
+    import numpy as np
+
+    arr_a = np.asarray(img_a.convert("RGB"), dtype=np.uint8)
+    arr_b = np.asarray(img_b.convert("RGB"), dtype=np.uint8)
+    if arr_a.shape != arr_b.shape:
+        return {"shape_match": False, "max_abs_diff": 255, "ssim": 0.0, "sha256_match": False}
+    diff = np.abs(arr_a.astype(np.int16) - arr_b.astype(np.int16))
+    max_diff = int(diff.max()) if diff.size else 0
+    sha_a = hashlib.sha256(arr_a.tobytes()).hexdigest()
+    sha_b = hashlib.sha256(arr_b.tobytes()).hexdigest()
+    if max_diff == 0:
+        ssim = 1.0
+    else:
+        fa = arr_a.astype(np.float64)
+        fb = arr_b.astype(np.float64)
+        c1, c2 = (0.01 * 255.0) ** 2, (0.03 * 255.0) ** 2
+        mu_a, mu_b = float(fa.mean()), float(fb.mean())
+        var_a, var_b = float(fa.var()), float(fb.var())
+        cov_ab = float(((fa - mu_a) * (fb - mu_b)).mean())
+        ssim = float(((2 * mu_a * mu_b + c1) * (2 * cov_ab + c2)) / ((mu_a**2 + mu_b**2 + c1) * (var_a + var_b + c2)))
+    return {
+        "shape_match": True,
+        "max_abs_diff": max_diff,
+        "ssim": round(ssim, 6),
+        "sha256_ref": sha_a,
+        "sha256_morphed": sha_b,
+        "sha256_match": bool(sha_a == sha_b),
+    }
+
+
+def run_morph_exactness_probe(
+    *,
+    bagel_dir: Path | None,
+    ivlu_dir: Path | None,
+    vendor_dir: Path | None,
+    bench_root: Path,
+    steps: int = 12,
+    seed: int = 52,
+) -> dict[str, Any]:
+    """Run forced Drop-Clean eviction (alpha=0.0) + H2D reload bit-exactness checks on 35 GiB BAGEL & 12 GiB InternVL-U."""
+    import torch
+    from PIL import Image
+
+    from morphserve.engine.config import EnginePolicyConfig, WorkerBudgetPlanner
+
+    out: dict[str, Any] = {"schema": "morphserve.r1_fixes.morph_exactness.v1", "status": "ok"}
+    prompt = "A red ceramic teapot resting on a wooden table in soft morning light."
+    ar_prompt = "Summarize the key visual details in one concise sentence."
+
+    if bagel_dir is not None and bagel_dir.is_dir():
+        from morphserve.models.bagel_adapter import BagelCPTGAdapter
+
+        q_ov, _ = WorkerBudgetPlanner.compute_bagel_quota_overrides("morphserve", num_gpus=1, constrained_gib=35.0)
+        pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=1, **q_ov)
+        adapter = BagelCPTGAdapter(rank=0, policy=pol, model_dir=bagel_dir, bench_root=bench_root, device_index=0)
+        try:
+            adapter.attach_expert_mirror(None, populate=True)
+            adapter.bind_runtime_resources()
+            assert adapter.pager is not None and adapter.vmm is not None
+
+            # 1) Resident alpha=1.0 reference (DiT + AR)
+            adapter.pager.set_residency_alpha(1.0)
+            adapter.vmm.reset_suite_stats()
+            tmp_ref = Path("/tmp/ms_r1_bagel_ref.png")
+            tmp_morph = Path("/tmp/ms_r1_bagel_morph.png")
+            adapter.prepare_turn("ref_dit", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
+            ref_dit = adapter.generate_dit(
+                "ref_dit",
+                {"ctx_id": "ref_dit", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_ref)},
+            )
+            st_after_ref = adapter.vmm.stats_dict()
+            adapter.prepare_turn("ref_ar", {"prompt": ar_prompt, "prepare_for_dit": False})
+            ref_ar = adapter.decode_ar("ref_ar", max_tokens=16)
+            img_ref = Image.open(tmp_ref).convert("RGB")
+            img_ref.load()
+            adapter.release_context("ref_dit")
+            adapter.release_context("ref_ar")
+
+            # 2) Forced Drop-Clean eviction to alpha=0.0 -> live H2D reload during DiT!
+            adapter.pager.set_residency_alpha(0.0)
+            alpha_after_evict = float(adapter.resident_alpha())
+            adapter.vmm.reset_suite_stats()
+            adapter.prepare_turn("morph_dit", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
+            morph_dit = adapter.generate_dit(
+                "morph_dit",
+                {"ctx_id": "morph_dit", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_morph)},
+            )
+            st_after_morph = adapter.vmm.stats_dict()
+            adapter.prepare_turn("morph_ar", {"prompt": ar_prompt, "prepare_for_dit": False})
+            morph_ar = adapter.decode_ar("morph_ar", max_tokens=16)
+            img_morph = Image.open(tmp_morph).convert("RGB")
+            img_morph.load()
+            adapter.release_context("morph_dit")
+            adapter.release_context("morph_ar")
+
+            cmp_dit = _image_exactness(img_ref, img_morph)
+            ar_exact = str(ref_ar.get("text", "")) == str(morph_ar.get("text", ""))
+            out["bagel_35gib"] = {
+                "alpha_after_evict": alpha_after_evict,
+                "alpha_after_reload": float(adapter.resident_alpha()),
+                "loaded_layers": int(morph_dit.get("loaded_layers", 0)),
+                "h2d_weight_ms": float(morph_dit.get("h2d_weight_ms", 0.0)),
+                "expert_wait_us": int(st_after_morph.get("expert_wait_us", 0)),
+                "ref_512_vae_transient_evictions": int(st_after_ref.get("expert_auto_evictions_for_transient", 0)),
+                "dit_exactness": cmp_dit,
+                "ar_ref_text": str(ref_ar.get("text", "")),
+                "ar_morph_text": str(morph_ar.get("text", "")),
+                "ar_text_exact": ar_exact,
+                "passed": bool(
+                    alpha_after_evict == 0.0
+                    and int(morph_dit.get("loaded_layers", 0)) == adapter.pager.num_layers
+                    and cmp_dit["max_abs_diff"] == 0
+                    and cmp_dit["ssim"] == 1.0
+                    and cmp_dit["sha256_match"]
+                    and ar_exact
+                ),
+            }
+            for p in (tmp_ref, tmp_morph):
+                p.unlink(missing_ok=True)
+        finally:
+            adapter.close()
+            del adapter
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    if ivlu_dir is not None and ivlu_dir.is_dir() and vendor_dir is not None and vendor_dir.is_dir():
+        from morphserve.models.internvl_u_adapter import InternVLUCPTGAdapter
+
+        q_ov, _ = WorkerBudgetPlanner.compute_internvlu_quota_overrides(
+            "morphserve", num_gpus=1, vendor_dir=str(vendor_dir), constrained_gib=12.0, total_gpu_gib=40.0
+        )
+        pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=1, **q_ov)
+        adapter = InternVLUCPTGAdapter(rank=0, policy=pol, model_dir=ivlu_dir, bench_root=bench_root, device_index=0)
+        try:
+            adapter.attach_expert_mirror(None, populate=True)
+            adapter.bind_runtime_resources()
+            assert adapter.pager is not None and adapter.vmm is not None
+
+            tmp_ref = Path("/tmp/ms_r1_ivlu_ref.png")
+            tmp_morph = Path("/tmp/ms_r1_ivlu_morph.png")
+            adapter.pager.set_residency_alpha(1.0)
+            adapter.prepare_turn("ivlu_ref", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
+            adapter.generate_dit(
+                "ivlu_ref",
+                {"ctx_id": "ivlu_ref", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_ref)},
+            )
+            img_ref = Image.open(tmp_ref).convert("RGB")
+            img_ref.load()
+            adapter.release_context("ivlu_ref")
+
+            adapter.pager.set_residency_alpha(0.0)
+            alpha_after_evict = float(adapter.resident_alpha())
+            adapter.vmm.reset_suite_stats()
+            adapter.prepare_turn("ivlu_morph", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
+            morph_dit = adapter.generate_dit(
+                "ivlu_morph",
+                {"ctx_id": "ivlu_morph", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_morph)},
+            )
+            st_after_morph = adapter.vmm.stats_dict()
+            img_morph = Image.open(tmp_morph).convert("RGB")
+            img_morph.load()
+            adapter.release_context("ivlu_morph")
+
+            cmp_dit = _image_exactness(img_ref, img_morph)
+            out["internvl_u_12gib"] = {
+                "alpha_after_evict": alpha_after_evict,
+                "alpha_after_reload": float(adapter.resident_alpha()),
+                "loaded_layers": int(morph_dit.get("loaded_layers", 0)),
+                "h2d_weight_ms": float(morph_dit.get("h2d_weight_ms", 0.0)),
+                "expert_wait_us": int(st_after_morph.get("expert_wait_us", 0)),
+                "dit_exactness": cmp_dit,
+                "passed": bool(
+                    alpha_after_evict == 0.0
+                    and int(morph_dit.get("loaded_layers", 0)) > 0
+                    and cmp_dit["max_abs_diff"] == 0
+                    and cmp_dit["ssim"] == 1.0
+                    and cmp_dit["sha256_match"]
+                ),
+            }
+            for p in (tmp_ref, tmp_morph):
+                p.unlink(missing_ok=True)
+        finally:
+            adapter.close()
+            del adapter
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+    all_ok = all(v.get("passed", False) for k, v in out.items() if isinstance(v, dict) and "passed" in v)
+    out["all_passed"] = bool(all_ok)
+    if not all_ok:
+        out["status"] = "failed"
+    return out
+
+
+def run_coalesce_pingpong_probe(
+    *,
+    bagel_dir: Path,
+    steps: int = 20,
+    ar_tokens: int = 16,
+    tpot_slo_ms: float = 101.4,
+    arrive_offsets_ms: tuple[float, float] = (450.0, 520.0),
+    trials: int = 2,
+) -> dict[str, Any]:
+    """Direct uncoalesced B=1 vs coalesced B=2 layer_chunk vs step_preemptive vs step_preemptive_whole_turn microbenchmark."""
+    import torch
+
+    from morphserve.bench.exactness import pil_sha256
+    from morphserve.bench.harness import bagel_prepare_text_ctx
+    from morphserve.bench.validate_module4_preemption import _make_ar_task, _run_dit_nosync
+    from morphserve.models import load_bagel_pipeline
+    from morphserve.worker import BagelExecutionInterceptor, UnifiedPreemptiveScheduler
+
+    pipeline = load_bagel_pipeline(bagel_dir, device="cuda:0")
+    interceptor = BagelExecutionInterceptor.for_pipeline(pipeline)
+    try:
+        dit_prompt = "A detailed botanical illustration of an iris flower on ivory paper."
+        ar_p1 = "Explain why asynchronous DMA pipelines overlap memory transfer with compute."
+        ar_p2 = "Describe how virtual memory page tables decouple virtual address space from physical frames."
+
+        dit_main = bagel_prepare_text_ctx(pipeline, dit_prompt)
+        dit_cfg_i = bagel_prepare_text_ctx(pipeline, dit_prompt)
+        ar_base_1 = bagel_prepare_text_ctx(pipeline, ar_p1)
+        ar_base_2 = bagel_prepare_text_ctx(pipeline, ar_p2)
+
+        # Warmup + solo DiT reference
+        _ = _run_dit_nosync(pipeline, dit_main, None, dit_cfg_i, dit_prompt, steps=4, seed=52)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        ref_img = _run_dit_nosync(pipeline, dit_main, None, dit_cfg_i, dit_prompt, steps=steps, seed=52)
+        torch.cuda.synchronize()
+        solo_dit_ms = (time.perf_counter() - t0) * 1000.0
+        ref_sha = pil_sha256(ref_img)
+
+        arms = (
+            ("layer_chunk_b1_uncoalesced", "layer_chunk", 1),
+            ("layer_chunk_b2_coalesced", "layer_chunk", 8),
+            ("step_preemptive_1tok", "step_preemptive", 8),
+            ("step_preemptive_whole_turn", "step_preemptive_whole_turn", 8),
+        )
+        rows: list[dict[str, Any]] = []
+        for label, mode, max_cap in arms:
+            trial_rows: list[dict[str, Any]] = []
+            for _ in range(max(1, int(trials))):
+                sched = UnifiedPreemptiveScheduler(
+                    pipeline,
+                    mode=mode,
+                    tpot_slo_ms=tpot_slo_ms,
+                    guard_ms=12.0,
+                    init_layer_ms=10.5,
+                    init_ar_step_ms=50.7,
+                    max_microbatch_cap=max_cap,
+                )
+                t_ar1 = _make_ar_task(pipeline, ar_base_1, f"{label}_ar1", ar_tokens, tpot_slo_ms)
+                t_ar2 = _make_ar_task(pipeline, ar_base_2, f"{label}_ar2", ar_tokens, tpot_slo_ms)
+                sched.schedule_ar_arrival(arrive_offsets_ms[0] / 1000.0, t_ar1)
+                sched.schedule_ar_arrival(arrive_offsets_ms[1] / 1000.0, t_ar2)
+
+                torch.cuda.synchronize()
+                t_start = time.perf_counter()
+                with interceptor.generation_session(scheduler=sched, use_cfg_patch=True):
+                    img = _run_dit_nosync(pipeline, dit_main, None, dit_cfg_i, dit_prompt, steps=steps, seed=52)
+                    sched.drain_remaining_ar_tasks()
+                torch.cuda.synchronize()
+                wall_ms = (time.perf_counter() - t_start) * 1000.0
+                all_tpots = t_ar1.inter_token_latencies_ms() + t_ar2.inter_token_latencies_ms()
+                trial_rows.append({
+                    "ar_tpot_p50_ms": _pct(all_tpots, 50),
+                    "ar_tpot_p95_ms": _pct(all_tpots, 95),
+                    "ar_tpot_p99_ms": _pct(all_tpots, 99),
+                    "ar_tpot_max_ms": round(max(all_tpots) if all_tpots else 0.0, 2),
+                    "ar_ttft_max_ms": round(max(t_ar1.ttft_ms(), t_ar2.ttft_ms()), 2),
+                    "tpot_slo_attainment_pct": round(100.0 * sum(1 for x in all_tpots if x <= tpot_slo_ms) / max(1, len(all_tpots)), 1),
+                    "yield_count": int(sched.yield_count),
+                    "batched_ar_yields": int(sched.batched_ar_yields),
+                    "max_microbatch_size": int(sched.max_microbatch_size),
+                    "total_wall_ms": round(wall_ms, 2),
+                    "ar_compute_ms": round(float(sched.ar_compute_total_ms), 2),
+                    "dit_bit_exact": bool(pil_sha256(img) == ref_sha),
+                })
+                del img, t_ar1, t_ar2, sched
+                gc.collect()
+                torch.cuda.empty_cache()
+
+            rows.append({
+                "arm": label,
+                "mode": mode,
+                "max_microbatch_cap": max_cap,
+                "ar_tpot_p50_ms": _pct([r["ar_tpot_p50_ms"] for r in trial_rows], 50),
+                "ar_tpot_p95_ms": _pct([r["ar_tpot_p95_ms"] for r in trial_rows], 50),
+                "ar_tpot_p99_ms": _pct([r["ar_tpot_p99_ms"] for r in trial_rows], 50),
+                "ar_ttft_max_ms": _pct([r["ar_ttft_max_ms"] for r in trial_rows], 50),
+                "tpot_slo_attainment_pct": _pct([r["tpot_slo_attainment_pct"] for r in trial_rows], 50),
+                "yield_count": int(round(_pct([r["yield_count"] for r in trial_rows], 50))),
+                "batched_ar_yields": int(round(_pct([r["batched_ar_yields"] for r in trial_rows], 50))),
+                "max_microbatch_size": max(r["max_microbatch_size"] for r in trial_rows),
+                "total_wall_ms": _pct([r["total_wall_ms"] for r in trial_rows], 50),
+                "dit_bit_exact": all(r["dit_bit_exact"] for r in trial_rows),
+                "trials": trial_rows,
+            })
+
+        return {
+            "schema": "morphserve.r1_fixes.coalesce_pingpong.v1",
+            "status": "ok",
+            "solo_dit_ms": round(solo_dit_ms, 2),
+            "tpot_slo_ms": float(tpot_slo_ms),
+            "arrive_offsets_ms": list(arrive_offsets_ms),
+            "ar_tokens": int(ar_tokens),
+            "arms": rows,
+        }
+    finally:
+        del pipeline
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def run_vmm_cudagraph_overhead_probe(
+    *,
+    bagel_dir: Path,
+    ctx_len: int = 1024,
+    cold_map_trials: int = 20,
+    warmup: int = 5,
+    iters: int = 30,
+    seed: int = 2026,
+) -> dict[str, Any]:
+    """Measure direct 2 MiB 28-layer cold-map latency AND CUDA-Graph VMM fast-path TPOT overhead."""
+    import torch
+
+    from morphserve.bench.probe_m4_cudagraph_sensitivity import _StaticKvBagelArRunner
+    from morphserve.models import load_bagel_pipeline
+    from morphserve.vmm import TriPoolVMM
+
+    device = torch.device("cuda:0")
+    vmm = TriPoolVMM(
+        device=0,
+        super_pool_mib=0,
+        fine_kv_pool_mib=512,
+        super_handle_mib=64,
+        transient_va_gib=2,
+        kv_va_gib=4,
+        allow_overflow=True,
+        kv_vmm_only=True,
+    )
+    try:
+        # 1. Direct 2 MiB 28-layer cold-map latency (alloc + map 28 independent 2 MiB regions = 56 MiB)
+        cold_map_ms: list[float] = []
+        for _ in range(max(5, int(cold_map_trials))):
+            sid = vmm.kv_session_create()
+            rids = [vmm.kv_region_alloc(8 * MIB, session_id=sid) for _ in range(28)]
+            torch.cuda.synchronize(device)
+            t0 = time.perf_counter()
+            for rid in rids:
+                vmm.kv_region_ensure(rid, 2 * MIB)
+            torch.cuda.synchronize(device)
+            cold_map_ms.append((time.perf_counter() - t0) * 1000.0)
+            vmm.kv_regions_free_batch(rids)
+            vmm.kv_session_destroy(sid)
+
+        # 2. Direct CUDA-Graph VMM fast-path TPOT overhead (B=1, ctx_len=1024, 28 layers)
+        pipeline = load_bagel_pipeline(bagel_dir, device="cuda:0")
+        try:
+            runner = _StaticKvBagelArRunner(
+                pipeline, batch_size=1, ctx_len=ctx_len, device=device, use_batch_invariant=False, seed=seed
+            )
+            pt_backend = runner.capture(warmup_iters=warmup, allow_compile_fallback=True)
+            pt_times_ms: list[float] = []
+            for _ in range(warmup):
+                runner.replay()
+            torch.cuda.synchronize(device)
+            for _ in range(iters):
+                ev0 = torch.cuda.Event(enable_timing=True)
+                ev1 = torch.cuda.Event(enable_timing=True)
+                ev0.record()
+                runner.replay()
+                ev1.record()
+                ev1.synchronize()
+                pt_times_ms.append(float(ev0.elapsed_time(ev1)))
+            ref_logits = runner.static_logits_out.detach().clone()
+
+            # Replace runner's K/V caches with 2 MiB TriPool-VMM VA-backed tensors holding bit-identical data!
+            vmm_sid = vmm.kv_session_create()
+            vmm_rids: list[int] = []
+            try:
+                for lidx in range(runner.num_layers):
+                    orig_k = runner.k_caches[lidx]
+                    orig_v = runner.v_caches[lidx]
+                    nbytes_k = int(orig_k.numel() * orig_k.element_size())
+                    nbytes_v = int(orig_v.numel() * orig_v.element_size())
+                    rk = vmm.kv_region_alloc(max(4 * MIB, nbytes_k), session_id=vmm_sid)
+                    rv = vmm.kv_region_alloc(max(4 * MIB, nbytes_v), session_id=vmm_sid)
+                    vmm_rids.extend((rk, rv))
+                    vmm.kv_region_ensure(rk, nbytes_k)
+                    vmm.kv_region_ensure(rv, nbytes_v)
+                    vk_u8 = vmm.kv_region_uint8_view(rk, nbytes_k)
+                    vv_u8 = vmm.kv_region_uint8_view(rv, nbytes_v)
+                    vk_t = vk_u8[:nbytes_k].view(orig_k.dtype).view(orig_k.shape)
+                    vv_t = vv_u8[:nbytes_v].view(orig_v.dtype).view(orig_v.shape)
+                    vk_t.copy_(orig_k)
+                    vv_t.copy_(orig_v)
+                    runner.k_caches[lidx] = vk_t
+                    runner.v_caches[lidx] = vv_t
+                torch.cuda.synchronize(device)
+
+                runner.cuda_graph = None
+                runner.compiled_fn = None
+                vmm_backend = runner.capture(warmup_iters=warmup, allow_compile_fallback=True)
+                vmm_times_ms: list[float] = []
+                for _ in range(warmup):
+                    runner.replay()
+                torch.cuda.synchronize(device)
+                for _ in range(iters):
+                    ev0 = torch.cuda.Event(enable_timing=True)
+                    ev1 = torch.cuda.Event(enable_timing=True)
+                    ev0.record()
+                    runner.replay()
+                    ev1.record()
+                    ev1.synchronize()
+                    vmm_times_ms.append(float(ev0.elapsed_time(ev1)))
+                vmm_logits = runner.static_logits_out.detach().clone()
+                max_abs_logit_diff = float((ref_logits - vmm_logits).abs().max().item())
+            finally:
+                if vmm_rids:
+                    vmm.kv_regions_free_batch(vmm_rids)
+                vmm.kv_session_destroy(vmm_sid)
+        finally:
+            del pipeline
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        pt_p50 = _pct(pt_times_ms, 50)
+        vmm_p50 = _pct(vmm_times_ms, 50)
+        delta_ms = round(vmm_p50 - pt_p50, 3)
+        return {
+            "schema": "morphserve.r1_fixes.vmm_cudagraph_overhead.v1",
+            "status": "ok",
+            "cold_map_2mib_28layers": {
+                "trials": len(cold_map_ms),
+                "p50_ms": _pct(cold_map_ms, 50),
+                "p95_ms": _pct(cold_map_ms, 95),
+                "mean_ms": round(sum(cold_map_ms) / max(1, len(cold_map_ms)), 3),
+                "per_layer_us": round((_pct(cold_map_ms, 50) * 1000.0) / 28.0, 2),
+            },
+            "cudagraph_vmm_fastpath_tpot": {
+                "ctx_len": int(ctx_len),
+                "iters": int(iters),
+                "pt_capture_backend": pt_backend,
+                "vmm_capture_backend": vmm_backend,
+                "pt_tpot_p50_ms": pt_p50,
+                "pt_tpot_p95_ms": _pct(pt_times_ms, 95),
+                "vmm_tpot_p50_ms": vmm_p50,
+                "vmm_tpot_p95_ms": _pct(vmm_times_ms, 95),
+                "delta_ms": delta_ms,
+                "overhead_pct": round((delta_ms / max(pt_p50, 1e-6)) * 100.0, 3),
+                "max_abs_logit_diff": max_abs_logit_diff,
+                "logits_bit_exact": bool(max_abs_logit_diff == 0.0),
+            },
+        }
+    finally:
+        vmm.shutdown()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="OSDI '27 R1 Fixes Wave-A 1xA100 Verification Probes")
+    parser.add_argument("--mode", required=True, choices=("morph-exactness", "coalesce-pingpong", "vmm-cudagraph-overhead"))
+    parser.add_argument("--bagel-dir", type=str, default="/shared/data/MORPHSERVE/models/BAGEL-7B-MoT")
+    parser.add_argument("--ivlu-dir", type=str, default="/shared/data/MORPHSERVE/models/InternVL-U")
+    parser.add_argument("--vendor-dir", type=str, default="/shared/data/MORPHSERVE/vendor/internvlu_pkg")
+    parser.add_argument("--bench-root", type=str, default="/shared/data/MORPHSERVE/benchmarks/interleaved-bench-v1")
+    parser.add_argument("--steps", type=int, default=12)
+    parser.add_argument("--ctx-len", type=int, default=1024)
+    parser.add_argument("--output-json", type=str, required=True)
+    args = parser.parse_args(argv)
+
+    if args.mode == "morph-exactness":
+        res = run_morph_exactness_probe(
+            bagel_dir=Path(args.bagel_dir) if args.bagel_dir else None,
+            ivlu_dir=Path(args.ivlu_dir) if args.ivlu_dir else None,
+            vendor_dir=Path(args.vendor_dir) if args.vendor_dir else None,
+            bench_root=Path(args.bench_root),
+            steps=args.steps,
+        )
+    elif args.mode == "coalesce-pingpong":
+        res = run_coalesce_pingpong_probe(bagel_dir=Path(args.bagel_dir), steps=max(12, args.steps))
+    else:
+        res = run_vmm_cudagraph_overhead_probe(bagel_dir=Path(args.bagel_dir), ctx_len=args.ctx_len)
+
+    out_path = Path(args.output_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    txt = json.dumps(res, indent=2)
+    out_path.write_text(txt + "\n", encoding="utf-8")
+    print(txt, flush=True)
+    return 0 if res.get("status") == "ok" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

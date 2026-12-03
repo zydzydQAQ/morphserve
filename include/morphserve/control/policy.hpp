@@ -29,10 +29,12 @@ inline constexpr std::array<const char*, 3> kStaticSplitPolicies = {
     "static_6und_2gen",
 };
 
-inline constexpr std::array<const char*, 3> kVariantPolicies = {
+inline constexpr std::array<const char*, 5> kVariantPolicies = {
     "morphserve_kv_recompute",
     "static_nccl_fission_kvswap",
     "graceful_admission_coloc",
+    "prism_tetriserve_whole_turn",
+    "prism_tetriserve_cow",
 };
 
 bool is_valid_policy_name(const std::string& policy_name) noexcept;
@@ -50,6 +52,9 @@ struct PolicyConfig {
     bool use_shared_numa_mirror = true;
     bool use_h2d_pacer = true;
     bool use_module3_cow_loopback = true;
+    std::optional<bool> use_cow_cfg;
+    std::optional<bool> use_gpu_loopback;
+    std::optional<bool> lazy_host_mirror;
     bool allow_cascade_cfg_split = false;
     bool use_naive_offload = false;
     bool kv_vmm_only = false;
@@ -99,6 +104,8 @@ struct PolicyConfig {
     bool allow_vmm_overflow = true;
 
     std::string cptg_architecture() const;
+    bool eff_use_cow_cfg() const noexcept { return use_cow_cfg.value_or(use_module3_cow_loopback); }
+    bool eff_use_gpu_loopback() const noexcept { return use_gpu_loopback.value_or(use_module3_cow_loopback); }
     std::string role_of(int rank) const;
     double dit_turn_slo_for(int height, int steps = 20, std::optional<double> k_opt = std::nullopt) const;
     double ar_ttft_slo_for(

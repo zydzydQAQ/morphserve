@@ -13,6 +13,7 @@ import traceback
 from typing import Any, Callable
 
 from morphserve.models.base import (
+    AdmissionRejectedError,
     CPTGModelAdapter,
     NeedsMainThreadRecomputeError,
     copy_chunk_to_views,
@@ -219,11 +220,20 @@ class WorkerRuntime:
     def _telemetry_snapshot(self, *, resident_alpha: float | None = None) -> dict[str, Any]:
         with self._telemetry_lock:
             self._telemetry_seq += 1
-            return {
+            snap: dict[str, Any] = {
                 "resident_alpha": float(resident_alpha) if resident_alpha is not None else float(self.adapter.resident_alpha()),
                 "kv_free_bytes": self._current_kv_free_bytes(),
                 "telemetry_seq": self._telemetry_seq,
             }
+            pt_fn = getattr(self.adapter, "reported_pt_free_bytes", None)
+            if callable(pt_fn):
+                try:
+                    pt_free = pt_fn()
+                    if pt_free is not None:
+                        snap["pt_free_bytes"] = max(0, int(pt_free))
+                except Exception:
+                    pass
+            return snap
 
     def enqueue_command(self, msg: dict[str, Any]) -> None:
         op = msg.get("op")
@@ -851,7 +861,17 @@ class WorkerRuntime:
         try:
             if op == "PREP_DIT":
                 cid = str(cmd["ctx_id"])
-                return self._ok_ack(cmd_id, ctx_id=cid, kv_bytes=self.adapter.prepare_turn(cid, cmd))
+                try:
+                    return self._ok_ack(cmd_id, ctx_id=cid, kv_bytes=self.adapter.prepare_turn(cid, cmd))
+                except AdmissionRejectedError as rej:
+                    return self._emit_ack({
+                        "cmd_id": cmd_id,
+                        "rank": self.rank,
+                        "status": "rejected",
+                        "ctx_id": cid,
+                        "error": str(rej)[:300],
+                        **self._telemetry_snapshot(),
+                    })
             if op == "EXEC_DIT":
                 cid, pending_inflight = str(cmd["ctx_id"]), []
 

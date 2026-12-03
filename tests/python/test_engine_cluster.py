@@ -163,6 +163,9 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
         "no_m4_layer_chunk",
         "no_queue_sched",
         "no_work_stealing",
+        "no_cow_only",
+        "no_loopback_only",
+        "no_ar_coalesce",
     }
     assert ablations["full_morphserve"].use_tripool_vmm is True
     assert ablations["no_m1_tripool_vmm"].use_tripool_vmm is False
@@ -180,6 +183,14 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
     assert ablations["no_queue_sched"].gpu_queue_mode == "fcfs"
     assert ablations["no_work_stealing"].enable_work_stealing is False
     assert ablations["no_work_stealing"].routing_mode == "dual_path"
+    assert ablations["no_cow_only"].eff_use_cow_cfg is False and ablations["no_cow_only"].eff_use_gpu_loopback is True
+    assert ablations["no_loopback_only"].eff_use_cow_cfg is True and ablations["no_loopback_only"].eff_use_gpu_loopback is False
+    assert ablations["no_ar_coalesce"].max_ar_batch_size == 1
+
+    p_wt = EnginePolicyConfig.from_preset("prism_tetriserve_whole_turn", num_gpus=8)
+    p_cow = EnginePolicyConfig.from_preset("prism_tetriserve_cow", num_gpus=8)
+    assert p_wt.preemption_mode == "step_preemptive_whole_turn" and p_wt.eff_use_cow_cfg is False
+    assert p_cow.preemption_mode == "step_preemptive_whole_turn" and p_cow.eff_use_cow_cfg is True and p_cow.eff_use_gpu_loopback is True
 
     splits = dict(build_static_split_configs(num_gpus=8))
     assert len(splits["static_2und_6gen"].static_und_ranks) == 2

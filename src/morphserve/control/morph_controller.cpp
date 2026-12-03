@@ -64,7 +64,9 @@ PreparedTransition prepare_transition_request(
     prep.req.dit_step1_ms = op_prof.step_ms(fam, height);
     prep.req.dit_total_steps = dit_steps;
     prep.req.resolution = height;
-    prep.req.interleaved_roundtrip_gamma = prep.gamma;
+    // Unified dual_path peers run follow-up AR locally (no return-ship -> gamma=1.0);
+    // keep prep.gamma intact for causal edit-continuation telemetry and asymmetric policies.
+    prep.req.interleaved_roundtrip_gamma = (policy.routing_mode == "dual_path") ? 1.0 : prep.gamma;
     if (arch == "bridge_mllm_dit") {
         prep.req.kv_bytes = prep.req.bridge_bytes = std::max<int64_t>(state_bytes, 64LL * 1024LL);
     } else {

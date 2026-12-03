@@ -81,6 +81,7 @@ struct UnifiedVmmStatsPod {
     uint64_t kv_swap_in_sessions_total;
     double kv_swap_in_us_total;
     double kv_swap_in_p95_us;
+    uint64_t expert_wait_us;
 };
 
 struct TriPoolVMMConfig {
@@ -179,6 +180,7 @@ public:
     size_t expert_layer_stride_bytes(int expert_id);
     size_t expert_layer_stride_bytes_at(int expert_id, int layer_idx);
     int expert_set_pinned(int expert_id, int pinned);
+    int expert_set_host_mirror(int expert_id, void* host_pinned_base, size_t host_bytes);
     int expert_set_layer_used_bytes(int expert_id, int layer_idx, size_t used_bytes);
     int expert_load_layers_sync(int expert_id, int start_layer, int end_layer_exclusive);
     int expert_prefetch_async(int expert_id, int start_layer, int end_layer_exclusive);
@@ -311,6 +313,7 @@ private:
         double expert_map_us = 0.0;
         double expert_unmap_us = 0.0;
         double expert_h2d_submit_us = 0.0;
+        uint64_t expert_wait_us = 0;
         uint64_t overflow_creates = 0;
         uint64_t kv_swap_outs_total = 0;
         uint64_t kv_swap_ins_total = 0;
@@ -330,6 +333,7 @@ private:
     uint64_t clamp_by_max_pool_locked(uint64_t raw_free, const KvBudgetSnapshot& snap) const;
     size_t compute_watermark_reclaim_target_locked(bool for_dit, size_t extra_needed_bytes) const;
 
+    void carve_one_super_handle_locked();
     uint64_t pop_fine_handle_locked(void* stream, std::unique_lock<std::mutex>* opt_lock = nullptr, int32_t exclude_region_id = -1);
     size_t missing_expert_handles_locked() const noexcept;
     SuperSlot pop_fine_bundle_locked();

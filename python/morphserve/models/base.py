@@ -40,6 +40,10 @@ class NeedsMainThreadRecomputeError(RuntimeError):
     """Raised by streaming send preparation when a dropped/host-bundled context must be restored on the main GPU thread."""
 
 
+class AdmissionRejectedError(RuntimeError):
+    """Raised by worker-side graceful admission control before OOM-prone allocations."""
+
+
 def _copy_views_chunk(views: Sequence[Any], byte_offset: int, chunk: Any, *, to_chunk: bool) -> int:
     total = int(chunk.numel())
     if total <= 0:
@@ -1256,7 +1260,7 @@ class SyntheticCPTGAdapter(CPTGModelAdapter):
                 entry.logical_bytes = 24 * MIB if bool(cmd.get("prepare_for_dit", False)) else 2 * MIB
             else:
                 delta = 4 * MIB if (entry.turns_prepared == 1 and not cmd.get("image_paths")) else (
-                    620 * MIB if self.policy.use_module3_cow_loopback else int(620 * MIB * 1.95)
+                    620 * MIB if self.policy.eff_use_cow_cfg else int(620 * MIB * 1.95)
                 )
                 entry.logical_bytes += delta
             self._ensure_kv_region(ctx_id, entry)

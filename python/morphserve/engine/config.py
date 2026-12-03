@@ -28,7 +28,13 @@ MAIN_QPS_POLICIES = (
     "prism_tetriserve_coloc",
 )
 STATIC_SPLIT_POLICIES = ("static_2und_6gen", "static_4und_4gen", "static_6und_2gen")
-VARIANT_POLICIES = ("morphserve_kv_recompute", "static_nccl_fission_kvswap", "graceful_admission_coloc")
+VARIANT_POLICIES = (
+    "morphserve_kv_recompute",
+    "static_nccl_fission_kvswap",
+    "graceful_admission_coloc",
+    "prism_tetriserve_whole_turn",
+    "prism_tetriserve_cow",
+)
 SELECTABLE_POLICIES = (*VALID_POLICIES, *STATIC_SPLIT_POLICIES, *VARIANT_POLICIES)
 
 
@@ -99,6 +105,9 @@ class EnginePolicyConfig:
     use_shared_numa_mirror: bool = True
     use_h2d_pacer: bool = True
     use_module3_cow_loopback: bool = True
+    use_cow_cfg: bool | None = None
+    use_gpu_loopback: bool | None = None
+    lazy_host_mirror: bool | None = None
     allow_cascade_cfg_split: bool = False
     use_naive_offload: bool = False
     use_idle_kv_swap: bool = False
@@ -108,7 +117,7 @@ class EnginePolicyConfig:
     enable_speculative_loopback: bool = False
     enable_soft_role_affinity: bool = False
     enable_graceful_admission_control: bool = False
-    preemption_mode: str = "layer_chunk"  # "non_preemptive" | "step_preemptive" | "layer_chunk"
+    preemption_mode: str = "layer_chunk"  # "non_preemptive" | "step_preemptive" | "step_preemptive_whole_turn" | "layer_chunk"
     cost_model_mode: str = "atlas_3d"  # "atlas_3d" | "pipeline_analytical" | "legacy_analytical"
     gpu_queue_mode: str = "memory_slack"  # "memory_slack" | "fcfs"
     gpu_queue_max_aging_ms: float = 45000.0
@@ -152,6 +161,14 @@ class EnginePolicyConfig:
         if self.cptg_arch_override is not None:
             return self.cptg_arch_override
         return "bridge_mllm_dit" if self.model_family == "internvl_u" else "tight_mot"
+
+    @property
+    def eff_use_cow_cfg(self) -> bool:
+        return bool(self.use_module3_cow_loopback if self.use_cow_cfg is None else self.use_cow_cfg)
+
+    @property
+    def eff_use_gpu_loopback(self) -> bool:
+        return bool(self.use_module3_cow_loopback if self.use_gpu_loopback is None else self.use_gpu_loopback)
 
     def dit_turn_slo_for(self, height: int, steps: int = 20, k: float | None = None) -> float:
         if self.dit_turn_slo_override_ms is not None and k is None:

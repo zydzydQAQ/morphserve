@@ -2101,7 +2101,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
     monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
     monkeypatch.delenv("MORPHSERVE_40GB_PT_RESERVE_MIB", raising=False)
 
-    # 1c. Verify `_should_scope_vae` threshold invariants under elastic 40 GB mode (5,632 MiB decode / 3,072 MiB encode).
+    # 1c. Verify `_should_scope_vae` threshold invariants under elastic 40 GB mode (7,680 MiB decode / 3,072 MiB encode).
     ad_ms_leg = ad_ms
     assert callable(ad_ms_leg._should_scope_vae_fn)
     orig_mem_info = torch.cuda.mem_get_info
@@ -2110,14 +2110,14 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
     try:
         torch.cuda.memory_allocated = lambda dev=None: 15750 * MIB  # type: ignore[assignment]
         torch.cuda.memory_reserved = lambda dev=None: 19750 * MIB  # type: ignore[assignment]  # 4,000 MiB unused_pt
-        # 2,536 free_drv + 4,000 unused_pt = 6,536 MiB >= 5,632 MiB -> unscoped (False)
-        torch.cuda.mem_get_info = lambda dev=None: (2536 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        # 4,536 free_drv + 4,000 unused_pt = 8,536 MiB >= 7,680 MiB -> unscoped (False)
+        torch.cuda.mem_get_info = lambda dev=None: (4536 * MIB, 40442 * MIB)  # type: ignore[assignment]
         assert ad_ms_leg._should_scope_vae_fn(True) is False
         assert ad_ms_leg._should_scope_vae_fn(False) is False
-        # Exact boundary: 1,632 + 4,000 = 5,632 MiB -> unscoped; 1,631 + 4,000 = 5,631 MiB -> scoped!
-        torch.cuda.mem_get_info = lambda dev=None: (1632 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        # Exact boundary: 3,680 + 4,000 = 7,680 MiB -> unscoped; 3,679 + 4,000 = 7,679 MiB -> scoped!
+        torch.cuda.mem_get_info = lambda dev=None: (3680 * MIB, 40442 * MIB)  # type: ignore[assignment]
         assert ad_ms_leg._should_scope_vae_fn(True) is False
-        torch.cuda.mem_get_info = lambda dev=None: (1631 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        torch.cuda.mem_get_info = lambda dev=None: (3679 * MIB, 40442 * MIB)  # type: ignore[assignment]
         assert ad_ms_leg._should_scope_vae_fn(True) is True
         assert ad_ms_leg._should_scope_vae_fn(False) is False
         # Encode boundary: 3,071 MiB -> scoped!
@@ -2165,8 +2165,34 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
     assert plan_q35["pytorch_cap_mib"] == pytest.approx(19968.0, abs=0.1)
     assert plan_q35["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q35["prefer_kv_swap_over_expert_evict"] is False
-    assert ad_q35._should_scope_vae_fn(True) is True
-    assert ad_q35._should_scope_vae_fn(False) is True
+    # Resolution- & PyTorch-headroom-aware quota VAE gating: 512px avoids Arena-2 thrashing when
+    # PyTorch headroom >= 3584 MiB (decode) / 2048 MiB (encode), while 1024px or tight headroom forces Arena 2!
+    orig_alloc_q = torch.cuda.memory_allocated
+    orig_res_q = torch.cuda.memory_reserved
+    orig_empty_q = torch.cuda.empty_cache
+    try:
+        torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
+        torch.cuda.memory_allocated = lambda dev=None: 15400 * MIB  # type: ignore[assignment]  # 4568 MiB free
+        torch.cuda.memory_reserved = lambda dev=None: 15400 * MIB  # type: ignore[assignment]
+        ad_q35._active_vae_resolution = 512
+        assert ad_q35._should_scope_vae_fn(True) is False
+        assert ad_q35._should_scope_vae_fn(False) is False
+        ad_q35._active_vae_resolution = 1024
+        assert ad_q35._should_scope_vae_fn(True) is True
+        assert ad_q35._should_scope_vae_fn(False) is True
+        ad_q35._active_vae_resolution = 512
+        torch.cuda.memory_allocated = lambda dev=None: 17000 * MIB  # type: ignore[assignment]  # 2968 MiB free
+        torch.cuda.memory_reserved = lambda dev=None: 17000 * MIB  # type: ignore[assignment]
+        assert ad_q35._should_scope_vae_fn(True) is True
+        assert ad_q35._should_scope_vae_fn(False) is False
+        torch.cuda.memory_allocated = lambda dev=None: 18500 * MIB  # type: ignore[assignment]  # 1468 MiB free
+        torch.cuda.memory_reserved = lambda dev=None: 18500 * MIB  # type: ignore[assignment]
+        assert ad_q35._should_scope_vae_fn(True) is True
+        assert ad_q35._should_scope_vae_fn(False) is True
+    finally:
+        torch.cuda.memory_allocated = orig_alloc_q  # type: ignore[assignment]
+        torch.cuda.memory_reserved = orig_res_q  # type: ignore[assignment]
+        torch.cuda.empty_cache = orig_empty_q  # type: ignore[assignment]
 
     plan_q35_1g, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, quota_gib=35.0, num_gpus=1)
     assert plan_q35_1g["quota_constrained"] is True
@@ -2186,6 +2212,7 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
     assert plan_q34["pytorch_cap_mib"] == pytest.approx(19456.0, abs=0.1)
     assert plan_q34["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q34["prefer_kv_swap_over_expert_evict"] is False
+    ad_q34._active_vae_resolution = 1024
     assert ad_q34._should_scope_vae_fn(True) is True
     assert ad_q34._should_scope_vae_fn(False) is True
 
@@ -3042,6 +3069,39 @@ def test_bagel_update_image_ctx_cuda_headroom_inside_generation_mode(
         ("prepare_vae", True),
         ("gen_enter", True),
         ("forward_vae", 1),
+        ("gen_exit", True),
+    ]
+
+    # Fix 5 double-thrashing regression: when `vae.encode` and `padded_images` are present,
+    # `vae.encode()` MUST execute BEFORE `generation_mode(prefetch_all=True)`!
+    events.clear()
+    ad_ctx.device = torch.device("cuda:0")
+
+    class _RealVae:
+        def encode(self, x: Any) -> str:
+            events.append(("vae_encode", tuple(x.shape)))
+            return "pre_encoded_lat"
+
+    class _RealBagel:
+        @staticmethod
+        def prepare_vae_images(**_kw: Any) -> tuple[dict[str, Any], list[int], list[int]]:
+            events.append(("prepare_vae", True))
+            return {"padded_images": torch.zeros((1, 3, 512, 512))}, [16], [16]
+
+        @staticmethod
+        def forward_cache_update_vae(vae_arg: Any, pkv: Any, **kw: Any) -> Any:
+            lat = vae_arg.encode(kw["padded_images"])
+            events.append(("forward_vae_lat", lat))
+            return pkv
+
+    ad_ctx.pipeline = SimpleNamespace(bagel=_RealBagel(), vae=_RealVae(), new_token_ids={})
+    ad_ctx._update_image_ctx(ctx_state, object(), update_vae=True, update_vit=False)
+    assert events == [
+        ("prepare_vae", True),
+        ("headroom", (2048 * MIB, False)),
+        ("vae_encode", (1, 3, 512, 512)),
+        ("gen_enter", True),
+        ("forward_vae_lat", "pre_encoded_lat"),
         ("gen_exit", True),
     ]
 

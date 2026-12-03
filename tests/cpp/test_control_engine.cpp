@@ -307,9 +307,9 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(rt.gpu_memory_quota_mib.has_value() && std::abs(*rt.gpu_memory_quota_mib - 12288.0) < 1e-9);
     MS_CHECK(rt.max_ar_batch_size == 1);
 
-    // Decoupled 8-mechanism Leave-One-Out M1-M4 + Queue + Work-Stealing ablation suite & static split suite propagate overrides.
+    // Decoupled Leave-One-Out M1-M4 + Queue + Work-Stealing + Fine-Grained M3/Coalesce ablations propagate overrides.
     const auto abl = build_ablation_configs(8, {{"dit_slo_scale_k", 3.5}});
-    MS_CHECK(abl.size() == 9);
+    MS_CHECK(abl.size() == 12);
     MS_CHECK(abl[0].first == "full_morphserve" && abl[0].second.use_tripool_vmm && abl[0].second.preemption_mode == "layer_chunk" &&
              abl[0].second.cost_model_mode == "atlas_3d" && abl[0].second.enable_work_stealing &&
              !abl[0].second.enable_speculative_loopback && !abl[0].second.enable_soft_role_affinity);
@@ -329,9 +329,20 @@ void test_policy_presets_and_overrides() {
              abl[7].second.use_tripool_vmm && abl[7].second.preemption_mode == "layer_chunk");
     MS_CHECK(abl[8].first == "no_work_stealing" && !abl[8].second.enable_work_stealing &&
              abl[8].second.routing_mode == "dual_path" && abl[8].second.use_tripool_vmm);
+    MS_CHECK(abl[9].first == "no_cow_only" && !abl[9].second.eff_use_cow_cfg() && abl[9].second.eff_use_gpu_loopback());
+    MS_CHECK(abl[10].first == "no_loopback_only" && abl[10].second.eff_use_cow_cfg() && !abl[10].second.eff_use_gpu_loopback());
+    MS_CHECK(abl[11].first == "no_ar_coalesce" && abl[11].second.max_ar_batch_size == 1 && abl[11].second.preemption_mode == "layer_chunk");
     for (const auto& [_, cfg] : abl) {
         MS_CHECK(std::abs(cfg.dit_slo_scale_k - 3.5) < 1e-9);
     }
+
+    // Whole-turn Prism+TetriServe & +CoW variant presets preserve original `prism_tetriserve_coloc` unchanged.
+    const PolicyConfig p_prism_orig = PolicyConfig::from_preset("prism_tetriserve_coloc", 8);
+    const PolicyConfig p_prism_wt = PolicyConfig::from_preset("prism_tetriserve_whole_turn", 8);
+    const PolicyConfig p_prism_cow = PolicyConfig::from_preset("prism_tetriserve_cow", 8);
+    MS_CHECK(p_prism_orig.preemption_mode == "step_preemptive" && !p_prism_orig.use_module3_cow_loopback);
+    MS_CHECK(p_prism_wt.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt.use_module3_cow_loopback && p_prism_wt.kv_vmm_only);
+    MS_CHECK(p_prism_cow.preemption_mode == "step_preemptive_whole_turn" && p_prism_cow.use_module3_cow_loopback && p_prism_cow.kv_vmm_only);
 
     const auto splits = build_static_split_configs(8, {{"dit_slo_scale_k", 2.5}});
     MS_CHECK(splits.size() == 4);
@@ -687,12 +698,26 @@ void test_preempt_edf_controller() {
     MS_CHECK(due == (std::vector<size_t>{1, 3, 0, 2}));
     MS_CHECK(deferred.empty());
 
-    // Anti-phase lock prevention at 100 ms TPOT SLO (50 ms AR step): 110 ms slack peer coalesces into B=2.
+    // Eq. (4) non-vacuous coalescing window w_coal(B, k) = t_ar(B) + k_eff * t_lay + guard_ms < D_ar:
+    // 1) Eager BAGEL 512^2 (D_ar=101.4, t_ar(1)=50.7, t_ar(2)=54.2, t_lay=10.5, guard=12.0 -> k=3, w_coal=97.7 < 101.4)
+    PreemptEdfController edf_eager(28, 101.4, 12.0, 10.5, 50.7, 4);
+    MS_CHECK(edf_eager.compute_adaptive_chunk_layers(-1.0, 2) == 3);
+    MS_CHECK(std::abs(edf_eager.coalesce_window_ms(2) - 97.7) < 1e-6);
+    MS_CHECK(edf_eager.coalesce_window_ms(2) < 101.4);
+    // 2) CUDA-Graph 512^2 (D_ar=28.62, t_ar(2)=14.98, t_lay=10.28, guard=2.0 -> k=1, w_coal=27.26 < 28.62)
+    PreemptEdfController edf_cg(28, 28.62, 2.0, 10.28, 14.31, 4);
+    edf_cg.set_ema_ar_per_extra_ms(0.67);
+    MS_CHECK(edf_cg.compute_adaptive_chunk_layers(-1.0, 2) == 1);
+    MS_CHECK(std::abs(edf_cg.coalesce_window_ms(2) - 27.26) < 1e-6);
+    MS_CHECK(edf_cg.coalesce_window_ms(2) < 28.62);
+
+    // Anti-phase lock prevention at 100 ms TPOT SLO (50 ms AR step -> w_coal(2)=99.0 ms < 100.0 ms):
+    // 85 ms slack peer coalesces into B=2, while >w_coal peers (110 ms, 500 ms) are deferred.
     PreemptEdfController edf_bagel(28, 100.0, 14.0, 10.5, 50.0, 4);
-    const double dls_anti[3] = {100.040, 100.110, 100.500};
-    edf_bagel.select_edf_microbatch(100.00, dls_anti, 3, /*force_all_urgent=*/false, due, deferred);
+    const double dls_anti[4] = {100.040, 100.085, 100.110, 100.500};
+    edf_bagel.select_edf_microbatch(100.00, dls_anti, 4, /*force_all_urgent=*/false, due, deferred);
     MS_CHECK(due == (std::vector<size_t>{0, 1}));
-    MS_CHECK(deferred == (std::vector<size_t>{2}));
+    MS_CHECK(deferred == (std::vector<size_t>{2, 3}));
 
     // EMA updates.
     const double new_layer = edf_bagel.record_layer_sample(20.5);
@@ -1253,27 +1278,35 @@ void test_performance_atlas_3d_and_fallbacks() {
     const PerformanceAtlas atlas = PerformanceAtlas::a100_default();
     const int64_t bagel_exp = 12446LL * kMiB;
 
-    // 1. Live A100 Stage-1 v2 calibrated anchors (11.04 GB/s solo VMM H2D):
-    // 1024^2 alpha=0.0 -> 371.46 ms (vs legacy ~1182 ms).
+    // 1. Live Wave-2 A100 calibrated anchors (11.04 GB/s solo VMM H2D):
+    // 1024^2 alpha=0.0 -> 194.30 ms (vs legacy ~1182 ms), 512^2 alpha=0.0 -> 967.46 ms.
     const auto a1024_0 = atlas.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 11.04, 1093.0, 11.41);
     const auto leg1024_0 = PerformanceAtlas::estimate_legacy_analytical(0.0, bagel_exp, 11.04, 1093.0, 11.41, 0.90);
     MS_CHECK(a1024_0.from_atlas);
-    MS_CHECK(std::abs(a1024_0.exposed_stall_ms - 371.46) < 0.05);
+    MS_CHECK(std::abs(a1024_0.exposed_stall_ms - 194.30) < 0.05);
     MS_CHECK(leg1024_0.exposed_stall_ms > 1100.0);
     MS_CHECK(leg1024_0.exposed_stall_ms > 3.0 * a1024_0.exposed_stall_ms);
+    const auto a512_0 = atlas.estimate_morph_stall("bagel", 512, 0.0, false, bagel_exp, 11.04, 281.0, 11.41);
+    MS_CHECK(a512_0.from_atlas && std::abs(a512_0.exposed_stall_ms - 967.46) < 0.05);
 
-    // 2. Live A100 1024^2 alpha=0.5 steady (0.00 ms) and post-eviction alpha=0.75 (280.90 ms vs legacy 0 ms).
+    // 2. Live Wave-2 A100 1024^2 alpha=0.5 steady (48.46 ms) and post-eviction alpha=0.75 (280.90 ms vs legacy 0 ms).
     const auto a1024_50 = atlas.estimate_morph_stall("bagel", 1024, 0.50, false, bagel_exp, 11.04, 1093.0, 11.41);
-    MS_CHECK(a1024_50.from_atlas && std::abs(a1024_50.exposed_stall_ms - 0.00) < 0.05);
+    MS_CHECK(a1024_50.from_atlas && std::abs(a1024_50.exposed_stall_ms - 48.46) < 0.05);
     const auto a1024_pe = atlas.estimate_morph_stall("bagel", 1024, 0.75, true, bagel_exp, 11.04, 1093.0, 11.41);
     const auto leg1024_75 = PerformanceAtlas::estimate_legacy_analytical(0.75, bagel_exp, 11.04, 1093.0, 11.41, 0.90);
     MS_CHECK(a1024_pe.from_atlas && std::abs(a1024_pe.exposed_stall_ms - 280.90) < 0.05);
     MS_CHECK(leg1024_75.exposed_stall_ms < 1e-6);
 
-    // 2b. Verify 1024^2 alpha=0.75 steady is NOT hardcoded (clean OOS holdout) and pipeline_analytical
-    // accurately captures H2D-bound 512^2 contention (`alpha=0.50` within 40 ms of live 459.39 ms).
+    // 2b. Verify exact 2-stage flow-shop analytical model (Eq. 1 without heuristic rho):
+    // 512^2 alpha=0.50 predicts 347.19 ms (within 10 ms of Wave-2 live 339.13 ms!),
+    // post_evict with p >= 1 still hides H2D via prefix, while post_evict with p < 1 exposes full H2D.
     const auto pipe512_50 = PerformanceAtlas::estimate_pipeline_analytical(0.50, false, bagel_exp, 11.04, 281.0, 11.41, 0.90, 28);
-    MS_CHECK(std::abs(pipe512_50.exposed_stall_ms - 459.39) < 40.0);
+    MS_CHECK(std::abs(pipe512_50.exposed_stall_ms - 347.19) < 1.0);
+    MS_CHECK(std::abs(pipe512_50.exposed_stall_ms - 339.13) < 12.0);
+    const auto pipe512_50_pe = PerformanceAtlas::estimate_pipeline_analytical(0.50, true, bagel_exp, 11.04, 281.0, 11.41, 0.90, 28);
+    MS_CHECK(std::abs(pipe512_50_pe.exposed_stall_ms - pipe512_50.exposed_stall_ms) < 1e-6);
+    const auto pipe512_0_pe = PerformanceAtlas::estimate_pipeline_analytical(0.0, true, bagel_exp, 11.04, 281.0, 11.41, 0.90, 28);
+    MS_CHECK(std::abs(pipe512_0_pe.exposed_stall_ms - pipe512_0_pe.raw_h2d_ms) < 1e-6);
 
     // 3. Smooth piecewise-linear interpolation at intermediate alpha=0.25 and resolution=768.
     const auto a1024_25 = atlas.estimate_morph_stall("bagel", 1024, 0.25, false, bagel_exp, 11.04, 1093.0, 11.41);
@@ -1304,8 +1337,9 @@ void test_performance_atlas_3d_and_fallbacks() {
     DualPathMorphRouter r_atlas(topo, nullptr, default_operator_profile(), std::nullopt, 11.41, 0.90, true, true, 128LL * kMiB, "atlas_3d");
     DualPathMorphRouter r_legacy(topo, nullptr, default_operator_profile(), std::nullopt, 11.41, 0.90, true, true, 128LL * kMiB, "legacy_analytical");
 
-    // 1024^2 alpha=0.0 with 3.8 GiB KV (gamma=2): legacy overestimates Path B (~1503 ms @ 8.75 GB/s)
-    // and ships via Path A (~756 ms); atlas_3d (ADOPT-10b additive BW drift) predicts ~692 ms and stays in-place!
+    // 1024^2 alpha=0.0 with 3.8 GiB KV (gamma=2 on asymmetric gen peer): legacy overestimates Path B
+    // (~1503 ms @ 8.75 GB/s) and ships via Path A (~756 ms); atlas_3d predicts ~515 ms and stays in-place!
+    // Meanwhile, on a unified hybrid peer (no return-ship), Eq. (2) uses gamma=1.0 (~379 ms) and ships!
     std::map<int, WorkerState> ws_map;
     WorkerState w0;
     w0.gpu_id = 0;
@@ -1313,6 +1347,7 @@ void test_performance_atlas_3d_and_fallbacks() {
     w0.kv_free_bytes = 16LL * kGiB;
     WorkerState w1;
     w1.gpu_id = 1;
+    w1.role = "gen";
     w1.expert_alpha = 1.0;
     w1.kv_free_bytes = 16LL * kGiB;
     ws_map[0] = w0;
@@ -1331,8 +1366,35 @@ void test_performance_atlas_3d_and_fallbacks() {
 
     const RouteDecision d_atlas = r_atlas.decide(req1024, &ws_map, 0.0);
     const RouteDecision d_legacy = r_legacy.decide(req1024, &ws_map, 0.0);
-    MS_CHECK(d_atlas.path == "in_place_morph" && d_atlas.t_morph_ms < 720.0);
+    MS_CHECK(d_atlas.path == "in_place_morph" && d_atlas.t_morph_ms < 560.0);
     MS_CHECK(d_legacy.path == "state_ship" && d_legacy.t_morph_ms > 2.1 * d_atlas.t_morph_ms);
+
+    // Unified hybrid peer: follow-up AR runs locally -> gamma=1.0 (t_ship ~379 ms < t_morph ~515 ms).
+    ws_map[1].role = "hybrid";
+    const RouteDecision d_unified = r_atlas.decide(req1024, &ws_map, 0.0);
+    MS_CHECK(d_unified.path == "state_ship" && d_unified.t_ship_ms < 420.0);
+
+    // Eq. (2) state_ship to a partial-residency peer (alpha < 1.0) MUST reserve a PCIe pacer slot.
+    auto ship_pacer = std::make_shared<morphserve::runtime::HalfNodeH2DPacer>(topo.gpu_to_group_map(), 1);
+    DualPathMorphRouter r_ship_pacer(topo, ship_pacer);
+    r_ship_pacer.init_workers(
+        2,
+        [](int) { return "hybrid"; },
+        {{0, 0.0}, {1, 0.5}},
+        {{0, 16LL * kGiB}, {1, 16LL * kGiB}});
+    CPTGRequestSpec req_ship_partial;
+    req_ship_partial.req_id = "ship_partial_peer_pacer";
+    req_ship_partial.src_gpu = 0;
+    req_ship_partial.architecture = "tight_mot";
+    req_ship_partial.model_family = "bagel";
+    req_ship_partial.kv_bytes = 64LL * kMiB;
+    req_ship_partial.gen_expert_bytes = bagel_exp;
+    req_ship_partial.dit_step1_ms = 281.0;
+    req_ship_partial.resolution = 512;
+    auto [dec_sp, sm_sp] = r_ship_pacer.plan_and_reserve_transition(
+        "dual_path", {}, {}, req_ship_partial, 5000.0, nullptr, {}, true, 100.0);
+    MS_CHECK(dec_sp.path == "state_ship" && dec_sp.dst_gpu == 1 && sm_sp == "nccl_dual");
+    MS_CHECK(ship_pacer->predicted_wait_ms(1, 100.0) > 100.0);
     const auto a512_slow = atlas.estimate_morph_stall("bagel", 512, 0.0, false, bagel_exp, 8.89, 281.0, 11.41);
     MS_CHECK(a512_slow.from_atlas && a512_slow.exposed_stall_ms <= a512_slow.raw_h2d_ms + 1e-6);
 
@@ -1375,7 +1437,7 @@ void test_performance_atlas_3d_and_fallbacks() {
     // JSON round-trip preserves exact entries.
     const PerformanceAtlas rt = PerformanceAtlas::from_json(atlas.to_json());
     const auto rt_pt = rt.estimate_morph_stall("bagel", 1024, 0.0, false, bagel_exp, 11.04, 1093.0, 11.41);
-    MS_CHECK(rt_pt.from_atlas && std::abs(rt_pt.exposed_stall_ms - 371.46) < 0.05);
+    MS_CHECK(rt_pt.from_atlas && std::abs(rt_pt.exposed_stall_ms - 194.30) < 0.05);
 }
 
 void test_gpu_wait_queue_scheduler() {

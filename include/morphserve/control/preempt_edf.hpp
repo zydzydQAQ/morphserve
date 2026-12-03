@@ -23,6 +23,7 @@ public:
     double ema_ar_step_ms() const noexcept { return ema_ar_base_ms_; }
     double ema_ar_per_extra_ms() const noexcept { return ema_ar_per_extra_ms_; }
     double predicted_ar_step_ms(int batch_width = 1) const noexcept;
+    double coalesce_window_ms(int cand_batch_width = 2) const noexcept;
     int max_microbatch_cap() const noexcept { return max_microbatch_cap_; }
 
     void set_tpot_slo_ms(double v) noexcept { tpot_slo_ms_ = v; }

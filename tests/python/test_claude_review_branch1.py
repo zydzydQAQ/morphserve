@@ -897,3 +897,72 @@ def test_internvlu_bind_wires_scoped_torch_hooks_and_prepare_turn_unpins_vlm(mon
     ad.prepare_turn("s_edit", {"prompt": "edit lighting", "prepare_for_dit": True, "height": 512, "width": 512})
     assert order == ["vlm_enter", "vlm_hidden", "vlm_exit", "prep_diff"]
 
+
+def test_bagel_graceful_admission_separate_pt_and_kv_gates_and_scoped_ctrl_reset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Fix 6 (all 4 root-cause fixes for 35 GiB BAGEL Graceful-Adm 0-OOM) and Fix 9 (fresh ctrl handle)."""
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter
+    from morphserve.models.bagel_context import BagelSessionContext
+    from morphserve.models.base import AdmissionRejectedError
+
+    pol = EnginePolicyConfig.from_preset(
+        "graceful_admission_coloc",
+        num_gpus=2,
+        model_family="bagel",
+        gpu_memory_quota_mib=35840.0,
+        inter_turn_think_s_range=(0.0, 0.0),
+    )
+    fleet = _MockFleet(2, init_kv_free_bytes=1800 * MIB, init_alpha=1.0)
+    eng = MorphServeClusterEngine(policy=pol, fleet=fleet, tmp_root=tmp_path / "graceful_bagel_35g")
+    eng.start()
+    try:
+        # Fix 9: `_scoped_ctrl_handle(eff_policy == self.policy)` MUST return a fresh controller handle, NOT self._ctrl_handle.
+        with eng._scoped_ctrl_handle(pol) as ch:
+            assert ch != eng._ctrl_handle
+
+        # Fix 6.1: Split PyTorch vs Arena-1 KV check: 512px Turn-3 edit with 1200 MiB KV (non-CoW cfg_text_ctx clone!)
+        # fits in 1800 MiB VMM Arena-1 KV (`est_kv = 640 MiB`), but requires `1536 + 1200 + 384 + 128 = 3248 MiB` PyTorch headroom.
+        t_edit = InterleavedTurn(turn_idx=2, modality_plan="dit_edit", prompt="edit", height=512, width=512, dit_steps=4, use_prev_image=True)
+        est_kv, est_pt = eng._estimate_admission_peak_vram_split(pol, t_edit, kv_bytes=1200 * MIB, has_image=True)
+        assert est_kv == (256 + 384) * MIB
+        assert est_pt == (1536 + 1200 + 384 + 128) * MIB
+
+        eng._worker_pt_free_bytes = {0: 2500 * MIB, 1: 4000 * MIB}
+        admitted0, _, _ = eng._check_graceful_admission_gpu(pol, 0, est_kv, can_reroute=False, est_pt_b=est_pt)
+        assert admitted0 is False  # GPU 0 has enough KV (1800 >= 640) but insufficient PT headroom (2500 < 3248)!
+        admitted_reroute, dst_g, _ = eng._check_graceful_admission_gpu(pol, 0, est_kv, can_reroute=True, est_pt_b=est_pt)
+        assert admitted_reroute is True and dst_g == 1
+    finally:
+        eng.shutdown()
+
+    # Fix 6.2/6.3/6.4: Worker-side PREP_DIT, EXEC_DIT (using memory_reserved!), and mid-DiT AR PT headroom checks.
+    ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad.policy = pol
+    ad.device = torch.device("cuda:0")
+    ad._quota_constrained = True
+    ad._memory_plan = {"pytorch_cap_mib": 32384.0}
+    ad.vmm = None
+    ad._is_cuda_device = lambda: True  # type: ignore[method-assign]
+    ad._quota_defrag_pytorch = lambda **_kw: False  # type: ignore[method-assign]
+    ad._is_strict_vmm_quota_mode = lambda: True  # type: ignore[method-assign]
+    ad._available_mid_dit_vmm_bytes = lambda **_kw: 2048 * MIB  # type: ignore[method-assign]
+    ad._estimate_preempt_ar_vmm_demand_bytes = lambda _m: 256 * MIB  # type: ignore[method-assign]
+
+    sess = BagelSessionContext(None)
+    sess.logical_bytes = lambda: 1200 * MIB  # type: ignore[method-assign]
+
+    # Mock low memory_allocated (28000 MiB) vs high memory_reserved (30200 MiB -> only 2184 MiB PT headroom):
+    # EXEC_DIT & PREP_DIT MUST use memory_reserved() and reject Turn-3 non-CoW edit cleanly!
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 28000 * MIB)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 30200 * MIB)
+    assert ad._check_graceful_admission_prep_dit(sess, {"height": 512, "width": 512}, has_images=True) is not None
+    assert ad._check_graceful_admission_dit(512, 512, session=sess) is not None
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "c_ar", "image_paths": ["a.png"]}, enclosing_ctx_id="c_dit") is True
+    # When PT headroom drops to 500 MiB (< 768 MiB for multimodal AR), mid-DiT AR gate MUST reject!
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 31884 * MIB)
+    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "c_ar", "image_paths": ["a.png"]}, enclosing_ctx_id="c_dit") is False
+    assert AdmissionRejectedError is not None
+

@@ -582,3 +582,51 @@ def test_vmm_naive_cache_split_half_56mib_floor_swap_and_promotion() -> None:
     finally:
         cache.close()
         vmm.shutdown()
+
+
+def test_lazy_host_mirror_bind_and_on_demand_materialization(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Fix 8: native 40 GB defers host memfd mirror creation until an eviction is actually requested,
+    while quota mode / partial residency keeps eager shared NUMA mirror."""
+    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.engine.worker_proc import should_use_lazy_host_mirror
+
+    monkeypatch.delenv("MORPHSERVE_LAZY_HOST_MIRROR", raising=False)
+    p_native = EnginePolicyConfig.from_preset("morphserve", num_gpus=8)
+    assert should_use_lazy_host_mirror(p_native) is True
+    p_quota = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, gpu_memory_quota_mib=35840.0)
+    assert should_use_lazy_host_mirror(p_quota) is False
+    p_partial = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, initial_alphas={0: 0.5, 1: 1.0})
+    assert should_use_lazy_host_mirror(p_partial) is False
+    monkeypatch.setenv("MORPHSERVE_LAZY_HOST_MIRROR", "0")
+    assert should_use_lazy_host_mirror(p_native) is False
+    monkeypatch.delenv("MORPHSERVE_LAZY_HOST_MIRROR", raising=False)
+
+    # Simulated VMM lazy bind_vmm(mirror=None, initial_alpha=1.0) -> 0 host mirror until set_residency_alpha(<1.0)!
+    vmm = _make_sim_vmm(super_pool_mib=16, fine_kv_pool_mib=4, super_handle_mib=8, allow_overflow=True)
+    plans = [
+        LayerPackPlan(
+            layer_idx=lid,
+            used_bytes=4096,
+            params=[ParamSlice(name=f"l{lid}.w", offset=0, nbytes=4096, shape=(1024,), dtype_str="torch.float32")],
+        )
+        for lid in range(2)
+    ]
+    spec = ExpertPartitionSpec(name="lazy_exp", plans=plans, layer_stride_bytes=8 * MIB, hook_modules=[], install_module_hooks=False)
+    pager = LayerExpertPager(spec, numa_node=0)
+    try:
+        info = pager.bind_vmm(vmm, initial_alpha=1.0)
+        assert info["lazy_host_mirror"] is True
+        assert pager.mirror is None
+        assert pager.resident_alpha() == pytest.approx(1.0)
+        # Generation mode without eviction must keep mirror=None (0 host SHM allocated).
+        with pager.generation_mode(prefetch_all=True):
+            assert pager.mirror is None
+        assert pager.mirror is None
+        # Requesting a Drop-Clean eviction lazily materializes and registers the host mirror first!
+        pager.set_residency_alpha(0.5)
+        assert pager.mirror is not None
+        assert pager.owns_mirror is True
+        assert pager.resident_alpha() == pytest.approx(0.5)
+    finally:
+        pager.close()
+        vmm.shutdown()

@@ -670,7 +670,7 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_b_morph_ms(
                            : std::max(1, src_worker.active_h2d_transfers + 1);
     const double bw_h2d_gbps = topology_.effective_h2d_gbps(src_worker.gpu_id, active);
     const int num_layers = (eff_fam == "internvl_u") ? 20 : atlas_.ref_num_layers();
-    const bool eff_post_evict = src_worker.post_evict || (req.architecture == "bridge_mllm_dit" && alpha <= 0.01);
+    const bool eff_post_evict = src_worker.post_evict;
 
     MorphStallEstimate stall_est{};
     if (cost_model_mode_ == "legacy_analytical") {
@@ -720,8 +720,12 @@ std::pair<double, double> DualPathMorphRouter::evaluate_path_a_ship_ms(
         (tier == "inter_socket") ? conc : 1,
         (tier == "inter_node") ? conc : 1);
     const double handoff = state_handoff_ms_.value_or(topology_.handoff_ms(src_worker.gpu_id, dst_worker.gpu_id));
+    // Apply round-trip gamma = 1 + p_edit ONLY when destination requires return-shipping
+    // (asymmetric/non-unified dedicated gen peer); unified dual_path peers run follow-up AR locally.
+    const bool dst_needs_return_ship = (dst_worker.role == "gen" && req.architecture == "tight_mot");
+    const double eff_gamma = dst_needs_return_ship ? std::max(1.0, req.interleaved_roundtrip_gamma) : 1.0;
     const double ship_xfer_ms =
-        (std::max(1.0, req.interleaved_roundtrip_gamma) * state_bytes / 1e9) / bw_p2p * 1000.0 + handoff;
+        (eff_gamma * state_bytes / 1e9) / bw_p2p * 1000.0 + handoff;
     const double eff_dst_q_ms = stretched_queue_wait_ms(req, dst_worker, cost_model_mode_, atlas_);
 
     double dst_morph_ms = 0.0;
@@ -773,11 +777,19 @@ std::pair<RouteDecision, std::string> DualPathMorphRouter::plan_and_reserve_tran
         *this, topology_, routing_mode, static_gen_ranks, req, *eval_ptr, gpu_busy, now_ms);
     const int dst_gpu = dec.dst_gpu;
 
-    if (routing_mode == "dual_path" && dec.path == "in_place_morph" && use_pacer && pacer_) {
-        const double missing = (1.0 - w_map.at(dst_gpu).expert_alpha) * static_cast<double>(req.gen_expert_bytes);
+    if (routing_mode == "dual_path" && (dec.path == "in_place_morph" || dec.path == "state_ship") && use_pacer && pacer_) {
+        const auto& dst_w = w_map.at(dst_gpu);
+        const double missing = (1.0 - std::clamp(dst_w.expert_alpha, 0.0, 1.0)) * static_cast<double>(req.gen_expert_bytes);
         if (missing > 0.0) {
-            const double dma_ms = (missing / 1e9) / std::max(1.0, dec.selected_bw_gbps) * 1000.0;
-            pacer_->reserve_slot(dst_gpu, dma_ms, now_ms + w_map.at(dst_gpu).queue_wait_ms);
+            double h2d_bw = dec.selected_bw_gbps;
+            if (dec.path == "state_ship") {
+                const int active = (pacer_->max_concurrent_per_half() == 1)
+                                       ? 1
+                                       : std::max(1, dst_w.active_h2d_transfers + 1);
+                h2d_bw = topology_.effective_h2d_gbps(dst_gpu, active);
+            }
+            const double dma_ms = (missing / 1e9) / std::max(1.0, h2d_bw) * 1000.0;
+            pacer_->reserve_slot(dst_gpu, dma_ms, now_ms + dst_w.queue_wait_ms);
         }
     }
     if (ship_mode != "none" && dst_gpu != req.src_gpu) {
@@ -932,13 +944,23 @@ std::vector<RouteDecision> DualPathMorphRouter::route_batch(
         decisions.push_back(dec);
         auto& dst_w = state_copy.at(dec.dst_gpu);
         if (dec.path == "in_place_morph") {
-            const double missing = (1.0 - dst_w.expert_alpha) * static_cast<double>(req.gen_expert_bytes);
+            const double missing = (1.0 - std::clamp(dst_w.expert_alpha, 0.0, 1.0)) * static_cast<double>(req.gen_expert_bytes);
             if (missing > 0.0 && pacer_) {
                 const double dma_ms = (missing / 1e9) / std::max(1.0, dec.selected_bw_gbps) * 1000.0;
                 pacer_->reserve_slot(dec.dst_gpu, dma_ms, now_ms + dst_w.queue_wait_ms);
             }
             dst_w.expert_alpha = 1.0;
         } else {
+            const double missing = (1.0 - std::clamp(dst_w.expert_alpha, 0.0, 1.0)) * static_cast<double>(req.gen_expert_bytes);
+            if (missing > 0.0 && pacer_) {
+                const int active = (pacer_->max_concurrent_per_half() == 1)
+                                       ? 1
+                                       : std::max(1, dst_w.active_h2d_transfers + 1);
+                const double h2d_bw = topology_.effective_h2d_gbps(dec.dst_gpu, active);
+                const double dma_ms = (missing / 1e9) / std::max(1.0, h2d_bw) * 1000.0;
+                pacer_->reserve_slot(dec.dst_gpu, dma_ms, now_ms + dst_w.queue_wait_ms);
+                dst_w.expert_alpha = 1.0;
+            }
             dst_w.kv_free_bytes = std::max<int64_t>(0, dst_w.kv_free_bytes - req.effective_state_bytes());
         }
         dst_w.queue_wait_ms += req.dit_step1_ms * static_cast<double>(std::max(1, req.dit_total_steps)) * 0.85;

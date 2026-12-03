@@ -164,6 +164,7 @@ class LayerExpertPager:
 
         self.mirror: NumaMemfdMirror | None = None
         self._owns_mirror, self._mirror_offset, self.vmm, self.expert_id = False, 0, None, -1
+        self._lazy_pinned_no_mirror = False
         self._va_views: list[Any] = []
         self._hook_handles: list[Any] = []
         self._wrapped_layer_methods: list[tuple[Any, str, Any]] = []
@@ -189,6 +190,66 @@ class LayerExpertPager:
 
     def attach_mirror(self, mirror: Any, *, owns_mirror: bool = False, mirror_offset: int = 0) -> None:
         self.mirror, self._owns_mirror, self._mirror_offset = mirror, bool(owns_mirror), max(0, int(mirror_offset))
+        if mirror is not None:
+            self._lazy_pinned_no_mirror = False
+
+    def needs_lazy_d2d_migration(self) -> bool:
+        """True when host mirror is deferred and original GPU weight tensors are still live on params."""
+        if self.mirror is not None:
+            return False
+        for plan in self.plans:
+            for ps in plan.params:
+                p = ps.param_ref
+                if p is not None and hasattr(p, "data") and int(getattr(p, "numel", lambda: 0)()) > 0:
+                    return True
+        return False
+
+    def unfreed_param_bytes(self) -> int:
+        if self.mirror is not None:
+            return 0
+        total = 0
+        for plan in self.plans:
+            for ps in plan.params:
+                p = ps.param_ref
+                if p is not None and hasattr(p, "data") and int(getattr(p, "numel", lambda: 0)()) > 0:
+                    total += int(ps.nbytes)
+        return total
+
+    def materialize_host_mirror_from_vmm(self) -> NumaMemfdMirror:
+        """Lazily allocate and populate a host `NumaMemfdMirror` from resident Arena-3 VMM layers before any eviction."""
+        if self.mirror is not None:
+            return self.mirror
+        if self.vmm is None or self.expert_id < 0:
+            raise RuntimeError("cannot materialize lazy host mirror before bind_vmm()")
+        mirror = NumaMemfdMirror.create(
+            nbytes=max(4096, self.total_mirror_bytes),
+            numa_node=self.numa_node,
+            name=f"ms_lazy_{self.spec.name}",
+        )
+        has_torch_cuda = False
+        for plan in self.plans:
+            base_off = self.layer_offsets_bytes[plan.layer_idx]
+            copy_b = min(int(plan.used_bytes), int(self.layer_strides_bytes[plan.layer_idx]))
+            if copy_b <= 0 or plan.layer_idx >= len(self._va_views):
+                continue
+            layer_u8_va = self._va_views[plan.layer_idx]
+            if hasattr(layer_u8_va, "detach"):
+                import torch
+
+                if getattr(layer_u8_va, "is_cuda", False):
+                    has_torch_cuda = True
+                host_u8 = mirror.as_uint8_tensor()
+                host_u8[base_off : base_off + copy_b].copy_(layer_u8_va[:copy_b].detach().contiguous().cpu())
+                del host_u8
+            elif len(layer_u8_va) >= copy_b:
+                mirror.write_bytes(base_off, bytes(layer_u8_va[:copy_b]))
+        if has_torch_cuda:
+            _sync_cuda_stream(self.vmm.device)
+        self.attach_mirror(mirror, owns_mirror=True, mirror_offset=0)
+        if callable(getattr(self.vmm, "set_expert_host_mirror", None)):
+            self.vmm.set_expert_host_mirror(self.expert_id, mirror, mirror_offset=0, mirror_nbytes=self.total_mirror_bytes)
+        self._lazy_pinned_no_mirror = False
+        return mirror
 
     def release_active_pacer(self, *, sync_stream: bool = False) -> None:
         if self._active_pacer_release_cb is not None:
@@ -254,10 +315,11 @@ class LayerExpertPager:
         return self._populate_and_drop_gpu_weights(shared_mirror, populate=populate)
 
     def bind_vmm(self, vmm: Any, initial_alpha: float = 1.0) -> dict[str, Any]:
-        if self.mirror is None:
-            raise RuntimeError("call offload_to_host_mirror(), offload_to_shared_mirror(), or attach_mirror() before bind_vmm()")
         if not 0.0 <= float(initial_alpha) <= 1.0:
             raise ValueError("initial_alpha must be in [0.0, 1.0]")
+        lazy_d2d = self.mirror is None
+        if lazy_d2d and float(initial_alpha) < 0.999:
+            raise RuntimeError("call offload_to_host_mirror(), offload_to_shared_mirror(), or attach_mirror() before bind_vmm() with initial_alpha < 1.0")
         self.vmm = vmm
         if self.uses_variable_stride and callable(getattr(vmm, "register_expert_variable", None)):
             self.expert_id = vmm.register_expert_variable(layer_strides_mib=self.layer_strides_mib, mirror=self.mirror, mirror_offset=self._mirror_offset, mirror_nbytes=self.total_mirror_bytes)
@@ -265,22 +327,63 @@ class LayerExpertPager:
             self.expert_id = vmm.register_expert(num_layers=self.num_layers, layer_stride_mib=self.layer_stride_mib, mirror=self.mirror, mirror_offset=self._mirror_offset, mirror_nbytes=self.total_mirror_bytes)
 
         self._va_views, is_sim = [], bool(getattr(vmm, "is_simulated", False))
-        for plan in self.plans:
-            vmm.set_expert_layer_used_bytes(self.expert_id, plan.layer_idx, max(1, plan.used_bytes))
-            layer_u8_va = vmm.expert_layer_uint8_view(self.expert_id, plan.layer_idx)
-            self._va_views.append(layer_u8_va)
-            for ps in plan.params:
-                p = ps.param_ref
-                if p is None:
-                    continue
-                if not is_sim and hasattr(p, "data"):
-                    p.data = layer_u8_va[ps.offset : ps.offset + ps.nbytes].view(p.dtype).view(ps.shape)
-                elif hasattr(p, "bound_view"):
-                    p.bound_view = layer_u8_va[ps.offset : ps.offset + ps.nbytes] if len(layer_u8_va) >= ps.offset + ps.nbytes else layer_u8_va
+        if lazy_d2d:
+            # Native 40 GB lazy host-mirror path: migrate live GPU weights directly D2D layer-by-layer
+            # into newly mapped Arena-3 VMM super-handles and free PyTorch blocks incrementally so peak
+            # startup VRAM stays bounded without allocating a 24.6 GiB host memfd unless an eviction occurs.
+            has_torch = False
+            for idx, plan in enumerate(self.plans):
+                vmm.set_expert_layer_used_bytes(self.expert_id, plan.layer_idx, max(1, plan.used_bytes))
+                vmm.load_expert_layers_sync(self.expert_id, plan.layer_idx, plan.layer_idx + 1)
+                layer_u8_va = vmm.expert_layer_uint8_view(self.expert_id, plan.layer_idx)
+                self._va_views.append(layer_u8_va)
+                for ps in plan.params:
+                    p = ps.param_ref
+                    if p is None:
+                        continue
+                    if not is_sim and hasattr(p, "data"):
+                        import torch
 
-        initial_layers = int(round(float(initial_alpha) * self.num_layers))
-        if initial_layers > 0:
-            vmm.load_expert_layers_sync(self.expert_id, 0, initial_layers)
+                        has_torch = True
+                        dst_u8 = layer_u8_va[ps.offset : ps.offset + ps.nbytes]
+                        if ps.nbytes > 0 and int(p.numel()) > 0:
+                            dst_u8.copy_(p.detach().contiguous().view(torch.uint8).reshape(-1))
+                        p.data = dst_u8.view(p.dtype).view(ps.shape)
+                    elif hasattr(p, "bound_view"):
+                        if hasattr(p, "raw_bytes") and len(layer_u8_va) >= ps.offset + ps.nbytes:
+                            try:
+                                layer_u8_va[ps.offset : ps.offset + ps.nbytes] = p.raw_bytes[: ps.nbytes]
+                            except Exception:
+                                pass
+                        p.bound_view = layer_u8_va[ps.offset : ps.offset + ps.nbytes] if len(layer_u8_va) >= ps.offset + ps.nbytes else layer_u8_va
+                if has_torch and ((idx + 1) % 2 == 0 or (idx + 1) == len(self.plans)):
+                    import torch
+
+                    gc.collect()
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+            # Keep expert bank pinned while no host mirror exists so Arena-1/Arena-2 cannot drop unmirrored layers.
+            vmm.set_expert_pinned(self.expert_id, True)
+            self._lazy_pinned_no_mirror = True
+        else:
+            for plan in self.plans:
+                vmm.set_expert_layer_used_bytes(self.expert_id, plan.layer_idx, max(1, plan.used_bytes))
+                layer_u8_va = vmm.expert_layer_uint8_view(self.expert_id, plan.layer_idx)
+                self._va_views.append(layer_u8_va)
+                for ps in plan.params:
+                    p = ps.param_ref
+                    if p is None:
+                        continue
+                    if not is_sim and hasattr(p, "data"):
+                        p.data = layer_u8_va[ps.offset : ps.offset + ps.nbytes].view(p.dtype).view(ps.shape)
+                    elif hasattr(p, "bound_view"):
+                        p.bound_view = layer_u8_va[ps.offset : ps.offset + ps.nbytes] if len(layer_u8_va) >= ps.offset + ps.nbytes else layer_u8_va
+
+            initial_layers = int(round(float(initial_alpha) * self.num_layers))
+            if initial_layers > 0:
+                vmm.load_expert_layers_sync(self.expert_id, 0, initial_layers)
+            self._lazy_pinned_no_mirror = False
+
         self._has_pending_async_prefetch = False
         self._waited_layers.clear()
         self._all_resident_synced = bool(self.num_layers > 0 and vmm.expert_resident_count(self.expert_id) == self.num_layers)
@@ -288,7 +391,12 @@ class LayerExpertPager:
             self._install_layer_hooks()
         if self.spec.vae_module is not None:
             self._install_vae_hooks(self.spec.vae_module)
-        return {"expert_id": self.expert_id, "layer_stride_mib": self.layer_stride_mib, "initial_resident_layers": vmm.expert_resident_count(self.expert_id)}
+        return {
+            "expert_id": self.expert_id,
+            "layer_stride_mib": self.layer_stride_mib,
+            "initial_resident_layers": vmm.expert_resident_count(self.expert_id),
+            "lazy_host_mirror": bool(lazy_d2d),
+        }
 
     def set_wait_gate(self, predicate: Callable[[], bool] | None) -> None:
         self._should_wait_predicate = predicate
@@ -377,6 +485,8 @@ class LayerExpertPager:
                                     torch.cuda.empty_cache()
                             except Exception:
                                 pass
+            if self.mirror is None:
+                self.materialize_host_mirror_from_vmm()
             was_gen_active, had_pending, prev_res = self._generation_active, self._has_pending_async_prefetch, vmm.expert_resident_count(self.expert_id)
             self._generation_active = self._all_resident_synced = False
             self._waited_layers.clear()
@@ -485,9 +595,12 @@ class LayerExpertPager:
         if not 0.0 <= float(alpha) <= 1.0:
             raise ValueError("alpha must be in [0.0, 1.0]")
         target = max(0, min(self.num_layers, int(round(float(alpha) * self.num_layers))))
+        if target < self.num_layers and self.mirror is None:
+            self.materialize_host_mirror_from_vmm()
         self._generation_active = self._all_resident_synced = self._has_pending_async_prefetch = False
         self._waited_layers.clear()
-        self.vmm.set_expert_pinned(self.expert_id, False)
+        if not self._lazy_pinned_no_mirror:
+            self.vmm.set_expert_pinned(self.expert_id, False)
         if target < self.num_layers:
             self.vmm.evict_expert_range(self.expert_id, target, self.num_layers, _current_cuda_stream_ptr(self.vmm.device))
         cur = self.vmm.expert_resident_count(self.expert_id)
@@ -581,7 +694,7 @@ class LayerExpertPager:
             _release_pacer_once(False)
             self._generation_active = self._all_resident_synced = False
             self._waited_layers.clear()
-            if pinned_entered:
+            if pinned_entered and not self._lazy_pinned_no_mirror:
                 vmm.set_expert_pinned(self.expert_id, False)
 
     def resume_generation_prefetch_async(

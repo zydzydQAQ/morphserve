@@ -1307,6 +1307,9 @@ void test_performance_atlas_3d_and_fallbacks() {
     MS_CHECK(std::abs(pipe512_50_pe.exposed_stall_ms - pipe512_50.exposed_stall_ms) < 1e-6);
     const auto pipe512_0_pe = PerformanceAtlas::estimate_pipeline_analytical(0.0, true, bagel_exp, 11.04, 281.0, 11.41, 0.90, 28);
     MS_CHECK(std::abs(pipe512_0_pe.exposed_stall_ms - pipe512_0_pe.raw_h2d_ms) < 1e-6);
+    // Fractional sub-layer missing tail (0 < m < 1, e.g. alpha=0.99 -> m=0.28) must never exceed raw_h2d_ms.
+    const auto pipe_sublayer = PerformanceAtlas::estimate_pipeline_analytical(0.99, false, bagel_exp, 11.04, 0.0, 11.41, 0.90, 28);
+    MS_CHECK(pipe_sublayer.exposed_stall_ms >= 0.0 && pipe_sublayer.exposed_stall_ms <= pipe_sublayer.raw_h2d_ms + 1e-6);
 
     // 3. Smooth piecewise-linear interpolation at intermediate alpha=0.25 and resolution=768.
     const auto a1024_25 = atlas.estimate_morph_stall("bagel", 1024, 0.25, false, bagel_exp, 11.04, 1093.0, 11.41);
@@ -1395,6 +1398,14 @@ void test_performance_atlas_3d_and_fallbacks() {
         "dual_path", {}, {}, req_ship_partial, 5000.0, nullptr, {}, true, 100.0);
     MS_CHECK(dec_sp.path == "state_ship" && dec_sp.dst_gpu == 1 && sm_sp == "nccl_dual");
     MS_CHECK(ship_pacer->predicted_wait_ms(1, 100.0) > 100.0);
+    // route_batch without pacer must still promote partial-residency peer alpha -> 1.0 after state_ship.
+    std::map<int, WorkerState> ws_batch;
+    ws_batch[0] = WorkerState{0, "hybrid", 0.0, 0.0, 0, 16LL * kGiB, 1, false, 0, 0, 0.0, ""};
+    ws_batch[1] = WorkerState{1, "hybrid", 0.5, 0.0, 0, 16LL * kGiB, 1, false, 0, 0, 0.0, ""};
+    DualPathMorphRouter r_nopacer(topo, nullptr);
+    const auto batch_decs = r_nopacer.route_batch({req_ship_partial, req_ship_partial}, ws_batch, 100.0);
+    MS_CHECK(batch_decs.size() == 2 && batch_decs[0].path == "state_ship" && batch_decs[0].dst_gpu == 1);
+    MS_CHECK(batch_decs[1].t_ship_ms < batch_decs[0].t_ship_ms + 4500.0);
     const auto a512_slow = atlas.estimate_morph_stall("bagel", 512, 0.0, false, bagel_exp, 8.89, 281.0, 11.41);
     MS_CHECK(a512_slow.from_atlas && a512_slow.exposed_stall_ms <= a512_slow.raw_h2d_ms + 1e-6);
 

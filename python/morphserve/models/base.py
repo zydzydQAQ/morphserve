@@ -745,7 +745,16 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
     ) -> None:
         if emit_preempt_ack is None:
             return
-        if exc is not None and is_oom_exception(exc):
+        if exc is not None and isinstance(exc, AdmissionRejectedError):
+            emit_preempt_ack({
+                "cmd_id": cmd_id,
+                "rank": self.rank,
+                "status": "rejected",
+                "error": str(exc)[:300],
+                "resident_alpha": self.resident_alpha(),
+                "kv_free_bytes": self.reported_kv_free_bytes(),
+            })
+        elif exc is not None and is_oom_exception(exc):
             if self._is_cuda_device():
                 import torch
 

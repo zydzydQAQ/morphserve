@@ -438,6 +438,19 @@ size_t TriPoolVMM::missing_expert_handles_locked() const noexcept {
     return missing;
 }
 
+size_t TriPoolVMM::missing_pinned_or_loading_expert_handles_locked() const noexcept {
+    size_t missing = 0;
+    for (const auto& bank : experts_) {
+        for (const auto& lyr : bank.layers) {
+            if (lyr.state != LayerState::RESIDENT &&
+                (bank.pinned || lyr.state == LayerState::QUEUED || lyr.state == LayerState::STREAMING)) {
+                missing += lyr.handles_count;
+            }
+        }
+    }
+    return missing;
+}
+
 void TriPoolVMM::carve_one_super_handle_locked() {
     const uint64_t super_h = free_super_handles_.back();
     free_super_handles_.pop_back();
@@ -470,15 +483,15 @@ void TriPoolVMM::carve_one_super_handle_locked() {
 }
 
 uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::mutex>* opt_lock, int32_t exclude_region_id) {
-    bool evicted_expert_for_kv = false;
+    bool evicted_expert_this_call = false;
     while (free_fine_handles_.empty()) {
         if (drain_one_queued_swap_out_locked()) continue;
         const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
         const bool can_grow_fine =
             cfg_.allow_overflow && cfg_.max_pool_bytes > 0 && (cur_pool_b + min_gran_) <= cfg_.max_pool_bytes;
         const size_t reserved_super = missing_expert_handles_locked();
-        // Never bypass `reserved_super` via `!can_grow_fine`: KV must NOT steal super-handles reserved
-        // for missing expert layers under `allow_overflow == false`.
+        // Never bypass `reserved_super` via `!can_grow_fine`: excess unreserved super-handles carve first,
+        // while reserved super-handles are protected ahead of overflow growth and thinking-KV swap.
         if (!free_super_handles_.empty() && free_super_handles_.size() > reserved_super) {
             carve_one_super_handle_locked();
             break;
@@ -494,29 +507,30 @@ uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::
             ++sc_.overflow_creates;
             break;
         }
-        if (evicted_expert_for_kv && !free_super_handles_.empty()) {
+        const size_t pinned_reserved_super = missing_pinned_or_loading_expert_handles_locked();
+        // Swap idle thinking KV before carving reserved super-handles or evicting experts, EXCEPT when
+        // `!prefer_kv_swap_over_expert_evict` already chose to evict an unpinned expert layer in this call.
+        const bool try_kv_swap_first =
+            cfg_.prefer_kv_swap_over_expert_evict || (!evicted_expert_this_call && !free_super_handles_.empty());
+        if (try_kv_swap_first && evict_one_thinking_kv_region_locked(stream, exclude_region_id)) {
+            continue;
+        }
+        // Only carve free super-handles that exceed pinned / in-flight (QUEUED/STREAMING) expert reservations;
+        // this strictly protects pinned/reloading experts while letting unpinned multi-handle evicted layers
+        // (e.g. BAGEL 7 handles/layer) donate all their freed handles without redundant layer evictions or false OOM.
+        if (free_super_handles_.size() > pinned_reserved_super) {
             carve_one_super_handle_locked();
             break;
         }
-        if (cfg_.prefer_kv_swap_over_expert_evict || !free_super_handles_.empty()) {
-            if (evict_one_thinking_kv_region_locked(stream, exclude_region_id)) continue;
-            if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) {
-                evicted_expert_for_kv = true;
-                continue;
-            }
-        } else {
-            if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) {
-                evicted_expert_for_kv = true;
-                continue;
-            }
-            if (evict_one_thinking_kv_region_locked(stream, exclude_region_id)) continue;
+        if (evict_one_tail_expert_layer_locked(stream, /*for_kv=*/true)) {
+            evicted_expert_this_call = true;
+            continue;
+        }
+        if (!try_kv_swap_first && evict_one_thinking_kv_region_locked(stream, exclude_region_id)) {
+            continue;
         }
         const uint64_t post_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
         const bool over_cap = (cfg_.max_pool_bytes > 0) && ((post_b + min_gran_) > cfg_.max_pool_bytes);
-        if (cfg_.allow_overflow && over_cap && !free_super_handles_.empty()) {
-            carve_one_super_handle_locked();
-            break;
-        }
         if (!cfg_.allow_overflow || over_cap) {
             throw VmmOutOfMemoryError(
                 over_cap ? "TriPool physical pool reached max_pool_bytes cap for KV page"
@@ -1553,17 +1567,23 @@ int TriPoolVMM::expert_wait_layer(int expert_id, int layer_idx, void* compute_st
 
 int TriPoolVMM::expert_sync_h2d(int expert_id) {
     const auto tw0 = std::chrono::steady_clock::now();
+    bool waited_streamer = false;
     void* ev = nullptr;
     {
         std::unique_lock<std::mutex> lock(mu_);
         if (!initialized_ || expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) return -1;
         auto& bank = experts_[static_cast<size_t>(expert_id)];
-        cv_ready_.wait(lock, [&] {
-            if (stop_streamer_ || streamer_error_) return true;
-            return std::none_of(bank.layers.begin(), bank.layers.end(), [](const auto& lyr) {
+        auto has_pending = [&]() {
+            return std::any_of(bank.layers.begin(), bank.layers.end(), [](const auto& lyr) {
                 return lyr.state == LayerState::QUEUED || lyr.state == LayerState::STREAMING;
             });
-        });
+        };
+        if (has_pending()) {
+            waited_streamer = true;
+            cv_ready_.wait(lock, [&] {
+                return stop_streamer_ || streamer_error_ || !has_pending();
+            });
+        }
         if (stop_streamer_ || streamer_error_) return -2;
         if (bank.last_async_error) {
             const bool is_oom = bank.last_async_error_oom;
@@ -1575,9 +1595,11 @@ int TriPoolVMM::expert_sync_h2d(int expert_id) {
         }
         ev = bank.last_h2d_event;
         if (!ev) {
-            const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - tw0).count();
-            if (wait_us > 0) sc_.expert_wait_us += static_cast<uint64_t>(wait_us);
+            if (waited_streamer) {
+                const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - tw0).count();
+                if (wait_us > 0) sc_.expert_wait_us += static_cast<uint64_t>(wait_us);
+            }
             return 0;
         }
         ++active_h2d_syncs_;
@@ -1594,6 +1616,15 @@ int TriPoolVMM::expert_sync_h2d(int expert_id) {
     {
         std::lock_guard<std::mutex> lock(mu_);
         if (total_wait_us > 0) sc_.expert_wait_us += static_cast<uint64_t>(total_wait_us);
+        if (rc == 0 && expert_id >= 0 && static_cast<size_t>(expert_id) < experts_.size()) {
+            auto& bank = experts_[static_cast<size_t>(expert_id)];
+            const bool any_inflight = std::any_of(bank.layers.begin(), bank.layers.end(), [](const auto& lyr) {
+                return lyr.state == LayerState::QUEUED || lyr.state == LayerState::STREAMING;
+            });
+            if (!any_inflight && bank.last_h2d_event == ev) {
+                bank.last_h2d_event = nullptr;
+            }
+        }
         if (active_h2d_syncs_ > 0) --active_h2d_syncs_;
         cv_ready_.notify_all();
     }
@@ -1615,8 +1646,13 @@ size_t TriPoolVMM::coalesce_fine_to_super(size_t max_super) {
 size_t TriPoolVMM::release_free_overflow_to_driver(size_t target_bytes) {
     std::lock_guard<std::mutex> lock(mu_);
     if (!initialized_ || !cfg_.allow_overflow || target_bytes == 0) return 0;
+    size_t expert_needed_super = 0;
+    for (const auto& bank : experts_) {
+        for (const auto& lyr : bank.layers) expert_needed_super += lyr.handles_count;
+    }
+    const size_t min_super_floor = std::max(init_super_handles_, expert_needed_super);
     const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
-    const uint64_t init_pool_b = static_cast<uint64_t>(init_super_handles_) * super_bytes_ +
+    const uint64_t init_pool_b = static_cast<uint64_t>(min_super_floor) * super_bytes_ +
                                  static_cast<uint64_t>(base_fine_pages_) * min_gran_;
     if (cur_pool_b <= init_pool_b) return 0;
 
@@ -1635,7 +1671,7 @@ size_t TriPoolVMM::release_free_overflow_to_driver(size_t target_bytes) {
             }
         };
         drain_pool(free_fine_handles_, fine_pool_total_, base_fine_pages_, min_gran_);
-        drain_pool(free_super_handles_, super_pool_total_, init_super_handles_, super_bytes_);
+        drain_pool(free_super_handles_, super_pool_total_, min_super_floor, super_bytes_);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[tripool_vmm] release_free_overflow_to_driver error: %s\n", e.what());
     }
@@ -2264,6 +2300,7 @@ bool TriPoolVMM::try_grow_super_handle_locked(SuperSlot& out) {
 
 TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
     void* stream, bool for_kv, int exclude_expert_id, std::unique_lock<std::mutex>* opt_lock, bool for_transient) {
+    const bool allow_base_fine_bundle = for_transient || !cfg_.allow_overflow || cfg_.max_pool_bytes > 0;
     SuperSlot grown;
     while (true) {
         if (!free_super_handles_.empty()) {
@@ -2287,8 +2324,11 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
             continue;
         }
         if (evict_one_tail_expert_layer_locked(stream, for_kv, exclude_expert_id)) continue;
-        if (free_fine_handles_.size() >= sub_pages_) return pop_fine_bundle_locked();
-        if ((cfg_.allow_overflow || (free_fine_handles_.size() + total_evictable_thinking_pages_locked() >= sub_pages_)) &&
+        if (allow_base_fine_bundle && free_fine_handles_.size() >= sub_pages_) {
+            return pop_fine_bundle_locked();
+        }
+        if (allow_base_fine_bundle &&
+            (cfg_.allow_overflow || (free_fine_handles_.size() + total_evictable_thinking_pages_locked() >= sub_pages_)) &&
             evict_one_thinking_kv_region_locked(stream, -1)) {
             continue;
         }
@@ -2297,7 +2337,7 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
 
     if (!cfg_.allow_overflow) throw VmmOutOfMemoryError("TriPool super-handle pool exhausted (allow_overflow=0)");
     const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
-    if (!free_fine_handles_.empty()) {
+    if (allow_base_fine_bundle && !free_fine_handles_.empty() && free_fine_handles_.size() < sub_pages_) {
         const size_t deficit = sub_pages_ - free_fine_handles_.size();
         if (cfg_.max_pool_bytes > 0 && (cur_pool_b + static_cast<uint64_t>(deficit) * min_gran_ > cfg_.max_pool_bytes)) {
             throw VmmOutOfMemoryError("TriPool super-handle pool reached max_pool_bytes cap");

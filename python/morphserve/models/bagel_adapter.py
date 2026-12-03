@@ -709,7 +709,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         res_b = int(torch.cuda.memory_reserved(self.device))
         alloc_b = int(torch.cuda.memory_allocated(self.device))
         unused_b = max(0, res_b - alloc_b)
-        if unused_b < 256 * MIB:
+        min_floor = min(256 * MIB, max(0, int(unused_thresh_bytes)))
+        if unused_b < min_floor:
             return False
         pt_cap_mib = float((getattr(self, "_memory_plan", None) or {}).get("pytorch_cap_mib") or 0.0)
         pt_cap_b = int(pt_cap_mib * MIB) if pt_cap_mib > 0.0 else 0
@@ -1159,7 +1160,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 if (res_b - alloc_b) >= 256 * MIB:
                                     self._update_hwm()
                                     torch.cuda.empty_cache()
-                                return (pt_cap_b - int(torch.cuda.memory_allocated(self.device))) < thresh_b
+                                return (pt_cap_b - int(torch.cuda.memory_reserved(self.device))) < thresh_b
                             return True
                         free_d = int(torch.cuda.mem_get_info(self.device)[0])
                         return (free_d + self._cuda_unused_reserved_bytes()) < ((7680 * MIB) if is_decode else (3072 * MIB))
@@ -1184,6 +1185,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             self.sched = UnifiedPreemptiveScheduler(
                 self.pipeline, mode=self.policy.preemption_mode, tpot_slo_ms=self.policy.ar_tpot_slo_ms,
                 guard_ms=12.0, init_layer_ms=10.5, init_ar_step_ms=init_ar_ms, pager=self.pager,
+                max_microbatch_cap=max(1, int(getattr(self.policy, "max_ar_batch_size", 8))),
             )
 
         self._update_hwm()
@@ -1316,7 +1318,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         try:
                             if is_cuda:
                                 self._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
-                            with torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
+                            suppress_fn = getattr(self.pager, "suppress_vae_encode_restore", None)
+                            suppress_cm = suppress_fn() if callable(suppress_fn) else nullcontext()
+                            with suppress_cm, torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
                                 pre_lat = vae_for_call.encode(pad_img)
                             vae_for_call = _CachedVaeEncodeProxy(vae_for_call, pre_lat)
                             pre_encoded_vae = True
@@ -1535,6 +1539,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             if self.naive_offloader is not None and bool(getattr(self.naive_offloader, "_resident_on_gpu", False)):
                 self._naive_offload_held_ctx_ids.add(ctx_id)
 
+        if bool(getattr(self.policy, "enable_graceful_admission_control", False)) and bool(getattr(self, "_quota_constrained", False)):
+            self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
         self._update_hwm()
         return session.logical_bytes()
 
@@ -1669,6 +1675,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     "kv_bytes": session.logical_bytes(), "resident_alpha": alpha_now,
                     "kv_free_bytes": free_kv_now, "batched_width": len(states),
                 })
+            if bool(getattr(self.policy, "enable_graceful_admission_control", False)) and bool(getattr(self, "_quota_constrained", False)):
+                self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
             return outputs
 
     def _apply_pending_deferral(self, session: BagelSessionContext, *, timing_out: dict[str, float] | None = None) -> None:
@@ -2333,6 +2341,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             else:
                 vae_ms += vae_decode_wall_ms
 
+            if bool(getattr(self.policy, "enable_graceful_admission_control", False)) and bool(getattr(self, "_quota_constrained", False)):
+                self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
             self._update_hwm()
             eff_alpha = self.resident_alpha()
             if queued_restore > 0 and self.pager is not None and self.pager.num_layers > 0:

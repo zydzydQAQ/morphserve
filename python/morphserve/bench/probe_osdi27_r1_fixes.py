@@ -143,6 +143,7 @@ def run_morph_exactness_probe(
             cmp_dit = _image_exactness(img_ref, img_morph)
             ar_exact = str(ref_ar.get("text", "")) == str(morph_ar.get("text", ""))
             out["bagel_35gib"] = {
+                "ref_loaded_layers": int(ref_dit.get("loaded_layers", 0)),
                 "alpha_after_evict": alpha_after_evict,
                 "alpha_after_reload": float(adapter.resident_alpha()),
                 "loaded_layers": int(morph_dit.get("loaded_layers", 0)),
@@ -154,8 +155,10 @@ def run_morph_exactness_probe(
                 "ar_morph_text": str(morph_ar.get("text", "")),
                 "ar_text_exact": ar_exact,
                 "passed": bool(
-                    alpha_after_evict == 0.0
+                    int(ref_dit.get("loaded_layers", 0)) == 0
+                    and alpha_after_evict == 0.0
                     and int(morph_dit.get("loaded_layers", 0)) == adapter.pager.num_layers
+                    and int(st_after_morph.get("expert_wait_us", 0)) > 0
                     and cmp_dit["max_abs_diff"] == 0
                     and cmp_dit["ssim"] == 1.0
                     and cmp_dit["sha256_match"]
@@ -170,69 +173,93 @@ def run_morph_exactness_probe(
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+                torch.cuda.set_per_process_memory_fraction(1.0, 0)
 
     if ivlu_dir is not None and ivlu_dir.is_dir() and vendor_dir is not None and vendor_dir.is_dir():
         from morphserve.models.internvl_u_adapter import InternVLUCPTGAdapter
 
-        q_ov, _ = WorkerBudgetPlanner.compute_internvlu_quota_overrides(
-            "morphserve", num_gpus=1, vendor_dir=str(vendor_dir), constrained_gib=12.0, total_gpu_gib=40.0
-        )
-        pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=1, **q_ov)
-        adapter = InternVLUCPTGAdapter(rank=0, policy=pol, model_dir=ivlu_dir, bench_root=bench_root, device_index=0)
+        tmp_ref = Path("/tmp/ms_r1_ivlu_ref.png")
+        tmp_morph = Path("/tmp/ms_r1_ivlu_morph.png")
         try:
-            adapter.attach_expert_mirror(None, populate=True)
-            adapter.bind_runtime_resources()
-            assert adapter.pager is not None and adapter.vmm is not None
-
-            tmp_ref = Path("/tmp/ms_r1_ivlu_ref.png")
-            tmp_morph = Path("/tmp/ms_r1_ivlu_morph.png")
-            adapter.pager.set_residency_alpha(1.0)
-            adapter.prepare_turn("ivlu_ref", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
-            adapter.generate_dit(
-                "ivlu_ref",
-                {"ctx_id": "ivlu_ref", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_ref)},
+            # 1) Native 40 GB co-resident alpha=1.0 reference (0 Decoder evictions / 0 reloads)
+            pol_ref = EnginePolicyConfig.from_preset(
+                "morphserve", num_gpus=1, model_family="internvl_u", vendor_dir=str(vendor_dir)
             )
-            img_ref = Image.open(tmp_ref).convert("RGB")
-            img_ref.load()
-            adapter.release_context("ivlu_ref")
+            adapter_ref = InternVLUCPTGAdapter(rank=0, policy=pol_ref, model_dir=ivlu_dir, bench_root=bench_root, device_index=0)
+            try:
+                adapter_ref.attach_expert_mirror(None, populate=True)
+                adapter_ref.bind_runtime_resources()
+                assert adapter_ref.pager is not None and adapter_ref.vmm is not None
+                adapter_ref.pager.set_residency_alpha(1.0)
+                adapter_ref.vmm.reset_suite_stats()
+                adapter_ref.prepare_turn("ivlu_ref", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
+                ref_dit = adapter_ref.generate_dit(
+                    "ivlu_ref",
+                    {"ctx_id": "ivlu_ref", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_ref)},
+                )
+                ref_loaded_layers = int(ref_dit.get("loaded_layers", 0))
+                img_ref = Image.open(tmp_ref).convert("RGB")
+                img_ref.load()
+                adapter_ref.release_context("ivlu_ref")
+            finally:
+                adapter_ref.close()
+                del adapter_ref
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
-            adapter.pager.set_residency_alpha(0.0)
-            alpha_after_evict = float(adapter.resident_alpha())
-            adapter.vmm.reset_suite_stats()
-            adapter.prepare_turn("ivlu_morph", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
-            morph_dit = adapter.generate_dit(
-                "ivlu_morph",
-                {"ctx_id": "ivlu_morph", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_morph)},
+            # 2) 12 GiB quota co-paged active weight-morphing (forced alpha=0.0 eviction + live H2D reload)
+            q_ov, _ = WorkerBudgetPlanner.compute_internvlu_quota_overrides(
+                "morphserve", num_gpus=1, vendor_dir=str(vendor_dir), constrained_gib=12.0, total_gpu_gib=40.0
             )
-            st_after_morph = adapter.vmm.stats_dict()
-            img_morph = Image.open(tmp_morph).convert("RGB")
-            img_morph.load()
-            adapter.release_context("ivlu_morph")
+            pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=1, **q_ov)
+            adapter = InternVLUCPTGAdapter(rank=0, policy=pol, model_dir=ivlu_dir, bench_root=bench_root, device_index=0)
+            try:
+                adapter.attach_expert_mirror(None, populate=True)
+                adapter.bind_runtime_resources()
+                assert adapter.pager is not None and adapter.vmm is not None
 
-            cmp_dit = _image_exactness(img_ref, img_morph)
-            out["internvl_u_12gib"] = {
-                "alpha_after_evict": alpha_after_evict,
-                "alpha_after_reload": float(adapter.resident_alpha()),
-                "loaded_layers": int(morph_dit.get("loaded_layers", 0)),
-                "h2d_weight_ms": float(morph_dit.get("h2d_weight_ms", 0.0)),
-                "expert_wait_us": int(st_after_morph.get("expert_wait_us", 0)),
-                "dit_exactness": cmp_dit,
-                "passed": bool(
-                    alpha_after_evict == 0.0
-                    and int(morph_dit.get("loaded_layers", 0)) > 0
-                    and cmp_dit["max_abs_diff"] == 0
-                    and cmp_dit["ssim"] == 1.0
-                    and cmp_dit["sha256_match"]
-                ),
-            }
+                adapter.pager.set_residency_alpha(0.0)
+                alpha_after_evict = float(adapter.resident_alpha())
+                adapter.vmm.reset_suite_stats()
+                adapter.prepare_turn("ivlu_morph", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
+                morph_dit = adapter.generate_dit(
+                    "ivlu_morph",
+                    {"ctx_id": "ivlu_morph", "prompt": prompt, "height": 512, "width": 512, "dit_steps": steps, "seed": seed, "return_pil": True, "save_tmp_image_path": str(tmp_morph)},
+                )
+                st_after_morph = adapter.vmm.stats_dict()
+                img_morph = Image.open(tmp_morph).convert("RGB")
+                img_morph.load()
+                adapter.release_context("ivlu_morph")
+
+                cmp_dit = _image_exactness(img_ref, img_morph)
+                out["internvl_u_12gib"] = {
+                    "ref_loaded_layers": ref_loaded_layers,
+                    "alpha_after_evict": alpha_after_evict,
+                    "alpha_after_reload": float(adapter.resident_alpha()),
+                    "loaded_layers": int(morph_dit.get("loaded_layers", 0)),
+                    "h2d_weight_ms": float(morph_dit.get("h2d_weight_ms", 0.0)),
+                    "expert_wait_us": int(st_after_morph.get("expert_wait_us", 0)),
+                    "dit_exactness": cmp_dit,
+                    "passed": bool(
+                        ref_loaded_layers == 0
+                        and alpha_after_evict == 0.0
+                        and int(morph_dit.get("loaded_layers", 0)) > 0
+                        and int(st_after_morph.get("expert_wait_us", 0)) > 0
+                        and cmp_dit["max_abs_diff"] == 0
+                        and cmp_dit["ssim"] == 1.0
+                        and cmp_dit["sha256_match"]
+                    ),
+                }
+            finally:
+                adapter.close()
+                del adapter
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+        finally:
             for p in (tmp_ref, tmp_morph):
                 p.unlink(missing_ok=True)
-        finally:
-            adapter.close()
-            del adapter
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
     all_ok = all(v.get("passed", False) for k, v in out.items() if isinstance(v, dict) and "passed" in v)
     out["all_passed"] = bool(all_ok)
@@ -411,6 +438,8 @@ def run_vmm_cudagraph_overhead_probe(
             runner = _StaticKvBagelArRunner(
                 pipeline, batch_size=1, ctx_len=ctx_len, device=device, use_batch_invariant=False, seed=seed
             )
+            init_k_cpu = [kc.detach().cpu().clone() for kc in runner.k_caches]
+            init_v_cpu = [vc.detach().cpu().clone() for vc in runner.v_caches]
             pt_backend = runner.capture(warmup_iters=warmup, allow_compile_fallback=True)
             pt_times_ms: list[float] = []
             for _ in range(warmup):
@@ -426,13 +455,16 @@ def run_vmm_cudagraph_overhead_probe(
                 pt_times_ms.append(float(ev0.elapsed_time(ev1)))
             ref_logits = runner.static_logits_out.detach().clone()
 
-            # Replace runner's K/V caches with 2 MiB TriPool-VMM VA-backed tensors holding bit-identical data!
+            # Replace runner's K/V caches with 2 MiB TriPool-VMM VA-backed tensors initialized from the
+            # exact same pristine K/V data before capturing the VMM-backed CUDA Graph.
+            runner.cuda_graph = None
+            runner.compiled_fn = None
             vmm_sid = vmm.kv_session_create()
             vmm_rids: list[int] = []
             try:
                 for lidx in range(runner.num_layers):
-                    orig_k = runner.k_caches[lidx]
-                    orig_v = runner.v_caches[lidx]
+                    orig_k = init_k_cpu[lidx]
+                    orig_v = init_v_cpu[lidx]
                     nbytes_k = int(orig_k.numel() * orig_k.element_size())
                     nbytes_v = int(orig_v.numel() * orig_v.element_size())
                     rk = vmm.kv_region_alloc(max(4 * MIB, nbytes_k), session_id=vmm_sid)
@@ -444,14 +476,12 @@ def run_vmm_cudagraph_overhead_probe(
                     vv_u8 = vmm.kv_region_uint8_view(rv, nbytes_v)
                     vk_t = vk_u8[:nbytes_k].view(orig_k.dtype).view(orig_k.shape)
                     vv_t = vv_u8[:nbytes_v].view(orig_v.dtype).view(orig_v.shape)
-                    vk_t.copy_(orig_k)
-                    vv_t.copy_(orig_v)
+                    vk_t.copy_(orig_k, non_blocking=False)
+                    vv_t.copy_(orig_v, non_blocking=False)
                     runner.k_caches[lidx] = vk_t
                     runner.v_caches[lidx] = vv_t
                 torch.cuda.synchronize(device)
 
-                runner.cuda_graph = None
-                runner.compiled_fn = None
                 vmm_backend = runner.capture(warmup_iters=warmup, allow_compile_fallback=True)
                 vmm_times_ms: list[float] = []
                 for _ in range(warmup):
@@ -468,6 +498,11 @@ def run_vmm_cudagraph_overhead_probe(
                 vmm_logits = runner.static_logits_out.detach().clone()
                 max_abs_logit_diff = float((ref_logits - vmm_logits).abs().max().item())
             finally:
+                runner.cuda_graph = None
+                runner.compiled_fn = None
+                runner.k_caches.clear()
+                runner.v_caches.clear()
+                torch.cuda.synchronize(device)
                 if vmm_rids:
                     vmm.kv_regions_free_batch(vmm_rids)
                 vmm.kv_session_destroy(vmm_sid)

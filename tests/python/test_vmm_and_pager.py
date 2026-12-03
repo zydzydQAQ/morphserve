@@ -591,12 +591,23 @@ def test_lazy_host_mirror_bind_and_on_demand_materialization(monkeypatch: pytest
     from morphserve.engine.worker_proc import should_use_lazy_host_mirror
 
     monkeypatch.delenv("MORPHSERVE_LAZY_HOST_MIRROR", raising=False)
+    monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
     p_native = EnginePolicyConfig.from_preset("morphserve", num_gpus=8)
     assert should_use_lazy_host_mirror(p_native) is True
+    p_frac_full = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, gpu_memory_fraction=1.0)
+    assert should_use_lazy_host_mirror(p_frac_full) is True
+    p_frac_quota = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, gpu_memory_fraction=0.875)
+    assert should_use_lazy_host_mirror(p_frac_quota) is False
     p_quota = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, gpu_memory_quota_mib=35840.0)
     assert should_use_lazy_host_mirror(p_quota) is False
     p_partial = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, initial_alphas={0: 0.5, 1: 1.0})
     assert should_use_lazy_host_mirror(p_partial) is False
+    p_partial_str = EnginePolicyConfig.from_preset("morphserve", num_gpus=2)
+    p_partial_str.initial_alphas = {"0": 0.5, "1": 1.0}  # type: ignore[assignment]
+    assert should_use_lazy_host_mirror(p_partial_str) is False
+    monkeypatch.setenv("MORPHSERVE_40GB_ARENA2_VAE", "1")
+    assert should_use_lazy_host_mirror(p_native) is False
+    monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
     monkeypatch.setenv("MORPHSERVE_LAZY_HOST_MIRROR", "0")
     assert should_use_lazy_host_mirror(p_native) is False
     monkeypatch.delenv("MORPHSERVE_LAZY_HOST_MIRROR", raising=False)
@@ -627,6 +638,28 @@ def test_lazy_host_mirror_bind_and_on_demand_materialization(monkeypatch: pytest
         assert pager.mirror is not None
         assert pager.owns_mirror is True
         assert pager.resident_alpha() == pytest.approx(0.5)
+
+        # Verify `suppress_vae_encode_restore()` suppresses standalone `vae_encode_restore="sync"` reload.
+        spec_sync = ExpertPartitionSpec(
+            name="sync_vae",
+            plans=plans,
+            layer_stride_bytes=8 * MIB,
+            hook_modules=[],
+            install_module_hooks=False,
+            vae_encode_restore="sync",
+        )
+        p_sync = LayerExpertPager(spec_sync, numa_node=0)
+        p_sync.vmm = vmm
+        p_sync.expert_id = pager.expert_id
+        p_sync.mirror = pager.mirror
+        p_sync._should_scope_vae_predicate = lambda _is_dec: True
+        wrapped_enc = p_sync._wrap_vae_callable(lambda x: x, is_decode=False)
+        with p_sync.suppress_vae_encode_restore():
+            assert wrapped_enc("ok") == "ok"
+        assert vmm.expert_resident_count(pager.expert_id) == 1
+        # Outside suppression, standalone Arena-2 encode still triggers sync restore when alpha < 1.
+        assert wrapped_enc("ok") == "ok"
+        assert vmm.expert_resident_count(pager.expert_id) == 2
     finally:
         pager.close()
         vmm.shutdown()

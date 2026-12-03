@@ -1404,6 +1404,84 @@ void test_reserved_super_protection_quota_transient_kv_swap_and_wait_us() {
         vmm->kv_session_destroy(sid);
         MS_EXPECT(vmm->shutdown() == 0);
     }
+
+    // 3. Multi-handle unpinned expert layers (e.g. BAGEL 7 handles/layer) under allow_overflow=false:
+    //    KV carving must consume all freed handles from 1 evicted layer before evicting another, and
+    //    must be able to use the entire unpinned super pool without false OOM.
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 128;  // 16 x 8 MiB
+        cfg.fine_kv_pool_mib = 8;  // 4 x 2 MiB
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const int eid = vmm->expert_register(4, 32, nullptr, 0);  // 4 layers x 4 super-handles/layer
+        MS_EXPECT(eid >= 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 4) == 0);
+
+        const uint64_t sid = vmm->kv_session_create();
+        const int32_t rid = vmm->kv_region_alloc(136 * kMiB, sid);
+        // 32 MiB KV = 8 MiB base fine + 24 MiB (3 carved super-handles) -> MUST evict ONLY 1 layer!
+        MS_EXPECT(vmm->kv_region_ensure(rid, 32 * kMiB, nullptr) != 0);
+        UnifiedVmmStatsPod st{};
+        vmm->get_stats(&st);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 3);
+        MS_EXPECT(st.expert_auto_evictions_for_kv == 1);
+        MS_EXPECT(st.super_to_fine_carves == 3);
+        MS_EXPECT(st.super_pool_free_handles == 1);
+
+        // Full 136 MiB KV consumes all 16 super-handles with 0 false OOM and 0 overflow creates.
+        MS_EXPECT(vmm->kv_region_ensure(rid, 136 * kMiB, nullptr) != 0);
+        vmm->get_stats(&st);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 0);
+        MS_EXPECT(st.super_to_fine_carves == 16);
+        MS_EXPECT(st.overflow_creates == 0);
+        MS_EXPECT(st.pool_total_bytes == 136 * kMiB);
+
+        MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
+        vmm->kv_session_destroy(sid);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+
+    // 4. Unbounded-overflow lazy D2D bind (super_pool_mib=0, max_pool_bytes=0):
+    //    loading expert layers grows clean super-handles without cannibalizing base fine KV pages,
+    //    and release_free_overflow_to_driver preserves super-handles backing registered experts.
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 0;
+        cfg.fine_kv_pool_mib = 16;  // 8 x 2 MiB base fine pages
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = true;
+        cfg.max_pool_bytes = 0;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const int eid = vmm->expert_register(2, 8, nullptr, 0);
+        MS_EXPECT(eid >= 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 2) == 0);
+        UnifiedVmmStatsPod st{};
+        vmm->get_stats(&st);
+        MS_EXPECT(st.expert_fine_bundles_current == 0);
+        MS_EXPECT(st.fine_pool_free_pages == 8);
+        MS_EXPECT(st.super_pool_total_handles == 2);
+
+        MS_EXPECT(vmm->expert_evict_range(eid, 1, 2, nullptr) == 1);
+        MS_EXPECT(vmm->release_free_overflow_to_driver(SIZE_MAX) == 0);
+        vmm->get_stats(&st);
+        MS_EXPECT(st.super_pool_total_handles == 2);
+        MS_EXPECT(st.super_pool_free_handles == 1);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
 }
 
 }  // namespace

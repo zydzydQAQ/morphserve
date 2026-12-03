@@ -440,6 +440,19 @@ class WorkerRuntime:
                     emitted.extend(self._execute_ar_cmds_and_ack([single], preempted_flag=preempted_flag))
                 return emitted
             cmd = ar_cmds[0]
+            if isinstance(exc, AdmissionRejectedError):
+                rej_ack: dict[str, Any] = {
+                    "cmd_id": cmd.get("cmd_id"),
+                    "rank": self.rank,
+                    "status": "rejected",
+                    "ctx_id": str(cmd.get("ctx_id", "")),
+                    "error": str(exc)[:300],
+                    **self._telemetry_snapshot(),
+                }
+                if preempted_flag is not None:
+                    rej_ack["preempted_mid_dit"] = preempted_flag
+                emitted.append(self._emit_ack(rej_ack))
+                return emitted
             if is_oom_exception(exc):
                 cmd["_oom_failed_outside_dit"] = True
             emitted.append(self._error_or_oom_ack(cmd.get("cmd_id"), exc, err_limit=200, tb_limit=1000))
@@ -449,7 +462,9 @@ class WorkerRuntime:
         late = self._poll_preempt_cmds()
         if not late:
             return False
-        allow_mm_batch, mm_cap = self._allows_multimodal_ar_batching(), min(int(getattr(self, "max_ar_batch_size", 8)), 4)
+        allow_mm_batch = self._allows_multimodal_ar_batching()
+        text_cap = max(1, int(getattr(self, "max_ar_batch_size", 8)))
+        mm_cap = min(text_cap, 4)
         text_batch: list[dict[str, Any]] = []
         mm_batch: list[dict[str, Any]] = []
 
@@ -471,6 +486,8 @@ class WorkerRuntime:
             else:
                 _flush(mm_batch)
                 text_batch.append(cmd)
+                if len(text_batch) >= text_cap:
+                    _flush(text_batch)
         _flush(text_batch)
         _flush(mm_batch)
         return True
@@ -1031,6 +1048,15 @@ class WorkerRuntime:
                     self.adapter.reset_peak_memory_stats()
                 return self._ok_ack(cmd_id, resident_alpha=new_alpha, oom_count=0, **self.adapter.memory_and_vmm_stats())
             return self._emit_ack({"cmd_id": cmd_id, "rank": self.rank, "status": "error", "error": f"unknown op: {op}"})
+        except AdmissionRejectedError as rej:
+            return self._emit_ack({
+                "cmd_id": cmd_id,
+                "rank": self.rank,
+                "status": "rejected",
+                "ctx_id": str(cmd.get("ctx_id", "")),
+                "error": str(rej)[:300],
+                **self._telemetry_snapshot(),
+            })
         except BaseException as exc:
             return self._error_or_oom_ack(cmd_id, exc)
 

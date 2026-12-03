@@ -336,6 +336,7 @@ private:
     void carve_one_super_handle_locked();
     uint64_t pop_fine_handle_locked(void* stream, std::unique_lock<std::mutex>* opt_lock = nullptr, int32_t exclude_region_id = -1);
     size_t missing_expert_handles_locked() const noexcept;
+    size_t missing_pinned_or_loading_expert_handles_locked() const noexcept;
     SuperSlot pop_fine_bundle_locked();
     bool try_grow_super_handle_locked(SuperSlot& out);
     SuperSlot acquire_super_slot_locked(

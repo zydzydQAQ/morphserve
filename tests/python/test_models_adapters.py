@@ -2189,6 +2189,10 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
         torch.cuda.memory_reserved = lambda dev=None: 18500 * MIB  # type: ignore[assignment]
         assert ad_q35._should_scope_vae_fn(True) is True
         assert ad_q35._should_scope_vae_fn(False) is True
+        # Fragmented reserved > allocated where empty_cache cannot reclaim reserved blocks -> MUST still scope!
+        torch.cuda.memory_allocated = lambda dev=None: 15400 * MIB  # type: ignore[assignment]  # 4568 MiB alloc headroom
+        torch.cuda.memory_reserved = lambda dev=None: 17500 * MIB  # type: ignore[assignment]  # only 2468 MiB reserved headroom
+        assert ad_q35._should_scope_vae_fn(True) is True
     finally:
         torch.cuda.memory_allocated = orig_alloc_q  # type: ignore[assignment]
         torch.cuda.memory_reserved = orig_res_q  # type: ignore[assignment]
@@ -3095,11 +3099,24 @@ def test_bagel_update_image_ctx_cuda_headroom_inside_generation_mode(
             return pkv
 
     ad_ctx.pipeline = SimpleNamespace(bagel=_RealBagel(), vae=_RealVae(), new_token_ids={})
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _suppress_cm():
+        events.append(("suppress_enter", True))
+        try:
+            yield None
+        finally:
+            events.append(("suppress_exit", True))
+
+    ad_ctx.pager.suppress_vae_encode_restore = _suppress_cm
     ad_ctx._update_image_ctx(ctx_state, object(), update_vae=True, update_vit=False)
     assert events == [
         ("prepare_vae", True),
         ("headroom", (2048 * MIB, False)),
+        ("suppress_enter", True),
         ("vae_encode", (1, 3, 512, 512)),
+        ("suppress_exit", True),
         ("gen_enter", True),
         ("forward_vae_lat", "pre_encoded_lat"),
         ("gen_exit", True),

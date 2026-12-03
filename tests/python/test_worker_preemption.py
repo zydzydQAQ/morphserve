@@ -984,6 +984,8 @@ def test_step_preemptive_whole_turn_drains_ar_at_dit_step_boundary() -> None:
         tok = len(task.generated_token_ids) + 1
         task.generated_token_ids.append(tok)
         executed.append((task.req_id, tok))
+        if len(task.generated_token_ids) >= task.max_tokens:
+            task.finished = True
 
     fake_pipe = SimpleNamespace(
         device="cpu",
@@ -1013,9 +1015,21 @@ def test_step_preemptive_whole_turn_drains_ar_at_dit_step_boundary() -> None:
         arrival_time_s=t0,
         last_step_time_s=t0,
     )
+    t_ar2 = ArDecodeTask(
+        req_id="ar_whole_2",
+        kv_cache=None,
+        curr_tokens=None,
+        pos_ids=None,
+        max_tokens=3,
+        end_token_id=None,
+        tpot_slo_ms=101.4,
+        arrival_time_s=t0,
+        last_step_time_s=t0,
+    )
     sched.schedule_ar_arrival(0.0, t_ar)
+    sched.schedule_ar_arrival(0.0, t_ar2)
     sched.on_dit_step_complete(step_start_s=t0, ar_compute_before_ms=0.0)
-    assert completed == ["ar_whole_1"]
-    assert len(executed) == 4
+    assert set(completed) == {"ar_whole_1", "ar_whole_2"}
+    assert len(executed) == 7
     assert sched.yield_count == 1
     assert not sched.active_ar_tasks

@@ -952,13 +952,15 @@ std::vector<RouteDecision> DualPathMorphRouter::route_batch(
             dst_w.expert_alpha = 1.0;
         } else {
             const double missing = (1.0 - std::clamp(dst_w.expert_alpha, 0.0, 1.0)) * static_cast<double>(req.gen_expert_bytes);
-            if (missing > 0.0 && pacer_) {
-                const int active = (pacer_->max_concurrent_per_half() == 1)
-                                       ? 1
-                                       : std::max(1, dst_w.active_h2d_transfers + 1);
-                const double h2d_bw = topology_.effective_h2d_gbps(dec.dst_gpu, active);
-                const double dma_ms = (missing / 1e9) / std::max(1.0, h2d_bw) * 1000.0;
-                pacer_->reserve_slot(dec.dst_gpu, dma_ms, now_ms + dst_w.queue_wait_ms);
+            if (missing > 0.0) {
+                if (pacer_) {
+                    const int active = (pacer_->max_concurrent_per_half() == 1)
+                                           ? 1
+                                           : std::max(1, dst_w.active_h2d_transfers + 1);
+                    const double h2d_bw = topology_.effective_h2d_gbps(dec.dst_gpu, active);
+                    const double dma_ms = (missing / 1e9) / std::max(1.0, h2d_bw) * 1000.0;
+                    pacer_->reserve_slot(dec.dst_gpu, dma_ms, now_ms + dst_w.queue_wait_ms);
+                }
                 dst_w.expert_alpha = 1.0;
             }
             dst_w.kv_free_bytes = std::max<int64_t>(0, dst_w.kv_free_bytes - req.effective_state_bytes());

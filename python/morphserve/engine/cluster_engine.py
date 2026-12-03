@@ -664,8 +664,10 @@ class MorphServeClusterEngine:
             pt_avail = self._pt_free_mem_bytes_for_gpu(g)
             if est_pt_b is not None and pt_avail is not None:
                 ok = (kv_avail >= est_peak_b) and (pt_avail >= est_pt_b)
+                if ok:
+                    return True, min(pt_avail, kv_avail)
                 bottleneck = pt_avail if pt_avail < est_pt_b else kv_avail
-                return ok, bottleneck
+                return False, bottleneck
             req = max(est_peak_b, est_pt_b) if (est_pt_b is not None and not bool(getattr(eff_policy, "kv_vmm_only", False))) else est_peak_b
             return kv_avail >= req, kv_avail
 

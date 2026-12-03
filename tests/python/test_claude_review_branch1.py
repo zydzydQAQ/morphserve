@@ -964,5 +964,89 @@ def test_bagel_graceful_admission_separate_pt_and_kv_gates_and_scoped_ctrl_reset
     # When PT headroom drops to 500 MiB (< 768 MiB for multimodal AR), mid-DiT AR gate MUST reject!
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 31884 * MIB)
     assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "c_ar", "image_paths": ["a.png"]}, enclosing_ctx_id="c_dit") is False
-    assert AdmissionRejectedError is not None
+
+    # WorkerRuntime AR_TURN / cot_then_dit and mid-DiT preemption MUST emit status="rejected" (never "error")
+    # on AdmissionRejectedError, and `_drain_late_preempt_cmds` MUST enforce `max_ar_batch_size=1` on text AR.
+    from morphserve.engine.worker_runtime import WorkerRuntime
+
+    ad.rank = 0
+    ad.resident_alpha = lambda: 1.0  # type: ignore[method-assign]
+    ad.reported_kv_free_bytes = lambda: 1024 * MIB  # type: ignore[method-assign]
+    preempt_acks: list[dict[str, Any]] = []
+    ad._emit_preempt_error_ack(preempt_acks.append, "cmd_pre_rej", AdmissionRejectedError("prep_dit quota exceeded"))
+    assert len(preempt_acks) == 1 and preempt_acks[0]["status"] == "rejected"
+
+    seen_batches: list[list[str]] = []
+
+    class _StubArAdapter:
+        def resident_alpha(self) -> float:
+            return 1.0
+
+        def reported_kv_free_bytes(self) -> int:
+            return 1024 * MIB
+
+        def decode_ar_batch(self, cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            seen_batches.append([str(c["cmd_id"]) for c in cmds])
+            if any(c.get("reject_me") for c in cmds):
+                raise AdmissionRejectedError("cot_then_dit over pt cap")
+            return [{"text": "ok", "tokens": 1, "ttft_ms": 1.0, "tpots_ms": [1.0]} for _ in cmds]
+
+    emitted_acks: list[dict[str, Any]] = []
+    rt = WorkerRuntime(rank=0, policy=pol, adapter=_StubArAdapter(), ack_sink=emitted_acks.append, max_ar_batch_size=1)
+    rt._execute_ar_cmds_and_ack([{"op": "EXEC_AR", "cmd_id": "c_rej", "ctx_id": "s1", "reject_me": True}])
+    assert emitted_acks[-1]["status"] == "rejected" and emitted_acks[-1]["cmd_id"] == "c_rej"
+
+    seen_batches.clear()
+    rt.ar_preempt_q.put({"op": "EXEC_AR_PREEMPT", "cmd_id": "t1", "ctx_id": "s_t1", "prompt": "hi"})
+    rt.ar_preempt_q.put({"op": "EXEC_AR_PREEMPT", "cmd_id": "t2", "ctx_id": "s_t2", "prompt": "yo"})
+    assert rt._drain_late_preempt_cmds() is True
+    assert seen_batches == [["t1"], ["t2"]]
+
+    # Verify `_quota_defrag_pytorch` honors caller `unused_thresh_bytes=128 MiB` (for graceful admission checks).
+    ad_def = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad_def.device = torch.device("cuda:0")
+    ad_def._quota_constrained = True
+    ad_def._memory_plan = {"pytorch_cap_mib": 32384.0}
+    ad_def._is_cuda_device = lambda: True  # type: ignore[method-assign]
+    ad_def._update_hwm = lambda: None  # type: ignore[method-assign]
+    empty_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 28000 * MIB)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 28192 * MIB)  # 192 MiB unused
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_calls.append(1))
+    assert ad_def._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB) is False
+    assert ad_def._quota_defrag_pytorch(unused_thresh_bytes=128 * MIB) is True
+    assert len(empty_calls) == 1
+
+    # Verify `no_ar_coalesce` wires `max_ar_batch_size=1` into `BagelCPTGAdapter.sched._max_microbatch_cap`.
+    pol_no_coal = EnginePolicyConfig.from_preset(
+        "no_ar_coalesce", num_gpus=1, use_tripool_vmm=False, use_expert_pager=False
+    )
+    assert pol_no_coal.max_ar_batch_size == 1
+    ad_nc = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    ad_nc.policy = pol_no_coal
+    ad_nc.rank = 0
+    ad_nc.device = torch.device("cpu")
+    ad_nc.pager = None
+    ad_nc.vmm = None
+    ad_nc.interceptor = SimpleNamespace(enable_shared_prefix_cfg=lambda **_kw: None, set_batch_invariant_decode=lambda _v: None)
+    ad_nc.pipeline = SimpleNamespace(
+        device="cpu",
+        bagel=SimpleNamespace(
+            language_model=SimpleNamespace(
+                model=SimpleNamespace(layers=[object() for _ in range(28)]),
+                lm_head=object(),
+            )
+        ),
+    )
+    ad_nc._max_pytorch_reserved_mib = 0.0
+    ad_nc._max_reserved_mib = 0.0
+    ad_nc._vmm_initial_pool_mib = 0.0
+    ad_nc._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
+    ad_nc._update_hwm = lambda: None  # type: ignore[method-assign]
+    ad_nc.resident_alpha = lambda: 1.0  # type: ignore[method-assign]
+    ad_nc._vmm_physical_pool_mib = lambda: 0.0  # type: ignore[method-assign]
+    ad_nc.reported_kv_free_bytes = lambda: 0  # type: ignore[method-assign]
+    ad_nc.bind_runtime_resources()
+    assert ad_nc.sched is not None and ad_nc.sched._max_microbatch_cap == 1
+
 

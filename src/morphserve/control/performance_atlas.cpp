@@ -210,8 +210,9 @@ MorphStallEstimate PerformanceAtlas::estimate_pipeline_analytical(
     // Exact 2-stage flow-shop recurrence for m >= 1 (m == 0 returns above):
     // retained prefix layers 0..p-1 and streamed layers 0..m-2 overlap H2D with zero heuristic scaling.
     const double h = raw_h2d_ms / std::max(1e-6, m);
+    const double h_head = (m >= 1.0) ? h : raw_h2d_ms;
     const double c_eff = std::max(0.0, overlap_efficiency) * (std::max(0.0, dit_step1_ms) / L);
-    const double stall_head = h - p * c_eff;
+    const double stall_head = h_head - p * c_eff;
     const double overlap_ms = (p + std::max(0.0, m - 1.0)) * c_eff;
     const double stall_tail = m * h - overlap_ms;
     const double exposed_stall_ms = std::max({0.0, stall_head, stall_tail});

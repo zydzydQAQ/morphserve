@@ -43,8 +43,12 @@ _cleanup() {
 trap _cleanup EXIT
 
 # Prepare isolated test workspace (matching 16_osdi27_stage1_1gpu_gate.sh)
+if [ -z "${BUILD:-}" ] || [ ! -d "${BUILD}" ]; then
+  echo "error: BUILD directory is unset or missing (${BUILD:-<empty>})" >&2
+  exit 1
+fi
 PYTEST_WS="${MORPHSERVE_LOCAL_TMP}/pytest_ws"
-SRC_STAGE="${SHARED_CODE}/.src-${KAIROS_BUILD}"
+SRC_STAGE="${CODE}/builds/.src-${KAIROS_BUILD:-}"
 rm -rf "${PYTEST_WS}"
 mkdir -p "${PYTEST_WS}/data"
 for entry in "${BUILD}"/*; do
@@ -71,6 +75,10 @@ if [ -d "${BENCH_DIR}" ]; then
   ln -sfn "${BENCH_DIR}" "${PYTEST_WS}/data/interleaved-bench-v1"
   if [ -d "${BENCH_DIR}/sources" ]; then
     ln -sfn "${BENCH_DIR}/sources" "${PYTEST_WS}/data/bench_sources"
+  elif [ -d "${DATA}/benchmarks/bench_sources" ]; then
+    ln -sfn "${DATA}/benchmarks/bench_sources" "${PYTEST_WS}/data/bench_sources"
+  elif [ -d "${DATA}/benchmarks/interleaved-bench-v1/sources" ]; then
+    ln -sfn "${DATA}/benchmarks/interleaved-bench-v1/sources" "${PYTEST_WS}/data/bench_sources"
   fi
 fi
 if [ -d "${BUILD}/tests" ]; then

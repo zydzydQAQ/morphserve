@@ -63,6 +63,9 @@ struct ms_gpu_queue_handle {
 static_assert(
     sizeof(UnifiedVmmStatsC) == sizeof(morphserve::vmm::UnifiedVmmStatsPod),
     "UnifiedVmmStatsC and UnifiedVmmStatsPod must have identical byte size");
+static_assert(
+    offsetof(UnifiedVmmStatsC, expert_wait_us) == offsetof(morphserve::vmm::UnifiedVmmStatsPod, expert_wait_us),
+    "UnifiedVmmStatsC and UnifiedVmmStatsPod expert_wait_us offset must match");
 
 namespace {
 

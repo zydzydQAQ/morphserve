@@ -97,13 +97,20 @@ def should_use_lazy_host_mirror(policy: EnginePolicyConfig) -> bool:
         return bool(explicit)
     if not bool(getattr(policy, "allow_vmm_overflow", True)):
         return False
-    if getattr(policy, "gpu_memory_quota_mib", None) is not None or getattr(policy, "gpu_memory_fraction", None) is not None:
+    if (getattr(policy, "gpu_memory_quota_mib", None) or 0.0) > 0.0:
+        return False
+    raw_frac = getattr(policy, "gpu_memory_fraction", None)
+    if raw_frac is not None and float(raw_frac) < 0.999:
+        return False
+    # If caller explicitly opted into 40 GB Arena-2 VAE eviction, keep shared NUMA mirror eager (2x vs 8x).
+    if ((os.environ.get("MORPHSERVE_40GB_ARENA2_VAE") or "").strip().lower()) in ("1", "true", "yes"):
         return False
     if str(getattr(policy, "model_family", "")) == "synthetic":
         return False
     alphas = getattr(policy, "initial_alphas", None) or {}
     for r in range(max(1, int(getattr(policy, "num_gpus", 1)))):
-        if float(alphas.get(r, 1.0)) < 0.999:
+        val = alphas.get(r, alphas.get(str(r), 1.0))
+        if float(val) < 0.999:
             return False
     return True
 

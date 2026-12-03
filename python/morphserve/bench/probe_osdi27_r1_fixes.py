@@ -286,7 +286,7 @@ def run_coalesce_pingpong_probe(
     from morphserve.models import load_bagel_pipeline
     from morphserve.worker import BagelExecutionInterceptor, UnifiedPreemptiveScheduler
 
-    pipeline = load_bagel_pipeline(bagel_dir, device="cuda:0")
+    pipeline = load_bagel_pipeline(bagel_dir, device_index=0)
     interceptor = BagelExecutionInterceptor.for_pipeline(pipeline)
     try:
         dit_prompt = "A detailed botanical illustration of an iris flower on ivory paper."
@@ -335,7 +335,8 @@ def run_coalesce_pingpong_probe(
                 t_start = time.perf_counter()
                 with interceptor.generation_session(scheduler=sched, use_cfg_patch=True):
                     img = _run_dit_nosync(pipeline, dit_main, None, dit_cfg_i, dit_prompt, steps=steps, seed=52)
-                    sched.drain_remaining_ar_tasks()
+                    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                        sched.drain_remaining_ar_tasks()
                 torch.cuda.synchronize()
                 wall_ms = (time.perf_counter() - t_start) * 1000.0
                 all_tpots = t_ar1.inter_token_latencies_ms() + t_ar2.inter_token_latencies_ms()
@@ -433,7 +434,7 @@ def run_vmm_cudagraph_overhead_probe(
             vmm.kv_session_destroy(sid)
 
         # 2. Direct CUDA-Graph VMM fast-path TPOT overhead (B=1, ctx_len=1024, 28 layers)
-        pipeline = load_bagel_pipeline(bagel_dir, device="cuda:0")
+        pipeline = load_bagel_pipeline(bagel_dir, device_index=0)
         try:
             runner = _StaticKvBagelArRunner(
                 pipeline, batch_size=1, ctx_len=ctx_len, device=device, use_batch_invariant=False, seed=seed

@@ -633,6 +633,35 @@ def test_lazy_host_mirror_bind_and_on_demand_materialization(monkeypatch: pytest
         with pager.generation_mode(prefetch_all=True):
             assert pager.mirror is None
         assert pager.mirror is None
+
+        # Scoped VAE call with sufficient Arena-2 headroom MUST keep mirror=None (no eager 12.25 GiB SHM).
+        pager._should_scope_vae_predicate = lambda _is_dec: True
+        wrapped_ok = pager._wrap_vae_callable(lambda x: x, is_decode=True)
+        assert wrapped_ok("vae_ok") == "vae_ok"
+        assert pager.mirror is None
+        assert pager.resident_alpha() == pytest.approx(1.0)
+
+        # If Arena-2 genuinely hits OOM while experts are pinned, lazy mirror materializes and retries cleanly.
+        oom_attempts = [0]
+
+        def _oom_once_vae(x: str) -> str:
+            oom_attempts[0] += 1
+            if oom_attempts[0] == 1:
+                raise RuntimeError("CUDA out of memory in Arena-2")
+            return f"retried:{x}"
+
+        wrapped_oom = pager._wrap_vae_callable(_oom_once_vae, is_decode=True)
+        assert wrapped_oom("ok") == "retried:ok"
+        assert oom_attempts[0] == 2
+        assert pager.mirror is not None
+        assert pager.owns_mirror is True
+
+        # Reset to a fresh lazy pager to also verify `set_residency_alpha(<1.0)` triggers lazy materialization.
+        pager.close()
+        pager = LayerExpertPager(spec, numa_node=0)
+        info2 = pager.bind_vmm(vmm, initial_alpha=1.0)
+        assert info2["lazy_host_mirror"] is True
+        assert pager.mirror is None
         # Requesting a Drop-Clean eviction lazily materializes and registers the host mirror first!
         pager.set_residency_alpha(0.5)
         assert pager.mirror is not None

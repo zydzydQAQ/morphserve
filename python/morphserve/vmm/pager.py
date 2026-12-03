@@ -511,7 +511,30 @@ class LayerExpertPager:
                             except Exception:
                                 pass
             if self.mirror is None:
-                self.materialize_host_mirror_from_vmm()
+                # Native 40 GB lazy host-mirror fast path: keep experts pinned so Arena-2 uses free fine-KV
+                # bundles / overflow super-handles first without allocating a 12.25 GiB host memfd mirror
+                # per GPU. Only materialize the host mirror + unpin experts if Arena-2 genuinely hits OOM.
+                try:
+                    return (
+                        vmm.run_in_transient_scope(orig_fn, *args, clone_fn=eff_cloner, **kwargs)
+                        if eff_cloner is not None
+                        else vmm.run_in_transient_scope(orig_fn, *args, **kwargs)
+                    )
+                except BaseException as exc_lazy:
+                    if not _is_vae_oom(exc_lazy):
+                        raise
+                    try:
+                        import traceback
+                        import torch
+
+                        if exc_lazy.__traceback__ is not None:
+                            traceback.clear_frames(exc_lazy.__traceback__)
+                        gc.collect()
+                        if torch.cuda.is_available():
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                    self.materialize_host_mirror_from_vmm()
             was_gen_active, had_pending, prev_res = self._generation_active, self._has_pending_async_prefetch, vmm.expert_resident_count(self.expert_id)
             self._generation_active = self._all_resident_synced = False
             self._waited_layers.clear()

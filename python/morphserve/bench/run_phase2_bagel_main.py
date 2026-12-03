@@ -265,6 +265,7 @@ def run_suite_a_qps_and_ablations(
     policies: tuple[str, ...] = MAIN_QPS_POLICIES,
     gpu_memory_quota_mib: float | None = None,
     skip_ablations: bool = False,
+    ablations_only: bool = False,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -288,13 +289,15 @@ def run_suite_a_qps_and_ablations(
         model_dir=model_dir, bench_root=bench_root, tmp_root_base=local_tmp_base(),
         engine_factory=engine_factory, fleet_factory=fleet_factory,
     )
-    qps_sweep_results = _run_qps_sweep_policies(
-        runner, suites_by_qps, qps_points, policies, num_gpus=num_gpus, base_ov=v2_ov,
-        gpu_memory_quota_mib=gpu_memory_quota_mib, tmp_prefix="ms_m23a", log_tag="M2.3-QPS-v2",
-    )
+    qps_sweep_results: list[dict[str, Any]] = []
+    if not ablations_only:
+        qps_sweep_results = _run_qps_sweep_policies(
+            runner, suites_by_qps, qps_points, policies, num_gpus=num_gpus, base_ov=v2_ov,
+            gpu_memory_quota_mib=gpu_memory_quota_mib, tmp_prefix="ms_m23a", log_tag="M2.3-QPS-v2",
+        )
 
     ablation_results: list[dict[str, Any]] = []
-    if not skip_ablations:
+    if (not skip_ablations) or ablations_only:
         ab_ov = _v2_time_window_policy_overrides(
             warmup_s=float(ablation_suite.warmup_s), steady_s=effective_steady_window_s(ablation_suite), cooldown_s=float(ablation_suite.cooldown_s)
         )
@@ -554,6 +557,7 @@ def run_suite_b_skews_and_parity(
     min_sessions: int = DEFAULT_MIN_SESSIONS,
     min_steady_sessions: int = 0,
     gpu_memory_quota_mib: float | None = None,
+    skip_accuracy: bool = False,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -631,105 +635,115 @@ def run_suite_b_skews_and_parity(
                 include_cdf_outcomes=False, attach_init_shmem=False, on_result=_on_skew,
             ))
 
-    # Part 2: Two-Tier Accuracy & Lossless Suite
-    acc_suite = build_m3_active_accuracy_suite(bench_root, num_co_creation=36, num_edit_4turn=45, num_multiturn_mmvet=48, num_cot_geneval=36)
-    tmp_acc_root = tmp_base / "ms_m23_parity_outputs"
-    shutil.rmtree(tmp_acc_root, ignore_errors=True)
-    parity_runs: dict[str, dict[str, dict[str, Any]]] = {}
-    tier_latencies: dict[str, dict[str, Any]] = {}
-    tier_specs = (
-        ("monolithic_dp", "monolithic_dp", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 1}, 0.20),
-        ("strict_lossless", "morphserve", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 1}, 0.20),
-        ("batched_ar_concurrent", "morphserve", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 8}, 0.80),
-        ("cascade_cfg_fast", "morphserve", {"allow_cascade_cfg_split": True, "max_ar_batch_size": 1}, 0.20),
-    )
-    acc_run_opts = RunWindowOptions(
-        inter_turn_think_s_range=(0.0, 0.0), think_time_dist="constant", think_time_median_s=0.0,
-        think_time_sigma=0.0, steady_window_mode="session_trim", steady_state_trim_frac=0.0,
-    )
-    try:
-        for tier_label, preset_name, extra_ov, tier_qps in tier_specs:
-            pol = EnginePolicyConfig.from_preset(
-                preset_name, num_gpus=num_gpus, inter_turn_think_s_range=(0.0, 0.0), think_time_dist="constant",
-                think_time_median_s=0.0, think_time_sigma=0.0, steady_window_mode="session_trim", steady_state_trim_frac=0.0, **extra_ov,
-            )
-            with runner.session(pol, tmp_tag=f"ms_m23_acc_{tier_label}") as sess:
-                rep = sess.run_suite(acc_suite, target_qps=float(tier_qps), save_outputs_dir=tmp_acc_root / tier_label, run_options=acc_run_opts)
-                parity_runs[tier_label] = {s["session_id"]: s for s in rep.sessions}
-                b_widths = [int(w) for s in rep.sessions for w in (s.get("ar_batch_widths") or ())]
-                tier_latencies[tier_label] = {
-                    "policy_preset": preset_name, "allow_cascade_cfg_split": bool(extra_ov["allow_cascade_cfg_split"]),
-                    "max_ar_batch_size": int(extra_ov["max_ar_batch_size"]), "target_qps": float(tier_qps),
-                    "ar_turns_total": len(b_widths), "batched_ar_turns_b_ge_2": sum(w >= 2 for w in b_widths),
-                    "max_observed_ar_batch_width": max(b_widths) if b_widths else 1,
-                    "wall_seconds": round(float(rep.wall_seconds), 2), "completed_sessions": int(rep.completed_sessions),
-                    "oom_sessions": int(rep.oom_sessions), "error_sessions": int(rep.error_sessions),
-                    "ar_ttft_p50_ms": float(rep.ar_ttft_p50_ms), "ar_tpot_p50_ms": float(rep.ar_tpot_p50_ms),
-                    "ar_tpot_p95_ms": float(rep.ar_tpot_p95_ms), "dit_turn_p50_ms": float(rep.dit_turn_p50_ms),
-                    "dit_turn_p95_ms": float(rep.dit_turn_p95_ms), "active_jct_p50_ms": float(rep.active_jct_p50_ms),
-                    "active_jct_p95_ms": float(rep.active_jct_p95_ms),
-                }
-                acc_err = [str(s.get("error", ""))[:240] for s in rep.sessions if s.get("status") == "error"][:5]
-                print(
-                    f"[M2.3-ACCURACY] tier={tier_label} preset={preset_name} qps={tier_qps} "
-                    f"max_ar_b={extra_ov['max_ar_batch_size']} b>=2={tier_latencies[tier_label]['batched_ar_turns_b_ge_2']} "
-                    f"cascade_cfg={extra_ov['allow_cascade_cfg_split']} n={len(acc_suite.sessions)} ok={rep.completed_sessions} "
-                    f"dit_p50={rep.dit_turn_p50_ms}ms dit_p95={rep.dit_turn_p95_ms}ms oom={rep.oom_sessions} err={rep.error_sessions}"
-                    + (f" sample_err={acc_err[0]!r}" if acc_err else ""),
-                    flush=True,
-                )
-
-        evaluator = ExactnessEvaluator(bench_root=bench_root, allow_hf_download=allow_eval_download)
-
-        def _summarize_tier(cand_key: str, *, strict_ssim_1: bool) -> dict[str, Any]:
-            ev = evaluator.evaluate_parity_and_quality(
-                acc_suite.sessions, list(parity_runs["monolithic_dp"].values()), list(parity_runs[cand_key].values()),
-                bench_root=bench_root, strict_ssim_1=strict_ssim_1,
-            )
-            ref_errs = [f"{sid}: {str(s.get('error', ''))[:200]}" for sid, s in parity_runs["monolithic_dp"].items() if s.get("status") == "error"]
-            cand_errs = [f"{sid}: {str(s.get('error', ''))[:200]}" for sid, s in parity_runs[cand_key].items() if s.get("status") == "error"]
-            return {
-                **ev, "tier_name": cand_key, "gating": bool(strict_ssim_1),
-                "accuracy_suite_name": acc_suite.name, "accuracy_total_sessions": len(acc_suite.sessions),
-                "ref_error_sessions": len(ref_errs), "morphserve_error_sessions": len(cand_errs),
-                "ref_error_samples": ref_errs[:5], "morphserve_error_samples": cand_errs[:5],
-                "interleaved_co_creation_sessions": sum(s.quadrant == "interleaved_co_creation" for s in acc_suite.sessions),
-                "multiturn_4turn_edit_sessions": sum(s.quadrant == "multiturn_edit" and len(s.turns) == 4 for s in acc_suite.sessions),
-                "multiturn_mmvet_sessions": sum(s.quadrant == "multi_image_vqa" for s in acc_suite.sessions),
-                "visual_cot_highres_sessions": sum(s.quadrant in ("visual_cot_highres", "visual_cot") for s in acc_suite.sessions),
-                "latency": tier_latencies[cand_key],
-            }
-
-        strict_summary = _summarize_tier("strict_lossless", strict_ssim_1=True)
-        batched_ar_summary = _summarize_tier("batched_ar_concurrent", strict_ssim_1=False)
-        fast_summary = _summarize_tier("cascade_cfg_fast", strict_ssim_1=False)
-        ref_p50 = max(1e-6, float(tier_latencies["monolithic_dp"]["dit_turn_p50_ms"]))
-        strict_p50 = max(1e-6, float(tier_latencies["strict_lossless"]["dit_turn_p50_ms"]))
-        fast_p50 = max(1e-6, float(tier_latencies["cascade_cfg_fast"]["dit_turn_p50_ms"]))
-        pareto = {
-            "strict_lossless_dit_p50_ms": tier_latencies["strict_lossless"]["dit_turn_p50_ms"],
-            "batched_ar_concurrent_dit_p50_ms": tier_latencies["batched_ar_concurrent"]["dit_turn_p50_ms"],
-            "cascade_cfg_fast_dit_p50_ms": tier_latencies["cascade_cfg_fast"]["dit_turn_p50_ms"],
-            "monolithic_dp_dit_p50_ms": tier_latencies["monolithic_dp"]["dit_turn_p50_ms"],
-            "cascade_cfg_speedup_vs_strict_x": round(strict_p50 / fast_p50, 3),
-            "cascade_cfg_speedup_vs_monolithic_x": round(ref_p50 / fast_p50, 3),
-            "strict_lossless_pass": bool(strict_summary["lossless_pass"]),
-            "batched_ar_concurrent_turns_b_ge_2": tier_latencies["batched_ar_concurrent"]["batched_ar_turns_b_ge_2"],
-            "batched_ar_concurrent_max_batch_width": tier_latencies["batched_ar_concurrent"]["max_observed_ar_batch_width"],
-            "batched_ar_concurrent_mmvet_delta_pct": batched_ar_summary.get("mmvet_delta_pct"),
-            "batched_ar_concurrent_geneval_delta_pct": batched_ar_summary.get("geneval_delta_pct"),
-            "batched_ar_concurrent_clip_t_delta_pct": batched_ar_summary.get("clip_t_delta_pct"),
-            "batched_ar_concurrent_mean_ssim": batched_ar_summary["image_mean_ssim"],
-            "cascade_cfg_fast_mean_ssim": fast_summary["image_mean_ssim"],
-            "cascade_cfg_fast_chained_mean_ssim": fast_summary["chained_multiturn_mean_ssim"],
-            "cascade_cfg_fast_post_dit_ar_exact_pct": fast_summary["post_dit_ar_exact_match_pct"],
-            "cascade_cfg_fast_geneval_delta_pct": fast_summary["geneval_delta_pct"],
-            "cascade_cfg_fast_clip_t_delta_pct": fast_summary["clip_t_delta_pct"],
-        }
-    finally:
+    # Part 2: Two-Tier Accuracy & Lossless Suite (optional via --skip-accuracy for phase-shift-only runs)
+    strict_summary: dict[str, Any] | None = None
+    two_tier_payload: dict[str, Any] | None = None
+    strict_gate_ok = True
+    if not skip_accuracy:
+        acc_suite = build_m3_active_accuracy_suite(bench_root, num_co_creation=36, num_edit_4turn=45, num_multiturn_mmvet=48, num_cot_geneval=36)
+        tmp_acc_root = tmp_base / "ms_m23_parity_outputs"
         shutil.rmtree(tmp_acc_root, ignore_errors=True)
+        parity_runs: dict[str, dict[str, dict[str, Any]]] = {}
+        tier_latencies: dict[str, dict[str, Any]] = {}
+        tier_specs = (
+            ("monolithic_dp", "monolithic_dp", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 1}, 0.20),
+            ("strict_lossless", "morphserve", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 1}, 0.20),
+            ("batched_ar_concurrent", "morphserve", {"allow_cascade_cfg_split": False, "max_ar_batch_size": 8}, 0.80),
+            ("cascade_cfg_fast", "morphserve", {"allow_cascade_cfg_split": True, "max_ar_batch_size": 1}, 0.20),
+        )
+        acc_run_opts = RunWindowOptions(
+            inter_turn_think_s_range=(0.0, 0.0), think_time_dist="constant", think_time_median_s=0.0,
+            think_time_sigma=0.0, steady_window_mode="session_trim", steady_state_trim_frac=0.0,
+        )
+        try:
+            for tier_label, preset_name, extra_ov, tier_qps in tier_specs:
+                pol = EnginePolicyConfig.from_preset(
+                    preset_name, num_gpus=num_gpus, inter_turn_think_s_range=(0.0, 0.0), think_time_dist="constant",
+                    think_time_median_s=0.0, think_time_sigma=0.0, steady_window_mode="session_trim", steady_state_trim_frac=0.0, **extra_ov,
+                )
+                with runner.session(pol, tmp_tag=f"ms_m23_acc_{tier_label}") as sess:
+                    rep = sess.run_suite(acc_suite, target_qps=float(tier_qps), save_outputs_dir=tmp_acc_root / tier_label, run_options=acc_run_opts)
+                    parity_runs[tier_label] = {s["session_id"]: s for s in rep.sessions}
+                    b_widths = [int(w) for s in rep.sessions for w in (s.get("ar_batch_widths") or ())]
+                    tier_latencies[tier_label] = {
+                        "policy_preset": preset_name, "allow_cascade_cfg_split": bool(extra_ov["allow_cascade_cfg_split"]),
+                        "max_ar_batch_size": int(extra_ov["max_ar_batch_size"]), "target_qps": float(tier_qps),
+                        "ar_turns_total": len(b_widths), "batched_ar_turns_b_ge_2": sum(w >= 2 for w in b_widths),
+                        "max_observed_ar_batch_width": max(b_widths) if b_widths else 1,
+                        "wall_seconds": round(float(rep.wall_seconds), 2), "completed_sessions": int(rep.completed_sessions),
+                        "oom_sessions": int(rep.oom_sessions), "error_sessions": int(rep.error_sessions),
+                        "ar_ttft_p50_ms": float(rep.ar_ttft_p50_ms), "ar_tpot_p50_ms": float(rep.ar_tpot_p50_ms),
+                        "ar_tpot_p95_ms": float(rep.ar_tpot_p95_ms), "dit_turn_p50_ms": float(rep.dit_turn_p50_ms),
+                        "dit_turn_p95_ms": float(rep.dit_turn_p95_ms), "active_jct_p50_ms": float(rep.active_jct_p50_ms),
+                        "active_jct_p95_ms": float(rep.active_jct_p95_ms),
+                    }
+                    acc_err = [str(s.get("error", ""))[:240] for s in rep.sessions if s.get("status") == "error"][:5]
+                    print(
+                        f"[M2.3-ACCURACY] tier={tier_label} preset={preset_name} qps={tier_qps} "
+                        f"max_ar_b={extra_ov['max_ar_batch_size']} b>=2={tier_latencies[tier_label]['batched_ar_turns_b_ge_2']} "
+                        f"cascade_cfg={extra_ov['allow_cascade_cfg_split']} n={len(acc_suite.sessions)} ok={rep.completed_sessions} "
+                        f"dit_p50={rep.dit_turn_p50_ms}ms dit_p95={rep.dit_turn_p95_ms}ms oom={rep.oom_sessions} err={rep.error_sessions}"
+                        + (f" sample_err={acc_err[0]!r}" if acc_err else ""),
+                        flush=True,
+                    )
 
-    strict_gate_ok = bool(strict_summary["lossless_pass"] and strict_summary["ref_error_sessions"] == 0 and strict_summary["morphserve_error_sessions"] == 0)
+            evaluator = ExactnessEvaluator(bench_root=bench_root, allow_hf_download=allow_eval_download)
+
+            def _summarize_tier(cand_key: str, *, strict_ssim_1: bool) -> dict[str, Any]:
+                ev = evaluator.evaluate_parity_and_quality(
+                    acc_suite.sessions, list(parity_runs["monolithic_dp"].values()), list(parity_runs[cand_key].values()),
+                    bench_root=bench_root, strict_ssim_1=strict_ssim_1,
+                )
+                ref_errs = [f"{sid}: {str(s.get('error', ''))[:200]}" for sid, s in parity_runs["monolithic_dp"].items() if s.get("status") == "error"]
+                cand_errs = [f"{sid}: {str(s.get('error', ''))[:200]}" for sid, s in parity_runs[cand_key].items() if s.get("status") == "error"]
+                return {
+                    **ev, "tier_name": cand_key, "gating": bool(strict_ssim_1),
+                    "accuracy_suite_name": acc_suite.name, "accuracy_total_sessions": len(acc_suite.sessions),
+                    "ref_error_sessions": len(ref_errs), "morphserve_error_sessions": len(cand_errs),
+                    "ref_error_samples": ref_errs[:5], "morphserve_error_samples": cand_errs[:5],
+                    "interleaved_co_creation_sessions": sum(s.quadrant == "interleaved_co_creation" for s in acc_suite.sessions),
+                    "multiturn_4turn_edit_sessions": sum(s.quadrant == "multiturn_edit" and len(s.turns) == 4 for s in acc_suite.sessions),
+                    "multiturn_mmvet_sessions": sum(s.quadrant == "multi_image_vqa" for s in acc_suite.sessions),
+                    "visual_cot_highres_sessions": sum(s.quadrant in ("visual_cot_highres", "visual_cot") for s in acc_suite.sessions),
+                    "latency": tier_latencies[cand_key],
+                }
+
+            strict_summary = _summarize_tier("strict_lossless", strict_ssim_1=True)
+            batched_ar_summary = _summarize_tier("batched_ar_concurrent", strict_ssim_1=False)
+            fast_summary = _summarize_tier("cascade_cfg_fast", strict_ssim_1=False)
+            ref_p50 = max(1e-6, float(tier_latencies["monolithic_dp"]["dit_turn_p50_ms"]))
+            strict_p50 = max(1e-6, float(tier_latencies["strict_lossless"]["dit_turn_p50_ms"]))
+            fast_p50 = max(1e-6, float(tier_latencies["cascade_cfg_fast"]["dit_turn_p50_ms"]))
+            pareto = {
+                "strict_lossless_dit_p50_ms": tier_latencies["strict_lossless"]["dit_turn_p50_ms"],
+                "batched_ar_concurrent_dit_p50_ms": tier_latencies["batched_ar_concurrent"]["dit_turn_p50_ms"],
+                "cascade_cfg_fast_dit_p50_ms": tier_latencies["cascade_cfg_fast"]["dit_turn_p50_ms"],
+                "monolithic_dp_dit_p50_ms": tier_latencies["monolithic_dp"]["dit_turn_p50_ms"],
+                "cascade_cfg_speedup_vs_strict_x": round(strict_p50 / fast_p50, 3),
+                "cascade_cfg_speedup_vs_monolithic_x": round(ref_p50 / fast_p50, 3),
+                "strict_lossless_pass": bool(strict_summary["lossless_pass"]),
+                "batched_ar_concurrent_turns_b_ge_2": tier_latencies["batched_ar_concurrent"]["batched_ar_turns_b_ge_2"],
+                "batched_ar_concurrent_max_batch_width": tier_latencies["batched_ar_concurrent"]["max_observed_ar_batch_width"],
+                "batched_ar_concurrent_mmvet_delta_pct": batched_ar_summary.get("mmvet_delta_pct"),
+                "batched_ar_concurrent_geneval_delta_pct": batched_ar_summary.get("geneval_delta_pct"),
+                "batched_ar_concurrent_clip_t_delta_pct": batched_ar_summary.get("clip_t_delta_pct"),
+                "batched_ar_concurrent_mean_ssim": batched_ar_summary["image_mean_ssim"],
+                "cascade_cfg_fast_mean_ssim": fast_summary["image_mean_ssim"],
+                "cascade_cfg_fast_chained_mean_ssim": fast_summary["chained_multiturn_mean_ssim"],
+                "cascade_cfg_fast_post_dit_ar_exact_pct": fast_summary["post_dit_ar_exact_match_pct"],
+                "cascade_cfg_fast_geneval_delta_pct": fast_summary["geneval_delta_pct"],
+                "cascade_cfg_fast_clip_t_delta_pct": fast_summary["clip_t_delta_pct"],
+            }
+            two_tier_payload = {
+                "suite_name": acc_suite.name, "total_sessions": len(acc_suite.sessions),
+                "reference_latency": tier_latencies["monolithic_dp"],
+                "strict_lossless": strict_summary, "batched_ar_concurrent": batched_ar_summary,
+                "cascade_cfg_fast": fast_summary, "pareto_comparison": pareto,
+            }
+            strict_gate_ok = bool(strict_summary["lossless_pass"] and strict_summary["ref_error_sessions"] == 0 and strict_summary["morphserve_error_sessions"] == 0)
+        finally:
+            shutil.rmtree(tmp_acc_root, ignore_errors=True)
+
     report = {
         "schema": "morphserve.osdi27.m23_suite_b.v3",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -743,13 +757,9 @@ def run_suite_b_skews_and_parity(
         },
         "include_static_skews": bool(include_static_skews), "skew_qps": float(skew_qps),
         "skew_sessions_per_point": int(skew_sessions), "skew_sweep": skew_results,
+        "skip_accuracy": bool(skip_accuracy),
         "lossless_parity": strict_summary,
-        "two_tier_accuracy": {
-            "suite_name": acc_suite.name, "total_sessions": len(acc_suite.sessions),
-            "reference_latency": tier_latencies["monolithic_dp"],
-            "strict_lossless": strict_summary, "batched_ar_concurrent": batched_ar_summary,
-            "cascade_cfg_fast": fast_summary, "pareto_comparison": pareto,
-        },
+        "two_tier_accuracy": two_tier_payload,
         "status": "ok" if (all(r["error_sessions"] == 0 for r in phase_shift_results + skew_results) and strict_gate_ok) else "check_failed",
     }
     print(f"wrote {write_json_report(output_dir / 'm23-suite-b-report.json', report)}", flush=True)
@@ -785,6 +795,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--gpu-memory-quota-mib", type=float, default=None)
     parser.add_argument("--skip-ablations", action="store_true")
+    parser.add_argument("--ablations-only", action="store_true")
+    parser.add_argument("--skip-accuracy", action="store_true")
     parser.add_argument("--think-qps", type=float, default=None)
     parser.add_argument("--think-times", type=str, default="0.0,5.0,15.0,30.0")
     parser.add_argument("--phase-shift-qps", type=float, default=None)
@@ -812,7 +824,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "suite_a":
         rep = run_suite_a_qps_and_ablations(
             **common, max_sessions=args.max_sessions, qps_points=parsed_qps or DEFAULT_SUITE_A_QPS,
-            ablation_qps=args.ablation_qps, policies=parsed_policies or MAIN_QPS_POLICIES, skip_ablations=args.skip_ablations,
+            ablation_qps=args.ablation_qps, policies=parsed_policies or MAIN_QPS_POLICIES,
+            skip_ablations=args.skip_ablations, ablations_only=args.ablations_only,
         )
     elif args.mode == "suite_a_lowqps":
         rep = run_suite_a_lowqps_and_cdf(
@@ -833,6 +846,7 @@ def main(argv: list[str] | None = None) -> int:
             **common, phase_shift_qps=eff_ps_qps, phase_shift_policies=parsed_policies or DEFAULT_PHASE_SHIFT_POLICIES,
             include_static_skews=args.include_static_skews, skew_sessions=eff_skew, skew_qps=args.skew_qps,
             policies=parsed_policies or MAIN_QPS_POLICIES, allow_eval_download=args.allow_eval_download,
+            skip_accuracy=args.skip_accuracy,
         )
     return 0 if rep.get("status") == "ok" else 2
 

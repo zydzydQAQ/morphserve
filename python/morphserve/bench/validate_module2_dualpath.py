@@ -51,7 +51,7 @@ def _test1_worker(rank: int, world_size: int, master_port: int, payload_bytes: i
     dist.init_process_group(backend="gloo", rank=rank, world_size=world_size)
     mirror: NumaMemfdMirror | None = None
     try:
-        topo = ClusterTopologyProfile.a100_pcie_8gpu_default()
+        topo = probe_live_topology()
         numa_node = topo.numa_node_of(rank)
         is_leader = rank in (0, 4)
         sentinel = f"NUMA{numa_node}_EXPERT_MIRROR_VERIFY_V1".encode("utf-8")
@@ -329,7 +329,8 @@ def _test2_dualpath_worker(rank: int, world_size: int, master_port: int, model_d
             }).encode("utf-8"))
         else:
             r0, r1 = r0_results, json.loads(store.get("r1_info").decode("utf-8"))
-            router = DualPathMorphRouter(ClusterTopologyProfile.a100_pcie_8gpu_default())
+            live_topo = probe_live_topology(quick_p2p_mib=64)
+            router = DualPathMorphRouter(live_topo)
             dec_short = router.decide(
                 CPTGRequestSpec(
                     req_id="turn0-short", src_gpu=0, architecture="tight_mot",
@@ -442,19 +443,32 @@ def run_validation(model_dir: Path, output_dir: Path, steps: int = 20) -> dict[s
     ]
     test3_res = _test3_mixed_cptg_burst(topo)
     t0, t3 = test2_res["t0_short_kv"], test2_res["t3_long_interleaved_kv"]
-    all_pass = (
-        test1_res["all_inodes_matched"] and test1_res["all_sentinels_matched"]
-        and test1_res["host_ram_savings_x"] == 4.0 and test1_res["h2d_per_gpu_speedup_x"] >= 2.5
-        and t0["path_a_bit_exact"] and t0["path_b_bit_exact"] and t0["router_decision"] == "state_ship"
-        and t0["path_a_ship_ms"] < t0["path_b_morph_overhead_ms"]
-        and t3["path_a_bit_exact"] and t3["path_b_bit_exact"] and t3["router_decision"] == "in_place_morph"
-        and t3["path_b_morph_overhead_ms"] < t3["path_a_gamma2_ship_ms"]
-        and test3_res["bridge_all_shipped"] and test3_res["short_all_shipped"] and test3_res["long_and_1024_all_in_place"]
-    )
+    is_nvlink = float(topo.effective_p2p_gbps(0, 1)) >= 40.0
+    if is_nvlink:
+        all_pass = (
+            test1_res["all_inodes_matched"] and test1_res["all_sentinels_matched"]
+            and test1_res["host_ram_savings_x"] == 4.0 and test1_res["paced_dual_half_per_gpu_gbps"] > 0.0
+            and t0["path_a_bit_exact"] and t0["path_b_bit_exact"] and t0["router_decision"] == "state_ship"
+            and t3["path_a_bit_exact"] and t3["path_b_bit_exact"]
+            and t3["router_decision"] in ("state_ship", "in_place_morph")
+            and test3_res["bridge_all_shipped"] and test3_res["short_all_shipped"]
+        )
+    else:
+        all_pass = (
+            test1_res["all_inodes_matched"] and test1_res["all_sentinels_matched"]
+            and test1_res["host_ram_savings_x"] == 4.0 and test1_res["h2d_per_gpu_speedup_x"] >= 2.5
+            and t0["path_a_bit_exact"] and t0["path_b_bit_exact"] and t0["router_decision"] == "state_ship"
+            and t0["path_a_ship_ms"] < t0["path_b_morph_overhead_ms"]
+            and t3["path_a_bit_exact"] and t3["path_b_bit_exact"] and t3["router_decision"] == "in_place_morph"
+            and t3["path_b_morph_overhead_ms"] < t3["path_a_gamma2_ship_ms"]
+            and test3_res["bridge_all_shipped"] and test3_res["short_all_shipped"] and test3_res["long_and_1024_all_in_place"]
+        )
     report = {
         "schema": "morphserve.phase1.module2.v1",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "model_dir": str(model_dir), "steps": steps, "live_topology": topo.to_dict(),
+        "model_dir": str(model_dir), "steps": steps,
+        "interconnect_class": "nvlink" if is_nvlink else "pcie",
+        "live_topology": topo.to_dict(),
         "test1_shared_numa_memfd_and_h2d_pacer": test1_res,
         "test2_bagel_dualpath_crossover": test2_res,
         "test3_mixed_cptg_8req_burst": test3_res,

@@ -1113,9 +1113,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         if bool(getattr(self.policy, "batch_invariant_decode", False)) or bool(getattr(self.policy, "strict_lossless", False)):
             self.interceptor.set_batch_invariant_decode(True)
         if self.policy.preemption_mode != "non_preemptive":
+            init_ar_ms = max(10.0, float(self.policy.ar_tpot_slo_ms) / max(float(self.policy.slo_scale_k), 1.0))
             self.sched = UnifiedPreemptiveScheduler(
                 self.pipeline, mode=self.policy.preemption_mode, tpot_slo_ms=self.policy.ar_tpot_slo_ms,
-                guard_ms=12.0, init_layer_ms=10.5, init_ar_step_ms=51.0, pager=self.pager,
+                guard_ms=12.0, init_layer_ms=10.5, init_ar_step_ms=init_ar_ms, pager=self.pager,
             )
 
         self._update_hwm()

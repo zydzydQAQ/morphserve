@@ -16,7 +16,10 @@ from .topology import (
     PcieHalfGroup,
     default_operator_profile,
     default_topology_for,
+    load_topology_json,
     probe_live_topology,
+    resolve_runtime_topology,
+    slice_topology,
 )
 
 
@@ -39,5 +42,8 @@ __all__ = [
     "WorkerState",
     "default_operator_profile",
     "default_topology_for",
+    "load_topology_json",
     "probe_live_topology",
+    "resolve_runtime_topology",
+    "slice_topology",
 ]

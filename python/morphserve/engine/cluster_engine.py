@@ -24,6 +24,7 @@ from morphserve.router import (
     WorkerState,
     default_operator_profile,
     default_topology_for,
+    resolve_runtime_topology,
 )
 
 from .config import EnginePolicyConfig, RunWindowOptions
@@ -380,7 +381,7 @@ class MorphServeClusterEngine:
         topology: ClusterTopologyProfile | None = None,
     ) -> None:
         self.policy, self.model_dir, self.bench_root, self.tmp_root = policy, Path(model_dir), Path(bench_root), Path(tmp_root)
-        self.topo = topology or default_topology_for(int(policy.num_gpus), gpus_per_node=min(8, max(1, int(policy.num_gpus))))
+        self.topo = topology or resolve_runtime_topology(int(policy.num_gpus), gpus_per_node=min(8, max(1, int(policy.num_gpus))))
         self.pacer = HalfNodeH2DPacer(self.topo, max_concurrent_per_half=1) if policy.use_h2d_pacer else None
         self.router = DualPathMorphRouter(self.topo, pacer=self.pacer, cost_model_mode=self.policy.cost_model_mode)
         self.fleet: WorkerFleet = fleet or MpSpawnGpuWorkerFleet(policy, self.model_dir, self.bench_root, topology=self.topo)

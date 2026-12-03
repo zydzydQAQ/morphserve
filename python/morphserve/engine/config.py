@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -221,9 +222,30 @@ class EnginePolicyConfig:
     def from_preset(cls, policy_name: str, num_gpus: int = 8, **overrides: Any) -> "EnginePolicyConfig":
         from morphserve._core import control_rpc
 
-        return cls.from_dict(
+        policy = cls.from_dict(
             control_rpc("policy.from_preset", {"policy_name": str(policy_name), "num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)})
         )
+        return _apply_env_op_profile_slos(policy, overrides)
+
+
+def _apply_env_op_profile_slos(policy: EnginePolicyConfig, explicit_overrides: Mapping[str, Any]) -> EnginePolicyConfig:
+    """Apply `MORPHSERVE_OP_PROFILE_JSON` solo-calibrated SLO anchors symmetrically unless explicitly overridden."""
+    if not os.environ.get("MORPHSERVE_OP_PROFILE_JSON", "").strip():
+        return policy
+    fam = "internvl_u" if policy.model_family == "internvl_u" else "bagel"
+    prof = default_operator_profile()
+    ar_slos = prof.slo_thresholds_ms(k=float(policy.slo_scale_k), model_family=fam)
+    dit_slos = prof.slo_thresholds_ms(k=float(policy.dit_slo_scale_k), model_family=fam)
+    updates: dict[str, Any] = {}
+    if "ar_tpot_slo_ms" not in explicit_overrides:
+        updates["ar_tpot_slo_ms"] = float(ar_slos["ar_tpot_slo_ms"])
+    if "ar_ttft_slo_ms" not in explicit_overrides:
+        updates["ar_ttft_slo_ms"] = float(ar_slos["ar_ttft_slo_ms"])
+    if "dit_512_slo_ms" not in explicit_overrides:
+        updates["dit_512_slo_ms"] = float(dit_slos["dit_512_slo_ms"])
+    if "dit_1024_slo_ms" not in explicit_overrides:
+        updates["dit_1024_slo_ms"] = float(dit_slos["dit_1024_slo_ms"])
+    return replace(policy, **updates) if updates else policy
 
 
 @dataclass(frozen=True)
@@ -270,13 +292,15 @@ class RunWindowOptions:
 def build_ablation_configs(num_gpus: int = 8, **overrides: Any) -> list[tuple[str, EnginePolicyConfig]]:
     from morphserve._core import control_rpc
 
-    return _parse_named_policy_list(control_rpc("policy.ablations", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)}))
+    raw = _parse_named_policy_list(control_rpc("policy.ablations", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)}))
+    return [(name, _apply_env_op_profile_slos(cfg, overrides)) for name, cfg in raw]
 
 
 def build_static_split_configs(num_gpus: int = 8, **overrides: Any) -> list[tuple[str, EnginePolicyConfig]]:
     from morphserve._core import control_rpc
 
-    return _parse_named_policy_list(control_rpc("policy.static_splits", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)}))
+    raw = _parse_named_policy_list(control_rpc("policy.static_splits", {"num_gpus": int(num_gpus), "overrides": _serialize_overrides(overrides)}))
+    return [(name, _apply_env_op_profile_slos(cfg, overrides)) for name, cfg in raw]
 
 
 def bagel_quota_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:

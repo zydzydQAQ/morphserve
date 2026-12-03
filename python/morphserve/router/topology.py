@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from functools import lru_cache
+import json
+import os
 from pathlib import Path
+import statistics
 from typing import Any
 
 
@@ -105,10 +108,37 @@ class OperatorLatencyProfile:
 
 
 @lru_cache(maxsize=1)
-def default_operator_profile() -> OperatorLatencyProfile:
+def _base_cpp_operator_profile() -> OperatorLatencyProfile:
     from morphserve._core import control_rpc
 
     return OperatorLatencyProfile.from_dict(control_rpc("topology.default_op_profile"))
+
+
+@lru_cache(maxsize=8)
+def _load_operator_profile_cached(path_str: str, mtime_ns: int) -> OperatorLatencyProfile:
+    del mtime_ns
+    raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
+    payload = raw.get("operator_profile") if isinstance(raw, Mapping) and isinstance(raw.get("operator_profile"), Mapping) else raw
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"Expected JSON object in MORPHSERVE_OP_PROFILE_JSON={path_str}")
+    base = _base_cpp_operator_profile()
+    int_fields = {"bagel_expert_bytes", "internvlu_expert_bytes"}
+    valid_names = {f.name for f in fields(OperatorLatencyProfile)}
+    overrides: dict[str, Any] = {}
+    for k, v in payload.items():
+        if k in valid_names and v is not None:
+            overrides[k] = int(v) if k in int_fields else float(v)
+    return replace(base, **overrides) if overrides else base
+
+
+def default_operator_profile() -> OperatorLatencyProfile:
+    """Return the active `OperatorLatencyProfile` (respecting optional `MORPHSERVE_OP_PROFILE_JSON`)."""
+    env_path = os.environ.get("MORPHSERVE_OP_PROFILE_JSON", "").strip()
+    if env_path:
+        p = Path(env_path)
+        if p.exists():
+            return _load_operator_profile_cached(str(p.resolve()), int(p.stat().st_mtime_ns))
+    return _base_cpp_operator_profile()
 
 
 @dataclass(frozen=True)
@@ -312,8 +342,137 @@ def _fallback_topology(job0c_fallback: Path | None) -> ClusterTopologyProfile:
     return ClusterTopologyProfile.from_job0c_report(job0c_fallback) if (job0c_fallback and job0c_fallback.exists()) else ClusterTopologyProfile.a100_pcie_8gpu_default()
 
 
+def _derive_p2p_caps(
+    p2p_bw: list[list[float]],
+    half_groups: list[PcieHalfGroup],
+    base_intra_cap: float,
+    base_cross_cap: float,
+) -> tuple[float, float]:
+    """Derive half-node / cross-half P2P caps from measured pair bandwidths (NVLink-aware, PCIe-compatible)."""
+    gpu_to_half = {gid: grp.group_id for grp in half_groups for gid in grp.gpu_ids}
+    intra_vals: list[float] = []
+    cross_vals: list[float] = []
+    n = len(p2p_bw)
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            bw = float(p2p_bw[i][j])
+            if bw <= 0.0:
+                continue
+            if gpu_to_half.get(i, 0) == gpu_to_half.get(j, 0):
+                intra_vals.append(bw)
+            else:
+                cross_vals.append(bw)
+
+    intra_med = float(statistics.median(intra_vals)) if intra_vals else 0.0
+    cross_med = float(statistics.median(cross_vals)) if cross_vals else intra_med
+    is_nvlink = max(intra_med, cross_med) >= 40.0
+    if not is_nvlink:
+        return (
+            round(max(float(base_intra_cap), intra_med), 2),
+            round(max(float(base_cross_cap), cross_med), 2),
+        )
+    half_sizes = [max(1, len(g.gpu_ids)) for g in half_groups] or [max(1, n)]
+    max_half = min(4, max(half_sizes))
+    min_half = min(4, min(half_sizes))
+    intra_cap = round(max(float(base_intra_cap), intra_med * float(max_half)), 2)
+    cross_cap = round(max(float(base_cross_cap), cross_med * float(min_half)), 2)
+    return intra_cap, cross_cap
+
+
+def load_topology_json(path: Path) -> ClusterTopologyProfile:
+    """Load a `ClusterTopologyProfile` from a direct topology JSON or `module2-report.json` (`live_topology`)."""
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if isinstance(raw, Mapping) and isinstance(raw.get("live_topology"), Mapping):
+        raw = raw["live_topology"]
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Expected topology JSON mapping in {path}")
+    return ClusterTopologyProfile.from_dict(raw)
+
+
+def slice_topology(topo: ClusterTopologyProfile, num_gpus: int, gpus_per_node: int = 8) -> ClusterTopologyProfile:
+    """Slice or adapt a probed `ClusterTopologyProfile` to `num_gpus` while preserving measured link caps."""
+    n = max(1, int(num_gpus))
+    if topo.num_gpus == n:
+        return topo
+    if n < topo.num_gpus:
+        p2p_sub = [[float(topo.p2p_bw_gbps[i][j]) for j in range(n)] for i in range(n)]
+        sub_groups: list[PcieHalfGroup] = []
+        for grp in topo.half_groups:
+            kept = tuple(g for g in grp.gpu_ids if g < n)
+            if kept:
+                sub_groups.append(
+                    PcieHalfGroup(
+                        group_id=len(sub_groups),
+                        numa_node=grp.numa_node,
+                        gpu_ids=kept,
+                        aggregate_h2d_gbps=grp.aggregate_h2d_gbps,
+                        solo_h2d_gbps=grp.solo_h2d_gbps,
+                    )
+                )
+        if not sub_groups:
+            sub_groups = [PcieHalfGroup(0, 0, tuple(range(n)), topo.half_groups[0].aggregate_h2d_gbps, topo.half_groups[0].solo_h2d_gbps)]
+        return ClusterTopologyProfile(
+            num_gpus=n,
+            gpu_names=list(topo.gpu_names[:n]) if len(topo.gpu_names) >= n else [topo.gpu_names[0] if topo.gpu_names else "GPU"] * n,
+            half_groups=sub_groups,
+            p2p_bw_gbps=p2p_sub,
+            intra_half_p2p_cap_gbps=topo.intra_half_p2p_cap_gbps,
+            cross_half_p2p_cap_gbps=topo.cross_half_p2p_cap_gbps,
+            inter_node_p2p_cap_gbps=topo.inter_node_p2p_cap_gbps,
+            gpus_per_node=min(n, max(1, int(gpus_per_node))),
+            intra_node_handoff_ms=topo.intra_node_handoff_ms,
+            inter_node_handoff_ms=topo.inter_node_handoff_ms,
+        )
+    intra_vals = [
+        float(topo.p2p_bw_gbps[i][j])
+        for i in range(topo.num_gpus)
+        for j in range(topo.num_gpus)
+        if i != j and topo.same_half(i, j) and float(topo.p2p_bw_gbps[i][j]) > 0.0
+    ]
+    cross_vals = [
+        float(topo.p2p_bw_gbps[i][j])
+        for i in range(topo.num_gpus)
+        for j in range(topo.num_gpus)
+        if i != j and topo.same_node(i, j) and (not topo.same_half(i, j)) and float(topo.p2p_bw_gbps[i][j]) > 0.0
+    ]
+    intra_bw = float(statistics.median(intra_vals)) if intra_vals else float(topo.intra_half_p2p_cap_gbps)
+    socket_bw = float(statistics.median(cross_vals)) if cross_vals else intra_bw
+    grp0 = topo.half_groups[0]
+    derived = ClusterTopologyProfile.from_multinode_measurements(
+        world_size=n,
+        gpus_per_node=min(n, max(1, int(gpus_per_node))),
+        intra_bw=intra_bw,
+        socket_bw=socket_bw,
+        inter_bw=float(topo.inter_node_p2p_cap_gbps),
+        solo_h2d_bw=float(grp0.solo_h2d_gbps),
+        agg_h2d_bw=float(grp0.aggregate_h2d_gbps),
+        gpu_name=topo.gpu_names[0] if topo.gpu_names else "GPU",
+        intra_handoff_ms=float(topo.intra_node_handoff_ms),
+        inter_handoff_ms=float(topo.inter_node_handoff_ms),
+    )
+    derived.intra_half_p2p_cap_gbps = max(derived.intra_half_p2p_cap_gbps, topo.intra_half_p2p_cap_gbps)
+    derived.cross_half_p2p_cap_gbps = max(derived.cross_half_p2p_cap_gbps, topo.cross_half_p2p_cap_gbps)
+    return derived
+
+
+def resolve_runtime_topology(num_gpus: int, gpus_per_node: int = 8) -> ClusterTopologyProfile:
+    """Resolve runtime topology via `MORPHSERVE_TOPOLOGY_JSON`, optional live probe, or calibrated default."""
+    env_path = os.environ.get("MORPHSERVE_TOPOLOGY_JSON", "").strip()
+    if env_path:
+        p = Path(env_path)
+        if p.exists():
+            return slice_topology(load_topology_json(p), num_gpus=num_gpus, gpus_per_node=gpus_per_node)
+    live_flag = os.environ.get("MORPHSERVE_LIVE_TOPO_PROBE", "").strip().lower()
+    if live_flag in ("1", "true", "yes"):
+        p2p_mib = int(os.environ.get("MORPHSERVE_LIVE_TOPO_P2P_MIB", "64") or "64")
+        return slice_topology(probe_live_topology(quick_p2p_mib=max(0, p2p_mib)), num_gpus=num_gpus, gpus_per_node=gpus_per_node)
+    return default_topology_for(num_gpus, gpus_per_node=gpus_per_node)
+
+
 def probe_live_topology(job0c_fallback: Path | None = None, quick_p2p_mib: int = 0) -> ClusterTopologyProfile:
-    """Inspect live CUDA GPUs and PCIe/NUMA grouping cleanly; falls back to calibrated Job-0c defaults."""
+    """Inspect live CUDA GPUs, NUMA grouping, and optional P2P/NVLink bandwidth; falls back to calibrated defaults."""
     try:
         import torch
     except ImportError:
@@ -321,27 +480,34 @@ def probe_live_topology(job0c_fallback: Path | None = None, quick_p2p_mib: int =
     if not torch.cuda.is_available():
         return _fallback_topology(job0c_fallback)
     n = int(torch.cuda.device_count())
+    if n <= 0:
+        return _fallback_topology(job0c_fallback)
     names = [str(torch.cuda.get_device_name(i)) for i in range(n)]
-    if n != 8:
-        topo = default_topology_for(n, gpus_per_node=max(1, n))
-        topo.gpu_names = names
-        return topo
+    base = _fallback_topology(job0c_fallback) if n == 8 else default_topology_for(n, gpus_per_node=max(1, n))
 
     numa_map: dict[int, list[int]] = {}
+    half_split = max(1, (n + 1) // 2)
     for i in range(n):
         props, node = torch.cuda.get_device_properties(i), -1
         bus_id = getattr(props, "pci_bus_id", None)
         if bus_id is not None and hasattr(props, "pci_device_id"):
             node = _read_gpu_numa_node_sysfs(f"{getattr(props, 'pci_domain_id', 0):04x}:{int(bus_id):02x}:{int(props.pci_device_id):02x}.0")
-        numa_map.setdefault(node if node >= 0 else (0 if i < 4 else 1), []).append(i)
+        fallback_node = 0 if (n <= 1 or i < half_split) else 1
+        numa_map.setdefault(node if node >= 0 else fallback_node, []).append(i)
 
-    base = _fallback_topology(job0c_fallback)
-    half_groups = list(base.half_groups) if len(numa_map) < 2 else [
-        PcieHalfGroup(gid, node, tuple(sorted(numa_map[node])), base.half_groups[gid % len(base.half_groups)].aggregate_h2d_gbps, base.half_groups[gid % len(base.half_groups)].solo_h2d_gbps)
+    half_groups = list(base.half_groups) if (n == 8 and len(numa_map) < 2) else [
+        PcieHalfGroup(
+            gid,
+            node,
+            tuple(sorted(numa_map[node])),
+            base.half_groups[gid % len(base.half_groups)].aggregate_h2d_gbps,
+            base.half_groups[gid % len(base.half_groups)].solo_h2d_gbps,
+        )
         for gid, node in enumerate(sorted(numa_map))
     ]
     p2p_bw = [list(row) for row in base.p2p_bw_gbps]
-    if quick_p2p_mib > 0:
+    intra_cap, cross_cap = float(base.intra_half_p2p_cap_gbps), float(base.cross_half_p2p_cap_gbps)
+    if quick_p2p_mib > 0 and n >= 2:
         nbytes = quick_p2p_mib * (1024**2)
         bufs = [torch.empty((nbytes // 2,), dtype=torch.bfloat16, device=f"cuda:{i}") for i in range(n)]
         for i in range(n):
@@ -363,14 +529,15 @@ def probe_live_topology(job0c_fallback: Path | None = None, quick_p2p_mib: int =
                     p2p_bw[i][j] = round((4.0 * nbytes / 1e9) / max(e0.elapsed_time(e1) / 1000.0, 1e-6), 2)
         del bufs
         torch.cuda.empty_cache()
+        intra_cap, cross_cap = _derive_p2p_caps(p2p_bw, half_groups, base.intra_half_p2p_cap_gbps, base.cross_half_p2p_cap_gbps)
 
     return ClusterTopologyProfile(
         num_gpus=n,
         gpu_names=names,
         half_groups=half_groups,
         p2p_bw_gbps=p2p_bw,
-        intra_half_p2p_cap_gbps=base.intra_half_p2p_cap_gbps,
-        cross_half_p2p_cap_gbps=base.cross_half_p2p_cap_gbps,
+        intra_half_p2p_cap_gbps=intra_cap,
+        cross_half_p2p_cap_gbps=cross_cap,
         inter_node_p2p_cap_gbps=base.inter_node_p2p_cap_gbps,
         gpus_per_node=n,
         intra_node_handoff_ms=base.intra_node_handoff_ms,
@@ -391,5 +558,8 @@ __all__ = [
     "PcieHalfGroup",
     "default_operator_profile",
     "default_topology_for",
+    "load_topology_json",
     "probe_live_topology",
+    "resolve_runtime_topology",
+    "slice_topology",
 ]

@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "e1252fc4a5261a0ffb54a803bcacb92eb078b903",
+  "short_commit": "e1252fc",
+  "subject": "fix(osdi27-r1): keep lazy host mirror unmaterialized during scoped VAE unless Arena-2 hits OOM",
+  "built_utc": "2026-12-03T23:56:58+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 323,
+  "bytes": 67960985
+}

@@ -208,6 +208,7 @@ int main(int argc, char** argv) {
     int layer_iters = 20;
     int spike_iters = 10;
     int h2d_iters = 10;
+    std::vector<size_t> sweep_mibs = {2, 32, 64, 128, 256};
     std::string json_out;
 
     for (int i = 1; i < argc; ++i) {
@@ -219,6 +220,14 @@ int main(int argc, char** argv) {
         else if (arg == "--layer-iters" && i + 1 < argc) layer_iters = std::stoi(argv[++i]);
         else if (arg == "--spike-iters" && i + 1 < argc) spike_iters = std::stoi(argv[++i]);
         else if (arg == "--h2d-iters" && i + 1 < argc) h2d_iters = std::stoi(argv[++i]);
+        else if (arg == "--sweep-mibs" && i + 1 < argc) {
+            sweep_mibs.clear();
+            std::stringstream ss(argv[++i]);
+            std::string tok;
+            while (std::getline(ss, tok, ',')) {
+                if (!tok.empty()) sweep_mibs.push_back(std::stoull(tok));
+            }
+        }
         else if (arg == "--json-out" && i + 1 < argc) json_out = argv[++i];
     }
 
@@ -306,10 +315,9 @@ int main(int argc, char** argv) {
         drv.check(drv.cuMemAddressFree(kv_va, min_gran), "single free kv");
         drv.check(drv.cuMemAddressFree(exp_va, min_gran), "single free exp");
 
-        // --- Benchmark 2: Two-Tier Super-Handle Granularity Sweep (2, 32, 64, 128, 256 MiB) ---
+        // --- Benchmark 2: Two-Tier Super-Handle Granularity Sweep ---
         const size_t layer_bytes = layer_mib * (1ULL << 20);
         const size_t spike_bytes = spike_gib * (1ULL << 30);
-        const std::vector<size_t> sweep_mibs = {2, 32, 64, 128, 256};
         std::vector<SweepEntry> sweep_results;
         bool all_patterns_ok = true;
         for (size_t hmib : sweep_mibs) {

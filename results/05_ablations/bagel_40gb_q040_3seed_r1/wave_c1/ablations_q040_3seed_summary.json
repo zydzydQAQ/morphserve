@@ -1,0 +1,394 @@
+{
+  "schema": "morphserve.osdi27.wavec_ablations_3seed.v1",
+  "timestamp_utc": "2026-12-04T09:11:24Z",
+  "num_gpus": 8,
+  "qps": 0.4,
+  "seeds": [
+    2026,
+    2027,
+    2028
+  ],
+  "variants": [
+    "morphserve",
+    "no_m4_preemption",
+    "no_cow_only",
+    "no_ar_coalesce"
+  ],
+  "num_sessions_per_seed": {
+    "2026": 116,
+    "2027": 116,
+    "2028": 116
+  },
+  "summary": {
+    "morphserve": {
+      "ablation_name": "full_morphserve",
+      "n_seeds_completed": 3,
+      "seeds": [
+        2026,
+        2027,
+        2028
+      ],
+      "turn_slo_pct": {
+        "mean": 58.3,
+        "std": 2.879,
+        "values": [
+          56.3,
+          61.6,
+          57.0
+        ]
+      },
+      "session_slo_pct": {
+        "mean": 35.0,
+        "std": 4.33,
+        "values": [
+          32.5,
+          40.0,
+          32.5
+        ]
+      },
+      "ar_ttft_p95_ms": {
+        "mean": 8862.563,
+        "std": 860.494,
+        "values": [
+          8148.69,
+          9818.03,
+          8620.97
+        ]
+      },
+      "dit_turn_p95_ms": {
+        "mean": 120055.387,
+        "std": 23281.937,
+        "values": [
+          108053.46,
+          105223.35,
+          146889.35
+        ]
+      },
+      "active_jct_p95_ms": {
+        "mean": 213564.667,
+        "std": 11859.051,
+        "values": [
+          208915.99,
+          204734.21,
+          227043.8
+        ]
+      },
+      "oom_sessions": {
+        "mean": 0.0,
+        "std": 0.0,
+        "values": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "steady_oom_sessions": {
+        "mean": 0.0,
+        "std": 0.0,
+        "values": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "survival_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "values": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "host_shmem_delta_gib": {
+        "mean": 0.15,
+        "std": 0.0,
+        "values": [
+          0.15,
+          0.15,
+          0.15
+        ]
+      },
+      "error_sessions_total": 0,
+      "exception": null
+    },
+    "no_m4_preemption": {
+      "ablation_name": "no_m4_layer_chunk",
+      "n_seeds_completed": 3,
+      "seeds": [
+        2026,
+        2027,
+        2028
+      ],
+      "turn_slo_pct": {
+        "mean": 40.1,
+        "std": 4.187,
+        "values": [
+          38.2,
+          44.9,
+          37.2
+        ]
+      },
+      "session_slo_pct": {
+        "mean": 17.533,
+        "std": 1.25,
+        "values": [
+          17.5,
+          18.8,
+          16.3
+        ]
+      },
+      "ar_ttft_p95_ms": {
+        "mean": 23446.737,
+        "std": 1798.619,
+        "values": [
+          23516.46,
+          25209.48,
+          21614.27
+        ]
+      },
+      "dit_turn_p95_ms": {
+        "mean": 114444.027,
+        "std": 5559.088,
+        "values": [
+          108849.91,
+          114514.76,
+          119967.41
+        ]
+      },
+      "active_jct_p95_ms": {
+        "mean": 217248.753,
+        "std": 2733.575,
+        "values": [
+          220284.63,
+          216479.16,
+          214982.47
+        ]
+      },
+      "oom_sessions": {
+        "mean": 0.0,
+        "std": 0.0,
+        "values": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "steady_oom_sessions": {
+        "mean": 0.0,
+        "std": 0.0,
+        "values": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "survival_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "values": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "host_shmem_delta_gib": {
+        "mean": 0.15,
+        "std": 0.0,
+        "values": [
+          0.15,
+          0.15,
+          0.15
+        ]
+      },
+      "error_sessions_total": 0,
+      "exception": null
+    },
+    "no_cow_only": {
+      "ablation_name": "no_cow_only",
+      "n_seeds_completed": 3,
+      "seeds": [
+        2026,
+        2027,
+        2028
+      ],
+      "turn_slo_pct": {
+        "mean": 56.967,
+        "std": 4.905,
+        "values": [
+          56.7,
+          52.2,
+          62.0
+        ]
+      },
+      "session_slo_pct": {
+        "mean": 33.367,
+        "std": 4.008,
+        "values": [
+          35.0,
+          28.8,
+          36.3
+        ]
+      },
+      "ar_ttft_p95_ms": {
+        "mean": 6665.623,
+        "std": 1420.595,
+        "values": [
+          7303.85,
+          7655.17,
+          5037.85
+        ]
+      },
+      "dit_turn_p95_ms": {
+        "mean": 147740.713,
+        "std": 15470.8,
+        "values": [
+          162039.2,
+          131317.28,
+          149865.66
+        ]
+      },
+      "active_jct_p95_ms": {
+        "mean": 250703.727,
+        "std": 14601.032,
+        "values": [
+          254713.81,
+          234516.67,
+          262880.7
+        ]
+      },
+      "oom_sessions": {
+        "mean": 7.333,
+        "std": 2.082,
+        "values": [
+          8.0,
+          5.0,
+          9.0
+        ]
+      },
+      "steady_oom_sessions": {
+        "mean": 5.667,
+        "std": 0.577,
+        "values": [
+          6.0,
+          5.0,
+          6.0
+        ]
+      },
+      "survival_pct": {
+        "mean": 92.933,
+        "std": 0.751,
+        "values": [
+          92.5,
+          93.8,
+          92.5
+        ]
+      },
+      "host_shmem_delta_gib": {
+        "mean": 0.15,
+        "std": 0.0,
+        "values": [
+          0.15,
+          0.15,
+          0.15
+        ]
+      },
+      "error_sessions_total": 0,
+      "exception": null
+    },
+    "no_ar_coalesce": {
+      "ablation_name": "no_ar_coalesce",
+      "n_seeds_completed": 3,
+      "seeds": [
+        2026,
+        2027,
+        2028
+      ],
+      "turn_slo_pct": {
+        "mean": 57.233,
+        "std": 3.591,
+        "values": [
+          61.3,
+          55.9,
+          54.5
+        ]
+      },
+      "session_slo_pct": {
+        "mean": 31.3,
+        "std": 4.33,
+        "values": [
+          33.8,
+          33.8,
+          26.3
+        ]
+      },
+      "ar_ttft_p95_ms": {
+        "mean": 8832.95,
+        "std": 2591.837,
+        "values": [
+          6166.4,
+          11342.98,
+          8989.47
+        ]
+      },
+      "dit_turn_p95_ms": {
+        "mean": 134715.06,
+        "std": 21387.32,
+        "values": [
+          143081.92,
+          110409.15,
+          150654.11
+        ]
+      },
+      "active_jct_p95_ms": {
+        "mean": 234192.953,
+        "std": 14211.815,
+        "values": [
+          236866.5,
+          218834.24,
+          246878.12
+        ]
+      },
+      "oom_sessions": {
+        "mean": 0.0,
+        "std": 0.0,
+        "values": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "steady_oom_sessions": {
+        "mean": 0.0,
+        "std": 0.0,
+        "values": [
+          0.0,
+          0.0,
+          0.0
+        ]
+      },
+      "survival_pct": {
+        "mean": 100.0,
+        "std": 0.0,
+        "values": [
+          100.0,
+          100.0,
+          100.0
+        ]
+      },
+      "host_shmem_delta_gib": {
+        "mean": 0.15,
+        "std": 0.0,
+        "values": [
+          0.15,
+          0.15,
+          0.15
+        ]
+      },
+      "error_sessions_total": 0,
+      "exception": null
+    }
+  },
+  "variant_errors": {},
+  "status": "ok"
+}

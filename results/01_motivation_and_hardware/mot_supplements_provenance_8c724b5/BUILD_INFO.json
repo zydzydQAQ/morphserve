@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "8c724b5c75f6477b87cdcb376e8b17026dfe25cf",
+  "short_commit": "8c724b5",
+  "subject": "fix(worker): handle None from reported_pt_free_bytes on unconstrained 40GB runs",
+  "built_utc": "2026-12-04T01:12:23+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 323,
+  "bytes": 67972889
+}

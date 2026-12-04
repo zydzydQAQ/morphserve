@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "b3b0b492770ac4b8352250d3dbc52956f118f31d",
+  "short_commit": "b3b0b49",
+  "subject": "fix(osdi27-r1): pin-first DMA lazy mirror materialization, 1024px lazy headroom guard, and strict Wave-A probe gates",
+  "built_utc": "2026-12-04T00:31:47+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 323,
+  "bytes": 67970253
+}

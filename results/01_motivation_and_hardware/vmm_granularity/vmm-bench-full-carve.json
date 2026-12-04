@@ -1,0 +1,564 @@
+{
+  "status": "ok",
+  "compiled_with_cuda_h": false,
+  "driver_version": 13000,
+  "device_index": 0,
+  "device_name": "NVIDIA A100-PCIE-40GB",
+  "vmm_supported": true,
+  "total_memory_bytes": 42406903808,
+  "residual_memory_delta_bytes": 0,
+  "min_granularity_bytes": 2097152,
+  "recommended_granularity_bytes": 2097152,
+  "single_2mb_remap_us": {
+    "mean": 89.616,
+    "min": 83.185,
+    "p50": 85.422,
+    "p95": 111.403,
+    "p99": 137.521,
+    "max": 161.822
+  },
+  "granularity_sweep": [
+    {
+      "handle_mib": 2,
+      "layer_handles": 256,
+      "spike_handles": 2048,
+      "pool_create_ms": 25.972,
+      "layer_512mib_remap_ms": {
+        "mean": 23.511,
+        "min": 22.797,
+        "p50": 22.924,
+        "p95": 26.327,
+        "p99": 27.617,
+        "max": 27.939
+      },
+      "vae_4gib_acquire_ms": {
+        "mean": 197.31,
+        "min": 192.587,
+        "p50": 197.249,
+        "p95": 201.961,
+        "p99": 202.422,
+        "max": 202.537
+      },
+      "vae_4gib_bulk_unmap_only_ms": {
+        "mean": 76.96,
+        "min": 75.017,
+        "p50": 76.699,
+        "p95": 80.026,
+        "p99": 80.829,
+        "max": 81.03
+      },
+      "vae_4gib_release_and_restore_ms": {
+        "mean": 196.545,
+        "min": 192.544,
+        "p50": 196.681,
+        "p95": 199.85,
+        "p99": 199.875,
+        "max": 199.881
+      },
+      "pattern_verified": true
+    },
+    {
+      "handle_mib": 4,
+      "layer_handles": 128,
+      "spike_handles": 1024,
+      "pool_create_ms": 12.587,
+      "layer_512mib_remap_ms": {
+        "mean": 10.526,
+        "min": 10.471,
+        "p50": 10.512,
+        "p95": 10.605,
+        "p99": 10.691,
+        "max": 10.713
+      },
+      "vae_4gib_acquire_ms": {
+        "mean": 90.221,
+        "min": 86.041,
+        "p50": 90.923,
+        "p95": 94.293,
+        "p99": 94.922,
+        "max": 95.079
+      },
+      "vae_4gib_bulk_unmap_only_ms": {
+        "mean": 34.456,
+        "min": 32.173,
+        "p50": 34.654,
+        "p95": 36.761,
+        "p99": 36.865,
+        "max": 36.89
+      },
+      "vae_4gib_release_and_restore_ms": {
+        "mean": 90.459,
+        "min": 86.046,
+        "p50": 91.22,
+        "p95": 95.429,
+        "p99": 96.693,
+        "max": 97.009
+      },
+      "pattern_verified": true
+    },
+    {
+      "handle_mib": 8,
+      "layer_handles": 64,
+      "spike_handles": 512,
+      "pool_create_ms": 6.112,
+      "layer_512mib_remap_ms": {
+        "mean": 5.232,
+        "min": 5.198,
+        "p50": 5.229,
+        "p95": 5.268,
+        "p99": 5.275,
+        "max": 5.276
+      },
+      "vae_4gib_acquire_ms": {
+        "mean": 42.491,
+        "min": 41.723,
+        "p50": 41.924,
+        "p95": 44.74,
+        "p99": 45.116,
+        "max": 45.21
+      },
+      "vae_4gib_bulk_unmap_only_ms": {
+        "mean": 15.703,
+        "min": 15.536,
+        "p50": 15.622,
+        "p95": 16.035,
+        "p99": 16.129,
+        "max": 16.152
+      },
+      "vae_4gib_release_and_restore_ms": {
+        "mean": 42.166,
+        "min": 41.696,
+        "p50": 41.971,
+        "p95": 42.994,
+        "p99": 43.238,
+        "max": 43.299
+      },
+      "pattern_verified": true
+    },
+    {
+      "handle_mib": 16,
+      "layer_handles": 32,
+      "spike_handles": 256,
+      "pool_create_ms": 3.134,
+      "layer_512mib_remap_ms": {
+        "mean": 2.614,
+        "min": 2.578,
+        "p50": 2.617,
+        "p95": 2.631,
+        "p99": 2.636,
+        "max": 2.637
+      },
+      "vae_4gib_acquire_ms": {
+        "mean": 21.244,
+        "min": 20.823,
+        "p50": 20.904,
+        "p95": 22.812,
+        "p99": 23.985,
+        "max": 24.278
+      },
+      "vae_4gib_bulk_unmap_only_ms": {
+        "mean": 7.823,
+        "min": 7.757,
+        "p50": 7.812,
+        "p95": 7.895,
+        "p99": 7.912,
+        "max": 7.916
+      },
+      "vae_4gib_release_and_restore_ms": {
+        "mean": 20.941,
+        "min": 20.793,
+        "p50": 20.87,
+        "p95": 21.228,
+        "p99": 21.25,
+        "max": 21.255
+      },
+      "pattern_verified": true
+    },
+    {
+      "handle_mib": 32,
+      "layer_handles": 16,
+      "spike_handles": 128,
+      "pool_create_ms": 1.597,
+      "layer_512mib_remap_ms": {
+        "mean": 1.303,
+        "min": 1.284,
+        "p50": 1.297,
+        "p95": 1.334,
+        "p99": 1.334,
+        "max": 1.334
+      },
+      "vae_4gib_acquire_ms": {
+        "mean": 10.609,
+        "min": 10.551,
+        "p50": 10.602,
+        "p95": 10.698,
+        "p99": 10.748,
+        "max": 10.761
+      },
+      "vae_4gib_bulk_unmap_only_ms": {
+        "mean": 3.968,
+        "min": 3.936,
+        "p50": 3.962,
+        "p95": 4.006,
+        "p99": 4.012,
+        "max": 4.014
+      },
+      "vae_4gib_release_and_restore_ms": {
+        "mean": 10.586,
+        "min": 10.512,
+        "p50": 10.574,
+        "p95": 10.665,
+        "p99": 10.673,
+        "max": 10.675
+      },
+      "pattern_verified": true
+    },
+    {
+      "handle_mib": 64,
+      "layer_handles": 8,
+      "spike_handles": 64,
+      "pool_create_ms": 0.833,
+      "layer_512mib_remap_ms": {
+        "mean": 0.661,
+        "min": 0.642,
+        "p50": 0.665,
+        "p95": 0.678,
+        "p99": 0.68,
+        "max": 0.68
+      },
+      "vae_4gib_acquire_ms": {
+        "mean": 5.436,
+        "min": 5.407,
+        "p50": 5.431,
+        "p95": 5.47,
+        "p99": 5.48,
+        "max": 5.482
+      },
+      "vae_4gib_bulk_unmap_only_ms": {
+        "mean": 2.111,
+        "min": 2.011,
+        "p50": 2.019,
+        "p95": 2.529,
+        "p99": 2.852,
+        "max": 2.933
+      },
+      "vae_4gib_release_and_restore_ms": {
+        "mean": 5.682,
+        "min": 5.412,
+        "p50": 5.442,
+        "p95": 6.776,
+        "p99": 7.629,
+        "max": 7.842
+      },
+      "pattern_verified": true
+    },
+    {
+      "handle_mib": 128,
+      "layer_handles": 4,
+      "spike_handles": 32,
+      "pool_create_ms": 0.421,
+      "layer_512mib_remap_ms": {
+        "mean": 1.514,
+        "min": 0.335,
+        "p50": 0.36,
+        "p95": 4.237,
+        "p99": 4.244,
+        "max": 4.245
+      },
+      "vae_4gib_acquire_ms": {
+        "mean": 2.818,
+        "min": 2.789,
+        "p50": 2.821,
+        "p95": 2.845,
+        "p99": 2.848,
+        "max": 2.849
+      },
+      "vae_4gib_bulk_unmap_only_ms": {
+        "mean": 1.048,
+        "min": 1.036,
+        "p50": 1.048,
+        "p95": 1.064,
+        "p99": 1.07,
+        "max": 1.072
+      },
+      "vae_4gib_release_and_restore_ms": {
+        "mean": 2.832,
+        "min": 2.815,
+        "p50": 2.833,
+        "p95": 2.841,
+        "p99": 2.843,
+        "max": 2.843
+      },
+      "pattern_verified": true
+    },
+    {
+      "handle_mib": 256,
+      "layer_handles": 2,
+      "spike_handles": 16,
+      "pool_create_ms": 0.253,
+      "layer_512mib_remap_ms": {
+        "mean": 2.022,
+        "min": 0.196,
+        "p50": 2.118,
+        "p95": 2.119,
+        "p99": 2.119,
+        "max": 2.119
+      },
+      "vae_4gib_acquire_ms": {
+        "mean": 1.534,
+        "min": 1.506,
+        "p50": 1.536,
+        "p95": 1.558,
+        "p99": 1.56,
+        "max": 1.56
+      },
+      "vae_4gib_bulk_unmap_only_ms": {
+        "mean": 0.562,
+        "min": 0.545,
+        "p50": 0.563,
+        "p95": 0.578,
+        "p99": 0.579,
+        "max": 0.579
+      },
+      "vae_4gib_release_and_restore_ms": {
+        "mean": 1.533,
+        "min": 1.514,
+        "p50": 1.536,
+        "p95": 1.554,
+        "p99": 1.555,
+        "max": 1.555
+      },
+      "pattern_verified": true
+    }
+  ],
+  "h2d_super_handle_mib": 128,
+  "h2d_stream_mib": 512,
+  "h2d_stream_gbps": {
+    "mean": 10.842,
+    "min": 10.701,
+    "p50": 10.859,
+    "p95": 10.962,
+    "p99": 10.966,
+    "max": 10.967
+  },
+  "h2d_super_remap_ms": {
+    "mean": 0.421,
+    "min": 0.389,
+    "p50": 0.405,
+    "p95": 0.486,
+    "p99": 0.494,
+    "max": 0.496
+  },
+  "h2d_remap_plus_copy_ms": {
+    "mean": 49.961,
+    "min": 49.422,
+    "p50": 49.892,
+    "p95": 50.496,
+    "p99": 50.56,
+    "max": 50.576
+  },
+  "h2d_bit_exact": true,
+  "carve_bundle_stability": {
+    "schema": "morphserve.motivation.vmm_carve_bundle_stability.v1",
+    "status": "ok",
+    "passed": true,
+    "device_name": "NVIDIA A100-PCIE-40GB",
+    "total_memory_bytes": 42406903808,
+    "residual_memory_delta_bytes": -2097152,
+    "native_64mib_transient": {
+      "64mib": {
+        "acquire_ms": {
+          "count": 20,
+          "mean": 0.258,
+          "std": 0.291,
+          "cv_pct": 112.55,
+          "min": 0.124,
+          "p50": 0.135,
+          "p95": 0.957,
+          "p99": 0.958,
+          "max": 0.958
+        },
+        "release_unmap_ms": {
+          "count": 20,
+          "mean": 0.089,
+          "std": 0.014,
+          "cv_pct": 15.39,
+          "min": 0.077,
+          "p50": 0.081,
+          "p95": 0.114,
+          "p99": 0.118,
+          "max": 0.118
+        },
+        "fine_to_super_bundles_total": 0,
+        "overflow_creates": 0
+      },
+      "1024mib": {
+        "acquire_ms": {
+          "count": 20,
+          "mean": 0.962,
+          "std": 0.009,
+          "cv_pct": 0.92,
+          "min": 0.945,
+          "p50": 0.961,
+          "p95": 0.977,
+          "p99": 0.981,
+          "max": 0.982
+        },
+        "release_unmap_ms": {
+          "count": 20,
+          "mean": 0.62,
+          "std": 0.017,
+          "cv_pct": 2.75,
+          "min": 0.593,
+          "p50": 0.628,
+          "p95": 0.637,
+          "p99": 0.642,
+          "max": 0.643
+        },
+        "fine_to_super_bundles_total": 0,
+        "overflow_creates": 0
+      },
+      "4096mib": {
+        "acquire_ms": {
+          "count": 20,
+          "mean": 3.622,
+          "std": 0.021,
+          "cv_pct": 0.59,
+          "min": 3.59,
+          "p50": 3.622,
+          "p95": 3.646,
+          "p99": 3.682,
+          "max": 3.691
+        },
+        "release_unmap_ms": {
+          "count": 20,
+          "mean": 2.292,
+          "std": 0.018,
+          "cv_pct": 0.8,
+          "min": 2.255,
+          "p50": 2.288,
+          "p95": 2.318,
+          "p99": 2.323,
+          "max": 2.324
+        },
+        "fine_to_super_bundles_total": 0,
+        "overflow_creates": 0
+      }
+    },
+    "carve_64mib_to_32x2mib": {
+      "carves_triggered": 20,
+      "free_super_after_carve": 0,
+      "free_fine_after_kv_release": 672,
+      "latency_ms": {
+        "count": 20,
+        "mean": 9.683,
+        "std": 11.495,
+        "cv_pct": 118.71,
+        "min": 3.92,
+        "p50": 3.951,
+        "p95": 33.946,
+        "p99": 33.962,
+        "max": 33.966
+      }
+    },
+    "bundled_32x2mib_transient": {
+      "64mib": {
+        "acquire_ms": {
+          "count": 20,
+          "mean": 1.722,
+          "std": 0.025,
+          "cv_pct": 1.46,
+          "min": 1.676,
+          "p50": 1.72,
+          "p95": 1.753,
+          "p99": 1.766,
+          "max": 1.77
+        },
+        "release_unmap_ms": {
+          "count": 20,
+          "mean": 1.068,
+          "std": 0.023,
+          "cv_pct": 2.13,
+          "min": 1.029,
+          "p50": 1.076,
+          "p95": 1.095,
+          "p99": 1.101,
+          "max": 1.102
+        },
+        "fine_to_super_bundles_delta": 23,
+        "overflow_creates": 0
+      },
+      "1024mib": {
+        "acquire_ms": {
+          "count": 20,
+          "mean": 25.883,
+          "std": 0.348,
+          "cv_pct": 1.35,
+          "min": 25.453,
+          "p50": 25.85,
+          "p95": 26.249,
+          "p99": 26.964,
+          "max": 27.143
+        },
+        "release_unmap_ms": {
+          "count": 20,
+          "mean": 15.752,
+          "std": 1.246,
+          "cv_pct": 7.91,
+          "min": 15.253,
+          "p50": 15.521,
+          "p95": 16.022,
+          "p99": 20.125,
+          "max": 21.151
+        },
+        "fine_to_super_bundles_delta": 368,
+        "overflow_creates": 0
+      }
+    },
+    "churn_500_cycles": {
+      "cycles": 500,
+      "kv_512mib_alloc_ms": {
+        "count": 500,
+        "mean": 14.053,
+        "std": 1.396,
+        "cv_pct": 9.94,
+        "min": 12.923,
+        "p50": 13.875,
+        "p95": 14.315,
+        "p99": 18.696,
+        "max": 38.883
+      },
+      "transient_1024mib_early50_ms": {
+        "count": 50,
+        "mean": 1.008,
+        "std": 0.032,
+        "cv_pct": 3.16,
+        "min": 0.97,
+        "p50": 0.998,
+        "p95": 1.058,
+        "p99": 1.089,
+        "max": 1.109
+      },
+      "transient_1024mib_late50_ms": {
+        "count": 50,
+        "mean": 1.089,
+        "std": 0.094,
+        "cv_pct": 8.64,
+        "min": 1.046,
+        "p50": 1.066,
+        "p95": 1.15,
+        "p99": 1.517,
+        "max": 1.665
+      },
+      "late_vs_early_p50_ratio": 1.068,
+      "carves_first_50": 4,
+      "carves_total": 4,
+      "carves_after_warmup_50": 0,
+      "bundles_first_50": 0,
+      "bundles_total": 0,
+      "overflow_creates": 0,
+      "super_handles_remaining": 28,
+      "fine_pages_remaining": 256
+    }
+  }
+}

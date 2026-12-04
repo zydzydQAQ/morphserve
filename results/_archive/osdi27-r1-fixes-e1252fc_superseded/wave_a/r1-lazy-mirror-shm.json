@@ -1,0 +1,32 @@
+{
+  "schema": "morphserve.r1_fixes.lazy_mirror_shm.v1",
+  "status": "ok",
+  "passed": true,
+  "should_use_lazy_host_mirror_1gpu": true,
+  "should_use_lazy_host_mirror_8gpu": true,
+  "memory_plan_lazy_host_mirror": true,
+  "mirror_is_none_after_bind": true,
+  "mirror_is_none_after_infer": true,
+  "alpha_after_bind": 1.0,
+  "lazy_dit_loaded_layers": 0,
+  "lazy_ar_tokens": 8,
+  "shm_before_gib": 0.0059,
+  "shm_delta_after_bind_gib": 0.0183,
+  "shm_delta_after_infer_gib": 0.0183,
+  "on_demand_materialize_ms": 17280.98,
+  "mirror_present_after_evict": true,
+  "materialized_mirror_nbytes_gib": 12.25,
+  "shm_delta_after_materialize_gib": 12.2683,
+  "shm_delta_after_close_gib": 0.0183,
+  "alpha_after_evict": 0.5,
+  "reload_loaded_layers": 14,
+  "reload_exactness": {
+    "shape_match": true,
+    "max_abs_diff": 0,
+    "ssim": 1.0,
+    "sha256_ref": "debe0ad74393e8af8ab41ea1c0bb11137e31c53d1fe6b207e2ebe50fb67cde05",
+    "sha256_morphed": "debe0ad74393e8af8ab41ea1c0bb11137e31c53d1fe6b207e2ebe50fb67cde05",
+    "sha256_match": true
+  },
+  "bind_info_reserved_mib": 28276.0
+}

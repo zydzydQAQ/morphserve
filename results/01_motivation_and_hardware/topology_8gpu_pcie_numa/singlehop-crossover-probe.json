@@ -1,0 +1,2012 @@
+{
+  "schema": "morphserve.motivation.singlehop_crossover_8gpu.v1",
+  "status": "ok",
+  "gamma": 1.0,
+  "world_size": 8,
+  "device_name": "NVIDIA A100-PCIE-40GB",
+  "warmup": 3,
+  "iters": 10,
+  "regimes": {
+    "solo_1pair_intra_half": {
+      "pairs": [
+        [
+          0,
+          1
+        ]
+      ],
+      "payloads": [
+        {
+          "payload_key": "internvl_u_bridge_0p44mib",
+          "payload_label": "InternVL-U Bridge (0.44 MiB)",
+          "payload_bytes": 461376,
+          "payload_mib": 0.44,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 0.217,
+          "single_hop_max_pair_p50_ms": 0.217,
+          "per_link_gbps": 2.126,
+          "aggregate_gbps": 2.126,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.172,
+                "std": 0.01,
+                "cv_pct": 5.63,
+                "min": 0.163,
+                "p50": 0.166,
+                "p95": 0.189,
+                "p99": 0.191,
+                "max": 0.191
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.218,
+                "std": 0.012,
+                "cv_pct": 5.52,
+                "min": 0.194,
+                "p50": 0.217,
+                "p95": 0.235,
+                "p99": 0.238,
+                "max": 0.239
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t0_kv_4p92mib",
+          "payload_label": "BAGEL Turn-0 KV (4.92 MiB)",
+          "payload_bytes": 5158992,
+          "payload_mib": 4.92,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 0.716,
+          "single_hop_max_pair_p50_ms": 0.716,
+          "per_link_gbps": 7.205,
+          "aggregate_gbps": 7.205,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.594,
+                "std": 0.009,
+                "cv_pct": 1.48,
+                "min": 0.581,
+                "p50": 0.592,
+                "p95": 0.609,
+                "p99": 0.614,
+                "max": 0.615
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.706,
+                "std": 0.029,
+                "cv_pct": 4.12,
+                "min": 0.645,
+                "p50": 0.716,
+                "p95": 0.738,
+                "p99": 0.745,
+                "max": 0.746
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_cow_978mib",
+          "payload_label": "BAGEL Turn-3 CoW KV (978 MiB)",
+          "payload_bytes": 1025422960,
+          "payload_mib": 977.92,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 96.345,
+          "single_hop_max_pair_p50_ms": 96.345,
+          "per_link_gbps": 10.643,
+          "aggregate_gbps": 10.643,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 96.265,
+                "std": 0.104,
+                "cv_pct": 0.11,
+                "min": 96.141,
+                "p50": 96.259,
+                "p95": 96.432,
+                "p99": 96.492,
+                "max": 96.507
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 96.348,
+                "std": 0.094,
+                "cv_pct": 0.1,
+                "min": 96.201,
+                "p50": 96.345,
+                "p95": 96.475,
+                "p99": 96.492,
+                "max": 96.496
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_24k_1303mib",
+          "payload_label": "BAGEL Turn-3 24K KV (1,303 MiB)",
+          "payload_bytes": 1366053520,
+          "payload_mib": 1302.77,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 128.234,
+          "single_hop_max_pair_p50_ms": 128.234,
+          "per_link_gbps": 10.653,
+          "aggregate_gbps": 10.653,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 128.164,
+                "std": 0.173,
+                "cv_pct": 0.13,
+                "min": 127.901,
+                "p50": 128.142,
+                "p95": 128.408,
+                "p99": 128.428,
+                "max": 128.433
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 128.232,
+                "std": 0.16,
+                "cv_pct": 0.12,
+                "min": 127.995,
+                "p50": 128.234,
+                "p95": 128.481,
+                "p99": 128.521,
+                "max": 128.531
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_nocow_1954mib",
+          "payload_label": "BAGEL Turn-3 Unshared KV (1,954 MiB)",
+          "payload_bytes": 2048445648,
+          "payload_mib": 1953.55,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 192.276,
+          "single_hop_max_pair_p50_ms": 192.276,
+          "per_link_gbps": 10.654,
+          "aggregate_gbps": 10.654,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 192.205,
+                "std": 0.152,
+                "cv_pct": 0.08,
+                "min": 191.906,
+                "p50": 192.205,
+                "p95": 192.416,
+                "p99": 192.418,
+                "max": 192.418
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 192.328,
+                "std": 0.155,
+                "cv_pct": 0.08,
+                "min": 192.071,
+                "p50": 192.276,
+                "p95": 192.561,
+                "p99": 192.563,
+                "max": 192.564
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "solo_1pair_cross_socket": {
+      "pairs": [
+        [
+          0,
+          4
+        ]
+      ],
+      "payloads": [
+        {
+          "payload_key": "internvl_u_bridge_0p44mib",
+          "payload_label": "InternVL-U Bridge (0.44 MiB)",
+          "payload_bytes": 461376,
+          "payload_mib": 0.44,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 0.229,
+          "single_hop_max_pair_p50_ms": 0.229,
+          "per_link_gbps": 2.015,
+          "aggregate_gbps": 2.015,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.165,
+                "std": 0.024,
+                "cv_pct": 14.25,
+                "min": 0.145,
+                "p50": 0.154,
+                "p95": 0.208,
+                "p99": 0.216,
+                "max": 0.218
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.243,
+                "std": 0.025,
+                "cv_pct": 10.14,
+                "min": 0.22,
+                "p50": 0.229,
+                "p95": 0.284,
+                "p99": 0.285,
+                "max": 0.286
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t0_kv_4p92mib",
+          "payload_label": "BAGEL Turn-0 KV (4.92 MiB)",
+          "payload_bytes": 5158992,
+          "payload_mib": 4.92,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 0.672,
+          "single_hop_max_pair_p50_ms": 0.672,
+          "per_link_gbps": 7.677,
+          "aggregate_gbps": 7.677,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.529,
+                "std": 0.004,
+                "cv_pct": 0.8,
+                "min": 0.521,
+                "p50": 0.529,
+                "p95": 0.535,
+                "p99": 0.536,
+                "max": 0.537
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.673,
+                "std": 0.013,
+                "cv_pct": 1.93,
+                "min": 0.653,
+                "p50": 0.672,
+                "p95": 0.691,
+                "p99": 0.691,
+                "max": 0.691
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_cow_978mib",
+          "payload_label": "BAGEL Turn-3 CoW KV (978 MiB)",
+          "payload_bytes": 1025422960,
+          "payload_mib": 977.92,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 90.203,
+          "single_hop_max_pair_p50_ms": 90.203,
+          "per_link_gbps": 11.368,
+          "aggregate_gbps": 11.368,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 90.099,
+                "std": 0.26,
+                "cv_pct": 0.29,
+                "min": 89.728,
+                "p50": 90.134,
+                "p95": 90.471,
+                "p99": 90.517,
+                "max": 90.528
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 90.215,
+                "std": 0.273,
+                "cv_pct": 0.3,
+                "min": 89.848,
+                "p50": 90.203,
+                "p95": 90.642,
+                "p99": 90.748,
+                "max": 90.774
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_24k_1303mib",
+          "payload_label": "BAGEL Turn-3 24K KV (1,303 MiB)",
+          "payload_bytes": 1366053520,
+          "payload_mib": 1302.77,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 119.516,
+          "single_hop_max_pair_p50_ms": 119.516,
+          "per_link_gbps": 11.43,
+          "aggregate_gbps": 11.43,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 119.431,
+                "std": 0.265,
+                "cv_pct": 0.22,
+                "min": 119.015,
+                "p50": 119.435,
+                "p95": 119.784,
+                "p99": 119.799,
+                "max": 119.803
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 119.507,
+                "std": 0.24,
+                "cv_pct": 0.2,
+                "min": 119.145,
+                "p50": 119.516,
+                "p95": 119.839,
+                "p99": 119.846,
+                "max": 119.848
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_nocow_1954mib",
+          "payload_label": "BAGEL Turn-3 Unshared KV (1,954 MiB)",
+          "payload_bytes": 2048445648,
+          "payload_mib": 1953.55,
+          "num_pairs": 1,
+          "single_hop_p50_ms": 179.0,
+          "single_hop_max_pair_p50_ms": 179.0,
+          "per_link_gbps": 11.444,
+          "aggregate_gbps": 11.444,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 178.827,
+                "std": 0.48,
+                "cv_pct": 0.27,
+                "min": 178.174,
+                "p50": 178.937,
+                "p95": 179.469,
+                "p99": 179.477,
+                "max": 179.478
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 178.883,
+                "std": 0.439,
+                "cv_pct": 0.25,
+                "min": 178.314,
+                "p50": 179.0,
+                "p95": 179.427,
+                "p99": 179.505,
+                "max": 179.525
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "contended_4pair_intra_half": {
+      "pairs": [
+        [
+          0,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          4,
+          5
+        ],
+        [
+          6,
+          7
+        ]
+      ],
+      "payloads": [
+        {
+          "payload_key": "internvl_u_bridge_0p44mib",
+          "payload_label": "InternVL-U Bridge (0.44 MiB)",
+          "payload_bytes": 461376,
+          "payload_mib": 0.44,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 0.281,
+          "single_hop_max_pair_p50_ms": 0.292,
+          "per_link_gbps": 1.642,
+          "aggregate_gbps": 6.568,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.199,
+                "std": 0.019,
+                "cv_pct": 9.65,
+                "min": 0.169,
+                "p50": 0.195,
+                "p95": 0.226,
+                "p99": 0.229,
+                "max": 0.229
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.284,
+                "std": 0.028,
+                "cv_pct": 9.68,
+                "min": 0.248,
+                "p50": 0.285,
+                "p95": 0.329,
+                "p99": 0.332,
+                "max": 0.332
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.206,
+                "std": 0.016,
+                "cv_pct": 7.71,
+                "min": 0.181,
+                "p50": 0.207,
+                "p95": 0.228,
+                "p99": 0.231,
+                "max": 0.232
+              }
+            },
+            {
+              "rank": 3,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.301,
+                "std": 0.031,
+                "cv_pct": 10.25,
+                "min": 0.265,
+                "p50": 0.292,
+                "p95": 0.351,
+                "p99": 0.367,
+                "max": 0.371
+              }
+            },
+            {
+              "rank": 4,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.173,
+                "std": 0.018,
+                "cv_pct": 10.67,
+                "min": 0.149,
+                "p50": 0.173,
+                "p95": 0.2,
+                "p99": 0.209,
+                "max": 0.211
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.264,
+                "std": 0.016,
+                "cv_pct": 6.17,
+                "min": 0.244,
+                "p50": 0.261,
+                "p95": 0.29,
+                "p99": 0.293,
+                "max": 0.293
+              }
+            },
+            {
+              "rank": 6,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.186,
+                "std": 0.016,
+                "cv_pct": 8.75,
+                "min": 0.17,
+                "p50": 0.181,
+                "p95": 0.209,
+                "p99": 0.214,
+                "max": 0.215
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.272,
+                "std": 0.024,
+                "cv_pct": 8.76,
+                "min": 0.234,
+                "p50": 0.277,
+                "p95": 0.308,
+                "p99": 0.319,
+                "max": 0.322
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t0_kv_4p92mib",
+          "payload_label": "BAGEL Turn-0 KV (4.92 MiB)",
+          "payload_bytes": 5158992,
+          "payload_mib": 4.92,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 1.145,
+          "single_hop_max_pair_p50_ms": 1.163,
+          "per_link_gbps": 4.506,
+          "aggregate_gbps": 18.024,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.01,
+                "std": 0.036,
+                "cv_pct": 3.54,
+                "min": 0.963,
+                "p50": 0.996,
+                "p95": 1.073,
+                "p99": 1.073,
+                "max": 1.073
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.154,
+                "std": 0.071,
+                "cv_pct": 6.19,
+                "min": 1.087,
+                "p50": 1.138,
+                "p95": 1.278,
+                "p99": 1.321,
+                "max": 1.332
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.041,
+                "std": 0.031,
+                "cv_pct": 2.98,
+                "min": 0.959,
+                "p50": 1.046,
+                "p95": 1.071,
+                "p99": 1.076,
+                "max": 1.078
+              }
+            },
+            {
+              "rank": 3,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.131,
+                "std": 0.05,
+                "cv_pct": 4.47,
+                "min": 1.01,
+                "p50": 1.138,
+                "p95": 1.197,
+                "p99": 1.205,
+                "max": 1.208
+              }
+            },
+            {
+              "rank": 4,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.028,
+                "std": 0.025,
+                "cv_pct": 2.42,
+                "min": 0.994,
+                "p50": 1.024,
+                "p95": 1.069,
+                "p99": 1.074,
+                "max": 1.075
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.149,
+                "std": 0.04,
+                "cv_pct": 3.47,
+                "min": 1.075,
+                "p50": 1.153,
+                "p95": 1.195,
+                "p99": 1.198,
+                "max": 1.199
+              }
+            },
+            {
+              "rank": 6,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.05,
+                "std": 0.012,
+                "cv_pct": 1.13,
+                "min": 1.027,
+                "p50": 1.053,
+                "p95": 1.065,
+                "p99": 1.067,
+                "max": 1.068
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.162,
+                "std": 0.034,
+                "cv_pct": 2.96,
+                "min": 1.102,
+                "p50": 1.163,
+                "p95": 1.215,
+                "p99": 1.223,
+                "max": 1.226
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_cow_978mib",
+          "payload_label": "BAGEL Turn-3 CoW KV (978 MiB)",
+          "payload_bytes": 1025422960,
+          "payload_mib": 977.92,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 185.212,
+          "single_hop_max_pair_p50_ms": 185.567,
+          "per_link_gbps": 5.536,
+          "aggregate_gbps": 22.144,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 184.676,
+                "std": 0.137,
+                "cv_pct": 0.07,
+                "min": 184.448,
+                "p50": 184.694,
+                "p95": 184.842,
+                "p99": 184.842,
+                "max": 184.842
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 184.836,
+                "std": 0.125,
+                "cv_pct": 0.07,
+                "min": 184.636,
+                "p50": 184.861,
+                "p95": 184.995,
+                "p99": 185.009,
+                "max": 185.013
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 184.891,
+                "std": 0.058,
+                "cv_pct": 0.03,
+                "min": 184.775,
+                "p50": 184.892,
+                "p95": 184.968,
+                "p99": 184.969,
+                "max": 184.969
+              }
+            },
+            {
+              "rank": 3,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 185.01,
+                "std": 0.06,
+                "cv_pct": 0.03,
+                "min": 184.911,
+                "p50": 184.997,
+                "p95": 185.092,
+                "p99": 185.108,
+                "max": 185.112
+              }
+            },
+            {
+              "rank": 4,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 185.278,
+                "std": 0.159,
+                "cv_pct": 0.09,
+                "min": 184.95,
+                "p50": 185.235,
+                "p95": 185.487,
+                "p99": 185.5,
+                "max": 185.503
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 185.471,
+                "std": 0.198,
+                "cv_pct": 0.11,
+                "min": 185.113,
+                "p50": 185.426,
+                "p95": 185.776,
+                "p99": 185.872,
+                "max": 185.896
+              }
+            },
+            {
+              "rank": 6,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 185.482,
+                "std": 0.117,
+                "cv_pct": 0.06,
+                "min": 185.338,
+                "p50": 185.465,
+                "p95": 185.661,
+                "p99": 185.701,
+                "max": 185.711
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 185.586,
+                "std": 0.059,
+                "cv_pct": 0.03,
+                "min": 185.506,
+                "p50": 185.567,
+                "p95": 185.662,
+                "p99": 185.672,
+                "max": 185.675
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_24k_1303mib",
+          "payload_label": "BAGEL Turn-3 24K KV (1,303 MiB)",
+          "payload_bytes": 1366053520,
+          "payload_mib": 1302.77,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 246.684,
+          "single_hop_max_pair_p50_ms": 247.134,
+          "per_link_gbps": 5.538,
+          "aggregate_gbps": 22.152,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 245.968,
+                "std": 0.166,
+                "cv_pct": 0.07,
+                "min": 245.669,
+                "p50": 245.948,
+                "p95": 246.178,
+                "p99": 246.178,
+                "max": 246.179
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 246.097,
+                "std": 0.185,
+                "cv_pct": 0.08,
+                "min": 245.837,
+                "p50": 246.047,
+                "p95": 246.346,
+                "p99": 246.352,
+                "max": 246.354
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 246.204,
+                "std": 0.116,
+                "cv_pct": 0.05,
+                "min": 245.985,
+                "p50": 246.187,
+                "p95": 246.377,
+                "p99": 246.402,
+                "max": 246.408
+              }
+            },
+            {
+              "rank": 3,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 246.344,
+                "std": 0.078,
+                "cv_pct": 0.03,
+                "min": 246.247,
+                "p50": 246.323,
+                "p95": 246.475,
+                "p99": 246.486,
+                "max": 246.489
+              }
+            },
+            {
+              "rank": 4,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 246.859,
+                "std": 0.116,
+                "cv_pct": 0.05,
+                "min": 246.708,
+                "p50": 246.834,
+                "p95": 247.032,
+                "p99": 247.039,
+                "max": 247.04
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 247.066,
+                "std": 0.11,
+                "cv_pct": 0.04,
+                "min": 246.871,
+                "p50": 247.045,
+                "p95": 247.23,
+                "p99": 247.253,
+                "max": 247.259
+              }
+            },
+            {
+              "rank": 6,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 247.007,
+                "std": 0.087,
+                "cv_pct": 0.04,
+                "min": 246.824,
+                "p50": 247.013,
+                "p95": 247.124,
+                "p99": 247.153,
+                "max": 247.16
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 247.12,
+                "std": 0.092,
+                "cv_pct": 0.04,
+                "min": 246.937,
+                "p50": 247.134,
+                "p95": 247.243,
+                "p99": 247.273,
+                "max": 247.281
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_nocow_1954mib",
+          "payload_label": "BAGEL Turn-3 Unshared KV (1,954 MiB)",
+          "payload_bytes": 2048445648,
+          "payload_mib": 1953.55,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 369.755,
+          "single_hop_max_pair_p50_ms": 370.308,
+          "per_link_gbps": 5.54,
+          "aggregate_gbps": 22.16,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 368.743,
+                "std": 0.214,
+                "cv_pct": 0.06,
+                "min": 368.437,
+                "p50": 368.72,
+                "p95": 369.101,
+                "p99": 369.208,
+                "max": 369.235
+              }
+            },
+            {
+              "rank": 1,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 368.834,
+                "std": 0.181,
+                "cv_pct": 0.05,
+                "min": 368.551,
+                "p50": 368.818,
+                "p95": 369.114,
+                "p99": 369.171,
+                "max": 369.186
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 369.187,
+                "std": 0.119,
+                "cv_pct": 0.03,
+                "min": 368.953,
+                "p50": 369.177,
+                "p95": 369.366,
+                "p99": 369.372,
+                "max": 369.374
+              }
+            },
+            {
+              "rank": 3,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 369.29,
+                "std": 0.078,
+                "cv_pct": 0.02,
+                "min": 369.185,
+                "p50": 369.282,
+                "p95": 369.42,
+                "p99": 369.47,
+                "max": 369.483
+              }
+            },
+            {
+              "rank": 4,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 369.843,
+                "std": 0.25,
+                "cv_pct": 0.07,
+                "min": 369.476,
+                "p50": 369.871,
+                "p95": 370.153,
+                "p99": 370.171,
+                "max": 370.176
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 370.086,
+                "std": 0.26,
+                "cv_pct": 0.07,
+                "min": 369.704,
+                "p50": 370.229,
+                "p95": 370.35,
+                "p99": 370.35,
+                "max": 370.35
+              }
+            },
+            {
+              "rank": 6,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 370.18,
+                "std": 0.099,
+                "cv_pct": 0.03,
+                "min": 370.016,
+                "p50": 370.188,
+                "p95": 370.305,
+                "p99": 370.318,
+                "max": 370.321
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 370.302,
+                "std": 0.106,
+                "cv_pct": 0.03,
+                "min": 370.136,
+                "p50": 370.308,
+                "p95": 370.445,
+                "p99": 370.468,
+                "max": 370.473
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "contended_4pair_cross_socket": {
+      "pairs": [
+        [
+          0,
+          4
+        ],
+        [
+          1,
+          5
+        ],
+        [
+          2,
+          6
+        ],
+        [
+          3,
+          7
+        ]
+      ],
+      "payloads": [
+        {
+          "payload_key": "internvl_u_bridge_0p44mib",
+          "payload_label": "InternVL-U Bridge (0.44 MiB)",
+          "payload_bytes": 461376,
+          "payload_mib": 0.44,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 0.316,
+          "single_hop_max_pair_p50_ms": 0.328,
+          "per_link_gbps": 1.46,
+          "aggregate_gbps": 5.84,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.216,
+                "std": 0.016,
+                "cv_pct": 7.24,
+                "min": 0.192,
+                "p50": 0.219,
+                "p95": 0.238,
+                "p99": 0.239,
+                "max": 0.239
+              }
+            },
+            {
+              "rank": 1,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.232,
+                "std": 0.012,
+                "cv_pct": 5.05,
+                "min": 0.216,
+                "p50": 0.234,
+                "p95": 0.249,
+                "p99": 0.249,
+                "max": 0.249
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.233,
+                "std": 0.018,
+                "cv_pct": 7.91,
+                "min": 0.183,
+                "p50": 0.237,
+                "p95": 0.251,
+                "p99": 0.252,
+                "max": 0.252
+              }
+            },
+            {
+              "rank": 3,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.226,
+                "std": 0.01,
+                "cv_pct": 4.4,
+                "min": 0.211,
+                "p50": 0.227,
+                "p95": 0.243,
+                "p99": 0.244,
+                "max": 0.245
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.29,
+                "std": 0.022,
+                "cv_pct": 7.54,
+                "min": 0.238,
+                "p50": 0.297,
+                "p95": 0.313,
+                "p99": 0.315,
+                "max": 0.316
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.327,
+                "std": 0.011,
+                "cv_pct": 3.39,
+                "min": 0.305,
+                "p50": 0.328,
+                "p95": 0.341,
+                "p99": 0.343,
+                "max": 0.344
+              }
+            },
+            {
+              "rank": 6,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.308,
+                "std": 0.033,
+                "cv_pct": 10.75,
+                "min": 0.218,
+                "p50": 0.313,
+                "p95": 0.339,
+                "p99": 0.344,
+                "max": 0.345
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 0.32,
+                "std": 0.016,
+                "cv_pct": 5.08,
+                "min": 0.29,
+                "p50": 0.318,
+                "p95": 0.343,
+                "p99": 0.348,
+                "max": 0.35
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t0_kv_4p92mib",
+          "payload_label": "BAGEL Turn-0 KV (4.92 MiB)",
+          "payload_bytes": 5158992,
+          "payload_mib": 4.92,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 1.933,
+          "single_hop_max_pair_p50_ms": 1.938,
+          "per_link_gbps": 2.669,
+          "aggregate_gbps": 10.676,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.634,
+                "std": 0.022,
+                "cv_pct": 1.37,
+                "min": 1.591,
+                "p50": 1.634,
+                "p95": 1.665,
+                "p99": 1.67,
+                "max": 1.671
+              }
+            },
+            {
+              "rank": 1,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.669,
+                "std": 0.014,
+                "cv_pct": 0.82,
+                "min": 1.653,
+                "p50": 1.667,
+                "p95": 1.692,
+                "p99": 1.697,
+                "max": 1.698
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.677,
+                "std": 0.016,
+                "cv_pct": 0.98,
+                "min": 1.653,
+                "p50": 1.681,
+                "p95": 1.698,
+                "p99": 1.701,
+                "max": 1.701
+              }
+            },
+            {
+              "rank": 3,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.672,
+                "std": 0.012,
+                "cv_pct": 0.69,
+                "min": 1.656,
+                "p50": 1.671,
+                "p95": 1.692,
+                "p99": 1.694,
+                "max": 1.695
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.904,
+                "std": 0.028,
+                "cv_pct": 1.49,
+                "min": 1.84,
+                "p50": 1.903,
+                "p95": 1.935,
+                "p99": 1.936,
+                "max": 1.936
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.937,
+                "std": 0.018,
+                "cv_pct": 0.94,
+                "min": 1.915,
+                "p50": 1.932,
+                "p95": 1.964,
+                "p99": 1.967,
+                "max": 1.968
+              }
+            },
+            {
+              "rank": 6,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.924,
+                "std": 0.029,
+                "cv_pct": 1.5,
+                "min": 1.851,
+                "p50": 1.935,
+                "p95": 1.953,
+                "p99": 1.957,
+                "max": 1.958
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 1.942,
+                "std": 0.017,
+                "cv_pct": 0.86,
+                "min": 1.911,
+                "p50": 1.938,
+                "p95": 1.968,
+                "p99": 1.972,
+                "max": 1.973
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_cow_978mib",
+          "payload_label": "BAGEL Turn-3 CoW KV (978 MiB)",
+          "payload_bytes": 1025422960,
+          "payload_mib": 977.92,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 331.178,
+          "single_hop_max_pair_p50_ms": 331.505,
+          "per_link_gbps": 3.096,
+          "aggregate_gbps": 12.384,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 330.858,
+                "std": 0.621,
+                "cv_pct": 0.19,
+                "min": 329.082,
+                "p50": 331.012,
+                "p95": 331.352,
+                "p99": 331.483,
+                "max": 331.516
+              }
+            },
+            {
+              "rank": 1,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 331.166,
+                "std": 0.876,
+                "cv_pct": 0.26,
+                "min": 328.577,
+                "p50": 331.416,
+                "p95": 331.698,
+                "p99": 331.736,
+                "max": 331.745
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 330.706,
+                "std": 0.695,
+                "cv_pct": 0.21,
+                "min": 328.742,
+                "p50": 330.868,
+                "p95": 331.284,
+                "p99": 331.301,
+                "max": 331.305
+              }
+            },
+            {
+              "rank": 3,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 330.77,
+                "std": 0.824,
+                "cv_pct": 0.25,
+                "min": 328.581,
+                "p50": 330.854,
+                "p95": 331.684,
+                "p99": 332.026,
+                "max": 332.112
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 331.234,
+                "std": 0.809,
+                "cv_pct": 0.24,
+                "min": 329.286,
+                "p50": 331.245,
+                "p95": 332.279,
+                "p99": 332.729,
+                "max": 332.842
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 331.187,
+                "std": 0.891,
+                "cv_pct": 0.27,
+                "min": 328.521,
+                "p50": 331.505,
+                "p95": 331.551,
+                "p99": 331.56,
+                "max": 331.562
+              }
+            },
+            {
+              "rank": 6,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 330.943,
+                "std": 0.678,
+                "cv_pct": 0.2,
+                "min": 328.971,
+                "p50": 331.091,
+                "p95": 331.419,
+                "p99": 331.426,
+                "max": 331.427
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 330.855,
+                "std": 0.78,
+                "cv_pct": 0.24,
+                "min": 328.56,
+                "p50": 331.11,
+                "p95": 331.281,
+                "p99": 331.303,
+                "max": 331.308
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_24k_1303mib",
+          "payload_label": "BAGEL Turn-3 24K KV (1,303 MiB)",
+          "payload_bytes": 1366053520,
+          "payload_mib": 1302.77,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 441.029,
+          "single_hop_max_pair_p50_ms": 441.563,
+          "per_link_gbps": 3.097,
+          "aggregate_gbps": 12.388,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 440.922,
+                "std": 0.166,
+                "cv_pct": 0.04,
+                "min": 440.538,
+                "p50": 440.929,
+                "p95": 441.108,
+                "p99": 441.125,
+                "max": 441.129
+              }
+            },
+            {
+              "rank": 1,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 441.6,
+                "std": 0.211,
+                "cv_pct": 0.05,
+                "min": 441.373,
+                "p50": 441.563,
+                "p95": 441.971,
+                "p99": 442.087,
+                "max": 442.116
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 440.62,
+                "std": 0.276,
+                "cv_pct": 0.06,
+                "min": 440.05,
+                "p50": 440.665,
+                "p95": 441.021,
+                "p99": 441.077,
+                "max": 441.091
+              }
+            },
+            {
+              "rank": 3,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 440.659,
+                "std": 0.21,
+                "cv_pct": 0.05,
+                "min": 440.252,
+                "p50": 440.677,
+                "p95": 440.938,
+                "p99": 441.002,
+                "max": 441.018
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 441.147,
+                "std": 0.234,
+                "cv_pct": 0.05,
+                "min": 440.764,
+                "p50": 441.116,
+                "p95": 441.518,
+                "p99": 441.657,
+                "max": 441.692
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 441.526,
+                "std": 0.063,
+                "cv_pct": 0.01,
+                "min": 441.413,
+                "p50": 441.54,
+                "p95": 441.608,
+                "p99": 441.622,
+                "max": 441.625
+              }
+            },
+            {
+              "rank": 6,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 440.869,
+                "std": 0.288,
+                "cv_pct": 0.07,
+                "min": 440.34,
+                "p50": 440.894,
+                "p95": 441.273,
+                "p99": 441.314,
+                "max": 441.325
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 440.926,
+                "std": 0.185,
+                "cv_pct": 0.04,
+                "min": 440.561,
+                "p50": 440.941,
+                "p95": 441.198,
+                "p99": 441.243,
+                "max": 441.254
+              }
+            }
+          ]
+        },
+        {
+          "payload_key": "bagel_t3_nocow_1954mib",
+          "payload_label": "BAGEL Turn-3 Unshared KV (1,954 MiB)",
+          "payload_bytes": 2048445648,
+          "payload_mib": 1953.55,
+          "num_pairs": 4,
+          "single_hop_p50_ms": 661.226,
+          "single_hop_max_pair_p50_ms": 661.852,
+          "per_link_gbps": 3.098,
+          "aggregate_gbps": 12.392,
+          "per_rank": [
+            {
+              "rank": 0,
+              "role": "sender",
+              "peer": 4,
+              "latency_ms": {
+                "count": 10,
+                "mean": 661.342,
+                "std": 0.161,
+                "cv_pct": 0.02,
+                "min": 661.044,
+                "p50": 661.325,
+                "p95": 661.607,
+                "p99": 661.661,
+                "max": 661.674
+              }
+            },
+            {
+              "rank": 1,
+              "role": "sender",
+              "peer": 5,
+              "latency_ms": {
+                "count": 10,
+                "mean": 661.836,
+                "std": 0.167,
+                "cv_pct": 0.03,
+                "min": 661.641,
+                "p50": 661.765,
+                "p95": 662.1,
+                "p99": 662.14,
+                "max": 662.15
+              }
+            },
+            {
+              "rank": 2,
+              "role": "sender",
+              "peer": 6,
+              "latency_ms": {
+                "count": 10,
+                "mean": 660.261,
+                "std": 0.355,
+                "cv_pct": 0.05,
+                "min": 659.704,
+                "p50": 660.214,
+                "p95": 660.864,
+                "p99": 661.028,
+                "max": 661.069
+              }
+            },
+            {
+              "rank": 3,
+              "role": "sender",
+              "peer": 7,
+              "latency_ms": {
+                "count": 10,
+                "mean": 660.708,
+                "std": 0.148,
+                "cv_pct": 0.02,
+                "min": 660.476,
+                "p50": 660.659,
+                "p95": 660.911,
+                "p99": 660.945,
+                "max": 660.953
+              }
+            },
+            {
+              "rank": 4,
+              "role": "receiver",
+              "peer": 0,
+              "latency_ms": {
+                "count": 10,
+                "mean": 661.494,
+                "std": 0.176,
+                "cv_pct": 0.03,
+                "min": 661.176,
+                "p50": 661.476,
+                "p95": 661.764,
+                "p99": 661.77,
+                "max": 661.771
+              }
+            },
+            {
+              "rank": 5,
+              "role": "receiver",
+              "peer": 1,
+              "latency_ms": {
+                "count": 10,
+                "mean": 661.88,
+                "std": 0.108,
+                "cv_pct": 0.02,
+                "min": 661.707,
+                "p50": 661.852,
+                "p95": 662.051,
+                "p99": 662.084,
+                "max": 662.092
+              }
+            },
+            {
+              "rank": 6,
+              "role": "receiver",
+              "peer": 2,
+              "latency_ms": {
+                "count": 10,
+                "mean": 660.542,
+                "std": 0.277,
+                "cv_pct": 0.04,
+                "min": 660.024,
+                "p50": 660.538,
+                "p95": 660.975,
+                "p99": 661.007,
+                "max": 661.015
+              }
+            },
+            {
+              "rank": 7,
+              "role": "receiver",
+              "peer": 3,
+              "latency_ms": {
+                "count": 10,
+                "mean": 660.98,
+                "std": 0.159,
+                "cv_pct": 0.02,
+                "min": 660.697,
+                "p50": 660.977,
+                "p95": 661.194,
+                "p99": 661.215,
+                "max": 661.22
+              }
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "singlehop_crossover_summary": [
+    {
+      "payload_key": "internvl_u_bridge_0p44mib",
+      "payload_label": "InternVL-U Bridge (0.44 MiB)",
+      "payload_mib": 0.44,
+      "solo_1p_intra_ms": 0.217,
+      "solo_1p_xsock_ms": 0.229,
+      "contended_4p_intra_ms": 0.281,
+      "contended_4p_xsock_ms": 0.316,
+      "inter_node_eth_1p12gbps_est_ms": 8.41,
+      "morph_1024_alpha050_ref_ms": 48.5,
+      "morph_1024_alpha025_ref_ms": 78.8,
+      "morph_1024_alpha000_ref_ms": 194.3,
+      "beats_cold_morph_on_4p_xsock": false,
+      "beats_cold_morph_on_eth": false
+    },
+    {
+      "payload_key": "bagel_t0_kv_4p92mib",
+      "payload_label": "BAGEL Turn-0 KV (4.92 MiB)",
+      "payload_mib": 4.92,
+      "solo_1p_intra_ms": 0.716,
+      "solo_1p_xsock_ms": 0.672,
+      "contended_4p_intra_ms": 1.145,
+      "contended_4p_xsock_ms": 1.933,
+      "inter_node_eth_1p12gbps_est_ms": 12.61,
+      "morph_1024_alpha050_ref_ms": 48.5,
+      "morph_1024_alpha025_ref_ms": 78.8,
+      "morph_1024_alpha000_ref_ms": 194.3,
+      "beats_cold_morph_on_4p_xsock": false,
+      "beats_cold_morph_on_eth": false
+    },
+    {
+      "payload_key": "bagel_t3_cow_978mib",
+      "payload_label": "BAGEL Turn-3 CoW KV (978 MiB)",
+      "payload_mib": 977.92,
+      "solo_1p_intra_ms": 96.345,
+      "solo_1p_xsock_ms": 90.203,
+      "contended_4p_intra_ms": 185.212,
+      "contended_4p_xsock_ms": 331.178,
+      "inter_node_eth_1p12gbps_est_ms": 923.56,
+      "morph_1024_alpha050_ref_ms": 48.5,
+      "morph_1024_alpha025_ref_ms": 78.8,
+      "morph_1024_alpha000_ref_ms": 194.3,
+      "beats_cold_morph_on_4p_xsock": true,
+      "beats_cold_morph_on_eth": true
+    },
+    {
+      "payload_key": "bagel_t3_24k_1303mib",
+      "payload_label": "BAGEL Turn-3 24K KV (1,303 MiB)",
+      "payload_mib": 1302.77,
+      "solo_1p_intra_ms": 128.234,
+      "solo_1p_xsock_ms": 119.516,
+      "contended_4p_intra_ms": 246.684,
+      "contended_4p_xsock_ms": 441.029,
+      "inter_node_eth_1p12gbps_est_ms": 1227.69,
+      "morph_1024_alpha050_ref_ms": 48.5,
+      "morph_1024_alpha025_ref_ms": 78.8,
+      "morph_1024_alpha000_ref_ms": 194.3,
+      "beats_cold_morph_on_4p_xsock": true,
+      "beats_cold_morph_on_eth": true
+    },
+    {
+      "payload_key": "bagel_t3_nocow_1954mib",
+      "payload_label": "BAGEL Turn-3 Unshared KV (1,954 MiB)",
+      "payload_mib": 1953.55,
+      "solo_1p_intra_ms": 192.276,
+      "solo_1p_xsock_ms": 179.0,
+      "contended_4p_intra_ms": 369.755,
+      "contended_4p_xsock_ms": 661.226,
+      "inter_node_eth_1p12gbps_est_ms": 1836.97,
+      "morph_1024_alpha050_ref_ms": 48.5,
+      "morph_1024_alpha025_ref_ms": 78.8,
+      "morph_1024_alpha000_ref_ms": 194.3,
+      "beats_cold_morph_on_4p_xsock": true,
+      "beats_cold_morph_on_eth": true
+    }
+  ]
+}

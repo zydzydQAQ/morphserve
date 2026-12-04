@@ -5804,6 +5804,7 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
     pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, use_tripool_vmm=False, use_expert_pager=False)
     ad = BagelCPTGAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe_b, naive_cache_cls=cache_cls, device=torch.device("cpu"))
     try:
+        ad.bind_runtime_resources()
         # Fix 3: P95 jitter margin `guard_ms == 18.0` and initial `ema_ar_step_ms >= 45.0` (both init & post-warmup).
         assert ad.sched is not None
         assert ad.sched.guard_ms == pytest.approx(18.0)

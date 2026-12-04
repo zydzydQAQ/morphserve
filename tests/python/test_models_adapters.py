@@ -5713,26 +5713,52 @@ def test_dit_slo_preempt_guard_toggle_on_bagel_and_internvlu(tmp_path: Path) -> 
         finally:
             ad.close()
 
-    # 2. InternVL-U: `no_dit_slo_guard` allows mid-DiT preemption even when `dit_slo_slack_ms < est_wave_ms`.
-    pipe_iv = _build_internvlu_stub(torch)
-    pol_iv_off = EnginePolicyConfig.from_preset(
-        "no_dit_slo_guard", num_gpus=1, model_family="internvl_u", use_tripool_vmm=False, use_expert_pager=False
-    )
-    ad_iv = InternVLUCPTGAdapter(rank=0, policy=pol_iv_off, bench_root=tmp_path, pipeline=pipe_iv, device=torch.device("cpu"))
-    try:
-        ad_iv._ctx_store["dit_s"] = {"prompt": "cat", "diff_inp": {}, "gh": 512, "gw": 512, "bridge_bytes": 64}
-        ad_iv.decode_ar_batch = lambda cmds: [  # type: ignore[method-assign]
-            {"text": "ok", "tokens": 2, "ttft_ms": 10.0, "tpots_ms": [5.0], "kv_bytes": 64} for _ in cmds
-        ]
-        now_s = time.perf_counter()
-        polled = [[{"cmd_id": "ar_low", "ctx_id": "c1", "prompt": "p", "image_paths": [], "_slo_intact": True, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s}]]
-        acks: list[dict[str, Any]] = []
-        res = ad_iv.generate_dit(
-            "dit_s",
-            {"height": 512, "width": 512, "dit_steps": 3, "seed": 1, "dit_slo_intact": True, "dit_slo_slack_ms": 100.0},
-            poll_preempt_cmds=lambda: polled.pop(0) if polled else [],
-            emit_preempt_ack=acks.append,
+    # 2. InternVL-U: guard ON (`morphserve`) blocks low-slack preemption (`100 < 1600`), while
+    #    guard OFF (`no_dit_slo_guard`) allows mid-DiT preemption even when `dit_slo_slack_ms < est_wave_ms`.
+    from PIL import Image
+
+    class _StepSched:
+        def step(self, *_args: Any, **_kwargs: Any) -> tuple[str]:
+            return ("ok",)
+
+    class _ImgPipe:
+        def __init__(self) -> None:
+            self.scheduler = _StepSched()
+
+        def __call__(self, *, num_inference_steps: int = 3, **_kwargs: Any) -> Any:
+            for _ in range(int(num_inference_steps)):
+                self.scheduler.step()
+            return SimpleNamespace(images=[Image.new("RGB", (32, 32), color=(10, 20, 30))])
+
+    for iv_preset, expect_yields, expect_ids in (
+        ("morphserve", 0, []),
+        ("no_dit_slo_guard", 1, ["ar_low"]),
+    ):
+        pipe_iv = SimpleNamespace(
+            processor=SimpleNamespace(image_gen_processor=SimpleNamespace(merge_size=1, patch_size=1)),
+            image_pipeline=_ImgPipe(),
+            generation_decoder=None,
+            vlm=None,
+            vae=None,
         )
-        assert res["status"] == "ok" and res["yield_count"] == 1 and [a["cmd_id"] for a in acks] == ["ar_low"]
-    finally:
-        ad_iv.close()
+        pol_iv = EnginePolicyConfig.from_preset(
+            iv_preset, num_gpus=1, model_family="internvl_u", use_tripool_vmm=False, use_expert_pager=False
+        )
+        ad_iv = InternVLUCPTGAdapter(rank=0, policy=pol_iv, bench_root=tmp_path, pipeline=pipe_iv, device=torch.device("cpu"))
+        try:
+            ad_iv._ctx_store["dit_s"] = {"prompt": "cat", "diff_inp": {}, "gh": 512, "gw": 512, "bridge_bytes": 64}
+            ad_iv.decode_ar_batch = lambda cmds: [  # type: ignore[method-assign]
+                {"text": "ok", "tokens": 2, "ttft_ms": 10.0, "tpots_ms": [5.0], "kv_bytes": 64} for _ in cmds
+            ]
+            now_s = time.perf_counter()
+            polled = [[{"cmd_id": "ar_low", "ctx_id": "c1", "prompt": "p", "image_paths": [], "_slo_intact": True, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s}]]
+            acks: list[dict[str, Any]] = []
+            res = ad_iv.generate_dit(
+                "dit_s",
+                {"height": 512, "width": 512, "dit_steps": 3, "seed": 1, "dit_slo_intact": True, "dit_slo_slack_ms": 100.0},
+                poll_preempt_cmds=lambda: polled.pop(0) if polled else [],
+                emit_preempt_ack=acks.append,
+            )
+            assert res["status"] == "ok" and res["yield_count"] == expect_yields and [a["cmd_id"] for a in acks] == expect_ids
+        finally:
+            ad_iv.close()

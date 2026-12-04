@@ -103,8 +103,12 @@ struct TriPoolVMMConfig {
 };
 
 class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
+    friend struct TriPoolVMMTestPeer;
+
 public:
     static std::shared_ptr<TriPoolVMM> create(const TriPoolVMMConfig& cfg);
+    static std::shared_ptr<TriPoolVMM> create_with_backend(
+        const TriPoolVMMConfig& cfg, std::unique_ptr<PageBackend> backend);
 
     TriPoolVMM(const TriPoolVMM&) = delete;
     TriPoolVMM& operator=(const TriPoolVMM&) = delete;
@@ -325,7 +329,7 @@ private:
         double kv_swap_in_us_total = 0.0;
     };
 
-    explicit TriPoolVMM(const TriPoolVMMConfig& cfg);
+    explicit TriPoolVMM(const TriPoolVMMConfig& cfg, std::unique_ptr<PageBackend> backend = nullptr);
     void init_pools();
     void release_backend_primitives_locked() noexcept;
     void cleanup_failed_init_locked() noexcept;
@@ -346,6 +350,7 @@ private:
         std::unique_lock<std::mutex>* opt_lock = nullptr, bool for_transient = false);
     void release_super_slot_to_pool_locked(SuperSlot& slot);
     size_t try_coalesce_fine_to_super_locked(size_t max_super = SIZE_MAX);
+    size_t online_coalesce_target_super_locked() const noexcept;
     size_t try_coalesce_online_locked() noexcept;
     bool bank_has_inflight_load_locked(const ExpertBank& bank) const noexcept;
     void map_super_slot_locked(uint64_t slot_va, const SuperSlot& slot, bool host_access);
@@ -354,13 +359,15 @@ private:
     void* acquire_host_pinned_locked(size_t min_bytes, size_t& out_cap);
     void release_host_pinned_locked(void* p, size_t cap);
     void prepare_swap_host_buffer_locked(KvRegion& reg, size_t copy_bytes);
-    void finalize_region_swap_out_locked(KvRegion& reg, size_t n_pages, size_t copy_bytes);
+    void finalize_region_swap_out_locked(
+        KvRegion& reg, size_t n_pages, size_t copy_bytes, bool allow_online_coalesce = true);
     void flush_swaps_locked(std::unique_lock<std::mutex>& lock);
 
     size_t total_evictable_thinking_pages_locked(int32_t exclude_region_id = -1) const;
-    bool evict_one_thinking_kv_region_locked(void* caller_stream, int32_t exclude_region_id = -1);
+    bool evict_one_thinking_kv_region_locked(
+        void* caller_stream, int32_t exclude_region_id = -1, bool allow_online_coalesce = true);
     bool has_finishing_swap_locked() const;
-    bool drain_one_queued_swap_out_locked();
+    bool drain_one_queued_swap_out_locked(bool allow_online_coalesce = true);
     void cancel_queued_swap_out_locked(KvRegion& reg, void* target_stream);
     int submit_region_swap_out_locked(int32_t region_id, KvRegion& reg, size_t valid_bytes, void* compute_stream);
     void swap_in_region_locked(
@@ -415,6 +422,7 @@ private:
     std::vector<uint64_t> free_super_handles_;
     std::vector<uint64_t> free_fine_handles_;
     uint64_t super_pool_total_ = 0;
+    uint64_t peak_super_handles_ = 0;
     uint64_t fine_pool_total_ = 0;
     size_t init_super_handles_ = 0;
     size_t base_fine_pages_ = 0;

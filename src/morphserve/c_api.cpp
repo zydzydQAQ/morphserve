@@ -949,6 +949,9 @@ size_t ms_vmm_coalesce_fine_to_super(ms_vmm_t* h, size_t max_super) {
         return v.coalesce_fine_to_super(max_super == 0 ? SIZE_MAX : max_super);
     });
 }
+uint64_t ms_vmm_fine_to_super_coalesces(ms_vmm_t* h) {
+    return (h && h->ptr) ? h->ptr->fine_to_super_coalesces() : 0ULL;
+}
 size_t ms_vmm_release_free_overflow(ms_vmm_t* h, size_t target_bytes) {
     return capi_handle(h, "ms_vmm_release_free_overflow: null handle", size_t{0}, [&](auto& v) {
         return v.release_free_overflow_to_driver(target_bytes == 0 ? SIZE_MAX : target_bytes);

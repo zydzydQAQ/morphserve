@@ -206,9 +206,10 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
         assert ps.routing_mode == "static_nccl_fission" and ps.use_idle_kv_swap is True
         assert len(ps.static_und_ranks) == und_n and len(ps.static_gen_ranks) == gen_n
         assert EnginePolicyConfig.from_json(ps.to_json()) == ps
-    for pname in ("no_m2_dual_path", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only", "no_dit_slo_guard", "prism_tetriserve_wt_guard"):
+    for pname in ("no_m2_dual_path", "no_m2_dualpath", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only", "no_dit_slo_guard", "prism_tetriserve_wt_guard"):
         pc = EnginePolicyConfig.from_preset(pname, num_gpus=8)
         assert EnginePolicyConfig.from_json(pc.to_json()) == pc
+    assert EnginePolicyConfig.from_preset("no_m2_dualpath", num_gpus=8).routing_mode == "sticky_least_loaded"
 
     from morphserve.engine.cluster_engine import _compute_dit_slo_flags
 

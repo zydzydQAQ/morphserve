@@ -815,7 +815,16 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         super_b = max(1, int(st.get("super_handle_bytes", int(self.policy.super_handle_mib) * MIB)))
         min_gran = max(1, int(st.get("min_granularity_bytes", 2 * MIB)))
         max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-        grow_b = max(0, max_p_b - int(st.get("pool_total_bytes", 0))) if (bool(getattr(self.policy, "allow_vmm_overflow", True)) and max_p_b > 0) else 0
+        allow_ovf = bool(getattr(self.vmm, "allow_overflow", getattr(self.policy, "allow_vmm_overflow", True)))
+        drv_cap_b = getattr(self, "_scoped_vae_growth_cap_bytes", None)
+        if allow_ovf and max_p_b > 0:
+            grow_b = max(0, max_p_b - int(st.get("pool_total_bytes", 0)))
+            if drv_cap_b is not None:
+                grow_b = min(grow_b, max(0, int(drv_cap_b)))
+        elif allow_ovf and drv_cap_b is not None:
+            grow_b = max(0, int(drv_cap_b))
+        else:
+            grow_b = 0
         missing_exp = self._missing_expert_handles(st, super_b)
         if "super_pool_free_handles" in st and "fine_pool_free_pages" in st:
             free_slots = int(st.get("super_pool_free_handles", 0)) + int(st.get("fine_pool_free_pages", 0)) // max(1, super_b // min_gran)
@@ -2300,11 +2309,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         )
                         if use_arena2_direct:
                             prev_res_1024 = int(getattr(self, "_active_vae_resolution", 512) or 512)
+                            prev_bs_1024 = int(getattr(self, "_active_vae_batch_size", 1) or 1)
                             self._active_vae_resolution = max(int(img_shape[0]), int(img_shape[1]))
+                            self._active_vae_batch_size = 1
                             try:
                                 self._ensure_scoped_vae_vmm_headroom(6144 * MIB, is_decode=True, exclude_ctx_ids=(ctx_id,))
                             finally:
                                 self._active_vae_resolution = prev_res_1024
+                                self._active_vae_batch_size = prev_bs_1024
                             if bool(getattr(self, "_quota_constrained", False)):
                                 self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
                             elif int(torch.cuda.mem_get_info(self.device)[0]) < 5632 * MIB and self._cuda_unused_reserved_bytes() >= 384 * MIB:
@@ -2343,16 +2355,26 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                         st_lazy = self.vmm.stats_dict() if self.vmm is not None else {}
                                         vmm_free_b = int(st_lazy.get("pool_free_bytes", 0))
                                         drv_free_b = int(torch.cuda.mem_get_info(self.device)[0])
+                                        allow_ovf_lazy = bool(
+                                            getattr(self.vmm, "allow_overflow", getattr(self.policy, "allow_vmm_overflow", True))
+                                        )
                                         max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-                                        if max_p_b > 0:
+                                        if not allow_ovf_lazy:
+                                            avail_vmm_drv_b = vmm_free_b
+                                        elif max_p_b > 0:
                                             grow_b = max(0, max_p_b - int(st_lazy.get("pool_total_bytes", 0)))
                                             avail_vmm_drv_b = vmm_free_b + min(grow_b, drv_free_b)
                                         else:
                                             avail_vmm_drv_b = vmm_free_b + drv_free_b
                                         if avail_vmm_drv_b < lazy_1024_need_b:
-                                            self._ensure_scoped_vae_vmm_headroom(
-                                                lazy_1024_need_b, is_decode=True, exclude_ctx_ids=(ctx_id,)
-                                            )
+                                            prev_cap = getattr(self, "_scoped_vae_growth_cap_bytes", None)
+                                            self._scoped_vae_growth_cap_bytes = drv_free_b
+                                            try:
+                                                self._ensure_scoped_vae_vmm_headroom(
+                                                    lazy_1024_need_b, is_decode=True, exclude_ctx_ids=(ctx_id,)
+                                                )
+                                            finally:
+                                                self._scoped_vae_growth_cap_bytes = prev_cap
                                 finally:
                                     self._active_vae_resolution = prev_res_1024
                                     self._active_vae_batch_size = prev_bs_1024

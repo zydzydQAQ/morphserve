@@ -1,12 +1,30 @@
 #include "morphserve/runtime/numa_mirror.hpp"
 #include "morphserve/vmm/tripool_vmm.hpp"
 
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <vector>
+
+namespace morphserve::vmm {
+
+struct TriPoolVMMTestPeer {
+    static void set_layer_state(TriPoolVMM& vmm, int expert_id, int layer_idx, int state_code) {
+        std::lock_guard<std::mutex> lock(vmm.mu_);
+        auto& lyr = vmm.experts_.at(static_cast<size_t>(expert_id)).layers.at(static_cast<size_t>(layer_idx));
+        lyr.state = static_cast<TriPoolVMM::LayerState>(state_code);
+    }
+    static void* h2d_stream(TriPoolVMM& vmm) {
+        std::lock_guard<std::mutex> lock(vmm.mu_);
+        return vmm.h2d_stream_;
+    }
+};
+
+}  // namespace morphserve::vmm
 
 namespace {
 
@@ -63,8 +81,11 @@ bool verify_pattern(const void* src, size_t len, size_t tag) {
 }
 
 using morphserve::runtime::NumaMemfdMirror;
+using morphserve::vmm::HostMmapPageAdapter;
+using morphserve::vmm::PageBackend;
 using morphserve::vmm::TriPoolVMM;
 using morphserve::vmm::TriPoolVMMConfig;
+using morphserve::vmm::TriPoolVMMTestPeer;
 using morphserve::vmm::UnifiedVmmStatsPod;
 using morphserve::vmm::VmmOutOfMemoryError;
 
@@ -1615,46 +1636,320 @@ void test_online_coalesce_zero_ratchet_and_evict_safety() {
         MS_EXPECT(st_pin.expert_auto_evictions_for_kv == 0);
         MS_EXPECT(st_pin.expert_auto_evictions_for_transient == 0);
 
-        // Unpin, evict all layers, then launch non-contiguous async prefetches (creating QUEUED/STREAMING layers
-        // in flight) while hammering KV and transient allocations: in-flight bank MUST NOT be auto-evicted or
-        // have its reserved handles stolen, and every layer MUST complete bit-exact RESIDENT.
+        // Unpin and deterministically verify QUEUED & STREAMING layer protection via TriPoolVMMTestPeer
+        // (zero timing races) across BOTH KV and transient auto-eviction paths.
         MS_EXPECT(vmm->expert_set_pinned(eid, 0) == 0);
-        MS_EXPECT(vmm->expert_evict_range(eid, 0, kLayers, nullptr) == kLayers);
-        MS_EXPECT(vmm->expert_resident_count(eid) == 0);
+        MS_EXPECT(vmm->expert_evict_range(eid, 2, kLayers, nullptr) == 2);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 2);  // layers 0..1 RESIDENT (unpinned), 2 free super handles
 
-        // Enqueue non-contiguous layer prefetches so streamer_thread_ releases mu_ between jobs while tail layers are QUEUED.
-        MS_EXPECT(vmm->expert_prefetch_async(eid, 0, 1) == 1);
-        MS_EXPECT(vmm->expert_prefetch_async(eid, 2, 3) == 1);
-        MS_EXPECT(vmm->expert_prefetch_async(eid, 1, 2) == 1);
-        MS_EXPECT(vmm->expert_prefetch_async(eid, 3, 4) == 1);
+        for (const int inflight_state : {1 /*QUEUED*/, 2 /*STREAMING*/}) {
+            TriPoolVMMTestPeer::set_layer_state(*vmm, eid, 2, inflight_state);
+            TriPoolVMMTestPeer::set_layer_state(*vmm, eid, 3, inflight_state);
+            // Both free super handles are reserved for loading layers 2..3, and bank_has_inflight_load_locked
+            // MUST block auto-evicting resident layers 0..1 for BOTH KV and transient allocations!
+            MS_EXPECT_THROW(vmm->kv_region_ensure(rid, 6 * kMiB, nullptr), VmmOutOfMemoryError);
+            vmm->scope_begin();
+            MS_EXPECT_THROW(vmm->transient_alloc(24 * kMiB, nullptr), VmmOutOfMemoryError);
+            MS_EXPECT(vmm->scope_end(nullptr) == 0);
+            MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+            UnifiedVmmStatsPod st_inf{};
+            vmm->get_stats(&st_inf);
+            MS_EXPECT(st_inf.expert_auto_evictions_for_kv == 0);
+            MS_EXPECT(st_inf.expert_auto_evictions_for_transient == 0);
+            MS_EXPECT(st_inf.super_to_fine_carves == 0);
+        }
 
-        // Attempt KV growth and transient alloc while prefetch is queued/streaming -> MUST throw OOM instead of
-        // carving loading-reserved super handles or auto-evicting layers mid-reload!
-        bool caught_kv_oom = false;
-        try {
-            (void)vmm->kv_region_ensure(rid, 6 * kMiB, nullptr);
-        } catch (const VmmOutOfMemoryError&) {
-            caught_kv_oom = true;
-        }
-        if (caught_kv_oom) {
-            UnifiedVmmStatsPod st_mid{};
-            vmm->get_stats(&st_mid);
-            MS_EXPECT(st_mid.expert_auto_evictions_for_kv == 0);
-            MS_EXPECT(st_mid.super_to_fine_carves == 0);
-        }
+        // Restore layers 2..3 to EVICTED and verify real async prefetch completes all 4 layers bit-exact.
+        TriPoolVMMTestPeer::set_layer_state(*vmm, eid, 2, 0 /*EVICTED*/);
+        TriPoolVMMTestPeer::set_layer_state(*vmm, eid, 3, 0 /*EVICTED*/);
+        MS_EXPECT(vmm->expert_prefetch_async(eid, 2, kLayers) == 2);
         MS_EXPECT(vmm->expert_sync_h2d(eid) == 0);
         MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
-
-        // Confirm any layer loaded remained intact & bit-exact (re-load if completed post-sync and verify all 4 layers).
-        if (vmm->expert_resident_count(eid) < kLayers) {
-            // Only possible if streamer completed all 4 layers before kv_region_ensure ran (when bank was no longer loading).
-            MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, kLayers) == 0);
-        }
         MS_EXPECT(vmm->expert_resident_count(eid) == kLayers);
         for (int l = 0; l < kLayers; ++l) {
             MS_EXPECT(verify_pattern(
                 reinterpret_cast<const void*>(vmm->expert_layer_va(eid, l)), kStrideBytes, 300U + static_cast<size_t>(l)));
         }
+
+        vmm->kv_session_destroy(sid);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+
+    // 3. 40 GB lazy-D2D mode (`init_super_handles_ == 0`, expert loaded via overflow): online coalescing
+    //    MUST restore carved super-handles back up to the expert bank's super-handle footprint.
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 0;       // lazy-D2D starts with 0 pre-allocated super handles
+        cfg.fine_kv_pool_mib = 16;    // 8 x 2 MiB (= 2 * sub_pages_ for 8 MiB super)
+        cfg.super_handle_mib = 8;     // sub_pages_ = 4
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = true;
+        cfg.max_pool_bytes = 40 * kMiB;  // 3 x 8 MiB expert + 16 MiB fine
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const int eid = vmm->expert_register(3, 8, nullptr, 0);
+        MS_EXPECT(eid == 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 3) == 0);
+        UnifiedVmmStatsPod st{};
+        vmm->get_stats(&st);
+        MS_EXPECT(st.super_pool_total_handles == 3);
+        MS_EXPECT(st.fine_pool_total_pages == 8);
+
+        // Evict 2 layers, carve both super handles into KV, then free KV -> online coalesce restores all 3!
+        MS_EXPECT(vmm->expert_evict_range(eid, 1, 3, nullptr) == 2);
+        const uint64_t sid = vmm->kv_session_create();
+        const int32_t rid = vmm->kv_region_alloc(32 * kMiB, sid);
+        MS_EXPECT(vmm->kv_region_ensure(rid, 32 * kMiB, nullptr) != 0);
+        vmm->get_stats(&st);
+        MS_EXPECT(st.super_pool_total_handles == 1);
+        MS_EXPECT(st.fine_pool_total_pages == 16);
+
+        MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
+        vmm->get_stats(&st);
+        MS_EXPECT(st.super_pool_total_handles == 3);
+        MS_EXPECT(st.fine_pool_total_pages == 8);
+        MS_EXPECT(vmm->fine_to_super_coalesces() == 2);
+        vmm->kv_session_destroy(sid);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+
+    // 4. Emergency swap inside `pop_fine_handle_locked` MUST NOT online-coalesce its own reclaimed fine
+    //    pages into a `reserved_super`-locked super handle (preventing thrashing & spurious Session-2 swap).
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 24;   // 3 x 8 MiB (`sub_pages_ = 4`)
+        cfg.fine_kv_pool_mib = 8;  // 4 x 2 MiB
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.kv_swap_high_watermark = 1.0;
+        cfg.kv_swap_low_watermark = 1.0;
+        cfg.kv_swap_min_idle_s = 0.0;
+        cfg.prefer_kv_swap_over_expert_evict = true;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        // Register 3-layer expert (24 MiB) and keep it evicted (`reserved_super = 3`) so any coalesced
+        // super handle becomes protected behind `reserved_super` (cannot be re-carved ahead of KV swap).
+        const int eid = vmm->expert_register(3, 8, nullptr, 0);
+        MS_EXPECT(eid == 0);
+        const uint64_t s1 = vmm->kv_session_create();
+        const uint64_t s2 = vmm->kv_session_create();
+        const uint64_t s3 = vmm->kv_session_create();
+        // Allocate two 16 MiB (`2 * sub_pages_ = 8` pages each) regions -> consumes base 4 + carves all 3 super handles!
+        const int32_t r1 = vmm->kv_region_alloc(16 * kMiB, s1);
+        const int32_t r2 = vmm->kv_region_alloc(16 * kMiB, s2);
+        MS_EXPECT(vmm->kv_region_ensure(r1, 16 * kMiB, nullptr) != 0);
+        MS_EXPECT(vmm->kv_region_ensure(r2, 16 * kMiB, nullptr) != 0);
+        UnifiedVmmStatsPod st_pre{};
+        vmm->get_stats(&st_pre);
+        MS_EXPECT(st_pre.super_pool_total_handles == 0);
+        MS_EXPECT(st_pre.fine_pool_total_pages == 16);
+        // Mark both thinking (s1 older -> victim first, s2 younger -> MUST NOT be swapped!).
+        MS_EXPECT(vmm->kv_region_set_evictable(r1, 1, 16 * kMiB, nullptr) == 0);
+        MS_EXPECT(vmm->kv_region_set_evictable(r2, 1, 16 * kMiB, nullptr) == 0);
+
+        const int32_t r3 = vmm->kv_region_alloc(16 * kMiB, s3);
+        MS_EXPECT(vmm->kv_region_ensure(r3, 16 * kMiB, nullptr) != 0);
+        // Only r1 should have been swapped; r2 MUST remain resident and zero coalesces during pop_fine_handle!
+        MS_EXPECT(vmm->kv_region_is_swapped(r1) == 1);
+        MS_EXPECT(vmm->kv_region_is_swapped(r2) == 0);
+        MS_EXPECT(vmm->fine_to_super_coalesces() == 0);
+
+        MS_EXPECT(vmm->kv_region_free(r1, nullptr) == 0);
+        MS_EXPECT(vmm->kv_region_free(r2, nullptr) == 0);
+        MS_EXPECT(vmm->kv_region_free(r3, nullptr) == 0);
+        UnifiedVmmStatsPod st_end{};
+        vmm->get_stats(&st_end);
+        MS_EXPECT(st_end.super_pool_total_handles == 3);
+        MS_EXPECT(vmm->fine_to_super_coalesces() == 3);
+        vmm->kv_session_destroy(s1);
+        vmm->kv_session_destroy(s2);
+        vmm->kv_session_destroy(s3);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+
+    // 5. Fault-injected `cuMemCreate(P_s)` rollback during online coalescing + `sync_stream` ordering before `unmap_range`.
+    {
+        struct BackendTrace {
+            enum class Op { SYNC_STREAM, UNMAP_RANGE };
+            struct Entry {
+                Op op;
+                void* stream = nullptr;
+                uint64_t va = 0;
+                size_t bytes = 0;
+            };
+            std::mutex mu;
+            std::vector<Entry> log;
+            std::atomic<size_t> fail_create_bytes{0};
+            std::atomic<size_t> injected_failures{0};
+        };
+
+        class InterceptingPageBackend final : public PageBackend {
+        public:
+            InterceptingPageBackend(std::unique_ptr<PageBackend> inner, std::shared_ptr<BackendTrace> trace)
+                : inner_(std::move(inner)), trace_(std::move(trace)) {}
+
+            bool is_simulated() const noexcept override { return inner_->is_simulated(); }
+            int device() const noexcept override { return inner_->device(); }
+            size_t min_granularity_bytes() const noexcept override { return inner_->min_granularity_bytes(); }
+            uint64_t driver_free_overflow_bytes() const noexcept override { return inner_->driver_free_overflow_bytes(); }
+            void ensure_context() override { inner_->ensure_context(); }
+            void sync_context() override { inner_->sync_context(); }
+            uint64_t reserve_va(size_t bytes, size_t alignment) override { return inner_->reserve_va(bytes, alignment); }
+            void free_va(uint64_t va, size_t bytes) noexcept override { inner_->free_va(va, bytes); }
+            uint64_t create_phys_handle(size_t bytes) override {
+                if (trace_->fail_create_bytes.load(std::memory_order_acquire) == bytes) {
+                    trace_->injected_failures.fetch_add(1, std::memory_order_relaxed);
+                    throw std::runtime_error("injected cuMemCreate(P_s) failure");
+                }
+                return inner_->create_phys_handle(bytes);
+            }
+            void release_phys_handle(uint64_t handle, size_t bytes) noexcept override { inner_->release_phys_handle(handle, bytes); }
+            void map_range(uint64_t va, size_t bytes, uint64_t handle, bool need_host_access) override {
+                inner_->map_range(va, bytes, handle, need_host_access);
+            }
+            void unmap_range(uint64_t va, size_t bytes, bool was_host_accessible) override {
+                {
+                    std::lock_guard<std::mutex> lk(trace_->mu);
+                    trace_->log.push_back(BackendTrace::Entry{BackendTrace::Op::UNMAP_RANGE, nullptr, va, bytes});
+                }
+                inner_->unmap_range(va, bytes, was_host_accessible);
+            }
+            void set_access_rw(uint64_t va, size_t bytes, bool need_host_access) override {
+                inner_->set_access_rw(va, bytes, need_host_access);
+            }
+            void* create_stream(bool high_priority) override { return inner_->create_stream(high_priority); }
+            void destroy_stream(void* stream) noexcept override { inner_->destroy_stream(stream); }
+            void sync_stream(void* stream) override {
+                {
+                    std::lock_guard<std::mutex> lk(trace_->mu);
+                    trace_->log.push_back(BackendTrace::Entry{BackendTrace::Op::SYNC_STREAM, stream, 0, 0});
+                }
+                inner_->sync_stream(stream);
+            }
+            void* create_event() override { return inner_->create_event(); }
+            void destroy_event(void* ev) noexcept override { inner_->destroy_event(ev); }
+            void record_event(void* ev, void* stream) override { inner_->record_event(ev, stream); }
+            void stream_wait_event(void* stream, void* ev) override { inner_->stream_wait_event(stream, ev); }
+            void sync_event(void* ev) override { inner_->sync_event(ev); }
+            bool sync_event_noexcept(void* ev) noexcept override { return inner_->sync_event_noexcept(ev); }
+            void* alloc_host_pinned(size_t bytes) override { return inner_->alloc_host_pinned(bytes); }
+            void free_host_pinned(void* ptr) noexcept override { inner_->free_host_pinned(ptr); }
+            void memcpy_h2d_async(uint64_t dst_va, const void* src_host, size_t bytes, void* stream) override {
+                inner_->memcpy_h2d_async(dst_va, src_host, bytes, stream);
+            }
+            void memcpy_d2h_async(void* dst_host, uint64_t src_va, size_t bytes, void* stream) override {
+                inner_->memcpy_d2h_async(dst_host, src_va, bytes, stream);
+            }
+
+        private:
+            std::unique_ptr<PageBackend> inner_;
+            std::shared_ptr<BackendTrace> trace_;
+        };
+
+        auto trace = std::make_shared<BackendTrace>();
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 24;   // 3 x 8 MiB
+        cfg.fine_kv_pool_mib = 8;  // 4 x 2 MiB (`sub_pages_ = 4`)
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create_with_backend(
+            cfg, std::make_unique<InterceptingPageBackend>(
+                     std::make_unique<HostMmapPageAdapter>(0, 2 * kMiB, false), trace));
+
+        // 5a. Inject `cuMemCreate(8 MiB)` failure during online coalescing -> MUST roll back all 4 fine handles cleanly!
+        const uint64_t sid = vmm->kv_session_create();
+        const int32_t rid = vmm->kv_region_alloc(32 * kMiB, sid);
+        MS_EXPECT(vmm->kv_region_ensure(rid, 32 * kMiB, nullptr) != 0);
+        trace->fail_create_bytes.store(8 * kMiB, std::memory_order_release);
+        MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
+        MS_EXPECT(trace->injected_failures.load(std::memory_order_relaxed) == 1);
+
+        UnifiedVmmStatsPod st_rb{};
+        vmm->get_stats(&st_rb);
+        MS_EXPECT(st_rb.super_pool_total_handles == 0);
+        MS_EXPECT(st_rb.fine_pool_total_pages == 16);
+        MS_EXPECT(st_rb.fine_pool_free_pages == 16);
+        MS_EXPECT(st_rb.pool_total_bytes == 32 * kMiB);
+        MS_EXPECT(vmm->fine_to_super_coalesces() == 0);
+
+        // Clear fault -> explicit coalesce restores all 3 super handles cleanly.
+        trace->fail_create_bytes.store(0, std::memory_order_release);
+        MS_EXPECT(vmm->coalesce_fine_to_super(0) == 3);
+        vmm->get_stats(&st_rb);
+        MS_EXPECT(st_rb.super_pool_total_handles == 3);
+        MS_EXPECT(st_rb.fine_pool_total_pages == 4);
+        MS_EXPECT(vmm->fine_to_super_coalesces() == 3);
+
+        // 5b. Verify `sync_stream(h2d_stream)`, `sync_stream(caller_stream)`, and `sync_stream(last_compute_stream)`
+        //     ALWAYS precede `unmap_range` on expert auto-eviction, including across mid-scope stream switches!
+        const int eid = vmm->expert_register(3, 8, nullptr, 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 3) == 0);
+        void* const comp_s = reinterpret_cast<void*>(static_cast<uintptr_t>(0x1001));
+        void* const tr_s1 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x2001));
+        void* const tr_s2 = reinterpret_cast<void*>(static_cast<uintptr_t>(0x2002));
+        void* const h2d_s = TriPoolVMMTestPeer::h2d_stream(*vmm);
+        MS_EXPECT(vmm->expert_wait_layer(eid, 2, comp_s) == 0);
+
+        {
+            std::lock_guard<std::mutex> lk(trace->mu);
+            trace->log.clear();
+        }
+        vmm->scope_begin();
+        // Alloc #1 (16 MiB): uses 1 fine bundle (8 MiB) + auto-evicts layer 2 on `tr_s1`.
+        void* p1 = vmm->transient_alloc(16 * kMiB, tr_s1);
+        MS_EXPECT(p1 != nullptr);
+        const uint64_t lyr2_va = vmm->expert_layer_va(eid, 2);
+        {
+            std::lock_guard<std::mutex> lk(trace->mu);
+            bool saw_h2d = false, saw_s1 = false, saw_comp = false, saw_unmap = false;
+            for (const auto& e : trace->log) {
+                if (e.op == BackendTrace::Op::UNMAP_RANGE && e.va == lyr2_va) {
+                    saw_unmap = true;
+                    break;
+                }
+                if (e.op == BackendTrace::Op::SYNC_STREAM) {
+                    if (e.stream == h2d_s) saw_h2d = true;
+                    if (e.stream == tr_s1) saw_s1 = true;
+                    if (e.stream == comp_s) saw_comp = true;
+                }
+            }
+            MS_EXPECT(saw_unmap && saw_h2d && saw_s1 && saw_comp);
+            trace->log.clear();
+        }
+        // Alloc #2 (8 MiB) inside the SAME scope on a DIFFERENT stream `tr_s2`: MUST re-sync `tr_s2` before unmapping layer 1!
+        void* p2 = vmm->transient_alloc(8 * kMiB, tr_s2);
+        MS_EXPECT(p2 != nullptr);
+        const uint64_t lyr1_va = vmm->expert_layer_va(eid, 1);
+        {
+            std::lock_guard<std::mutex> lk(trace->mu);
+            bool saw_s2 = false, saw_unmap = false;
+            for (const auto& e : trace->log) {
+                if (e.op == BackendTrace::Op::UNMAP_RANGE && e.va == lyr1_va) {
+                    saw_unmap = true;
+                    break;
+                }
+                if (e.op == BackendTrace::Op::SYNC_STREAM && e.stream == tr_s2) saw_s2 = true;
+            }
+            MS_EXPECT(saw_unmap && saw_s2);
+        }
+        vmm->transient_free(p2, 8 * kMiB, tr_s2);
+        vmm->transient_free(p1, 16 * kMiB, tr_s1);
+        MS_EXPECT(vmm->scope_end(tr_s2) == 0);
 
         vmm->kv_session_destroy(sid);
         MS_EXPECT(vmm->shutdown() == 0);

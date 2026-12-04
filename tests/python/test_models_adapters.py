@@ -2802,6 +2802,35 @@ def test_bagel_scoped_vae_headroom_super_slot_flooring_and_fast_ar_oom_fallback(
     assert len(evict_calls) == 1 and evict_calls[0]["reclaim_delta_bytes"] == 64 * MIB
     assert flushed["n"] == 1
 
+    # `_scoped_vae_growth_cap_bytes` clamps VMM growth by real free driver memory so lazy-mirror
+    # guard and `_ensure_scoped_vae_vmm_headroom` agree when `drv_free_b < max_pool_bytes - pool_total_bytes`.
+    class _MockVmmCapped:
+        max_pool_bytes = 20_480 * MIB
+        allow_overflow = True
+
+        def stats_dict(self) -> dict[str, int]:
+            return {
+                "super_handle_bytes": 64 * MIB,
+                "min_granularity_bytes": 2 * MIB,
+                "super_pool_free_handles": 24,  # 1,536 MiB
+                "fine_pool_free_pages": 0,
+                "pool_total_bytes": 17_280 * MIB,  # 3,200 MiB cap headroom
+                "pool_free_bytes": 1536 * MIB,
+            }
+
+        def flush_kv_swaps(self) -> None:
+            flushed["n"] += 1
+
+    ad.vmm = _MockVmmCapped()
+    evict_calls.clear()
+    ad._scoped_vae_growth_cap_bytes = 1024 * MIB
+    try:
+        rec_cap = ad._ensure_scoped_vae_vmm_headroom(4096 * MIB, is_decode=True, exclude_ctx_ids=("s0",))
+    finally:
+        ad._scoped_vae_growth_cap_bytes = None
+    assert rec_cap == 1536 * MIB
+    assert len(evict_calls) == 1 and evict_calls[0]["reclaim_delta_bytes"] == 1536 * MIB
+
     # `_try_enable_fast_ar`: double OOM triggers reclaim once then falls back to `set_fast_ar_mode(False)`.
     fast_calls: list[tuple[bool, int | None]] = []
     reclaim_calls = {"n": 0}

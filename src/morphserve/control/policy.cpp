@@ -366,8 +366,8 @@ PolicyConfig PolicyConfig::from_preset(
 
     if (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute" ||
         policy_name == "no_dit_slo_guard" || policy_name == "no_m2_dual_path" ||
-        policy_name == "no_m2_pacer_numa" || policy_name == "no_pacer_only" ||
-        policy_name == "no_numa_only") {
+        policy_name == "no_m2_dualpath" || policy_name == "no_m2_pacer_numa" ||
+        policy_name == "no_pacer_only" || policy_name == "no_numa_only") {
         for (int g = 0; g < num_gpus; ++g) cfg.initial_alphas[g] = 1.0;
         cfg.routing_mode = (num_gpus >= 2) ? "dual_path" : "sticky_least_loaded";
         cfg.use_tripool_vmm = true;
@@ -396,7 +396,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.transient_va_gib = 16;
         cfg.kv_va_gib = (fam == "internvl_u") ? 8 : 16;
         cfg.allow_vmm_overflow = !(is_ivlu_capped || is_bagel_capped);
-        if (policy_name == "no_m2_dual_path") {
+        if (policy_name == "no_m2_dual_path" || policy_name == "no_m2_dualpath") {
             cfg.routing_mode = "sticky_least_loaded";
             cfg.enable_work_stealing = false;
         } else if (policy_name == "no_m2_pacer_numa") {

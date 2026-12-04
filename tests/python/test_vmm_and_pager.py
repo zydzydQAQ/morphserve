@@ -730,19 +730,43 @@ def test_lazy_host_mirror_bind_and_on_demand_materialization(monkeypatch: pytest
 
         _shape_pred._accepts_vae_shape = True  # type: ignore[attr-defined]
         p_sync.set_scope_vae_gate(_shape_pred)
-        w_dec = p_sync._wrap_vae_callable(lambda z: z, is_decode=True)
-        w_enc = p_sync._wrap_vae_callable(lambda x: x, is_decode=False)
+        w_dec = p_sync._wrap_vae_callable(lambda *a, **kw: (a, kw), is_decode=True)
+        w_enc = p_sync._wrap_vae_callable(lambda *a, **kw: (a, kw), is_decode=False)
         _T = lambda shp: type("_FakeTensor", (), {"shape": shp})()
         w_dec(_T((1, 16, 64, 64)))
         w_dec(_T((1, 16, 128, 128)))
         w_dec(_T((2, 16, 128, 128)))
-        w_enc(_T((1, 3, 1024, 1024)))
+        w_dec(sample=_T((1, 16, 128, 128)))
+        w_enc(latents=_T((1, 3, 1024, 1024)))
         assert seen_shapes == [
             (True, 512, 512, 1),
             (True, 1024, 1024, 1),
             (True, 1024, 1024, 2),
+            (True, 1024, 1024, 1),
             (False, 1024, 1024, 1),
         ]
+
+        # Verify Python `TriPoolVMM.fine_to_super_coalesces()` & `stats_dict()["fine_to_super_coalesces"]`.
+        vmm_c = TriPoolVMM(
+            device=0, super_pool_mib=24, fine_kv_pool_mib=8, super_handle_mib=8,
+            transient_va_gib=1, kv_va_gib=1, allow_overflow=False, simulated=True,
+        )
+        try:
+            sid_c = vmm_c.kv_session_create()
+            rid_c = vmm_c.kv_region_alloc(32 * MIB, session_id=sid_c)
+            vmm_c.kv_region_ensure(rid_c, 32 * MIB)
+            assert vmm_c.stats_dict()["super_pool_total_handles"] == 0
+            vmm_c.kv_region_free(rid_c)
+            st_c = vmm_c.stats_dict()
+            assert st_c["super_pool_total_handles"] == 3
+            assert st_c["fine_to_super_coalesces"] == 3
+            assert vmm_c.fine_to_super_coalesces() == 3
+            vmm_c.reset_suite_stats()
+            assert vmm_c.fine_to_super_coalesces() == 0
+            assert vmm_c.stats_dict()["fine_to_super_coalesces"] == 0
+            vmm_c.kv_session_destroy(sid_c)
+        finally:
+            vmm_c.shutdown()
     finally:
         pager.close()
         vmm.shutdown()

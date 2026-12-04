@@ -183,6 +183,7 @@ _BINDINGS: dict[str, tuple[list[Any], Any]] = {
     "ms_vmm_expert_wait_layer": ([_P, _I, _I, _P], _I),
     "ms_vmm_expert_sync_h2d": ([_P, _I], _I),
     "ms_vmm_coalesce_fine_to_super": ([_P, _SZ], _SZ),
+    "ms_vmm_fine_to_super_coalesces": ([_P], _U64),
     "ms_vmm_release_free_overflow": ([_P, _SZ], _SZ),
     "ms_vmm_expert_evict_range": ([_P, _I, _I, _I, _P], _I),
     "ms_vmm_expert_is_resident": ([_P, _I, _I], _I),

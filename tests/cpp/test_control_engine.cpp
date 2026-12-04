@@ -364,14 +364,16 @@ void test_policy_presets_and_overrides() {
 
     // Pillar-2 selectable ablation presets & 35 GiB BAGEL quota override compatibility.
     const PolicyConfig p_no_dp = PolicyConfig::from_preset("no_m2_dual_path", 8);
+    const PolicyConfig p_no_dp_alias = PolicyConfig::from_preset("no_m2_dualpath", 8);
     const PolicyConfig p_no_pn = PolicyConfig::from_preset("no_m2_pacer_numa", 8);
     const PolicyConfig p_no_p = PolicyConfig::from_preset("no_pacer_only", 8);
     const PolicyConfig p_no_n = PolicyConfig::from_preset("no_numa_only", 8);
     MS_CHECK(p_no_dp.routing_mode == "sticky_least_loaded" && !p_no_dp.enable_work_stealing && p_no_dp.use_h2d_pacer && p_no_dp.use_shared_numa_mirror);
+    MS_CHECK(p_no_dp_alias.routing_mode == "sticky_least_loaded" && !p_no_dp_alias.enable_work_stealing && p_no_dp_alias.use_h2d_pacer && p_no_dp_alias.use_shared_numa_mirror);
     MS_CHECK(p_no_pn.routing_mode == "dual_path" && !p_no_pn.use_h2d_pacer && !p_no_pn.use_shared_numa_mirror);
     MS_CHECK(p_no_p.routing_mode == "dual_path" && !p_no_p.use_h2d_pacer && p_no_p.use_shared_numa_mirror);
     MS_CHECK(p_no_n.routing_mode == "dual_path" && p_no_n.use_h2d_pacer && !p_no_n.use_shared_numa_mirror);
-    for (const char* q35_pol : {"no_dit_slo_guard", "no_m2_dual_path", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only"}) {
+    for (const char* q35_pol : {"no_dit_slo_guard", "no_m2_dual_path", "no_m2_dualpath", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only"}) {
         const auto q35 = WorkerBudgetPlanner::compute_bagel_quota_overrides(q35_pol, 8, 35.0);
         MS_CHECK(q35.at("overrides").at("super_pool_mib").get<int>() == 12544);
         MS_CHECK(q35.at("overrides").at("fine_kv_pool_mib").get<int>() == 1920);

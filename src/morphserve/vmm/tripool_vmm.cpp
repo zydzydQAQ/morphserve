@@ -35,18 +35,25 @@ GlobalVmmRegistry& registry() {
 }  // namespace
 
 std::shared_ptr<TriPoolVMM> TriPoolVMM::create(const TriPoolVMMConfig& cfg) {
+    return create_with_backend(cfg, nullptr);
+}
+
+std::shared_ptr<TriPoolVMM> TriPoolVMM::create_with_backend(
+    const TriPoolVMMConfig& cfg, std::unique_ptr<PageBackend> backend) {
     if (!(0.0 < cfg.kv_swap_low_watermark &&
           cfg.kv_swap_low_watermark <= cfg.kv_swap_high_watermark &&
           cfg.kv_swap_high_watermark <= 1.0)) {
         throw std::invalid_argument("expected 0.0 < kv_swap_low_watermark <= kv_swap_high_watermark <= 1.0");
     }
-    std::shared_ptr<TriPoolVMM> inst(new TriPoolVMM(cfg));
+    const bool has_custom_backend = (backend != nullptr);
+    std::shared_ptr<TriPoolVMM> inst(new TriPoolVMM(cfg, std::move(backend)));
     inst->init_pools();
-    if (!cfg.simulated) register_active_device_instance(cfg.device, inst);
+    if (!cfg.simulated && !has_custom_backend) register_active_device_instance(cfg.device, inst);
     return inst;
 }
 
-TriPoolVMM::TriPoolVMM(const TriPoolVMMConfig& cfg) : cfg_(cfg) {}
+TriPoolVMM::TriPoolVMM(const TriPoolVMMConfig& cfg, std::unique_ptr<PageBackend> backend)
+    : cfg_(cfg), backend_(std::move(backend)) {}
 
 TriPoolVMM::~TriPoolVMM() noexcept {
     unregister_active_device_instance(cfg_.device, this);
@@ -78,10 +85,12 @@ void TriPoolVMM::notify_atexit_teardown() noexcept {
 void TriPoolVMM::init_pools() {
     std::lock_guard<std::mutex> lock(mu_);
     try {
-        if (cfg_.simulated) {
-            backend_ = std::make_unique<HostMmapPageAdapter>(cfg_.device, 2ULL << 20, cfg_.materialize_sim_va);
-        } else {
-            backend_ = std::make_unique<CudaPageAdapter>(cfg_.device);
+        if (!backend_) {
+            if (cfg_.simulated) {
+                backend_ = std::make_unique<HostMmapPageAdapter>(cfg_.device, 2ULL << 20, cfg_.materialize_sim_va);
+            } else {
+                backend_ = std::make_unique<CudaPageAdapter>(cfg_.device);
+            }
         }
         min_gran_ = backend_->min_granularity_bytes();
         const size_t req_super = (cfg_.super_handle_mib > 0 ? cfg_.super_handle_mib : 64) * (1ULL << 20);
@@ -108,7 +117,7 @@ void TriPoolVMM::init_pools() {
             (cfg_.super_pool_mib > 0) ? (((cfg_.super_pool_mib * (1ULL << 20)) + super_bytes_ - 1) / super_bytes_) : 0;
         free_super_handles_.reserve(super_n);
         for (size_t i = 0; i < super_n; ++i) free_super_handles_.push_back(backend_->create_phys_handle(super_bytes_));
-        super_pool_total_ = init_super_handles_ = super_n;
+        super_pool_total_ = peak_super_handles_ = init_super_handles_ = super_n;
 
         const size_t fine_n = (cfg_.fine_kv_pool_mib * (1ULL << 20)) / min_gran_;
         free_fine_handles_.reserve(fine_n);
@@ -237,7 +246,7 @@ void TriPoolVMM::cleanup_failed_init_locked() noexcept {
 }
 
 void TriPoolVMM::reset_counters_locked() {
-    super_pool_total_ = fine_pool_total_ = 0;
+    super_pool_total_ = peak_super_handles_ = fine_pool_total_ = 0;
     init_super_handles_ = base_fine_pages_ = 0;
     transient_fine_bundles_current_ = expert_fine_bundles_current_ = 0;
     kv_mapped_pages_ = kv_swapped_pages_ = kv_swapped_bytes_current_ = 0;
@@ -490,7 +499,7 @@ void TriPoolVMM::carve_one_super_handle_locked() {
 uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::mutex>* opt_lock, int32_t exclude_region_id) {
     bool evicted_expert_this_call = false;
     while (free_fine_handles_.empty()) {
-        if (drain_one_queued_swap_out_locked()) continue;
+        if (drain_one_queued_swap_out_locked(/*allow_online_coalesce=*/false)) continue;
         const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
         const bool can_grow_fine =
             cfg_.allow_overflow && cfg_.max_pool_bytes > 0 && (cur_pool_b + min_gran_) <= cfg_.max_pool_bytes;
@@ -517,7 +526,7 @@ uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::
         // `!prefer_kv_swap_over_expert_evict` already chose to evict an unpinned expert layer in this call.
         const bool try_kv_swap_first =
             cfg_.prefer_kv_swap_over_expert_evict || (!evicted_expert_this_call && !free_super_handles_.empty());
-        if (try_kv_swap_first && evict_one_thinking_kv_region_locked(stream, exclude_region_id)) {
+        if (try_kv_swap_first && evict_one_thinking_kv_region_locked(stream, exclude_region_id, /*allow_online_coalesce=*/false)) {
             continue;
         }
         // Only carve free super-handles that exceed pinned / in-flight (QUEUED/STREAMING) expert reservations;
@@ -531,7 +540,7 @@ uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::
             evicted_expert_this_call = true;
             continue;
         }
-        if (!try_kv_swap_first && evict_one_thinking_kv_region_locked(stream, exclude_region_id)) {
+        if (!try_kv_swap_first && evict_one_thinking_kv_region_locked(stream, exclude_region_id, /*allow_online_coalesce=*/false)) {
             continue;
         }
         const uint64_t post_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
@@ -1047,14 +1056,15 @@ void TriPoolVMM::prepare_swap_host_buffer_locked(KvRegion& reg, size_t copy_byte
     if (!reg.swap_host_pinned) reg.swap_host_pinned = acquire_host_pinned_locked(copy_bytes, reg.swap_cap_bytes);
 }
 
-void TriPoolVMM::finalize_region_swap_out_locked(KvRegion& reg, size_t n_pages, size_t copy_bytes) {
+void TriPoolVMM::finalize_region_swap_out_locked(
+    KvRegion& reg, size_t n_pages, size_t copy_bytes, bool allow_online_coalesce) {
     const size_t cur_n = reg.handles.size();
     if (cur_n > 0) {
         backend_->unmap_range(reg.va_base, cur_n * min_gran_, true);
         for (auto fh : reg.handles) free_fine_handles_.push_back(fh);
         reg.handles.clear();
         kv_mapped_pages_ = (kv_mapped_pages_ >= cur_n) ? (kv_mapped_pages_ - cur_n) : 0;
-        try_coalesce_online_locked();
+        if (allow_online_coalesce) try_coalesce_online_locked();
     }
     reg.swapped_valid_bytes = copy_bytes;
     reg.swapped_pages = n_pages;
@@ -1961,7 +1971,8 @@ size_t TriPoolVMM::total_evictable_thinking_pages_locked(int32_t exclude_region_
     return total;
 }
 
-bool TriPoolVMM::evict_one_thinking_kv_region_locked(void* caller_stream, int32_t exclude_region_id) {
+bool TriPoolVMM::evict_one_thinking_kv_region_locked(
+    void* caller_stream, int32_t exclude_region_id, bool allow_online_coalesce) {
     int32_t victim_id = -1;
     uint64_t best_seq = UINT64_MAX;
     for (size_t idx = 0; idx < kv_regions_.size(); ++idx) {
@@ -1995,7 +2006,7 @@ bool TriPoolVMM::evict_one_thinking_kv_region_locked(void* caller_stream, int32_
         if (caller_stream != reg_stream) backend_->sync_stream(caller_stream);
         if (reg.swap_event) backend_->sync_event(reg.swap_event);
     }
-    finalize_region_swap_out_locked(reg, n_pages, copy_bytes);
+    finalize_region_swap_out_locked(reg, n_pages, copy_bytes, allow_online_coalesce);
     return true;
 }
 
@@ -2005,11 +2016,11 @@ bool TriPoolVMM::has_finishing_swap_locked() const {
     });
 }
 
-bool TriPoolVMM::drain_one_queued_swap_out_locked() {
+bool TriPoolVMM::drain_one_queued_swap_out_locked(bool allow_online_coalesce) {
     for (auto& reg : kv_regions_) {
         if (!reg.active || reg.state != KvRegionState::SWAP_OUT_QUEUED) continue;
         if (reg.swap_event) backend_->sync_event(reg.swap_event);
-        finalize_region_swap_out_locked(reg, reg.swapped_pages, reg.swapped_valid_bytes);
+        finalize_region_swap_out_locked(reg, reg.swapped_pages, reg.swapped_valid_bytes, allow_online_coalesce);
         return true;
     }
     return false;
@@ -2099,6 +2110,7 @@ size_t TriPoolVMM::try_coalesce_fine_to_super_locked(size_t max_super) {
         try {
             free_super_handles_.push_back(backend_->create_phys_handle(super_bytes_));
             ++super_pool_total_;
+            peak_super_handles_ = std::max(peak_super_handles_, super_pool_total_);
             ++coalesced;
             ++sc_.fine_to_super_coalesces;
         } catch (...) {
@@ -2116,12 +2128,22 @@ size_t TriPoolVMM::try_coalesce_fine_to_super_locked(size_t max_super) {
     return coalesced;
 }
 
+size_t TriPoolVMM::online_coalesce_target_super_locked() const noexcept {
+    size_t expert_needed_super = 0;
+    for (const auto& bank : experts_) {
+        for (const auto& lyr : bank.layers) expert_needed_super += lyr.handles_count;
+    }
+    const size_t lazy_expert_target = std::min(static_cast<size_t>(peak_super_handles_), expert_needed_super);
+    return std::max(init_super_handles_, lazy_expert_target);
+}
+
 size_t TriPoolVMM::try_coalesce_online_locked() noexcept {
     if (!initialized_ || !backend_ || sub_pages_ == 0) return 0;
-    if (super_pool_total_ >= init_super_handles_) return 0;
+    const size_t target_super = online_coalesce_target_super_locked();
+    if (super_pool_total_ >= target_super) return 0;
     if (free_fine_handles_.size() < 2 * sub_pages_) return 0;
     if (fine_pool_total_ < base_fine_pages_ + sub_pages_) return 0;
-    const size_t missing_super = static_cast<size_t>(init_super_handles_ - super_pool_total_);
+    const size_t missing_super = static_cast<size_t>(target_super - super_pool_total_);
     const size_t surplus_super = (free_fine_handles_.size() - sub_pages_) / sub_pages_;
     const size_t max_online = std::min(missing_super, surplus_super);
     if (max_online == 0) return 0;
@@ -2348,6 +2370,7 @@ bool TriPoolVMM::try_grow_super_handle_locked(SuperSlot& out) {
     if (cur_pool_b + super_bytes_ > cfg_.max_pool_bytes) return false;
     out = SuperSlot{backend_->create_phys_handle(super_bytes_), {}};
     ++super_pool_total_;
+    peak_super_handles_ = std::max(peak_super_handles_, super_pool_total_);
     ++sc_.overflow_creates;
     return true;
 }
@@ -2408,6 +2431,7 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
     }
     const uint64_t h = backend_->create_phys_handle(super_bytes_);
     ++super_pool_total_;
+    peak_super_handles_ = std::max(peak_super_handles_, super_pool_total_);
     ++sc_.overflow_creates;
     return SuperSlot{h, {}};
 }

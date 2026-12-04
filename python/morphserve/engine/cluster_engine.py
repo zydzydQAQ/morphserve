@@ -1321,8 +1321,10 @@ class MorphServeClusterEngine:
         dit_slo_intact: bool = False,
         dit_slo_slack_ms: float = 0.0,
         est_dit_ms: float = 0.0,
+        guard_enabled: bool | None = None,
     ) -> dict[str, Any]:
-        if not bool(getattr(self.policy, "enable_dit_slo_preempt_guard", True)):
+        eff_guard = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", True)) if guard_enabled is None else bool(guard_enabled)
+        if not eff_guard:
             dit_slo_intact = False
             dit_slo_slack_ms = 0.0
             slo_critical = False
@@ -1817,14 +1819,15 @@ class MorphServeClusterEngine:
                             if pre_held_dst_lock and dst_gpu == resident_gpu:
                                 turn_is_dual_local = True
                                 try:
+                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
                                     sl, in_now, crit = _compute_dit_slo_flags(
                                         dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
+                                        guard_enabled=guard_on,
                                     )
                                     dit_res = await self._exec_dit_on_locked_gpu(
                                         dst_gpu, ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                         needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
-                                        dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms,
+                                        dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
                                     )
                                 finally:
                                     self._gpu_locks[dst_gpu].release()
@@ -1861,14 +1864,15 @@ class MorphServeClusterEngine:
                                         ship_ms_list.append(float(ship.get("ship_ms", 0.0)))
                                         turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", ship.get("ship_ms", 0.0)))
                                         turn_q_ms += float(ship.get("queue_ms", 0.0))
+                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
                                         sl, in_now, crit = _compute_dit_slo_flags(
-                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
-                                    )
+                                            dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                            guard_enabled=guard_on,
+                                        )
                                         dit_res = await self._exec_dit_on_locked_gpu(
                                             dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
                                             needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
-                                            dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms,
+                                            dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
                                         )
                             if fallback_in_place:
                                 self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
@@ -1881,14 +1885,15 @@ class MorphServeClusterEngine:
                                 )
                                 turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                 try:
+                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
                                     sl, in_now, crit = _compute_dit_slo_flags(
                                         dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
+                                        guard_enabled=guard_on,
                                     )
                                     dit_res = await self._exec_dit_on_locked_gpu(
                                         dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                         needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
-                                        dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms,
+                                        dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
                                     )
                                 finally:
                                     self._gpu_locks[dst_gpu].release()
@@ -2004,14 +2009,16 @@ class MorphServeClusterEngine:
                                             ship_ms_list.append(float(steal_ship.get("ship_ms", 0.0)))
                                             turn_kv_xfer_ms += float(steal_ship.get("kv_transfer_ms", steal_ship.get("ship_ms", 0.0)))
                                             turn_q_ms += float(steal_ship.get("queue_ms", 0.0))
+                                            guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
                                             sl, in_now, crit = _compute_dit_slo_flags(
-                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
-                                    )
+                                                dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                                guard_enabled=guard_on,
+                                            )
                                             dit_res = await self._exec_dit_on_locked_gpu(
                                                 granted_dit_gpu, stolen_ctx_id, turn, ti, save_tmp=save_tmp,
                                                 ephemeral_gen_ctx=(not is_tight_mot), needs_return_ship=False,
-                                                slo_critical=crit, dit_slo_intact=in_now, dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms,
+                                                slo_critical=crit, dit_slo_intact=in_now, dit_slo_slack_ms=sl,
+                                                est_dit_ms=est_dit_ms, guard_enabled=guard_on,
                                             )
                                     if steal_fallback_in_place:
                                         self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
@@ -2024,27 +2031,29 @@ class MorphServeClusterEngine:
                                         )
                                         turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                         try:
+                                            guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
                                             sl, in_now, crit = _compute_dit_slo_flags(
-                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
-                                    )
+                                                dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                                guard_enabled=guard_on,
+                                            )
                                             dit_res = await self._exec_dit_on_locked_gpu(
                                                 dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                                 needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
-                                                dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms,
+                                                dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
                                             )
                                         finally:
                                             self._gpu_locks[dst_gpu].release()
                                 else:
                                     try:
+                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
                                         sl, in_now, crit = _compute_dit_slo_flags(
-                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
-                                    )
+                                            dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                            guard_enabled=guard_on,
+                                        )
                                         dit_res = await self._exec_dit_on_locked_gpu(
                                             dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
                                             needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
-                                            dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms,
+                                            dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
                                         )
                                     finally:
                                         self._gpu_locks[dst_gpu].release()

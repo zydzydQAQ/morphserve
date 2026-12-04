@@ -377,6 +377,7 @@ class TriPoolVMM:
     def stats_dict(self) -> dict[str, Any]:
         d = self.stats().to_dict()
         d["physical_pool_bytes"] = int(d["pool_total_bytes"])
+        d["fine_to_super_coalesces"] = int(self.fine_to_super_coalesces())
         return d
 
     def kv_free_bytes(self, for_dit: bool = False, extra_driver_free_bytes: int = 0) -> int:
@@ -777,6 +778,12 @@ class TriPoolVMM:
 
     def coalesce_fine_to_super(self, max_super: int = 0) -> int:
         return int(self.lib.ms_vmm_coalesce_fine_to_super(self._hp, ctypes.c_size_t(max(0, int(max_super))))) if self._active() else 0
+
+    def fine_to_super_coalesces(self) -> int:
+        if not self._active():
+            return 0
+        fn = getattr(self.lib, "ms_vmm_fine_to_super_coalesces", None)
+        return int(fn(self._hp)) if callable(fn) else 0
 
     def release_free_overflow_bytes(self, target_bytes: int = 0) -> int:
         return int(self.lib.ms_vmm_release_free_overflow(self._hp, ctypes.c_size_t(max(0, int(target_bytes))))) if self._active() else 0

@@ -119,10 +119,12 @@ void test_vmm_coalesce_oom_pinning_multi_exclude_and_headroom() {
 
     // Free carved KV -> online coalescing restores all 3 super handles immediately;
     // then verify bounded (`max_super=1`) and unbounded (`max_super=0`) explicit coalescing on a hysteresis-buffered carve.
+    MS_CHECK(ms_vmm_fine_to_super_coalesces(nullptr) == 0);
     MS_CHECK(ms_vmm_kv_region_free(h, rid_carve, nullptr) == 0);
     ms_vmm_get_stats(h, &st);
     MS_CHECK(st.super_pool_total_handles == 3);
     MS_CHECK(st.fine_pool_total_pages == 32);
+    MS_CHECK(ms_vmm_fine_to_super_coalesces(h) == 3);
     MS_CHECK(ms_vmm_coalesce_fine_to_super(h, 0) == 0);
 
     const int32_t rid_hold = ms_vmm_kv_region_alloc(h, 64 * kMiB, sid_carve);
@@ -135,6 +137,7 @@ void test_vmm_coalesce_oom_pinning_multi_exclude_and_headroom() {
     MS_CHECK(st.fine_pool_total_pages == 64);
 
     MS_CHECK(ms_vmm_coalesce_fine_to_super(h, 1) == 1);
+    MS_CHECK(ms_vmm_fine_to_super_coalesces(h) == 4);
     ms_vmm_get_stats(h, &st);
     MS_CHECK(st.super_pool_total_handles == 3);
     MS_CHECK(st.fine_pool_total_pages == 32);

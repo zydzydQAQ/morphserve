@@ -509,7 +509,7 @@ class LayerExpertPager:
             vae_h: int | None = None
             vae_w: int | None = None
             vae_b: int | None = None
-            sample_t = args[0] if args else (kwargs.get("z") if kwargs.get("z") is not None else kwargs.get("x"))
+            sample_t = args[0] if args else next((kwargs[k] for k in ("z", "x", "sample", "latents") if kwargs.get(k) is not None), None)
             shp = getattr(sample_t, "shape", None)
             if shp is not None and len(shp) >= 4:
                 vae_b = max(1, int(shp[0]))

@@ -714,6 +714,35 @@ def test_lazy_host_mirror_bind_and_on_demand_materialization(monkeypatch: pytest
         # Outside suppression, standalone Arena-2 encode still triggers sync restore when alpha < 1.
         assert wrapped_enc("ok") == "ok"
         assert vmm.expert_resident_count(pager.expert_id) == 2
+
+        # Verify shape-aware `_should_scope_vae_predicate` receives (height, width, batch_size) from 4D tensors.
+        seen_shapes: list[tuple[bool, int | None, int | None, int | None]] = []
+
+        def _shape_pred(
+            is_dec: bool,
+            *,
+            height: int | None = None,
+            width: int | None = None,
+            batch_size: int | None = None,
+        ) -> bool:
+            seen_shapes.append((bool(is_dec), height, width, batch_size))
+            return False
+
+        _shape_pred._accepts_vae_shape = True  # type: ignore[attr-defined]
+        p_sync.set_scope_vae_gate(_shape_pred)
+        w_dec = p_sync._wrap_vae_callable(lambda z: z, is_decode=True)
+        w_enc = p_sync._wrap_vae_callable(lambda x: x, is_decode=False)
+        _T = lambda shp: type("_FakeTensor", (), {"shape": shp})()
+        w_dec(_T((1, 16, 64, 64)))
+        w_dec(_T((1, 16, 128, 128)))
+        w_dec(_T((2, 16, 128, 128)))
+        w_enc(_T((1, 3, 1024, 1024)))
+        assert seen_shapes == [
+            (True, 512, 512, 1),
+            (True, 1024, 1024, 1),
+            (True, 1024, 1024, 2),
+            (False, 1024, 1024, 1),
+        ]
     finally:
         pager.close()
         vmm.shutdown()

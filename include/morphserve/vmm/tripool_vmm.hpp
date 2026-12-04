@@ -187,6 +187,7 @@ public:
     int expert_wait_layer(int expert_id, int layer_idx, void* compute_stream);
     int expert_sync_h2d(int expert_id);
     size_t coalesce_fine_to_super(size_t max_super = SIZE_MAX);
+    uint64_t fine_to_super_coalesces();
     size_t release_free_overflow_to_driver(size_t target_bytes = SIZE_MAX);
     int expert_evict_layer(int expert_id, int layer_idx, void* stream);
     int expert_evict_range(int expert_id, int start_layer, int end_layer_exclusive, void* stream);
@@ -297,6 +298,7 @@ private:
         uint64_t kv_mapped_pages_peak = 0;
         uint64_t super_to_fine_carves = 0;
         uint64_t fine_to_super_bundles = 0;
+        uint64_t fine_to_super_coalesces = 0;
         uint64_t transient_mapped_handles_peak = 0;
         uint64_t transient_alloc_calls = 0;
         uint64_t transient_free_calls = 0;
@@ -344,6 +346,8 @@ private:
         std::unique_lock<std::mutex>* opt_lock = nullptr, bool for_transient = false);
     void release_super_slot_to_pool_locked(SuperSlot& slot);
     size_t try_coalesce_fine_to_super_locked(size_t max_super = SIZE_MAX);
+    size_t try_coalesce_online_locked() noexcept;
+    bool bank_has_inflight_load_locked(const ExpertBank& bank) const noexcept;
     void map_super_slot_locked(uint64_t slot_va, const SuperSlot& slot, bool host_access);
 
     void trim_idle_host_pinned_locked(size_t max_idle_bytes);
@@ -403,6 +407,7 @@ private:
     void* session_swap_event_ = nullptr;
     void* last_compute_stream_ = nullptr;
     bool transient_experts_synced_ = false;
+    void* transient_synced_stream_ = nullptr;
     size_t min_gran_ = 2ULL << 20;
     size_t super_bytes_ = 64ULL << 20;
     size_t sub_pages_ = 32;

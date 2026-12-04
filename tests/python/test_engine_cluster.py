@@ -188,9 +188,34 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
     assert ablations["no_ar_coalesce"].max_ar_batch_size == 1
 
     p_wt = EnginePolicyConfig.from_preset("prism_tetriserve_whole_turn", num_gpus=8)
+    p_wt_g = EnginePolicyConfig.from_preset("prism_tetriserve_wt_guard", num_gpus=8)
+    p_no_g = EnginePolicyConfig.from_preset("no_dit_slo_guard", num_gpus=8)
     p_cow = EnginePolicyConfig.from_preset("prism_tetriserve_cow", num_gpus=8)
-    assert p_wt.preemption_mode == "step_preemptive_whole_turn" and p_wt.eff_use_cow_cfg is False
+    assert p_wt.preemption_mode == "step_preemptive_whole_turn" and p_wt.eff_use_cow_cfg is False and p_wt.enable_dit_slo_preempt_guard is False
+    assert p_wt_g.preemption_mode == "step_preemptive_whole_turn" and p_wt_g.eff_use_cow_cfg is False and p_wt_g.enable_dit_slo_preempt_guard is True
+    assert p_no_g.preemption_mode == "layer_chunk" and p_no_g.enable_dit_slo_preempt_guard is False and p_ms.enable_dit_slo_preempt_guard is True
     assert p_cow.preemption_mode == "step_preemptive_whole_turn" and p_cow.eff_use_cow_cfg is True and p_cow.eff_use_gpu_loopback is True
+
+    # Fixed-split +KVSwap presets and selectable Pillar-2 ablations round-trip through JSON cleanly.
+    for pname, und_n, gen_n in (
+        ("static_2u6g_kvswap", 2, 6),
+        ("static_4u4g_kvswap", 4, 4),
+        ("static_6u2g_kvswap", 6, 2),
+    ):
+        ps = EnginePolicyConfig.from_preset(pname, num_gpus=8)
+        assert ps.routing_mode == "static_nccl_fission" and ps.use_idle_kv_swap is True
+        assert len(ps.static_und_ranks) == und_n and len(ps.static_gen_ranks) == gen_n
+        assert EnginePolicyConfig.from_json(ps.to_json()) == ps
+    for pname in ("no_m2_dual_path", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only", "no_dit_slo_guard", "prism_tetriserve_wt_guard"):
+        pc = EnginePolicyConfig.from_preset(pname, num_gpus=8)
+        assert EnginePolicyConfig.from_json(pc.to_json()) == pc
+
+    from morphserve.engine.cluster_engine import _compute_dit_slo_flags
+
+    sl_on, in_on, cr_on = _compute_dit_slo_flags(time.perf_counter() * 1000.0 + 10000.0, 4000.0, 512, True, guard_enabled=True)
+    assert in_on is True and cr_on is True and sl_on > 0.0
+    sl_off, in_off, cr_off = _compute_dit_slo_flags(time.perf_counter() * 1000.0 + 10000.0, 4000.0, 512, True, guard_enabled=False)
+    assert (sl_off, in_off, cr_off) == (0.0, False, False)
 
     splits = dict(build_static_split_configs(num_gpus=8))
     assert len(splits["static_2und_6gen"].static_und_ranks) == 2

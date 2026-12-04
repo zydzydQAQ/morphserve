@@ -336,13 +336,51 @@ void test_policy_presets_and_overrides() {
         MS_CHECK(std::abs(cfg.dit_slo_scale_k - 3.5) < 1e-9);
     }
 
-    // Whole-turn Prism+TetriServe & +CoW variant presets preserve original `prism_tetriserve_coloc` unchanged.
+    // Whole-turn Prism+TetriServe, +Guard, +CoW, DiT-SLO guard ablation, fixed-split +KVSwap, and Pillar-2 presets.
+    const PolicyConfig p_ms_guard = PolicyConfig::from_preset("morphserve", 8);
+    const PolicyConfig p_no_guard = PolicyConfig::from_preset("no_dit_slo_guard", 8);
     const PolicyConfig p_prism_orig = PolicyConfig::from_preset("prism_tetriserve_coloc", 8);
     const PolicyConfig p_prism_wt = PolicyConfig::from_preset("prism_tetriserve_whole_turn", 8);
+    const PolicyConfig p_prism_wt_g = PolicyConfig::from_preset("prism_tetriserve_wt_guard", 8);
     const PolicyConfig p_prism_cow = PolicyConfig::from_preset("prism_tetriserve_cow", 8);
-    MS_CHECK(p_prism_orig.preemption_mode == "step_preemptive" && !p_prism_orig.use_module3_cow_loopback);
-    MS_CHECK(p_prism_wt.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt.use_module3_cow_loopback && p_prism_wt.kv_vmm_only);
-    MS_CHECK(p_prism_cow.preemption_mode == "step_preemptive_whole_turn" && p_prism_cow.use_module3_cow_loopback && p_prism_cow.kv_vmm_only);
+    MS_CHECK(p_ms_guard.enable_dit_slo_preempt_guard);
+    MS_CHECK(!p_no_guard.enable_dit_slo_preempt_guard && p_no_guard.preemption_mode == "layer_chunk" && p_no_guard.use_tripool_vmm);
+    MS_CHECK(p_prism_orig.preemption_mode == "step_preemptive" && !p_prism_orig.use_module3_cow_loopback && p_prism_orig.enable_dit_slo_preempt_guard);
+    MS_CHECK(p_prism_wt.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt.use_module3_cow_loopback &&
+             p_prism_wt.kv_vmm_only && !p_prism_wt.enable_dit_slo_preempt_guard);
+    MS_CHECK(p_prism_wt_g.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt_g.use_module3_cow_loopback &&
+             p_prism_wt_g.kv_vmm_only && p_prism_wt_g.enable_dit_slo_preempt_guard);
+    MS_CHECK(p_prism_cow.preemption_mode == "step_preemptive_whole_turn" && p_prism_cow.use_module3_cow_loopback &&
+             p_prism_cow.kv_vmm_only && p_prism_cow.enable_dit_slo_preempt_guard);
+    MS_CHECK(PolicyConfig::from_json(p_no_guard.to_json()).enable_dit_slo_preempt_guard == false);
+    MS_CHECK(PolicyConfig::from_json(p_prism_wt_g.to_json()).enable_dit_slo_preempt_guard == true);
+
+    const PolicyConfig p_2u6g_sw = PolicyConfig::from_preset("static_2u6g_kvswap", 8);
+    const PolicyConfig p_4u4g_sw = PolicyConfig::from_preset("static_4u4g_kvswap", 8);
+    const PolicyConfig p_6u2g_sw = PolicyConfig::from_preset("static_6u2g_kvswap", 8);
+    MS_CHECK(p_2u6g_sw.routing_mode == "static_nccl_fission" && p_2u6g_sw.use_idle_kv_swap && p_2u6g_sw.static_und_ranks.size() == 2 && p_2u6g_sw.static_gen_ranks.size() == 6);
+    MS_CHECK(p_4u4g_sw.routing_mode == "static_nccl_fission" && p_4u4g_sw.use_idle_kv_swap && p_4u4g_sw.static_und_ranks.size() == 4 && p_4u4g_sw.static_gen_ranks.size() == 4);
+    MS_CHECK(p_6u2g_sw.routing_mode == "static_nccl_fission" && p_6u2g_sw.use_idle_kv_swap && p_6u2g_sw.static_und_ranks.size() == 6 && p_6u2g_sw.static_gen_ranks.size() == 2);
+
+    // Pillar-2 selectable ablation presets & 35 GiB BAGEL quota override compatibility.
+    const PolicyConfig p_no_dp = PolicyConfig::from_preset("no_m2_dual_path", 8);
+    const PolicyConfig p_no_pn = PolicyConfig::from_preset("no_m2_pacer_numa", 8);
+    const PolicyConfig p_no_p = PolicyConfig::from_preset("no_pacer_only", 8);
+    const PolicyConfig p_no_n = PolicyConfig::from_preset("no_numa_only", 8);
+    MS_CHECK(p_no_dp.routing_mode == "sticky_least_loaded" && !p_no_dp.enable_work_stealing && p_no_dp.use_h2d_pacer && p_no_dp.use_shared_numa_mirror);
+    MS_CHECK(p_no_pn.routing_mode == "dual_path" && !p_no_pn.use_h2d_pacer && !p_no_pn.use_shared_numa_mirror);
+    MS_CHECK(p_no_p.routing_mode == "dual_path" && !p_no_p.use_h2d_pacer && p_no_p.use_shared_numa_mirror);
+    MS_CHECK(p_no_n.routing_mode == "dual_path" && p_no_n.use_h2d_pacer && !p_no_n.use_shared_numa_mirror);
+    for (const char* q35_pol : {"no_dit_slo_guard", "no_m2_dual_path", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only"}) {
+        const auto q35 = WorkerBudgetPlanner::compute_bagel_quota_overrides(q35_pol, 8, 35.0);
+        MS_CHECK(q35.at("overrides").at("super_pool_mib").get<int>() == 12544);
+        MS_CHECK(q35.at("overrides").at("fine_kv_pool_mib").get<int>() == 1920);
+        MS_CHECK(q35.at("overrides").at("allow_vmm_overflow").get<bool>() == false);
+    }
+    const auto q35_wtg = WorkerBudgetPlanner::compute_bagel_quota_overrides("prism_tetriserve_wt_guard", 8, 35.0);
+    MS_CHECK(q35_wtg.at("overrides").at("super_pool_mib").get<int>() == 0);
+    MS_CHECK(q35_wtg.at("overrides").at("fine_kv_pool_mib").get<int>() == 2048);
+    MS_CHECK(q35_wtg.at("overrides").at("allow_vmm_overflow").get<bool>() == false);
 
     const auto splits = build_static_split_configs(8, {{"dit_slo_scale_k", 2.5}});
     MS_CHECK(splits.size() == 4);

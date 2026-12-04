@@ -495,10 +495,30 @@ class LayerExpertPager:
             low = str(e).lower()
             return isinstance(e, MemoryError) or type(e).__name__ == "OutOfMemoryError" or "out of memory" in low or "cudaerrormemoryallocation" in low
 
+        def _call_scope_pred(vae_h: int | None, vae_w: int | None, vae_b: int | None) -> bool:
+            pred = self._should_scope_vae_predicate
+            if pred is None:
+                return True
+            if getattr(pred, "_accepts_vae_shape", False):
+                return bool(pred(is_decode, height=vae_h, width=vae_w, batch_size=vae_b))
+            return bool(pred(is_decode))
+
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             assert self.vmm is not None
             vmm = self.vmm
-            if self._should_scope_vae_predicate is not None and not self._should_scope_vae_predicate(is_decode):
+            vae_h: int | None = None
+            vae_w: int | None = None
+            vae_b: int | None = None
+            sample_t = args[0] if args else (kwargs.get("z") if kwargs.get("z") is not None else kwargs.get("x"))
+            shp = getattr(sample_t, "shape", None)
+            if shp is not None and len(shp) >= 4:
+                vae_b = max(1, int(shp[0]))
+                h_t, w_t = int(shp[-2]), int(shp[-1])
+                if is_decode and max(h_t, w_t) <= 256:
+                    vae_h, vae_w = h_t * 8, w_t * 8
+                else:
+                    vae_h, vae_w = h_t, w_t
+            if self._should_scope_vae_predicate is not None and not _call_scope_pred(vae_h, vae_w, vae_b):
                 try:
                     return orig_fn(*args, **kwargs)
                 except BaseException as exc:
@@ -520,7 +540,7 @@ class LayerExpertPager:
                             reclaimed_pt_b = max(0, res_before - int(torch.cuda.memory_reserved(dev_idx)))
                     except Exception:
                         pass
-                    if reclaimed_pt_b >= 256 * MIB and not self._should_scope_vae_predicate(is_decode):
+                    if reclaimed_pt_b >= 256 * MIB and not _call_scope_pred(vae_h, vae_w, vae_b):
                         try:
                             return orig_fn(*args, **kwargs)
                         except BaseException as exc2:

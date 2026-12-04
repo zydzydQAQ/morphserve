@@ -2101,7 +2101,8 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
     monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
     monkeypatch.delenv("MORPHSERVE_40GB_PT_RESERVE_MIB", raising=False)
 
-    # 1c. Verify `_should_scope_vae` threshold invariants under elastic 40 GB mode (7,680 MiB decode / 3,072 MiB encode).
+    # 1c. Verify resolution- and batch-aware `_should_scope_vae` threshold invariants under elastic 40 GB mode:
+    #     encode=3,072 MiB, 512^2 b=1 decode=3,584 MiB, 1024^2 b=1 decode=5,632 MiB, b>=2 decode=7,680 MiB.
     ad_ms_leg = ad_ms
     assert callable(ad_ms_leg._should_scope_vae_fn)
     orig_mem_info = torch.cuda.mem_get_info
@@ -2109,18 +2110,28 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
     orig_res = torch.cuda.memory_reserved
     try:
         torch.cuda.memory_allocated = lambda dev=None: 15750 * MIB  # type: ignore[assignment]
+        torch.cuda.memory_reserved = lambda dev=None: 15750 * MIB  # type: ignore[assignment]  # 0 unused_pt
+        # 512^2 batch-1 decode boundary: 3,584 MiB -> unscoped; 3,583 MiB -> scoped!
+        torch.cuda.mem_get_info = lambda dev=None: (3584 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms_leg._should_scope_vae_fn(True, height=512, width=512, batch_size=1) is False
+        assert ad_ms_leg._should_scope_vae_fn(False, height=512, width=512, batch_size=1) is False
+        torch.cuda.mem_get_info = lambda dev=None: (3583 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms_leg._should_scope_vae_fn(True, height=512, width=512, batch_size=1) is True
+        assert ad_ms_leg._should_scope_vae_fn(False, height=512, width=512, batch_size=1) is False
+        # 1024^2 batch-1 decode boundary: 5,632 MiB -> unscoped; 5,631 MiB -> scoped!
+        torch.cuda.mem_get_info = lambda dev=None: (5632 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms_leg._should_scope_vae_fn(True, height=1024, width=1024, batch_size=1) is False
+        torch.cuda.mem_get_info = lambda dev=None: (5631 * MIB, 40442 * MIB)  # type: ignore[assignment]
+        assert ad_ms_leg._should_scope_vae_fn(True, height=1024, width=1024, batch_size=1) is True
+        assert ad_ms_leg._should_scope_vae_fn(True, height=512, width=512, batch_size=1) is False
+        # Batch >= 2 decode boundary (e.g. +7.0 GiB microbench): 7,680 MiB -> unscoped; 7,679 MiB -> scoped!
         torch.cuda.memory_reserved = lambda dev=None: 19750 * MIB  # type: ignore[assignment]  # 4,000 MiB unused_pt
-        # 4,536 free_drv + 4,000 unused_pt = 8,536 MiB >= 7,680 MiB -> unscoped (False)
-        torch.cuda.mem_get_info = lambda dev=None: (4536 * MIB, 40442 * MIB)  # type: ignore[assignment]
-        assert ad_ms_leg._should_scope_vae_fn(True) is False
-        assert ad_ms_leg._should_scope_vae_fn(False) is False
-        # Exact boundary: 3,680 + 4,000 = 7,680 MiB -> unscoped; 3,679 + 4,000 = 7,679 MiB -> scoped!
-        torch.cuda.mem_get_info = lambda dev=None: (3680 * MIB, 40442 * MIB)  # type: ignore[assignment]
-        assert ad_ms_leg._should_scope_vae_fn(True) is False
-        torch.cuda.mem_get_info = lambda dev=None: (3679 * MIB, 40442 * MIB)  # type: ignore[assignment]
-        assert ad_ms_leg._should_scope_vae_fn(True) is True
-        assert ad_ms_leg._should_scope_vae_fn(False) is False
-        # Encode boundary: 3,071 MiB -> scoped!
+        torch.cuda.mem_get_info = lambda dev=None: (3680 * MIB, 40442 * MIB)  # type: ignore[assignment]  # 7,680 total
+        assert ad_ms_leg._should_scope_vae_fn(True, height=1024, width=1024, batch_size=2) is False
+        torch.cuda.mem_get_info = lambda dev=None: (3679 * MIB, 40442 * MIB)  # type: ignore[assignment]  # 7,679 total
+        assert ad_ms_leg._should_scope_vae_fn(True, height=1024, width=1024, batch_size=2) is True
+        assert ad_ms_leg._should_scope_vae_fn(True, height=1024, width=1024, batch_size=1) is False
+        # Encode boundary: 3,072 MiB -> unscoped; 3,071 MiB -> scoped!
         torch.cuda.memory_reserved = lambda dev=None: 15750 * MIB  # type: ignore[assignment]  # 0 unused_pt
         torch.cuda.mem_get_info = lambda dev=None: (3072 * MIB, 40442 * MIB)  # type: ignore[assignment]
         assert ad_ms_leg._should_scope_vae_fn(False) is False
@@ -3315,9 +3326,10 @@ def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
         assert res_1024["status"] == "ok"
         assert (6144 * MIB, True) in headroom_reqs
 
-        # Case 4b: Unconstrained 40 GB lazy host-mirror mode (`pager.mirror is None`) at 1024px MUST also
-        # proactively request `6,144 MiB` Arena-2 headroom when `_should_scope_vae_fn(True)` is True so
-        # idle KV is swapped out instead of triggering Arena-2 OOM fallback -> 12.25 GiB private SHM!
+        # Case 4b: Unconstrained 40 GB lazy host-mirror mode (`pager.mirror is None`) at 1024px MUST:
+        #   - NOT call `_ensure_scoped_vae_vmm_headroom` when VMM+driver headroom is ALREADY >= 4,096 MiB (0 spurious swaps!)
+        #   - Proactively request `4,096 MiB` (NOT `6,144 MiB`) when `_should_scope_vae_fn(True)` is True AND
+        #     VMM+driver headroom is genuinely below `4,096 MiB`.
         headroom_reqs.clear()
         orig_pager_4b = adapter.pager
         orig_scope_4b = getattr(adapter, "_should_scope_vae_fn", None)
@@ -3336,12 +3348,22 @@ def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
         )()
         adapter._should_scope_vae_fn = lambda is_dec: bool(is_dec)
         try:
-            res_1024_lazy = adapter.generate_dit(
+            # Plenty of free driver memory (6,536 MiB >= 4,096 MiB) -> 0 proactive swaps!
+            res_1024_lazy_ok = adapter.generate_dit(
                 "s_def",
-                {"ctx_id": "s_def", "prompt": "1024 lazy decode", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 11},
+                {"ctx_id": "s_def", "prompt": "1024 lazy decode ok", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 11},
             )
-            assert res_1024_lazy["status"] == "ok"
-            assert (6144 * MIB, True) in headroom_reqs
+            assert res_1024_lazy_ok["status"] == "ok"
+            assert headroom_reqs == []
+
+            # Tight VMM+driver headroom (3,200 MiB < 4,096 MiB) -> requests exactly 4,096 MiB!
+            monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (3200 * MIB, 40442 * MIB))
+            res_1024_lazy_tight = adapter.generate_dit(
+                "s_def",
+                {"ctx_id": "s_def", "prompt": "1024 lazy decode tight", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 12},
+            )
+            assert res_1024_lazy_tight["status"] == "ok"
+            assert (4096 * MIB, True) in headroom_reqs
         finally:
             adapter.pager = orig_pager_4b
             adapter.interceptor.pager = orig_pager_4b
@@ -5654,3 +5676,63 @@ def test_internvlu_naive_host_offload_vlm_cpu_offload_and_reload(
         assert pipe_unc.vlm.w.numel() == 16
     finally:
         ad_unc.close()
+
+
+def test_dit_slo_preempt_guard_toggle_on_bagel_and_internvlu(tmp_path: Path) -> None:
+    """Verify `enable_dit_slo_preempt_guard` cleanly toggles the 5th DiT-SLO guard in both adapters."""
+    torch = pytest.importorskip("torch")
+    from morphserve.models.internvl_u_adapter import InternVLUCPTGAdapter
+
+    # 1. BAGEL: guard ON (`morphserve` / `prism_tetriserve_wt_guard`) installs can_poll/can_admit gates;
+    #    guard OFF (`no_dit_slo_guard` / `prism_tetriserve_whole_turn`) disables latency guard while keeping
+    #    strict VMM quota safety gate intact when `_is_strict_vmm_quota_mode()` is True.
+    pipe_b, cache_cls = _build_bagel_stub(torch, num_layers=2, hidden=8)
+    for preset, expect_guard in (
+        ("morphserve", True),
+        ("no_dit_slo_guard", False),
+        ("prism_tetriserve_whole_turn", False),
+        ("prism_tetriserve_wt_guard", True),
+    ):
+        pol = EnginePolicyConfig.from_preset(preset, num_gpus=8, use_tripool_vmm=False, use_expert_pager=False)
+        assert pol.enable_dit_slo_preempt_guard is expect_guard
+        ad = BagelCPTGAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe_b, naive_cache_cls=cache_cls, device=torch.device("cpu"))
+        try:
+            ps = ad._make_dit_preempt_session(
+                "dit_0",
+                {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0},
+                (512, 512),
+                poll_preempt_cmds=lambda: [],
+                emit_preempt_ack=lambda _a: None,
+            )
+            if expect_guard:
+                assert ps._can_poll_cmds is not None and ps._can_poll_cmds() is False
+                assert ps._can_admit_cmd is not None and ps._can_admit_cmd({"ctx_id": "ar_1", "max_ar_tokens": 32}) is False
+            else:
+                assert ps._can_poll_cmds is None
+                assert ps._can_admit_cmd is None
+        finally:
+            ad.close()
+
+    # 2. InternVL-U: `no_dit_slo_guard` allows mid-DiT preemption even when `dit_slo_slack_ms < est_wave_ms`.
+    pipe_iv = _build_internvlu_stub(torch)
+    pol_iv_off = EnginePolicyConfig.from_preset(
+        "no_dit_slo_guard", num_gpus=1, model_family="internvl_u", use_tripool_vmm=False, use_expert_pager=False
+    )
+    ad_iv = InternVLUCPTGAdapter(rank=0, policy=pol_iv_off, bench_root=tmp_path, pipeline=pipe_iv, device=torch.device("cpu"))
+    try:
+        ad_iv._ctx_store["dit_s"] = {"prompt": "cat", "diff_inp": {}, "gh": 512, "gw": 512, "bridge_bytes": 64}
+        ad_iv.decode_ar_batch = lambda cmds: [  # type: ignore[method-assign]
+            {"text": "ok", "tokens": 2, "ttft_ms": 10.0, "tpots_ms": [5.0], "kv_bytes": 64} for _ in cmds
+        ]
+        now_s = time.perf_counter()
+        polled = [[{"cmd_id": "ar_low", "ctx_id": "c1", "prompt": "p", "image_paths": [], "_slo_intact": True, "_slo_budget_ms": 250.0, "_worker_recv_s": now_s}]]
+        acks: list[dict[str, Any]] = []
+        res = ad_iv.generate_dit(
+            "dit_s",
+            {"height": 512, "width": 512, "dit_steps": 3, "seed": 1, "dit_slo_intact": True, "dit_slo_slack_ms": 100.0},
+            poll_preempt_cmds=lambda: polled.pop(0) if polled else [],
+            emit_preempt_ack=acks.append,
+        )
+        assert res["status"] == "ok" and res["yield_count"] == 1 and [a["cmd_id"] for a in acks] == ["ar_low"]
+    finally:
+        ad_iv.close()

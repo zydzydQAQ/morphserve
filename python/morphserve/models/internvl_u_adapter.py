@@ -941,8 +941,9 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             return
 
         is_cuda = self._is_cuda_device()
-        dit_slo_intact = bool(cmd.get("dit_slo_intact", False))
-        dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0)))
+        dit_slo_guard_on = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", True))
+        dit_slo_intact = dit_slo_guard_on and bool(cmd.get("dit_slo_intact", False))
+        dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0))) if dit_slo_intact else 0.0
         need_vmm_handoff = bool(self._quota_constrained and self.pager is not None and self.vlm_pager is not None and self.vmm is not None)
         est_wave_ms = 2400.0 if need_vmm_handoff else 1600.0
         generous_aged_slack_ms = est_wave_ms + 2400.0

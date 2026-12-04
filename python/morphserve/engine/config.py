@@ -31,9 +31,18 @@ STATIC_SPLIT_POLICIES = ("static_2und_6gen", "static_4und_4gen", "static_6und_2g
 VARIANT_POLICIES = (
     "morphserve_kv_recompute",
     "static_nccl_fission_kvswap",
+    "static_2u6g_kvswap",
+    "static_4u4g_kvswap",
+    "static_6u2g_kvswap",
     "graceful_admission_coloc",
     "prism_tetriserve_whole_turn",
+    "prism_tetriserve_wt_guard",
     "prism_tetriserve_cow",
+    "no_dit_slo_guard",
+    "no_m2_dual_path",
+    "no_m2_pacer_numa",
+    "no_pacer_only",
+    "no_numa_only",
 )
 SELECTABLE_POLICIES = (*VALID_POLICIES, *STATIC_SPLIT_POLICIES, *VARIANT_POLICIES)
 
@@ -54,6 +63,7 @@ _COERCE_FIELDS: tuple[tuple[type, tuple[str, ...]], ...] = (
             "enable_speculative_loopback",
             "enable_soft_role_affinity",
             "enable_graceful_admission_control",
+            "enable_dit_slo_preempt_guard",
         ),
     ),
     (str, ("think_time_dist", "ar_tpot_slo_mode", "steady_window_mode", "cost_model_mode", "gpu_queue_mode", "kv_eviction_mode")),
@@ -117,6 +127,7 @@ class EnginePolicyConfig:
     enable_speculative_loopback: bool = False
     enable_soft_role_affinity: bool = False
     enable_graceful_admission_control: bool = False
+    enable_dit_slo_preempt_guard: bool = True
     preemption_mode: str = "layer_chunk"  # "non_preemptive" | "step_preemptive" | "step_preemptive_whole_turn" | "layer_chunk"
     cost_model_mode: str = "atlas_3d"  # "atlas_3d" | "pipeline_analytical" | "legacy_analytical"
     gpu_queue_mode: str = "memory_slack"  # "memory_slack" | "fcfs"

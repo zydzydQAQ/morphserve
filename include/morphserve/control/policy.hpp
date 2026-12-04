@@ -29,12 +29,21 @@ inline constexpr std::array<const char*, 3> kStaticSplitPolicies = {
     "static_6und_2gen",
 };
 
-inline constexpr std::array<const char*, 5> kVariantPolicies = {
+inline constexpr std::array<const char*, 14> kVariantPolicies = {
     "morphserve_kv_recompute",
     "static_nccl_fission_kvswap",
+    "static_2u6g_kvswap",
+    "static_4u4g_kvswap",
+    "static_6u2g_kvswap",
     "graceful_admission_coloc",
     "prism_tetriserve_whole_turn",
+    "prism_tetriserve_wt_guard",
     "prism_tetriserve_cow",
+    "no_dit_slo_guard",
+    "no_m2_dual_path",
+    "no_m2_pacer_numa",
+    "no_pacer_only",
+    "no_numa_only",
 };
 
 bool is_valid_policy_name(const std::string& policy_name) noexcept;
@@ -64,6 +73,7 @@ struct PolicyConfig {
     bool enable_speculative_loopback = false;
     bool enable_soft_role_affinity = false;
     bool enable_graceful_admission_control = false;
+    bool enable_dit_slo_preempt_guard = true;
     std::string preemption_mode = "layer_chunk";
     std::string cost_model_mode = "atlas_3d";  // "atlas_3d" | "pipeline_analytical" | "legacy_analytical"
     std::string gpu_queue_mode = "memory_slack";  // "memory_slack" | "fcfs"

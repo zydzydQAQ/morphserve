@@ -117,20 +117,30 @@ void test_vmm_coalesce_oom_pinning_multi_exclude_and_headroom() {
     MS_CHECK(ms_vmm_expert_load_layers_sync(h, eid, 0, 1) < 0);
     MS_CHECK(ms_last_error_code() == MS_ERR_OOM);
 
-    // Free carved KV and verify bounded (`max_super=1`) then unbounded (`max_super=0`) coalescing
+    // Free carved KV -> online coalescing restores all 3 super handles immediately;
+    // then verify bounded (`max_super=1`) and unbounded (`max_super=0`) explicit coalescing on a hysteresis-buffered carve.
     MS_CHECK(ms_vmm_kv_region_free(h, rid_carve, nullptr) == 0);
-    ms_vmm_kv_session_destroy(h, sid_carve);
-
-    MS_CHECK(ms_vmm_coalesce_fine_to_super(h, 1) == 1);
-    ms_vmm_get_stats(h, &st);
-    MS_CHECK(st.super_pool_total_handles == 1);
-    MS_CHECK(st.fine_pool_total_pages == 96);
-
-    MS_CHECK(ms_vmm_coalesce_fine_to_super(h, 0) == 2);
     ms_vmm_get_stats(h, &st);
     MS_CHECK(st.super_pool_total_handles == 3);
     MS_CHECK(st.fine_pool_total_pages == 32);
     MS_CHECK(ms_vmm_coalesce_fine_to_super(h, 0) == 0);
+
+    const int32_t rid_hold = ms_vmm_kv_region_alloc(h, 64 * kMiB, sid_carve);
+    const int32_t rid_buf = ms_vmm_kv_region_alloc(h, 64 * kMiB, sid_carve);
+    MS_CHECK(ms_vmm_kv_region_ensure(h, rid_hold, 64 * kMiB, nullptr) != 0);
+    MS_CHECK(ms_vmm_kv_region_ensure(h, rid_buf, 64 * kMiB, nullptr) != 0);
+    MS_CHECK(ms_vmm_kv_region_free(h, rid_buf, nullptr) == 0);  // 32 free fine < 2 * sub_pages_ -> held by hysteresis
+    ms_vmm_get_stats(h, &st);
+    MS_CHECK(st.super_pool_total_handles == 2);
+    MS_CHECK(st.fine_pool_total_pages == 64);
+
+    MS_CHECK(ms_vmm_coalesce_fine_to_super(h, 1) == 1);
+    ms_vmm_get_stats(h, &st);
+    MS_CHECK(st.super_pool_total_handles == 3);
+    MS_CHECK(st.fine_pool_total_pages == 32);
+    MS_CHECK(ms_vmm_coalesce_fine_to_super(h, 0) == 0);
+    MS_CHECK(ms_vmm_kv_region_free(h, rid_hold, nullptr) == 0);
+    ms_vmm_kv_session_destroy(h, sid_carve);
 
     // 2. Multi-session exclusion (`reclaim_thinking_kv_bytes_multi` & `maybe_evict_watermark_multi`)
     const uint64_t s1 = ms_vmm_kv_session_create(h);

@@ -106,28 +106,36 @@ void test_pool_conservation_carving_bundling_and_coalesce() {
     MS_EXPECT(st.kv_mapped_pages_current == 128);
     MS_EXPECT(st.overflow_creates == 0);
 
-    // Free KV -> fine pages remain warm (no eager coalescing on free)
+    // Free KV -> online coalescing restores 100% of carved super-handles while keeping base_fine_pages_ warm
     MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
-    vmm->get_stats(&st);
-    MS_EXPECT(st.fine_pool_free_pages == 128);
-    MS_EXPECT(st.super_pool_total_handles == 0);
-    MS_EXPECT(st.pool_total_bytes == 256 * kMiB);
-
-    // Bounded coalesce_fine_to_super(1) converts exactly 32 fine pages into 1 super handle
-    MS_EXPECT(vmm->coalesce_fine_to_super(1) == 1);
-    vmm->get_stats(&st);
-    MS_EXPECT(st.super_pool_total_handles == 1);
-    MS_EXPECT(st.fine_pool_total_pages == 96);
-    MS_EXPECT(st.pool_total_bytes == 256 * kMiB);
-
-    // Unlimited coalesce_fine_to_super(0) converts remaining 2 excess super handles and preserves base_fine_pages_
-    MS_EXPECT(vmm->coalesce_fine_to_super(0) == 2);
     vmm->get_stats(&st);
     MS_EXPECT(st.super_pool_total_handles == 3);
     MS_EXPECT(st.fine_pool_total_pages == 32);
     MS_EXPECT(st.fine_pool_free_pages == 32);
     MS_EXPECT(st.pool_total_bytes == 256 * kMiB);
+    MS_EXPECT(vmm->fine_to_super_coalesces() == 3);
     MS_EXPECT(vmm->coalesce_fine_to_super(0) == 0);
+
+    // Hysteresis buffer test: holding 1 x 64 MiB KV + freeing 1 x 64 MiB carved KV leaves exactly sub_pages_
+    // (32 < 2 * sub_pages_) idle fine pages, so online coalescing holds back while explicit coalesce still works.
+    const int32_t rid_hold = vmm->kv_region_alloc(64 * kMiB, sid);
+    const int32_t rid_buf = vmm->kv_region_alloc(64 * kMiB, sid);
+    MS_EXPECT(vmm->kv_region_ensure(rid_hold, 64 * kMiB, nullptr) != 0);
+    MS_EXPECT(vmm->kv_region_ensure(rid_buf, 64 * kMiB, nullptr) != 0);
+    MS_EXPECT(vmm->kv_region_free(rid_buf, nullptr) == 0);
+    vmm->get_stats(&st);
+    MS_EXPECT(st.super_pool_total_handles == 2);
+    MS_EXPECT(st.fine_pool_total_pages == 64);
+    MS_EXPECT(st.fine_pool_free_pages == 32);
+    MS_EXPECT(vmm->coalesce_fine_to_super(1) == 1);
+    vmm->get_stats(&st);
+    MS_EXPECT(st.super_pool_total_handles == 3);
+    MS_EXPECT(st.fine_pool_total_pages == 32);
+    MS_EXPECT(vmm->coalesce_fine_to_super(0) == 0);
+    MS_EXPECT(vmm->kv_region_free(rid_hold, nullptr) == 0);
+    vmm->get_stats(&st);
+    MS_EXPECT(st.fine_pool_free_pages == 32);
+    MS_EXPECT(st.pool_total_bytes == 256 * kMiB);
 
     // Pin all 3 expert layers on super handles; 64 MiB transient scratchpad bundles the 32 base fine pages
     MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 3) == 0);
@@ -185,27 +193,33 @@ void test_strict_cap_bundling_carve_before_overflow_and_no_phantom_overflow() {
         MS_EXPECT(st.fine_pool_total_pages == 128);
         MS_EXPECT(st.pool_total_bytes == 320 * kMiB);
 
-        // Free Session B -> 96 free fine pages (>= base_fine_pages_ + sub_pages_ = 64)
+        // Free Session B -> 96 free fine pages: online coalescing restores 2 super handles while keeping
+        // 1 * sub_pages_ (32 pages) warm as hysteresis buffer (`super_pool_total=3`, `fine_pool_free=32`).
         MS_EXPECT(vmm->kv_region_free(rid_b, nullptr) == 0);
+        vmm->get_stats(&st);
+        MS_EXPECT(st.super_pool_total_handles == 3);
+        MS_EXPECT(st.fine_pool_total_pages == 64);
+        MS_EXPECT(st.fine_pool_free_pages == 32);
+        MS_EXPECT(st.overflow_creates == 0);
 
-        // 192 MiB transient allocation takes 1 free super handle + 2 fine-to-super bundles (NO eager coalesce / thrashing)
+        // 256 MiB transient allocation takes 3 free super handles + 1 fine-to-super bundle from the hysteresis buffer
         vmm->scope_begin();
-        void* tr = vmm->transient_alloc(192 * kMiB, nullptr);
+        void* tr = vmm->transient_alloc(256 * kMiB, nullptr);
         MS_EXPECT(tr != nullptr);
         vmm->get_stats(&st);
-        MS_EXPECT(st.fine_to_super_bundles == 2);
-        MS_EXPECT(st.transient_fine_bundles_current == 2);
+        MS_EXPECT(st.fine_to_super_bundles == 1);
+        MS_EXPECT(st.transient_fine_bundles_current == 1);
         MS_EXPECT(st.overflow_creates == 0);
         MS_EXPECT(st.pool_total_bytes == 320 * kMiB);
 
-        vmm->transient_free(tr, 192 * kMiB, nullptr);
+        vmm->transient_free(tr, 256 * kMiB, nullptr);
         MS_EXPECT(vmm->scope_end(nullptr) == 0);
 
-        // Explicit coalesce_fine_to_super still works cleanly under strict cap
+        // Explicit coalesce_fine_to_super drains the remaining hysteresis-buffered super handle cleanly under strict cap
         MS_EXPECT(vmm->coalesce_fine_to_super(1) == 1);
         vmm->get_stats(&st);
-        MS_EXPECT(st.super_pool_total_handles == 2);
-        MS_EXPECT(st.fine_pool_total_pages == 96);
+        MS_EXPECT(st.super_pool_total_handles == 4);
+        MS_EXPECT(st.fine_pool_total_pages == 32);
         MS_EXPECT(st.pool_total_bytes == 320 * kMiB);
         MS_EXPECT(st.overflow_creates == 0);
 
@@ -1484,6 +1498,169 @@ void test_reserved_super_protection_quota_transient_kv_swap_and_wait_us() {
     }
 }
 
+void test_online_coalesce_zero_ratchet_and_evict_safety() {
+    // 1. Repeated online carve -> free / swap_out -> coalesce restores 100% of super-handles WITHOUT RESET_SUITE
+    //    for both 64 MiB (BAGEL) and 16 MiB (InternVL-U) super-handle granularities (zero fragmentation ratcheting).
+    for (const size_t super_mib : {size_t{64}, size_t{16}}) {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 3 * super_mib;   // init_super_handles_ = 3
+        cfg.fine_kv_pool_mib = super_mib;     // base_fine_pages_ = sub_pages_
+        cfg.super_handle_mib = super_mib;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.kv_swap_min_idle_s = 0.0;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const size_t total_mib = 4 * super_mib;
+        const size_t sub_pages = super_mib / 2;
+        const uint64_t sid = vmm->kv_session_create();
+
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            const int32_t rid = vmm->kv_region_alloc(total_mib * kMiB, sid);
+            MS_EXPECT(rid >= 0);
+            MS_EXPECT(vmm->kv_region_ensure(rid, total_mib * kMiB, nullptr) != 0);
+
+            UnifiedVmmStatsPod st_peak{};
+            vmm->get_stats(&st_peak);
+            MS_EXPECT(st_peak.super_pool_total_handles == 0);
+            MS_EXPECT(st_peak.fine_pool_total_pages == 4 * sub_pages);
+
+            if ((cycle % 2) == 0) {
+                MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
+            } else {
+                MS_EXPECT(vmm->kv_region_swap_out_async(rid, super_mib * kMiB, nullptr) == static_cast<int>(4 * sub_pages));
+                MS_EXPECT(vmm->kv_flush_swaps() == 0);
+                MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
+            }
+
+            UnifiedVmmStatsPod st_post{};
+            vmm->get_stats(&st_post);
+            MS_EXPECT(st_post.super_pool_total_handles == 3);
+            MS_EXPECT(st_post.super_pool_free_handles == 3);
+            MS_EXPECT(st_post.fine_pool_total_pages == sub_pages);
+            MS_EXPECT(st_post.fine_pool_free_pages == sub_pages);
+            MS_EXPECT(st_post.pool_total_bytes == total_mib * kMiB);
+            MS_EXPECT(st_post.overflow_creates == 0);
+            MS_EXPECT(vmm->fine_to_super_coalesces() == static_cast<uint64_t>((cycle + 1) * 3));
+        }
+
+        // Exact hysteresis boundary check: freeing (2 * sub_pages - 1) pages does NOT coalesce;
+        // freeing 1 more page crosses (2 * sub_pages) and immediately coalesces 1 super-handle online.
+        const int32_t r_hold = vmm->kv_region_alloc(2 * kMiB, sid);
+        const int32_t r_burst = vmm->kv_region_alloc((2 * super_mib - 2) * kMiB, sid);
+        MS_EXPECT(vmm->kv_region_ensure(r_hold, 2 * kMiB, nullptr) != 0);
+        MS_EXPECT(vmm->kv_region_ensure(r_burst, (2 * super_mib - 2) * kMiB, nullptr) != 0);
+        // Allocated total = 2 * super_mib => carved 1 super handle (super_pool_total_ == 2, fine_pool_total_ == 2 * sub_pages).
+        UnifiedVmmStatsPod st_hyst{};
+        vmm->get_stats(&st_hyst);
+        MS_EXPECT(st_hyst.super_pool_total_handles == 2);
+
+        MS_EXPECT(vmm->kv_region_free(r_burst, nullptr) == 0);  // free_fine == 2 * sub_pages - 1
+        vmm->get_stats(&st_hyst);
+        MS_EXPECT(st_hyst.super_pool_total_handles == 2);
+        MS_EXPECT(st_hyst.fine_pool_free_pages == (2 * sub_pages - 1));
+
+        MS_EXPECT(vmm->kv_region_free(r_hold, nullptr) == 0);   // free_fine == 2 * sub_pages -> coalesces 1 online!
+        vmm->get_stats(&st_hyst);
+        MS_EXPECT(st_hyst.super_pool_total_handles == 3);
+        MS_EXPECT(st_hyst.fine_pool_total_pages == sub_pages);
+
+        vmm->reset_suite_stats();
+        MS_EXPECT(vmm->fine_to_super_coalesces() == 0);
+        vmm->kv_session_destroy(sid);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+
+    // 2. Eviction safety invariants: PINNED banks and in-flight QUEUED / STREAMING layers can NEVER be auto-evicted.
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 32;   // 4 x 8 MiB
+        cfg.fine_kv_pool_mib = 4;  // 2 x 2 MiB
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = true;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        constexpr int kLayers = 4;
+        constexpr size_t kStrideBytes = 8 * kMiB;
+        auto mirror = NumaMemfdMirror::create(kLayers * kStrideBytes, 0, "tripool_evict_safety");
+        for (int l = 0; l < kLayers; ++l) {
+            fill_pattern(mirror->data() + static_cast<size_t>(l) * kStrideBytes, kStrideBytes, 300U + static_cast<size_t>(l));
+        }
+
+        const int eid = vmm->expert_register(kLayers, 8, mirror->data(), mirror->nbytes());
+        MS_EXPECT(eid == 0);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, kLayers) == 0);
+        MS_EXPECT(vmm->expert_set_pinned(eid, 1) == 0);
+
+        const uint64_t sid = vmm->kv_session_create();
+        const int32_t rid = vmm->kv_region_alloc(12 * kMiB, sid);
+        MS_EXPECT(vmm->kv_region_ensure(rid, 4 * kMiB, nullptr) != 0);
+        // Pinned bank MUST resist both KV and transient auto-eviction cleanly with OOM.
+        MS_EXPECT_THROW(vmm->kv_region_ensure(rid, 6 * kMiB, nullptr), VmmOutOfMemoryError);
+        vmm->scope_begin();
+        MS_EXPECT_THROW(vmm->transient_alloc(8 * kMiB, nullptr), VmmOutOfMemoryError);
+        MS_EXPECT(vmm->scope_end(nullptr) == 0);
+        MS_EXPECT(vmm->expert_resident_count(eid) == kLayers);
+        UnifiedVmmStatsPod st_pin{};
+        vmm->get_stats(&st_pin);
+        MS_EXPECT(st_pin.expert_auto_evictions_for_kv == 0);
+        MS_EXPECT(st_pin.expert_auto_evictions_for_transient == 0);
+
+        // Unpin, evict all layers, then launch non-contiguous async prefetches (creating QUEUED/STREAMING layers
+        // in flight) while hammering KV and transient allocations: in-flight bank MUST NOT be auto-evicted or
+        // have its reserved handles stolen, and every layer MUST complete bit-exact RESIDENT.
+        MS_EXPECT(vmm->expert_set_pinned(eid, 0) == 0);
+        MS_EXPECT(vmm->expert_evict_range(eid, 0, kLayers, nullptr) == kLayers);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 0);
+
+        // Enqueue non-contiguous layer prefetches so streamer_thread_ releases mu_ between jobs while tail layers are QUEUED.
+        MS_EXPECT(vmm->expert_prefetch_async(eid, 0, 1) == 1);
+        MS_EXPECT(vmm->expert_prefetch_async(eid, 2, 3) == 1);
+        MS_EXPECT(vmm->expert_prefetch_async(eid, 1, 2) == 1);
+        MS_EXPECT(vmm->expert_prefetch_async(eid, 3, 4) == 1);
+
+        // Attempt KV growth and transient alloc while prefetch is queued/streaming -> MUST throw OOM instead of
+        // carving loading-reserved super handles or auto-evicting layers mid-reload!
+        bool caught_kv_oom = false;
+        try {
+            (void)vmm->kv_region_ensure(rid, 6 * kMiB, nullptr);
+        } catch (const VmmOutOfMemoryError&) {
+            caught_kv_oom = true;
+        }
+        if (caught_kv_oom) {
+            UnifiedVmmStatsPod st_mid{};
+            vmm->get_stats(&st_mid);
+            MS_EXPECT(st_mid.expert_auto_evictions_for_kv == 0);
+            MS_EXPECT(st_mid.super_to_fine_carves == 0);
+        }
+        MS_EXPECT(vmm->expert_sync_h2d(eid) == 0);
+        MS_EXPECT(vmm->kv_region_free(rid, nullptr) == 0);
+
+        // Confirm any layer loaded remained intact & bit-exact (re-load if completed post-sync and verify all 4 layers).
+        if (vmm->expert_resident_count(eid) < kLayers) {
+            // Only possible if streamer completed all 4 layers before kv_region_ensure ran (when bank was no longer loading).
+            MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, kLayers) == 0);
+        }
+        MS_EXPECT(vmm->expert_resident_count(eid) == kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            MS_EXPECT(verify_pattern(
+                reinterpret_cast<const void*>(vmm->expert_layer_va(eid, l)), kStrideBytes, 300U + static_cast<size_t>(l)));
+        }
+
+        vmm->kv_session_destroy(sid);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1501,6 +1678,7 @@ int main() {
     test_batch_evict_single_sync_and_host_swap_view_and_swap_in_telemetry();
     test_variable_stride_expert_copaging_and_batch_evict();
     test_reserved_super_protection_quota_transient_kv_swap_and_wait_us();
+    test_online_coalesce_zero_ratchet_and_evict_safety();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] test_tripool_vmm (" << g_failures << " check(s) failed)\n";

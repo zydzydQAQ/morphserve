@@ -1139,13 +1139,30 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     self.vmm.reset_suite_stats()
                 if self.policy.use_scoped_vae and hasattr(self.pager, "set_scope_vae_gate"):
                     self._active_vae_resolution = 512
+                    self._active_vae_batch_size = 1
 
-                    def _should_scope_vae(is_decode: bool) -> bool:
+                    def _should_scope_vae(
+                        is_decode: bool,
+                        *,
+                        height: int | None = None,
+                        width: int | None = None,
+                        batch_size: int | None = None,
+                    ) -> bool:
                         if enable_40gb_arena2_vae or not is_cuda:
                             return True
+                        eff_res = (
+                            max(int(height or 0), int(width or 0))
+                            if (height is not None or width is not None)
+                            else int(getattr(self, "_active_vae_resolution", 512) or 512)
+                        )
+                        eff_batch = max(
+                            1,
+                            int(batch_size)
+                            if batch_size is not None
+                            else int(getattr(self, "_active_vae_batch_size", 1) or 1),
+                        )
                         if self._quota_constrained:
-                            active_res = int(getattr(self, "_active_vae_resolution", 512) or 512)
-                            if active_res >= 1024:
+                            if eff_res >= 1024 or eff_batch >= 2:
                                 return True
                             pt_cap_mib = float((getattr(self, "_memory_plan", None) or {}).get("pytorch_cap_mib") or 0.0)
                             if pt_cap_mib <= 0.0:
@@ -1162,9 +1179,18 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                     torch.cuda.empty_cache()
                                 return (pt_cap_b - int(torch.cuda.memory_reserved(self.device))) < thresh_b
                             return True
+                        if not is_decode:
+                            thresh_b = 3072 * MIB
+                        elif eff_batch >= 2:
+                            thresh_b = 7680 * MIB
+                        elif eff_res >= 1024:
+                            thresh_b = 5632 * MIB
+                        else:
+                            thresh_b = 3584 * MIB
                         free_d = int(torch.cuda.mem_get_info(self.device)[0])
-                        return (free_d + self._cuda_unused_reserved_bytes()) < ((7680 * MIB) if is_decode else (3072 * MIB))
+                        return (free_d + self._cuda_unused_reserved_bytes()) < thresh_b
 
+                    _should_scope_vae._accepts_vae_shape = True  # type: ignore[attr-defined]
                     self._should_scope_vae_fn = _should_scope_vae
                     self.pager.set_scope_vae_gate(_should_scope_vae)
         elif quota_mib is not None and is_cuda and total_dev_mib > 0.0:
@@ -1312,9 +1338,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         and ("padded_images" in vi)
                     ):
                         prev_res = int(getattr(self, "_active_vae_resolution", 512) or 512)
+                        prev_bs = int(getattr(self, "_active_vae_batch_size", 1) or 1)
                         pad_img = vi["padded_images"]
                         if hasattr(pad_img, "shape") and len(pad_img.shape) >= 2:
                             self._active_vae_resolution = max(int(pad_img.shape[-2]), int(pad_img.shape[-1]))
+                            if len(pad_img.shape) >= 4:
+                                self._active_vae_batch_size = max(1, int(pad_img.shape[0]))
                         try:
                             if is_cuda:
                                 self._ensure_scoped_vae_vmm_headroom(2048 * MIB, is_decode=False)
@@ -1326,6 +1355,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             pre_encoded_vae = True
                         finally:
                             self._active_vae_resolution = prev_res
+                            self._active_vae_batch_size = prev_bs
                     gen_cm = (
                         self.pager.generation_mode(prefetch_all=True, pacer=(None if pacer_already_held else self.pacer), rank=self.rank, exclude_session_ids=((pkv_sid,) if pkv_sid > 0 else ()))
                         if (self.pager is not None and self.vmm is not None)
@@ -1745,8 +1775,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
         dev_type, is_cuda = getattr(self.device, "type", "cuda"), self._is_cuda_device()
         strict_vmm_quota = self._is_strict_vmm_quota_mode()
-        dit_slo_intact = bool(cmd.get("dit_slo_intact", False))
-        dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0)))
+        dit_slo_guard_on = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", True))
+        dit_slo_intact = dit_slo_guard_on and bool(cmd.get("dit_slo_intact", False))
+        dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0))) if dit_slo_intact else 0.0
 
         def _admit_preempt_cmd(ar_msg: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, tuple[str, str, BagelSessionContext]]:
             ar_cid = str(ar_msg["ctx_id"])
@@ -1994,7 +2025,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         if ev0 is not None:
             ev0.record(torch.cuda.current_stream(self.device))
         prev_res = int(getattr(self, "_active_vae_resolution", 512) or 512)
+        prev_bs = int(getattr(self, "_active_vae_batch_size", 1) or 1)
         self._active_vae_resolution = max(int(img_shape[0]), int(img_shape[1]))
+        self._active_vae_batch_size = 1
         try:
             if self._eff_use_gpu_loopback():
                 with torch.autocast(device_type=dev_type, enabled=is_cuda, dtype=torch.bfloat16):
@@ -2027,6 +2060,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self._save_pil_if_requested(pil_img, save_tmp_path)
         finally:
             self._active_vae_resolution = prev_res
+            self._active_vae_batch_size = prev_bs
         return ((ev0, ev1) if (ev0 is not None and ev1 is not None) else None), wall_ms
 
     def _check_graceful_admission_prep_dit(
@@ -2289,22 +2323,39 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             if int(torch.cuda.mem_get_info(self.device)[0]) < need_drv and self._cuda_unused_reserved_bytes() >= 384 * MIB:
                                 self._update_hwm()
                                 torch.cuda.empty_cache()
-                            # Under native 40 GB lazy host-mirror mode (`pager.mirror is None`), if `_should_scope_vae(True)`
-                            # will route 1024px VAE decode into Arena-2 with experts pinned, proactively swap only the
-                            # exact idle-KV deficit so Arena-2 never hits OOM and never materializes 12.25 GiB/GPU SHM.
+                            # Under native 40 GB lazy host-mirror mode (`pager.mirror is None`), ONLY call
+                            # `_ensure_scoped_vae_vmm_headroom` when `_should_scope_vae(True)` actually routes
+                            # 1024px batch-1 decode into Arena-2 AND free VMM+driver headroom is genuinely below
+                            # the 4,096 MiB batch-1 decode need (avoids spurious idle-KV swaps on 40 GB q=0.40).
                             if (
                                 self.policy.use_scoped_vae
                                 and self.pager is not None
                                 and getattr(self.pager, "mirror", None) is None
                                 and callable(getattr(self, "_should_scope_vae_fn", None))
-                                and bool(self._should_scope_vae_fn(True))
                             ):
                                 prev_res_1024 = int(getattr(self, "_active_vae_resolution", 512) or 512)
+                                prev_bs_1024 = int(getattr(self, "_active_vae_batch_size", 1) or 1)
                                 self._active_vae_resolution = max(int(img_shape[0]), int(img_shape[1]))
+                                self._active_vae_batch_size = 1
                                 try:
-                                    self._ensure_scoped_vae_vmm_headroom(6144 * MIB, is_decode=True, exclude_ctx_ids=(ctx_id,))
+                                    if bool(self._should_scope_vae_fn(True)):
+                                        lazy_1024_need_b = 4096 * MIB
+                                        st_lazy = self.vmm.stats_dict() if self.vmm is not None else {}
+                                        vmm_free_b = int(st_lazy.get("pool_free_bytes", 0))
+                                        drv_free_b = int(torch.cuda.mem_get_info(self.device)[0])
+                                        max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
+                                        if max_p_b > 0:
+                                            grow_b = max(0, max_p_b - int(st_lazy.get("pool_total_bytes", 0)))
+                                            avail_vmm_drv_b = vmm_free_b + min(grow_b, drv_free_b)
+                                        else:
+                                            avail_vmm_drv_b = vmm_free_b + drv_free_b
+                                        if avail_vmm_drv_b < lazy_1024_need_b:
+                                            self._ensure_scoped_vae_vmm_headroom(
+                                                lazy_1024_need_b, is_decode=True, exclude_ctx_ids=(ctx_id,)
+                                            )
                                 finally:
                                     self._active_vae_resolution = prev_res_1024
+                                    self._active_vae_batch_size = prev_bs_1024
 
                     for vae_attempt in range(3):
                         try:

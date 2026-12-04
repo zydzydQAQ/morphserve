@@ -29,6 +29,7 @@ void set_non_morphserve_baseline_defaults(PolicyConfig& cfg, int num_gpus, doubl
     cfg.enable_speculative_loopback = false;
     cfg.enable_soft_role_affinity = false;
     cfg.enable_graceful_admission_control = false;
+    cfg.enable_dit_slo_preempt_guard = false;
     cfg.preemption_mode = "non_preemptive";
     cfg.cost_model_mode = "legacy_analytical";
     cfg.gpu_queue_mode = "memory_slack";
@@ -45,7 +46,7 @@ void configure_static_fission_ranks(PolicyConfig& cfg, const std::string& policy
     set_non_morphserve_baseline_defaults(cfg, num_gpus, 1.0);
     cfg.routing_mode = "static_nccl_fission";
 
-    if (policy_name == "static_2und_6gen") {
+    if (policy_name == "static_2und_6gen" || policy_name == "static_2u6g_kvswap") {
         if (num_gpus >= 8 && (num_gpus % 8) == 0) {
             for (int g = 0; g < num_gpus; ++g) {
                 const int r = g % 8;
@@ -57,7 +58,7 @@ void configure_static_fission_ranks(PolicyConfig& cfg, const std::string& policy
                 (g < q ? cfg.static_und_ranks : cfg.static_gen_ranks).push_back(g);
             }
         }
-    } else if (policy_name == "static_6und_2gen") {
+    } else if (policy_name == "static_6und_2gen" || policy_name == "static_6u2g_kvswap") {
         if (num_gpus >= 8 && (num_gpus % 8) == 0) {
             for (int g = 0; g < num_gpus; ++g) {
                 const int r = g % 8;
@@ -70,7 +71,7 @@ void configure_static_fission_ranks(PolicyConfig& cfg, const std::string& policy
             }
         }
     } else {
-        // `static_nccl_fission`, `static_nccl_fission_kvswap`, and `static_4und_4gen` (50/50 split)
+        // `static_nccl_fission`, `static_nccl_fission_kvswap`, `static_4und_4gen`, and `static_4u4g_kvswap` (50/50 split)
         if (num_gpus >= 8 && (num_gpus % 8) == 0) {
             for (int g = 0; g < num_gpus; ++g) {
                 const int r = g % 8;
@@ -134,6 +135,7 @@ void apply_policy_overrides(PolicyConfig& cfg, const nlohmann::json& j) {
         {"enable_speculative_loopback", val_setter(&PolicyConfig::enable_speculative_loopback)},
         {"enable_soft_role_affinity", val_setter(&PolicyConfig::enable_soft_role_affinity)},
         {"enable_graceful_admission_control", val_setter(&PolicyConfig::enable_graceful_admission_control)},
+        {"enable_dit_slo_preempt_guard", val_setter(&PolicyConfig::enable_dit_slo_preempt_guard)},
         {"preemption_mode", val_setter(&PolicyConfig::preemption_mode)},
         {"cost_model_mode", val_setter(&PolicyConfig::cost_model_mode)},
         {"gpu_queue_mode", val_setter(&PolicyConfig::gpu_queue_mode)},
@@ -263,6 +265,7 @@ nlohmann::json PolicyConfig::to_json() const {
         {"enable_speculative_loopback", enable_speculative_loopback},
         {"enable_soft_role_affinity", enable_soft_role_affinity},
         {"enable_graceful_admission_control", enable_graceful_admission_control},
+        {"enable_dit_slo_preempt_guard", enable_dit_slo_preempt_guard},
         {"preemption_mode", preemption_mode},
         {"cost_model_mode", cost_model_mode},
         {"gpu_queue_mode", gpu_queue_mode},
@@ -361,7 +364,10 @@ PolicyConfig PolicyConfig::from_preset(
         ((has_quota_mib && overrides["gpu_memory_quota_mib"].get<double>() > 0.0) ||
          (has_mem_frac && overrides["gpu_memory_fraction"].get<double>() < 0.999));
 
-    if (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute") {
+    if (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute" ||
+        policy_name == "no_dit_slo_guard" || policy_name == "no_m2_dual_path" ||
+        policy_name == "no_m2_pacer_numa" || policy_name == "no_pacer_only" ||
+        policy_name == "no_numa_only") {
         for (int g = 0; g < num_gpus; ++g) cfg.initial_alphas[g] = 1.0;
         cfg.routing_mode = (num_gpus >= 2) ? "dual_path" : "sticky_least_loaded";
         cfg.use_tripool_vmm = true;
@@ -378,6 +384,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.enable_speculative_loopback = false;  // Gate 2B empirically proved speculative loopback is net-negative under load (-2.2 pp Turn SLO).
         cfg.enable_soft_role_affinity = false;
         cfg.enable_graceful_admission_control = false;
+        cfg.enable_dit_slo_preempt_guard = (policy_name != "no_dit_slo_guard");
         cfg.preemption_mode = (fam == "internvl_u" && is_ivlu_capped) ? "step_preemptive" : "layer_chunk";
         cfg.cost_model_mode = "atlas_3d";
         cfg.gpu_queue_mode = "memory_slack";
@@ -389,6 +396,17 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.transient_va_gib = 16;
         cfg.kv_va_gib = (fam == "internvl_u") ? 8 : 16;
         cfg.allow_vmm_overflow = !(is_ivlu_capped || is_bagel_capped);
+        if (policy_name == "no_m2_dual_path") {
+            cfg.routing_mode = "sticky_least_loaded";
+            cfg.enable_work_stealing = false;
+        } else if (policy_name == "no_m2_pacer_numa") {
+            cfg.use_h2d_pacer = false;
+            cfg.use_shared_numa_mirror = false;
+        } else if (policy_name == "no_pacer_only") {
+            cfg.use_h2d_pacer = false;
+        } else if (policy_name == "no_numa_only") {
+            cfg.use_shared_numa_mirror = false;
+        }
     } else if (policy_name == "monolithic_dp" || policy_name == "monolithic_kv_swap") {
         set_non_morphserve_baseline_defaults(cfg, num_gpus, 1.0);
         cfg.use_idle_kv_swap = (policy_name == "monolithic_kv_swap");
@@ -404,18 +422,26 @@ PolicyConfig PolicyConfig::from_preset(
         }
     } else if (policy_name == "static_nccl_fission" || policy_name == "static_nccl_fission_kvswap" ||
                policy_name == "static_2und_6gen" || policy_name == "static_4und_4gen" ||
-               policy_name == "static_6und_2gen") {
+               policy_name == "static_6und_2gen" ||
+               policy_name == "static_2u6g_kvswap" || policy_name == "static_4u4g_kvswap" ||
+               policy_name == "static_6u2g_kvswap") {
         configure_static_fission_ranks(cfg, policy_name, num_gpus);
-        cfg.use_idle_kv_swap = (policy_name == "static_nccl_fission_kvswap");
+        cfg.use_idle_kv_swap = (policy_name == "static_nccl_fission_kvswap" ||
+                                policy_name == "static_2u6g_kvswap" ||
+                                policy_name == "static_4u4g_kvswap" ||
+                                policy_name == "static_6u2g_kvswap");
     } else if (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc" ||
-               policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_cow") {
+               policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_wt_guard" ||
+               policy_name == "prism_tetriserve_cow") {
         set_non_morphserve_baseline_defaults(cfg, num_gpus, 1.0);
         cfg.use_tripool_vmm = true;
         cfg.kv_vmm_only = true;
         cfg.use_idle_kv_swap = true;
         const bool is_whole_turn =
-            (policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_cow");
+            (policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_wt_guard" ||
+             policy_name == "prism_tetriserve_cow");
         cfg.preemption_mode = is_whole_turn ? "step_preemptive_whole_turn" : "step_preemptive";
+        cfg.enable_dit_slo_preempt_guard = (policy_name != "prism_tetriserve_whole_turn");
         if (policy_name == "prism_tetriserve_cow") {
             cfg.use_module3_cow_loopback = (fam != "internvl_u");
         }

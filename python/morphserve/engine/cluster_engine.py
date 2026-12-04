@@ -146,7 +146,16 @@ def _build_turn_record(
     return rec
 
 
-def _compute_dit_slo_flags(dit_dl_ms: float, est_dit_ms: float, height: int, session_slo_intact: bool) -> tuple[float, bool, bool]:
+def _compute_dit_slo_flags(
+    dit_dl_ms: float,
+    est_dit_ms: float,
+    height: int,
+    session_slo_intact: bool,
+    *,
+    guard_enabled: bool = True,
+) -> tuple[float, bool, bool]:
+    if not guard_enabled:
+        return 0.0, False, False
     slack = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
     intact_now = bool(session_slo_intact and slack >= 0.0)
     crit = bool(intact_now and (height < 1024 or slack < 6000.0))
@@ -1066,8 +1075,9 @@ class MorphServeClusterEngine:
             **({"vlm_history": vlm_history} if vlm_history else {}),
         }
 
-        active_dit_slack = self._active_dit_slack_budget_ms.get(resident_gpu)
-        use_dyn_slack = bool(self._supports_mid_dit_preemption(eff_policy))
+        dit_slo_guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
+        active_dit_slack = self._active_dit_slack_budget_ms.get(resident_gpu) if dit_slo_guard_on else None
+        use_dyn_slack = bool(dit_slo_guard_on and self._supports_mid_dit_preemption(eff_policy))
         is_quota_bridge_vmm = bool(
             eff_policy.cptg_architecture == "bridge_mllm_dit"
             and self._is_quota_constrained(eff_policy)
@@ -1312,6 +1322,10 @@ class MorphServeClusterEngine:
         dit_slo_slack_ms: float = 0.0,
         est_dit_ms: float = 0.0,
     ) -> dict[str, Any]:
+        if not bool(getattr(self.policy, "enable_dit_slo_preempt_guard", True)):
+            dit_slo_intact = False
+            dit_slo_slack_ms = 0.0
+            slo_critical = False
         self._active_dit_ranks[dst_gpu] += 1
         self._active_dit_gen[dst_gpu] = self._active_dit_gen.get(dst_gpu, 0) + 1
         prev_crit = self._active_dit_slo_critical.get(dst_gpu, 0)
@@ -1803,7 +1817,10 @@ class MorphServeClusterEngine:
                             if pre_held_dst_lock and dst_gpu == resident_gpu:
                                 turn_is_dual_local = True
                                 try:
-                                    sl, in_now, crit = _compute_dit_slo_flags(dit_dl_ms, est_dit_ms, turn.height, session_slo_intact)
+                                    sl, in_now, crit = _compute_dit_slo_flags(
+                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
+                                    )
                                     dit_res = await self._exec_dit_on_locked_gpu(
                                         dst_gpu, ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                         needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
@@ -1844,7 +1861,10 @@ class MorphServeClusterEngine:
                                         ship_ms_list.append(float(ship.get("ship_ms", 0.0)))
                                         turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", ship.get("ship_ms", 0.0)))
                                         turn_q_ms += float(ship.get("queue_ms", 0.0))
-                                        sl, in_now, crit = _compute_dit_slo_flags(dit_dl_ms, est_dit_ms, turn.height, session_slo_intact)
+                                        sl, in_now, crit = _compute_dit_slo_flags(
+                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
+                                    )
                                         dit_res = await self._exec_dit_on_locked_gpu(
                                             dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
                                             needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
@@ -1861,7 +1881,10 @@ class MorphServeClusterEngine:
                                 )
                                 turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                 try:
-                                    sl, in_now, crit = _compute_dit_slo_flags(dit_dl_ms, est_dit_ms, turn.height, session_slo_intact)
+                                    sl, in_now, crit = _compute_dit_slo_flags(
+                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
+                                    )
                                     dit_res = await self._exec_dit_on_locked_gpu(
                                         dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                         needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
@@ -1981,7 +2004,10 @@ class MorphServeClusterEngine:
                                             ship_ms_list.append(float(steal_ship.get("ship_ms", 0.0)))
                                             turn_kv_xfer_ms += float(steal_ship.get("kv_transfer_ms", steal_ship.get("ship_ms", 0.0)))
                                             turn_q_ms += float(steal_ship.get("queue_ms", 0.0))
-                                            sl, in_now, crit = _compute_dit_slo_flags(dit_dl_ms, est_dit_ms, turn.height, session_slo_intact)
+                                            sl, in_now, crit = _compute_dit_slo_flags(
+                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
+                                    )
                                             dit_res = await self._exec_dit_on_locked_gpu(
                                                 granted_dit_gpu, stolen_ctx_id, turn, ti, save_tmp=save_tmp,
                                                 ephemeral_gen_ctx=(not is_tight_mot), needs_return_ship=False,
@@ -1998,7 +2024,10 @@ class MorphServeClusterEngine:
                                         )
                                         turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                         try:
-                                            sl, in_now, crit = _compute_dit_slo_flags(dit_dl_ms, est_dit_ms, turn.height, session_slo_intact)
+                                            sl, in_now, crit = _compute_dit_slo_flags(
+                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
+                                    )
                                             dit_res = await self._exec_dit_on_locked_gpu(
                                                 dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                                 needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
@@ -2008,7 +2037,10 @@ class MorphServeClusterEngine:
                                             self._gpu_locks[dst_gpu].release()
                                 else:
                                     try:
-                                        sl, in_now, crit = _compute_dit_slo_flags(dit_dl_ms, est_dit_ms, turn.height, session_slo_intact)
+                                        sl, in_now, crit = _compute_dit_slo_flags(
+                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                        guard_enabled=bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True)),
+                                    )
                                         dit_res = await self._exec_dit_on_locked_gpu(
                                             dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
                                             needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,

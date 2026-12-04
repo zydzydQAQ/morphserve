@@ -51,6 +51,7 @@ class ArDecodeTask:
     dit_stall_charge_ms: float = 0.0
     _curr_tok_int: int | None = field(default=None, repr=False)
     _prefill_cuda_events: tuple[Any, Any, float] | None = field(default=None, repr=False)
+    _heavy_admit_spikes: int = field(default=0, repr=False)
 
     def resolved_dit_stall_charge_ms(self) -> float:
         total = float(self.dit_stall_charge_ms)
@@ -468,6 +469,7 @@ class UnifiedPreemptiveScheduler:
                     for t in live_tasks:
                         if callable(getattr(t.kv_cache, "set_fast_ar_mode", None)):
                             t.kv_cache.set_fast_ar_mode(True, reserve_tokens=max(16, t.max_tokens + 4))
+                    t0 = time.perf_counter()
                     ev_s0 = _record_cuda_timing_event(dev)
                     try:
                         next_tokens, updated_caches = _call_batch()
@@ -830,7 +832,12 @@ class PreemptionSession:
         tight_thresh_ms = min(ema_ar_ms + float(self.scheduler.guard_ms) + 28.0, 0.90 * float(self.scheduler.tpot_slo_ms))
 
         def _heavy_cap_ms(m: dict[str, Any]) -> float:
-            return min(2000.0, 0.40 * max(0.0, float(m.get("_slo_budget_ms", 6000.0))))
+            raw_b = m.get("_slo_budget_ms", 6000.0)
+            try:
+                budget_ms = max(0.0, float(6000.0 if raw_b in (None, "") else raw_b))
+            except (TypeError, ValueError):
+                budget_ms = 6000.0
+            return min(2000.0, 0.40 * budget_ms)
 
         def _heavy_defer_since(m: dict[str, Any]) -> float | None:
             ts = m.get("_heavy_defer_since_s")
@@ -838,23 +845,37 @@ class PreemptionSession:
                 return float(ts)
             return self._deferred_since_s.get(id(m))
 
+        heavy_exceeded_list = [
+            m
+            for m in incoming
+            if self._is_heavy_cmd(m)
+            and _heavy_defer_since(m) is not None
+            and (max(0.0, (now_s - float(_heavy_defer_since(m))) * 1000.0) >= _heavy_cap_ms(m))
+        ]
+        heavy_exceeded_ids = {id(m) for m in heavy_exceeded_list}
         heavy_aged = [
             m
             for m in incoming
             if self._is_heavy_cmd(m)
             and (
                 (now_s - self._deferred_since_s.get(id(m), now_s)) >= 0.40
-                or (
-                    _heavy_defer_since(m) is not None
-                    and ((now_s - float(_heavy_defer_since(m))) * 1000.0) >= _heavy_cap_ms(m)
-                )
+                or id(m) in heavy_exceeded_ids
             )
         ]
         heavy_waiting_aged = bool(heavy_aged)
         if heavy_waiting_aged and not has_live_ar:
             aged_ids = {id(m) for m in heavy_aged}
             incoming = heavy_aged + [m for m in incoming if id(m) not in aged_ids]
+        elif heavy_exceeded_list and has_live_ar:
+            heavy_exceeded_sorted = sorted(
+                heavy_exceeded_list,
+                key=lambda m: float(ts) if (ts := _heavy_defer_since(m)) is not None else now_s,
+            )
+            incoming = heavy_exceeded_sorted + [m for m in incoming if id(m) not in heavy_exceeded_ids]
 
+        live_can_absorb_heavy = (est_live_rem_ms > 2500.0) and all(
+            int(getattr(t, "_heavy_admit_spikes", 0)) == 0 for t in existing_active
+        )
         tasks: list[ArDecodeTask] = []
         admitted_while_active = 0
         self.scheduler._poll_has_live_ar = has_live_ar
@@ -873,7 +894,7 @@ class PreemptionSession:
                     heavy_since = _heavy_defer_since(ar_msg) if is_heavy else None
                     heavy_wait_ms = max(0.0, (cur_now - float(heavy_since)) * 1000.0) if heavy_since is not None else 0.0
                     heavy_wait_exceeded = is_heavy and (heavy_since is not None) and (heavy_wait_ms >= _heavy_cap_ms(ar_msg))
-                    defer_heavy = is_heavy and (not heavy_wait_exceeded) and (bool(tasks) or (est_live_rem_ms <= 2500.0))
+                    defer_heavy = is_heavy and (not heavy_wait_exceeded) and (bool(tasks) or (not live_can_absorb_heavy))
                     if (
                         defer_heavy
                         or (tight_active_slack and not heavy_wait_exceeded)
@@ -918,6 +939,9 @@ class PreemptionSession:
                     task.dit_stall_charge_ms += admit_ms
                 self._inflight[id(task)] = handle
                 tasks.append(task)
+                if is_heavy and existing_active:
+                    for live_t in existing_active:
+                        live_t._heavy_admit_spikes = int(getattr(live_t, "_heavy_admit_spikes", 0)) + 1
                 if has_live_ar:
                     admitted_while_active += 1
                 has_live_ar = True

@@ -1987,8 +1987,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             ar_stall_ms = float(self.sched.ar_compute_total_ms) if self.sched is not None else 0.0
             dit_elapsed_ms = max(0.0, (time.perf_counter() * 1000.0 - dit_start_ms) - ar_stall_ms)
             rem_ms = est_dit_ms - dit_elapsed_ms
-            if rem_ms <= 0.0 and total_dit_steps > 0:
-                return max(est_dit_ms / float(total_dit_steps), 1000.0)
+            if total_dit_steps > 0:
+                per_step_est = est_dit_ms / float(total_dit_steps)
+                unstarted_floor = float(max(0, total_dit_steps - 1)) * per_step_est if self.sched is not None else 0.0
+                if rem_ms <= 0.0:
+                    return max(5001.0, float(max(1, total_dit_steps - 1)) * max(per_step_est, dit_elapsed_ms))
+                return max(rem_ms, unstarted_floor)
             return max(0.0, rem_ms)
 
         def _rem_dit_slack() -> float:
@@ -2013,7 +2017,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             intact = bool(ar_msg.get("_slo_intact", True))
             if _rem_dit_slack() >= est_ms + (800.0 if intact else 2000.0):
                 return True
-            ar_budget_ms = max(0.0, float(ar_msg.get("_slo_budget_ms", 6000.0)))
+            raw_budget = ar_msg.get("_slo_budget_ms", 6000.0)
+            try:
+                ar_budget_ms = max(0.0, float(6000.0 if raw_budget in (None, "") else raw_budget))
+            except (TypeError, ValueError):
+                ar_budget_ms = 6000.0
             max_defer_ms = min(3500.0, 0.50 * ar_budget_ms) if intact else min(5000.0, 0.80 * ar_budget_ms)
             if _rem_dit_wall_ms() > max_defer_ms:
                 return True

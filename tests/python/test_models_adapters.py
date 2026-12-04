@@ -5888,6 +5888,36 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
         assert ps_overrun._can_admit_cmd({"ctx_id": "ar_over_intact", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is True
         assert ps_overrun._can_admit_cmd({"ctx_id": "ar_over_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
 
+        # Step-0 overrunning DiT (`step_times_ms == []`, 0 of 20 steps completed yet) MUST ALSO return > 5000 ms
+        # (not 1000 ms, which would trap intact/non-intact image ARs with max_defer_ms in 1400..4800 ms!).
+        ad.sched.step_times_ms = []
+        ps_overrun_step0 = ad._make_dit_preempt_session(
+            "dit_overrun_s0",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": 50.0, "dit_steps": 20},
+            (1024, 1024),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        time.sleep(0.06)
+        assert ps_overrun_step0._can_poll_cmds is not None and ps_overrun_step0._can_admit_cmd is not None
+        assert ps_overrun_step0._can_poll_cmds() is True
+        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_intact", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is True
+        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
+        # Explicit `_slo_budget_ms=None` degrades gracefully to 6000 ms default instead of crashing with TypeError.
+        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_none", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": None}) is True
+
+        # Zeroed `step_times_ms` (e.g. AR stall over-subtract) falls back to `rem_steps * (est_dit_ms / total_dit_steps)`.
+        ad.sched.step_times_ms = [0.0] * 10
+        ps_zero_steps = ad._make_dit_preempt_session(
+            "dit_zero_steps",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": 19000.0, "dit_steps": 20},
+            (1024, 1024),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        assert ps_zero_steps._can_admit_cmd is not None
+        assert ps_zero_steps._can_admit_cmd({"ctx_id": "ar_zero_steps", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
+
         # Malformed empty `est_dit_ms=""` does not crash `_make_dit_preempt_session`.
         ad.sched.step_times_ms = []
         ps_empty_est = ad._make_dit_preempt_session(

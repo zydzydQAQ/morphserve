@@ -1099,10 +1099,11 @@ class MorphServeClusterEngine:
                 self._active_dit_slo_critical[resident_gpu] = 2
                 est_end_map = getattr(self, "_active_dit_est_end_ms", None)
                 est_end = est_end_map.get(resident_gpu) if est_end_map is not None else None
+                ar_budget_ms = max(0.0, _ar_budget_ms())
                 max_defer_ms = (
-                    min(3500.0, 0.50 * _ar_budget_ms())
+                    min(3500.0, 0.50 * ar_budget_ms)
                     if bool(session_slo_intact)
-                    else min(5000.0, 0.80 * _ar_budget_ms())
+                    else min(5000.0, 0.80 * ar_budget_ms)
                 )
                 if est_end is not None:
                     now_ms = time.perf_counter() * 1000.0
@@ -1132,12 +1133,13 @@ class MorphServeClusterEngine:
                 self._active_dit_slo_critical[resident_gpu] = (
                     2 if rem_slack < (1500.0 + vmm_handoff_ms) else (1 if rem_slack < 6000.0 else 0)
                 )
+            t_pre0 = time.perf_counter()
             est_end_map = getattr(self, "_active_dit_est_end_ms", None)
             reserved_end_shift = 0.0
             if est_end_map is not None and est_end_map.get(resident_gpu) is not None:
-                reserved_end_shift = reserved_slack if reserved_slack > 0.0 else (est_ar_ms + vmm_handoff_ms)
-                est_end_map[resident_gpu] = float(est_end_map[resident_gpu]) + reserved_end_shift
-            t_pre0 = time.perf_counter()
+                if float(est_end_map[resident_gpu]) > t_pre0 * 1000.0:
+                    reserved_end_shift = reserved_slack if reserved_slack > 0.0 else (est_ar_ms + vmm_handoff_ms)
+                    est_end_map[resident_gpu] = float(est_end_map[resident_gpu]) + reserved_end_shift
             ar_res: dict[str, Any] = {}
             try:
                 cmd = dict(base_cmd, op="EXEC_AR_PREEMPT", tpot_slo_ms=eff_policy.ar_tpot_slo_ms)

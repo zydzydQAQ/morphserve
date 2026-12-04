@@ -1327,6 +1327,37 @@ def test_ar_token1_async_prefill_skips_edf_update_while_token2_feeds_wall_ms() -
         sleep_s[0] = 0.055
         assert sched._execute_packed_ar_tasks([t1, t2], sync_gpu=False) == 2
         assert sched.ema_ar_step_ms == pytest.approx(ema_after_tok2, abs=1e-6)
+
+        # Step 5 (Token 2+ OOM retry on CPU/no-event fallback): `t0` MUST reset before retry so OOM reclaim sleep
+        # (~120 ms) does NOT poison `wall_step_ms` or slam `ema_ar_step_ms`!
+        sched_oom = UnifiedPreemptiveScheduler(
+            pipe,
+            mode="layer_chunk",
+            tpot_slo_ms=101.4,
+            guard_ms=20.0,
+            init_ar_step_ms=51.0,
+            on_oom_reclaim=lambda _tasks: (time.sleep(0.12), 1)[1],
+        )
+        attempts = [0]
+
+        def _oom_then_ok(toks: Any, pos: Any, caches: Any) -> tuple[list[int], list[Any]]:
+            attempts[0] += 1
+            if attempts[0] == 1:
+                raise MemoryError("CUDA out of memory")
+            time.sleep(0.05)
+            return [9 for _ in toks], list(caches)
+
+        ic.forward_ar_step_batch = _oom_then_ok  # type: ignore[method-assign]
+        ps_mod._record_cuda_timing_event = lambda _dev: None  # type: ignore[assignment]
+        t_oom = ArDecodeTask(
+            req_id="t_oom_tok2", kv_cache=None, curr_tokens=3, pos_ids=1,
+            max_tokens=5, end_token_id=None, tpot_slo_ms=101.4,
+            generated_token_ids=[1],
+        )
+        assert sched_oom._execute_packed_ar_tasks([t_oom], sync_gpu=False) == 1
+        assert attempts[0] == 2
+        # Without `t0` reset, wall_step_ms would be ~170 ms -> ema ~110 ms; with reset, ema stays near ~51 ms!
+        assert sched_oom.ema_ar_step_ms < 75.0
     finally:
         ps_mod._record_cuda_timing_event = orig_rec  # type: ignore[assignment]
         ic.forward_ar_step_batch = orig_fwd  # type: ignore[method-assign]
@@ -1412,7 +1443,8 @@ def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
         assert "h_mid" in admitted
 
         # 3) Long-remaining live AR (64 tokens * 72 ms = 4608 ms > 2500 ms) with non-tight slack:
-        #    heavy AR admits on the next yield instead of blocking for 5.4 s!
+        #    first heavy AR admits on the next yield instead of blocking for 5.4 s, while a second back-to-back
+        #    heavy AR defers up to its cap (`min(2000, 0.40 * budget)`) so `live_long` does not absorb 2 immediate spikes!
         sched.active_ar_tasks.clear()
         long_live = ArDecodeTask(
             req_id="live_long", kv_cache=None, curr_tokens=None, pos_ids=None,
@@ -1424,15 +1456,51 @@ def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
         inbox.append(h_long)
         sched.admit_due_arrivals(t0 + 5.0)
         assert "h_long" in admitted
+        assert long_live._heavy_admit_spikes == 1
+
+        # Second back-to-back heavy AR while `long_live` already took 1 heavy spike MUST defer until its cap (1120 ms)!
+        sched.active_ar_tasks.clear()
+        long_live.last_step_time_s = t0 + 5.1
+        sched.active_ar_tasks.append(long_live)
+        h_long2 = {"cmd_id": "h_long2", "image_paths": ["d2.png"], "_slo_budget_ms": 2800.0}
+        inbox.append(h_long2)
+        sched.admit_due_arrivals(t0 + 5.1)
+        assert "h_long2" not in admitted
+        sched.admit_due_arrivals(t0 + 6.0)  # 900 ms < 1120 ms
+        assert "h_long2" not in admitted
+        sched.admit_due_arrivals(t0 + 6.25)  # 1150 ms >= 1120 ms
+        assert "h_long2" in admitted
+
+        # 3b) Priority ordering while `has_live_ar` is True: wait-exceeded heavy command MUST admit ahead of fresh heavy!
+        sched.active_ar_tasks.clear()
+        long_live_prio = ArDecodeTask(
+            req_id="live_long_prio", kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=64, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=t0 + 7.0, last_step_time_s=t0 + 7.0,
+        )
+        sched.active_ar_tasks.append(long_live_prio)
+        h_fresh = {"cmd_id": "h_fresh", "image_paths": ["f1.png"], "_slo_budget_ms": 6000.0}
+        h_expired = {
+            "cmd_id": "h_expired",
+            "image_paths": ["f2.png"],
+            "_slo_budget_ms": None,  # Explicit None falls back safely to 6000 ms (cap = 2000 ms)
+            "_heavy_defer_since_s": t0 + 4.5,  # Waited 2500 ms >= 2000 ms
+        }
+        inbox.extend([h_fresh, h_expired])
+        sched.admit_due_arrivals(t0 + 7.0)
+        assert "h_expired" in admitted
+        assert "h_fresh" not in admitted
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_fresh"]
+        ps._deferred_cmds.clear()
 
         # 4) Unconditional `can_admit_cmd` (strict VMM quota proxy) MUST ALWAYS reject even past heavy cap!
         sched.active_ar_tasks.clear()
-        short_live.last_step_time_s = t0 + 6.0
+        short_live.last_step_time_s = t0 + 8.0
         sched.active_ar_tasks.append(short_live)
         h_vmm = {"cmd_id": "h_vmm", "image_paths": ["e.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": t0}
         allow_vmm[0] = False
         inbox.append(h_vmm)
-        sched.admit_due_arrivals(t0 + 10.0)
+        sched.admit_due_arrivals(t0 + 12.0)
         assert "h_vmm" not in admitted
         assert [c["cmd_id"] for c in ps.rejected_cmds] == ["h_vmm"]
         assert "_heavy_defer_since_s" not in h_vmm

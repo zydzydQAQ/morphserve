@@ -1057,6 +1057,39 @@ def test_r2_exact_ar_compute_charging_and_bounded_deferral_guard() -> None:
                 pol, 0, "c_over_dead", turn, prepare_for_dit=False, session_slo_intact=False
             )
             assert mid_overrun_dead is True
+
+            # Concurrent AR #2 arriving while AR #1 is already preempting an overrunning DiT MUST NOT be trapped
+            # by AR #1's `reserved_end_shift` pushing an already-expired `est_end` slightly past `now_ms`!
+            orig_rpc_over = eng._rpc
+            gate_over = asyncio.Event()
+            started_over = asyncio.Event()
+
+            async def _rpc_overrun_hold(_gpu: int, cmd: dict[str, Any]) -> dict[str, Any]:
+                if cmd.get("ctx_id") == "c_over_hold1":
+                    started_over.set()
+                    await gate_over.wait()
+                return {"status": "ok", "preempted_mid_dit": True, "batched_width": 1, "ar_compute_ms": 1200.0, "queue_ms": 0.0}
+
+            eng._rpc = _rpc_overrun_hold  # type: ignore[assignment]
+            eng._active_dit_ranks[0] = 1
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            overrun_end_ms = real_pc() * 1000.0 - 500.0
+            eng._active_dit_est_end_ms[0] = overrun_end_ms
+            t_hold1 = asyncio.create_task(
+                eng._execute_ar_phase(pol, 0, "c_over_hold1", turn, prepare_for_dit=False, session_slo_intact=True)
+            )
+            await started_over.wait()
+            # `est_end` MUST stay <= now_ms (unshifted) while AR #1 is in flight, so AR #2 also preempts!
+            assert float(eng._active_dit_est_end_ms[0]) <= real_pc() * 1000.0
+            _, mid_overrun_second = await eng._execute_ar_phase(
+                pol, 0, "c_over_hold2", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_overrun_second is True
+            gate_over.set()
+            _, mid_overrun_first = await t_hold1
+            assert mid_overrun_first is True
+            assert eng._active_dit_est_end_ms[0] == pytest.approx(overrun_end_ms, abs=1e-3)
+            eng._rpc = orig_rpc_over  # type: ignore[assignment]
             # Without an active DiT (`_active_dit_ranks == 0`), stale `est_end <= now_ms` does NOT spuriously override.
             async def _noop_acquire(**_kw: Any) -> None:
                 return None

@@ -58,6 +58,8 @@ class ArDecodeTask:
         if ev_info is not None:
             ev0, ev1, wall_ms = ev_info
             try:
+                if callable(getattr(ev1, "query", None)) and not ev1.query():
+                    ev1.synchronize()
                 gpu_ms = max(0.0, float(ev0.elapsed_time(ev1)))
                 if gpu_ms > wall_ms:
                     total += gpu_ms - wall_ms
@@ -435,11 +437,13 @@ class UnifiedPreemptiveScheduler:
             for t in live_tasks
         ]
         prev_lens = [_peek_cache_seq_len(t.kv_cache) for t in live_tasks]
+        dev = getattr(self.pipeline, "device", None)
         t0 = time.perf_counter()
         with self.ar_yield_guard():
             def _call_batch():
                 return ic.forward_ar_step_batch([t.curr_tokens for t in live_tasks], [t.pos_ids for t in live_tasks], [t.kv_cache for t in live_tasks])
 
+            ev_s0 = _record_cuda_timing_event(dev)
             try:
                 next_tokens, updated_caches = _call_batch()
             except BaseException as exc:
@@ -449,6 +453,7 @@ class UnifiedPreemptiveScheduler:
                     for t in live_tasks:
                         if callable(getattr(t.kv_cache, "set_fast_ar_mode", None)):
                             t.kv_cache.set_fast_ar_mode(True, reserve_tokens=max(16, t.max_tokens + 4))
+                    ev_s0 = _record_cuda_timing_event(dev)
                     try:
                         next_tokens, updated_caches = _call_batch()
                     except BaseException:
@@ -457,12 +462,22 @@ class UnifiedPreemptiveScheduler:
                         raise
                 else:
                     raise
+            ev_s1 = _record_cuda_timing_event(dev) if ev_s0 is not None else None
 
             raw_iter = next_tokens.detach().cpu().tolist() if hasattr(next_tokens, "detach") else list(next_tokens)
             next_ids = [int(x) for x in raw_iter]
             if sync_gpu and not bool(getattr(next_tokens, "is_cuda", False)):
-                _sync_cuda_if_present(getattr(self.pipeline, "device", None))
+                _sync_cuda_if_present(dev)
             now_s = time.perf_counter()
+            wall_step_ms = max(0.0, (now_s - t0) * 1000.0)
+            step_ms = wall_step_ms
+            if ev_s0 is not None and ev_s1 is not None:
+                try:
+                    gpu_step_ms = max(0.0, float(ev_s0.elapsed_time(ev_s1)))
+                    if gpu_step_ms > 0.0:
+                        step_ms = max(gpu_step_ms, min(wall_step_ms, gpu_step_ms + 5.0))
+                except Exception:
+                    pass
             for idx, task in enumerate(live_tasks):
                 nxt_id = next_ids[idx]
                 task.generated_token_ids.append(cur_tok_vals[idx])
@@ -474,7 +489,7 @@ class UnifiedPreemptiveScheduler:
                 task.last_step_time_s = now_s
                 if len(task.generated_token_ids) >= task.max_tokens or (task.end_token_id is not None and nxt_id == int(task.end_token_id)):
                     task.finished = True
-            return self._record_ar_batch_stats(live_tasks, (now_s - t0) * 1000.0)
+            return self._record_ar_batch_stats(live_tasks, step_ms)
 
     def _run_ar_microbatch(self, tasks: list[ArDecodeTask]) -> int:
         live = [t for t in tasks if not t.finished]

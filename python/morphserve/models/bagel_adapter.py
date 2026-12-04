@@ -1789,8 +1789,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0))) if dit_slo_intact else 0.0
         dit_start_ms = time.perf_counter() * 1000.0
         raw_est_dit_ms = cmd.get("est_dit_ms")
-        if raw_est_dit_ms is not None and float(raw_est_dit_ms) > 0.0:
-            est_dit_ms = float(raw_est_dit_ms)
+        parsed_est_dit_ms = 0.0
+        if raw_est_dit_ms not in (None, ""):
+            try:
+                parsed_est_dit_ms = float(raw_est_dit_ms)
+            except (TypeError, ValueError):
+                parsed_est_dit_ms = 0.0
+        if parsed_est_dit_ms > 0.0:
+            est_dit_ms = parsed_est_dit_ms
         elif max(int(hw_key[0]), int(hw_key[1])) >= 1024:
             est_dit_ms = 19000.0
         elif int(cmd.get("dit_steps", 0) or 0) > 0:
@@ -2056,7 +2062,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             on_dit_step_done=_on_dit_step_done,
             is_heavy_cmd=_is_heavy,
             can_poll_cmds=(
-                (lambda: (not dit_slo_intact) or _rem_dit_slack() >= 900.0 or _rem_dit_wall_ms() > 3500.0)
+                (lambda: (not dit_slo_intact) or _rem_dit_slack() >= 900.0 or _rem_dit_wall_ms() > 125.0)
                 if (dit_slo_intact or strict_vmm_quota)
                 else None
             ),

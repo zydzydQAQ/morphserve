@@ -1020,6 +1020,58 @@ def test_r2_exact_ar_compute_charging_and_bounded_deferral_guard() -> None:
             )
             assert mid_cap_preempt is True
 
+            # 3e) Mid-DiT preemption shifts `_active_dit_est_end_ms` forward by exact `ar_compute_ms`
+            #     so subsequent intact ARs see true extended remaining DiT time (preventing stale-end starvation).
+            pol.ar_ttft_slo_for = lambda **kw: 10000.0  # max_defer_ms = 3500.0
+            base_end_ms = real_pc() * 1000.0 + 3000.0  # Initially 3000 ms remaining (<= 3500 ms)
+            eng._active_dit_slack_budget_ms[0] = 5000.0
+            eng._active_dit_est_end_ms[0] = base_end_ms
+
+            async def _rpc_stall(_gpu: int, _cmd: dict[str, Any]) -> dict[str, Any]:
+                return {"status": "ok", "preempted_mid_dit": True, "batched_width": 1, "ar_compute_ms": 1500.0, "queue_ms": 0.0}
+
+            eng._rpc = _rpc_stall  # type: ignore[assignment]
+            _, mid_stall = await eng._execute_ar_phase(
+                pol, 0, "c_stall1", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_stall is True
+            assert eng._active_dit_est_end_ms[0] == pytest.approx(base_end_ms + 1500.0, abs=1e-3)
+            # Now true remaining DiT time is ~4500 ms > 3500 ms: even with tight slack, next intact AR preempts!
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            _, mid_after_stall = await eng._execute_ar_phase(
+                pol, 0, "c_stall2", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_after_stall is True
+
+            # 3f) Non-mid-DiT completion rolls back `_active_dit_est_end_ms` shift, and NaN `ar_compute_ms` falls back cleanly.
+            end_before_nomid = real_pc() * 1000.0 + 8000.0
+            eng._active_dit_slack_budget_ms[0] = 5000.0
+            eng._active_dit_est_end_ms[0] = end_before_nomid
+
+            async def _rpc_nomid(_gpu: int, _cmd: dict[str, Any]) -> dict[str, Any]:
+                return {"status": "ok", "preempted_mid_dit": False, "batched_width": 1, "ar_compute_ms": 999.0, "queue_ms": 0.0}
+
+            eng._rpc = _rpc_nomid  # type: ignore[assignment]
+            _, mid_no = await eng._execute_ar_phase(
+                pol, 0, "c_nomid", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_no is False
+            assert eng._active_dit_est_end_ms[0] == pytest.approx(end_before_nomid, abs=1e-3)
+            assert eng._active_dit_slack_budget_ms[0] == pytest.approx(5000.0, abs=1e-3)
+
+            async def _rpc_nan(_gpu: int, _cmd: dict[str, Any]) -> dict[str, Any]:
+                return {"status": "ok", "preempted_mid_dit": True, "batched_width": 1, "ar_compute_ms": float("nan"), "queue_ms": 0.0}
+
+            eng._rpc = _rpc_nan  # type: ignore[assignment]
+            eng._active_dit_slack_budget_ms[0] = 5000.0
+            eng._active_dit_est_end_ms[0] = end_before_nomid
+            _, mid_nan = await eng._execute_ar_phase(
+                pol, 0, "c_nan", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_nan is True
+            assert eng._active_dit_slack_budget_ms[0] is not None and eng._active_dit_slack_budget_ms[0] <= 5000.0
+            assert eng._active_dit_est_end_ms[0] is not None and eng._active_dit_est_end_ms[0] >= end_before_nomid
+
             # 4) `_exec_dit_on_locked_gpu` populates & restores `_active_dit_est_end_ms` and forwards `est_dit_ms`.
             seen_dit_cmds: list[dict[str, Any]] = []
             seen_end_during_rpc: list[float | None] = []

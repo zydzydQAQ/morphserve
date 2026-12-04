@@ -2000,11 +2000,14 @@ void test_wp1_bagel_budget_report_aggregator_and_dit_reassign() {
     MS_CHECK(rep_direct == rep_fwd);
     MS_CHECK(rep_direct.at("vmm_fine_to_super_coalesces").get<int64_t>() == 0);
 
-    // 2b. Native `vmm_fine_to_super_coalesces` aggregation alongside `vmm_super_to_fine_carves`.
+    // 2b. Native `vmm_fine_to_super_coalesces` aggregation alongside `vmm_super_to_fine_carves`
+    //     (including null / negative field safety).
     const nlohmann::json wstats_coal = nlohmann::json::array({
         {{"vmm_stats", {{"super_to_fine_carves", 12}, {"fine_to_super_coalesces", 7}}}},
         {{"vmm_stats", {{"super_to_fine_carves", 5}, {"fine_to_super_coalesces", 4}}}},
         {{"vmm_fine_to_super_coalesces", 3}},
+        {{"vmm_stats", {{"fine_to_super_coalesces", nullptr}}}},
+        {{"vmm_stats", {{"fine_to_super_coalesces", -5}}}},
     });
     const auto rep_coal = ReportAggregator::aggregate_cluster_run_report(
         pol, "vmm_coalesce_agg", 1.0, 10.0, 0.0, outs, wstats_coal);

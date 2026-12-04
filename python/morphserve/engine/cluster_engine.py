@@ -1093,10 +1093,10 @@ class MorphServeClusterEngine:
             active_pre = self._active_preemptions.get(resident_gpu, 0)
             if use_dyn_slack:
                 dit_slack_ok = active_dit_slack >= (est_ar_ms + vmm_handoff_ms + 1500.0 + active_pre * 1200.0)
-                if not dit_slack_ok:
-                    self._active_dit_slo_critical[resident_gpu] = 2
             elif eff_policy.cptg_architecture == "tight_mot":
                 dit_slack_ok = active_dit_slack >= (est_ar_ms + 1500.0 + active_pre * 1200.0)
+            if not dit_slack_ok:
+                self._active_dit_slo_critical[resident_gpu] = 2
             if not dit_slack_ok and bool(session_slo_intact):
                 est_end_map = getattr(self, "_active_dit_est_end_ms", None)
                 est_end = est_end_map.get(resident_gpu) if est_end_map is not None else None
@@ -1123,6 +1123,11 @@ class MorphServeClusterEngine:
                 self._active_dit_slo_critical[resident_gpu] = (
                     2 if rem_slack < (1500.0 + vmm_handoff_ms) else (1 if rem_slack < 6000.0 else 0)
                 )
+            est_end_map = getattr(self, "_active_dit_est_end_ms", None)
+            reserved_end_shift = 0.0
+            if est_end_map is not None and est_end_map.get(resident_gpu) is not None:
+                reserved_end_shift = reserved_slack if reserved_slack > 0.0 else (est_ar_ms + vmm_handoff_ms)
+                est_end_map[resident_gpu] = float(est_end_map[resident_gpu]) + reserved_end_shift
             t_pre0 = time.perf_counter()
             ar_res: dict[str, Any] = {}
             try:
@@ -1133,25 +1138,37 @@ class MorphServeClusterEngine:
             finally:
                 dt_pre_ms = max(0.0, (time.perf_counter() - t_pre0) * 1000.0)
                 was_mid_dit_fin = bool(ar_res.get("preempted_mid_dit", True)) and ar_res.get("status") == "ok"
+                actual_charge = 0.0
+                if was_mid_dit_fin:
+                    batched_w = max(1, int(ar_res.get("batched_width", 1) or 1))
+                    raw_ar_compute = float(ar_res.get("ar_compute_ms") or 0.0)
+                    if math.isfinite(raw_ar_compute) and raw_ar_compute > 0.0:
+                        actual_charge = raw_ar_compute + vmm_handoff_ms
+                    else:
+                        actual_charge = min(dt_pre_ms / float(batched_w), est_ar_ms) + vmm_handoff_ms
+                same_dit_gen = self._active_dit_gen.get(resident_gpu, 0) == gen_tok
                 if (
                     use_dyn_slack
                     and reserved_slack > 0.0
-                    and self._active_dit_gen.get(resident_gpu, 0) == gen_tok
+                    and same_dit_gen
                     and self._active_dit_slack_budget_ms.get(resident_gpu) is not None
                 ):
                     if was_mid_dit_fin:
-                        batched_w = max(1, int(ar_res.get("batched_width", 1) or 1))
-                        raw_ar_compute = float(ar_res.get("ar_compute_ms") or 0.0)
-                        if raw_ar_compute > 0.0:
-                            actual_charge = raw_ar_compute + vmm_handoff_ms
-                        else:
-                            actual_charge = min(dt_pre_ms / float(batched_w), est_ar_ms) + vmm_handoff_ms
                         rem_slack = float(self._active_dit_slack_budget_ms[resident_gpu]) + reserved_slack - actual_charge
                     else:
                         rem_slack = float(self._active_dit_slack_budget_ms[resident_gpu]) + reserved_slack
                     self._active_dit_slack_budget_ms[resident_gpu] = rem_slack
                     self._active_dit_slo_critical[resident_gpu] = (
                         2 if rem_slack < (1500.0 + vmm_handoff_ms) else (1 if rem_slack < 6000.0 else 0)
+                    )
+                if (
+                    reserved_end_shift > 0.0
+                    and same_dit_gen
+                    and est_end_map is not None
+                    and est_end_map.get(resident_gpu) is not None
+                ):
+                    est_end_map[resident_gpu] = (
+                        float(est_end_map[resident_gpu]) - reserved_end_shift + (actual_charge if was_mid_dit_fin else 0.0)
                     )
                 self._active_preemptions[resident_gpu] = max(0, self._active_preemptions[resident_gpu] - 1)
                 self.router.set_colocated_ar_count(resident_gpu, self._active_preemptions[resident_gpu])

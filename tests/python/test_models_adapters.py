@@ -5833,11 +5833,32 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
         assert ps._can_admit_cmd({"ctx_id": "ar_ok", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 2800.0}) is True
         assert ps._can_admit_cmd({"ctx_id": "ar_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is False
 
-        # Late in 1024px DiT (17 of 20 steps done @ 950 ms/step -> `rem = 2850 <= 3500`): polling closes & deferral kicks in.
+        # Late in 1024px DiT (17 of 20 steps done @ 950 ms/step -> `rem = 2850 ms`):
+        # Polling stays open (`2850 > 125`) so `_can_admit` evaluates per-AR `min(3500, 0.5*budget)`!
+        # - Text-only (`budget=250 -> max_defer=125`) & 512px-image (`budget=2800 -> max_defer=1400`) intact ARs ARE admitted.
+        # - Large-budget (`budget=6000 -> max_defer=3000`) & non-intact ARs ARE deferred cleanly (`False`).
         ad.sched.step_times_ms = [950.0] * 17
-        assert ps._can_poll_cmds() is False
+        assert ps._can_poll_cmds() is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_ok_txt", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_ok_img512", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 2800.0}) is True
         assert ps._can_admit_cmd({"ctx_id": "ar_ok_big", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is False
         assert ps._can_admit_cmd({"ctx_id": "ar_dead_late", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is False
+
+        # Final step completed (`20/20` -> `rem = 0 <= 125`): polling closes and even text-only intact AR defers.
+        ad.sched.step_times_ms = [950.0] * 20
+        assert ps._can_poll_cmds() is False
+        assert ps._can_admit_cmd({"ctx_id": "ar_ok_done", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is False
+
+        # Malformed empty `est_dit_ms=""` does not crash `_make_dit_preempt_session`.
+        ad.sched.step_times_ms = []
+        ps_empty_est = ad._make_dit_preempt_session(
+            "dit_empty_est",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": ""},
+            (512, 512),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        assert ps_empty_est._can_poll_cmds is not None and ps_empty_est._can_poll_cmds() is False
 
         # Strict VMM quota headroom check MUST remain FIRST and UNCONDITIONAL even for intact AR mid-1024px DiT!
         ad.sched.step_times_ms = []

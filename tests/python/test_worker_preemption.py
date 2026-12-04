@@ -1177,3 +1177,75 @@ def test_ar_decode_task_dit_stall_charge_tracks_prefill_and_amortized_batch_step
     assert by_id["auto_prefill"].dit_stall_charge_ms >= 3.0
     assert by_id["explicit_prefill"].dit_stall_charge_ms == pytest.approx(42.5)
 
+    # Uncompleted CUDA event (`query() == False`) synchronizes before elapsed_time; already-done skips sync.
+    class _QueryCudaEv:
+        def __init__(self, ready: bool, elapsed_ms: float) -> None:
+            self._ready = ready
+            self._elapsed_ms = elapsed_ms
+            self.synced = False
+
+        def query(self) -> bool:
+            return self._ready
+
+        def synchronize(self) -> None:
+            self.synced = True
+            self._ready = True
+
+        def elapsed_time(self, other: Any) -> float:
+            if not other._ready:
+                raise RuntimeError("CUDA error: device not ready")
+            return self._elapsed_ms
+
+    ev_pending_0, ev_pending_1 = _QueryCudaEv(True, 120.0), _QueryCudaEv(False, 0.0)
+    t_pend = ArDecodeTask(
+        req_id="rpend", kv_cache=None, curr_tokens=None, pos_ids=None,
+        max_tokens=1, end_token_id=None, tpot_slo_ms=101.4,
+        dit_stall_charge_ms=10.0,
+        _prefill_cuda_events=(ev_pending_0, ev_pending_1, 10.0),
+    )
+    assert t_pend.resolved_dit_stall_charge_ms() == pytest.approx(120.0)
+    assert ev_pending_1.synced is True
+
+    ev_done_0, ev_done_1 = _QueryCudaEv(True, 90.0), _QueryCudaEv(True, 0.0)
+    t_done = ArDecodeTask(
+        req_id="rdone", kv_cache=None, curr_tokens=None, pos_ids=None,
+        max_tokens=1, end_token_id=None, tpot_slo_ms=101.4,
+        dit_stall_charge_ms=10.0,
+        _prefill_cuda_events=(ev_done_0, ev_done_1, 10.0),
+    )
+    assert t_done.resolved_dit_stall_charge_ms() == pytest.approx(90.0)
+    assert ev_done_1.synced is False
+
+    # Async CUDA prefill bleed into Step 0 wall-clock MUST NOT double-count `dit_stall_charge_ms` or spike `ema_ar_step_ms`.
+    from morphserve.worker import preemptive_scheduler as ps_mod
+    from morphserve.worker.bagel_interceptor import BagelExecutionInterceptor
+
+    pipe_bleed = _make_pure_python_stub_pipeline(num_layers=8)
+    sched_bleed = UnifiedPreemptiveScheduler(pipe_bleed, mode="layer_chunk", init_ar_step_ms=50.0)
+    ic_bleed = BagelExecutionInterceptor.for_pipeline(pipe_bleed)
+    orig_fwd = ic_bleed.forward_ar_step_batch
+
+    def _slow_step_batch(toks: Any, pos: Any, caches: Any) -> tuple[list[int], list[Any]]:
+        time.sleep(0.08)  # Simulates 80ms wall-clock waiting for prior async prefill + 50ms GPU decode step
+        return [7 for _ in toks], list(caches)
+
+    step_evs = iter([_FakeCudaEv(50.0), object()])
+    orig_rec = ps_mod._record_cuda_timing_event
+    ic_bleed.forward_ar_step_batch = _slow_step_batch  # type: ignore[method-assign]
+    ps_mod._record_cuda_timing_event = lambda _dev: next(step_evs, None)  # type: ignore[assignment]
+    try:
+        t_bleed = ArDecodeTask(
+            req_id="rbleed", kv_cache=None, curr_tokens=1, pos_ids=0,
+            max_tokens=1, end_token_id=None, tpot_slo_ms=101.4,
+            dit_stall_charge_ms=10.0,
+            _prefill_cuda_events=(_FakeCudaEv(150.0), object(), 10.0),
+        )
+        assert sched_bleed._execute_packed_ar_tasks([t_bleed], sync_gpu=False) == 1
+        # Step 0 charge is clamped to gpu_step_ms + 5.0 = 55.0 ms (not >= 80 ms wall bleed),
+        # so prefill (150 ms) + step 0 (55 ms) == 205.0 ms (not double-counted!).
+        assert t_bleed.resolved_dit_stall_charge_ms() == pytest.approx(205.0, abs=1.0)
+        assert sched_bleed.ema_ar_step_ms <= 55.0
+    finally:
+        ps_mod._record_cuda_timing_event = orig_rec  # type: ignore[assignment]
+        ic_bleed.forward_ar_step_batch = orig_fwd  # type: ignore[method-assign]
+

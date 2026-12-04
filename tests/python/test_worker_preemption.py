@@ -1538,3 +1538,201 @@ def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
         ps._deferred_cmds.clear()
 
 
+def test_preemption_session_heavy_deferral_clock_domain_and_edge_cases() -> None:
+    """Regression covering 6 `_poll_external` edge cases:
+    1) Synthetic `now_s < time.perf_counter()` never stamps `perf_counter()` onto deferred heavies (no starvation);
+    2) Sibling admit stall never erases `first_seen_s` (`now_s`) of fresh deferred heavies;
+    3) Idle-start `[h_fresh, light1]` defers `light1`, while idle `[light1, light2]` refreshes `cur_now`;
+    4) `heavy_aged` respects `_heavy_defer_since_s` even without a `_deferred_since_s` entry;
+    5) Rejected aged/exceeded heavy clears `aged_heavy_ids` so admissible light ARs are not ghost-blocked;
+    6) Non-finite/`bool` `_slo_budget_ms` (`NaN`, `False`, `-inf`) & corrupt `_heavy_defer_since_s` fall back safely."""
+    pipe = _make_pure_python_stub_pipeline(num_layers=28)
+    sched = UnifiedPreemptiveScheduler(
+        pipe,
+        mode="layer_chunk",
+        tpot_slo_ms=101.4,
+        guard_ms=22.0,
+        init_layer_ms=10.5,
+        init_ar_step_ms=51.0,
+    )
+    inbox: list[dict[str, Any]] = []
+    admitted: list[tuple[str, float]] = []
+    admit_sleep_s = {"val": 0.0}
+    reject_ids: set[str] = set()
+
+    def _poll() -> list[dict[str, Any]]:
+        out = list(inbox)
+        inbox.clear()
+        return out
+
+    def _admit(cmd: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, str]:
+        if admit_sleep_s["val"] > 0.0:
+            time.sleep(admit_sleep_s["val"])
+        admitted.append((str(cmd["cmd_id"]), float(now_s)))
+        task = ArDecodeTask(
+            req_id=str(cmd["cmd_id"]),
+            kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=int(cmd.get("max_ar_tokens", 4)),
+            end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=now_s, last_step_time_s=now_s,
+        )
+        return task, str(cmd["cmd_id"])
+
+    with PreemptionSession(
+        sched,
+        poll_cmds=_poll,
+        admit_cmd=_admit,
+        can_admit_cmd=lambda cmd: str(cmd["cmd_id"]) not in reject_ids,
+    ) as ps:
+        # 1) Synthetic clock `now_s = 10.0` (much smaller than `time.perf_counter()`):
+        #    admitting `l_syn` while active MUST keep `h_syn._heavy_defer_since_s == 10.0` (no starvation!).
+        live_syn = ArDecodeTask(
+            req_id="live_syn", kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=64, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=10.0, last_step_time_s=10.0,
+        )
+        sched.active_ar_tasks.append(live_syn)
+        l_syn = {"cmd_id": "l_syn", "max_ar_tokens": 2}
+        h_syn = {"cmd_id": "h_syn", "image_paths": ["s.png"], "_slo_budget_ms": 6000.0}
+        inbox.extend([l_syn, h_syn])
+        sched.admit_due_arrivals(10.0)
+        assert [cid for cid, _ in admitted] == ["l_syn"]
+        assert h_syn["_heavy_defer_since_s"] == pytest.approx(10.0)
+        # At 12.40 (2400 ms < 2500 ms): still deferred; at 12.55 (2550 ms >= 2500 ms): admits cleanly!
+        sched.admit_due_arrivals(12.40)
+        assert "h_syn" not in [cid for cid, _ in admitted]
+        sched.admit_due_arrivals(12.55)
+        assert admitted[-1][0] == "h_syn"
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+        admitted.clear()
+
+        # 2) Real wall-clock sibling admit stall (30 ms) MUST NOT erase `now_s` as `first_seen_s` of `h_sib`!
+        t_real = time.perf_counter()
+        live_real = ArDecodeTask(
+            req_id="live_real", kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=64, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=t_real, last_step_time_s=t_real,
+        )
+        sched.active_ar_tasks.append(live_real)
+        h_exp = {"cmd_id": "h_exp", "image_paths": ["e1.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": t_real - 3.0}
+        h_sib = {"cmd_id": "h_sib", "image_paths": ["e2.png"], "_slo_budget_ms": 6000.0}
+        inbox.extend([h_exp, h_sib])
+        admit_sleep_s["val"] = 0.03
+        try:
+            sched.admit_due_arrivals(t_real)
+        finally:
+            admit_sleep_s["val"] = 0.0
+        assert [cid for cid, _ in admitted] == ["h_exp"]
+        assert h_sib["_heavy_defer_since_s"] == pytest.approx(t_real)
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+        admitted.clear()
+
+        # 3a) Idle-start `[h_idle_first, l_idle_follow]` defers `l_idle_follow` instead of stacking onto ViT+prefill!
+        t_idle = time.perf_counter()
+        inbox.extend([
+            {"cmd_id": "h_idle_first", "image_paths": ["i1.png"], "_slo_budget_ms": 6000.0},
+            {"cmd_id": "l_idle_follow", "max_ar_tokens": 2},
+        ])
+        sched.admit_due_arrivals(t_idle)
+        assert [cid for cid, _ in admitted] == ["h_idle_first"]
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["l_idle_follow"]
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+        admitted.clear()
+
+        # 3b) Idle-start `[l_batch1, l_batch2]` still batches both lights AND refreshes `cur_now` for `l_batch2`!
+        t_batch = 50.0
+        inbox.extend([{"cmd_id": "l_batch1", "max_ar_tokens": 2}, {"cmd_id": "l_batch2", "max_ar_tokens": 2}])
+        admit_sleep_s["val"] = 0.025
+        try:
+            sched.admit_due_arrivals(t_batch)
+        finally:
+            admit_sleep_s["val"] = 0.0
+        assert [cid for cid, _ in admitted] == ["l_batch1", "l_batch2"]
+        assert admitted[0][1] == pytest.approx(t_batch)
+        assert admitted[1][1] >= t_batch + 0.020
+        assert admitted[1][1] < t_batch + 5.0  # Stayed inside synthetic 50.0 clock domain!
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+        admitted.clear()
+
+        # 4) `heavy_aged` MUST recognize `_heavy_defer_since_s` even when `_deferred_since_s` has no entry!
+        h_attr_aged = {"cmd_id": "h_attr_aged", "image_paths": ["ag.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": 99.0}
+        l_jump = {"cmd_id": "l_jump", "max_ar_tokens": 2}
+        inbox.extend([l_jump, h_attr_aged])
+        sched.admit_due_arrivals(100.0)  # Waited 1.0 s >= 0.40 s (< 2.5 s), has_live_ar=False -> h_attr_aged admits first!
+        assert [cid for cid, _ in admitted] == ["h_attr_aged"]
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["l_jump"]
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+        admitted.clear()
+
+        # Same `h_attr_aged` while `has_live_ar=True` MUST block fresh `l_bypass` from bypassing!
+        live_blk = ArDecodeTask(
+            req_id="live_blk", kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=64, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=100.0, last_step_time_s=100.0,
+        )
+        sched.active_ar_tasks.append(live_blk)
+        h_attr_aged2 = {"cmd_id": "h_attr_aged2", "image_paths": ["ag2.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": 99.0}
+        l_bypass = {"cmd_id": "l_bypass", "max_ar_tokens": 2}
+        inbox.extend([l_bypass, h_attr_aged2])
+        sched.admit_due_arrivals(100.0)
+        assert admitted == []
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["l_bypass", "h_attr_aged2"]
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+        admitted.clear()
+
+        # 5) Rejected aged/exceeded heavy MUST clear `aged_heavy_ids` so admissible light AR is NOT ghost-blocked!
+        live_rej = ArDecodeTask(
+            req_id="live_rej", kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=64, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=120.0, last_step_time_s=120.0,
+        )
+        sched.active_ar_tasks.append(live_rej)
+        h_rej = {"cmd_id": "h_rej", "image_paths": ["r.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": 116.0}
+        l_ok = {"cmd_id": "l_ok", "max_ar_tokens": 2}
+        reject_ids.add("h_rej")
+        try:
+            inbox.extend([l_ok, h_rej])
+            sched.admit_due_arrivals(120.0)
+        finally:
+            reject_ids.discard("h_rej")
+        assert [c["cmd_id"] for c in ps.rejected_cmds] == ["h_rej"]
+        assert [cid for cid, _ in admitted] == ["l_ok"]
+        ps.rejected_cmds.clear()
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+        admitted.clear()
+
+        # 6) Non-finite/`bool` `_slo_budget_ms` (`NaN`, `False`, `-inf`) & corrupt `_heavy_defer_since_s` (`NaN`)
+        #    MUST fall back safely to `6000.0 ms` (`cap = 2500.0 ms`) and never collapse to `0.0 ms`!
+        live_nan = ArDecodeTask(
+            req_id="live_nan", kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=64, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=200.0, last_step_time_s=200.0,
+        )
+        sched.active_ar_tasks.append(live_nan)
+        h_nan = {"cmd_id": "h_nan", "image_paths": ["n1.png"], "_slo_budget_ms": float("nan"), "_heavy_defer_since_s": float("nan")}
+        h_bool = {"cmd_id": "h_bool", "image_paths": ["n2.png"], "_slo_budget_ms": False}
+        h_neginf = {"cmd_id": "h_neginf", "image_paths": ["n3.png"], "_slo_budget_ms": float("-inf")}
+        inbox.extend([h_nan, h_bool, h_neginf])
+        sched.admit_due_arrivals(200.0)
+        assert admitted == []
+        assert h_nan["_heavy_defer_since_s"] == pytest.approx(200.0)
+        # At +0.10 s and +2.40 s: ALL THREE must stay deferred (not immediately preempting with 0 ms cap!).
+        sched.admit_due_arrivals(200.10)
+        sched.admit_due_arrivals(202.40)
+        assert admitted == []
+        # At +2.55 s: one admits per poll (all 3 drain cleanly across 3 polls).
+        sched.admit_due_arrivals(202.55)
+        sched.admit_due_arrivals(202.60)
+        sched.admit_due_arrivals(202.65)
+        assert [cid for cid, _ in admitted] == ["h_nan", "h_bool", "h_neginf"]
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+
+

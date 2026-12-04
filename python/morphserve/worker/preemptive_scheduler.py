@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import dataclass, field
+import math
 import time
 from typing import Any, Callable
 
@@ -824,24 +825,33 @@ class PreemptionSession:
 
         def _heavy_cap_ms(m: dict[str, Any]) -> float:
             raw_b = m.get("_slo_budget_ms", 6000.0)
-            try:
-                budget_ms = max(0.0, float(6000.0 if raw_b in (None, "") else raw_b))
-            except (TypeError, ValueError):
+            if raw_b in (None, "") or isinstance(raw_b, bool):
                 budget_ms = 6000.0
+            else:
+                try:
+                    parsed = float(raw_b)
+                    budget_ms = max(0.0, parsed) if math.isfinite(parsed) else 6000.0
+                except (TypeError, ValueError):
+                    budget_ms = 6000.0
             return min(2500.0, 0.45 * budget_ms)
 
         def _heavy_defer_since(m: dict[str, Any]) -> float | None:
             ts = m.get("_heavy_defer_since_s")
-            if ts is not None:
-                return float(ts)
+            if ts is not None and not isinstance(ts, bool):
+                try:
+                    parsed = float(ts)
+                    if math.isfinite(parsed):
+                        return parsed
+                except (TypeError, ValueError):
+                    pass
             return self._deferred_since_s.get(id(m))
 
         heavy_exceeded_list = [
             m
             for m in incoming
             if self._is_heavy_cmd(m)
-            and _heavy_defer_since(m) is not None
-            and (max(0.0, (now_s - float(_heavy_defer_since(m))) * 1000.0) >= _heavy_cap_ms(m))
+            and (ts := _heavy_defer_since(m)) is not None
+            and (max(0.0, (now_s - ts) * 1000.0) >= _heavy_cap_ms(m))
         ]
         heavy_exceeded_ids = {id(m) for m in heavy_exceeded_list}
         heavy_aged = [
@@ -849,13 +859,12 @@ class PreemptionSession:
             for m in incoming
             if self._is_heavy_cmd(m)
             and (
-                (now_s - self._deferred_since_s.get(id(m), now_s)) >= 0.40
+                ((ts := _heavy_defer_since(m)) is not None and (now_s - ts) >= 0.40)
                 or id(m) in heavy_exceeded_ids
             )
         ]
-        heavy_waiting_aged = bool(heavy_aged)
-        if heavy_waiting_aged and not has_live_ar:
-            aged_ids = {id(m) for m in heavy_aged}
+        aged_heavy_ids = {id(m) for m in heavy_aged}
+        if aged_heavy_ids and not has_live_ar:
             heavy_aged_sorted = sorted(
                 heavy_aged,
                 key=lambda m: (
@@ -863,7 +872,7 @@ class PreemptionSession:
                     float(ts) if (ts := _heavy_defer_since(m)) is not None else now_s,
                 ),
             )
-            incoming = heavy_aged_sorted + [m for m in incoming if id(m) not in aged_ids]
+            incoming = heavy_aged_sorted + [m for m in incoming if id(m) not in aged_heavy_ids]
         elif heavy_exceeded_list and has_live_ar:
             heavy_exceeded_sorted = sorted(
                 heavy_exceeded_list,
@@ -873,6 +882,8 @@ class PreemptionSession:
 
         tasks: list[ArDecodeTask] = []
         admitted_while_active = 0
+        admitted_heavy = False
+        poll_entry_s = time.perf_counter()
         self.scheduler._poll_has_live_ar = has_live_ar
         try:
             for ar_msg in incoming:
@@ -880,10 +891,11 @@ class PreemptionSession:
                 if (not self._draining or self._enforce_admit_gate_on_drain) and self._can_admit_cmd is not None and (not self._can_admit_cmd(ar_msg)):
                     self._deferred_since_s.pop(id(ar_msg), None)
                     ar_msg.pop("_heavy_defer_since_s", None)
+                    aged_heavy_ids.discard(id(ar_msg))
                     self.rejected_cmds.append(ar_msg)
                     continue
                 is_heavy = bool(self._is_heavy_cmd(ar_msg))
-                cur_now = max(now_s, time.perf_counter()) if admitted_while_active > 0 else now_s
+                cur_now = (now_s + max(0.0, time.perf_counter() - poll_entry_s)) if tasks else now_s
                 if has_live_ar:
                     tight_active_slack = bool(existing_active) and (((min_dl_s - cur_now) * 1000.0) < tight_thresh_ms)
                     heavy_since = _heavy_defer_since(ar_msg) if is_heavy else None
@@ -892,13 +904,14 @@ class PreemptionSession:
                     defer_heavy = is_heavy and (bool(tasks) or (not heavy_wait_exceeded))
                     if (
                         defer_heavy
+                        or admitted_heavy
                         or (tight_active_slack and not heavy_wait_exceeded)
                         or admitted_while_active >= 1
-                        or (heavy_waiting_aged and not is_heavy)
+                        or (bool(aged_heavy_ids) and not is_heavy)
                     ):
-                        self._deferred_since_s.setdefault(id(ar_msg), cur_now)
-                        if is_heavy:
-                            ar_msg.setdefault("_heavy_defer_since_s", cur_now)
+                        if is_heavy and _heavy_defer_since(ar_msg) is None:
+                            ar_msg["_heavy_defer_since_s"] = now_s
+                        self._deferred_since_s.setdefault(id(ar_msg), now_s)
                         self._deferred_cmds.append(ar_msg)
                         continue
                 self._deferred_since_s.pop(id(ar_msg), None)
@@ -917,11 +930,12 @@ class PreemptionSession:
                         if reclaimed > 0:
                             try:
                                 with self.scheduler.ar_yield_guard():
-                                    task, handle = self._admit_cmd(ar_msg, time.perf_counter())
+                                    task, handle = self._admit_cmd(ar_msg, now_s + max(0.0, time.perf_counter() - poll_entry_s))
                                 recovered = True
                             except BaseException as retry_exc:
                                 exc = retry_exc
                     if not recovered:
+                        aged_heavy_ids.discard(id(ar_msg))
                         if self._should_defer_admit_oom is not None and _is_oom_err(exc) and self._should_defer_admit_oom(ar_msg, exc):
                             self._deferred_since_s.pop(id(ar_msg), None)
                             ar_msg.pop("_heavy_defer_since_s", None)
@@ -934,6 +948,9 @@ class PreemptionSession:
                     task.dit_stall_charge_ms += admit_ms
                 self._inflight[id(task)] = handle
                 tasks.append(task)
+                if is_heavy:
+                    admitted_heavy = True
+                    aged_heavy_ids.discard(id(ar_msg))
                 if has_live_ar:
                     admitted_while_active += 1
                 has_live_ar = True

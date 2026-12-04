@@ -48,7 +48,25 @@ class ArDecodeTask:
     last_step_time_s: float = 0.0
     finished: bool = False
     max_batch_width: int = 1
+    dit_stall_charge_ms: float = 0.0
     _curr_tok_int: int | None = field(default=None, repr=False)
+    _prefill_cuda_events: tuple[Any, Any, float] | None = field(default=None, repr=False)
+
+    def resolved_dit_stall_charge_ms(self) -> float:
+        total = float(self.dit_stall_charge_ms)
+        ev_info = self._prefill_cuda_events
+        if ev_info is not None:
+            ev0, ev1, wall_ms = ev_info
+            try:
+                gpu_ms = max(0.0, float(ev0.elapsed_time(ev1)))
+                if gpu_ms > wall_ms:
+                    total += gpu_ms - wall_ms
+                    self.dit_stall_charge_ms = total
+            except Exception:
+                pass
+            finally:
+                self._prefill_cuda_events = None
+        return total
 
     def next_deadline_s(self) -> float:
         base = self.last_step_time_s if self.last_step_time_s > 0.0 else self.arrival_time_s
@@ -395,6 +413,9 @@ class UnifiedPreemptiveScheduler:
         self.ar_batch_width_step_counts[n_served] = self.ar_batch_width_step_counts.get(n_served, 0) + 1
         self.ar_steps_executed += n_served
         if batch_ms is not None:
+            per_task_ms = float(batch_ms) / float(max(1, n_served))
+            for t in live_tasks:
+                t.dit_stall_charge_ms += per_task_ms
             self.ar_compute_total_ms += batch_ms
             if hasattr(self._lib, "ms_edf_record_ar_batch_width"):
                 self._lib.ms_edf_record_ar_batch_width(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms), ctypes.c_int(n_served))
@@ -779,6 +800,7 @@ class PreemptionSession:
                         self._deferred_cmds.append(ar_msg)
                         continue
                 self._deferred_since_s.pop(id(ar_msg), None)
+                t_admit0 = time.perf_counter()
                 try:
                     with self.scheduler.ar_yield_guard():
                         task, handle = self._admit_cmd(ar_msg, cur_now)
@@ -803,6 +825,9 @@ class PreemptionSession:
                         else:
                             self._emit_cmd_abort(ar_msg, exc)
                         continue
+                admit_ms = max(0.0, (time.perf_counter() - t_admit0) * 1000.0)
+                if task.dit_stall_charge_ms <= 0.0 and task._prefill_cuda_events is None:
+                    task.dit_stall_charge_ms += admit_ms
                 self._inflight[id(task)] = handle
                 tasks.append(task)
                 if has_live_ar:

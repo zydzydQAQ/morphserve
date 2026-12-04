@@ -751,6 +751,19 @@ void test_preempt_edf_controller() {
     MS_CHECK(std::abs(edf_cg.coalesce_window_ms(2) - 27.26) < 1e-6);
     MS_CHECK(edf_cg.coalesce_window_ms(2) < 28.62);
 
+    // Eq. (4) non-vacuity with BAGEL R2 P95 jitter margin (D_ar=101.4, guard=18.0, t_lay=10.5):
+    // 1) At floor t_ar(1)=45.0 -> t_ar(2)=48.5 -> k(1)=3 (no k=4 overshoot), k(2)=3, w_coal(2)=98.0 < 101.4.
+    PreemptEdfController edf_r2_floor(28, 101.4, 18.0, 10.5, 45.0, 4);
+    MS_CHECK(edf_r2_floor.compute_adaptive_chunk_layers(-1.0, 1) == 3);
+    MS_CHECK(edf_r2_floor.compute_adaptive_chunk_layers(-1.0, 2) == 3);
+    MS_CHECK(std::abs(edf_r2_floor.coalesce_window_ms(2) - 98.0) < 1e-6);
+    MS_CHECK(edf_r2_floor.coalesce_window_ms(2) < 101.4);
+    // 2) At calibrated t_ar(1)=50.7 -> t_ar(2)=54.2 -> k(2)=2, w_coal(2)=93.2 < 101.4.
+    PreemptEdfController edf_r2_cal(28, 101.4, 18.0, 10.5, 50.7, 4);
+    MS_CHECK(edf_r2_cal.compute_adaptive_chunk_layers(-1.0, 2) == 2);
+    MS_CHECK(std::abs(edf_r2_cal.coalesce_window_ms(2) - 93.2) < 1e-6);
+    MS_CHECK(edf_r2_cal.coalesce_window_ms(2) < 101.4);
+
     // Anti-phase lock prevention at 100 ms TPOT SLO (50 ms AR step -> w_coal(2)=99.0 ms < 100.0 ms):
     // 85 ms slack peer coalesces into B=2, while >w_coal peers (110 ms, 500 ms) are deferred.
     PreemptEdfController edf_bagel(28, 100.0, 14.0, 10.5, 50.0, 4);
@@ -1985,6 +1998,18 @@ void test_wp1_bagel_budget_report_aggregator_and_dit_reassign() {
     const auto rep_fwd = MorphControlEngine::aggregate_cluster_run_report(
         pol, "wp1_parity", 1.0, 10.0, 0.0, outs, nlohmann::json::array());
     MS_CHECK(rep_direct == rep_fwd);
+    MS_CHECK(rep_direct.at("vmm_fine_to_super_coalesces").get<int64_t>() == 0);
+
+    // 2b. Native `vmm_fine_to_super_coalesces` aggregation alongside `vmm_super_to_fine_carves`.
+    const nlohmann::json wstats_coal = nlohmann::json::array({
+        {{"vmm_stats", {{"super_to_fine_carves", 12}, {"fine_to_super_coalesces", 7}}}},
+        {{"vmm_stats", {{"super_to_fine_carves", 5}, {"fine_to_super_coalesces", 4}}}},
+        {{"vmm_fine_to_super_coalesces", 3}},
+    });
+    const auto rep_coal = ReportAggregator::aggregate_cluster_run_report(
+        pol, "vmm_coalesce_agg", 1.0, 10.0, 0.0, outs, wstats_coal);
+    MS_CHECK(rep_coal.at("vmm_super_to_fine_carves").get<int>() == 17);
+    MS_CHECK(rep_coal.at("vmm_fine_to_super_coalesces").get<int64_t>() == 14);
 
     // 3. Explicit `reserve_dit_queue` & atomic `reassign_dit_reservation`.
     const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();

@@ -1100,3 +1100,80 @@ def test_local_node_worker_host_prepare_handles_none_pt_free_bytes(tmp_path: Any
         assert ready["workers"]["1"]["pt_free_bytes"] == expected_quota_bytes
     finally:
         host.shutdown()
+
+
+def test_ar_decode_task_dit_stall_charge_tracks_prefill_and_amortized_batch_steps() -> None:
+    """Fix 1: Verify `ArDecodeTask.dit_stall_charge_ms` tracks prefill + per-step amortized `batch_ms / W`."""
+    pipe = _make_pure_python_stub_pipeline(num_layers=8)
+    sched = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk")
+
+    t1 = ArDecodeTask(
+        req_id="r1", kv_cache=None, curr_tokens=None, pos_ids=None,
+        max_tokens=4, end_token_id=None, tpot_slo_ms=101.4, dit_stall_charge_ms=25.0,
+    )
+    t2 = ArDecodeTask(
+        req_id="r2", kv_cache=None, curr_tokens=None, pos_ids=None,
+        max_tokens=4, end_token_id=None, tpot_slo_ms=101.4, dit_stall_charge_ms=10.0,
+    )
+
+    # Solo step: full 50.0 ms charged to t1.
+    sched._record_ar_batch_stats([t1], 50.0)
+    assert t1.dit_stall_charge_ms == pytest.approx(75.0)
+
+    # Batched step (W=2): 54.0 ms split 27.0 ms each (sum == 54.0 ms, no over-charging!).
+    sched._record_ar_batch_stats([t1, t2], 54.0)
+    assert t1.dit_stall_charge_ms == pytest.approx(102.0)
+    assert t2.dit_stall_charge_ms == pytest.approx(37.0)
+
+    # CUDA event prefill reconciliation takes max(wall_ms, gpu_ms) once and releases event refs.
+    class _FakeCudaEv:
+        def __init__(self, elapsed_ms: float) -> None:
+            self._elapsed_ms = elapsed_ms
+
+        def elapsed_time(self, _other: Any) -> float:
+            return self._elapsed_ms
+
+    t_gpu = ArDecodeTask(
+        req_id="rgpu", kv_cache=None, curr_tokens=None, pos_ids=None,
+        max_tokens=2, end_token_id=None, tpot_slo_ms=101.4,
+        dit_stall_charge_ms=15.0,
+        _prefill_cuda_events=(_FakeCudaEv(60.0), object(), 15.0),
+    )
+    sched._record_ar_batch_stats([t_gpu], 50.0)
+    assert t_gpu.resolved_dit_stall_charge_ms() == pytest.approx(110.0)
+    # Idempotent on second call (events cleared).
+    assert t_gpu.resolved_dit_stall_charge_ms() == pytest.approx(110.0)
+    assert t_gpu._prefill_cuda_events is None
+
+    # PreemptionSession._poll_external records admission time if admit_cmd left dit_stall_charge_ms == 0,
+    # and does NOT double-count if admit_cmd already populated dit_stall_charge_ms > 0.
+    inbox = [
+        {"cmd_id": "auto_prefill", "preset_charge": 0.0},
+        {"cmd_id": "explicit_prefill", "preset_charge": 42.5},
+    ]
+    admitted_tasks: list[ArDecodeTask] = []
+
+    def _poll() -> list[dict[str, Any]]:
+        out = list(inbox)
+        inbox.clear()
+        return out
+
+    def _admit(msg: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, str]:
+        time.sleep(0.005)
+        t = ArDecodeTask(
+            req_id=str(msg["cmd_id"]), kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=1, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=now_s, last_step_time_s=now_s,
+            dit_stall_charge_ms=float(msg["preset_charge"]),
+        )
+        t.finished = True
+        admitted_tasks.append(t)
+        return t, str(msg["cmd_id"])
+
+    sched2 = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk")
+    with PreemptionSession(sched2, poll_cmds=_poll, admit_cmd=_admit):
+        sched2.admit_due_arrivals(sched2.begin_session_clock())
+    by_id = {t.req_id: t for t in admitted_tasks}
+    assert by_id["auto_prefill"].dit_stall_charge_ms >= 3.0
+    assert by_id["explicit_prefill"].dit_stall_charge_ms == pytest.approx(42.5)
+

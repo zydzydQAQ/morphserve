@@ -108,6 +108,7 @@ struct WorkerStatsInput {
     double kv_recompute_total_ms = 0.0;
     int overflow_creates = 0;
     int super_to_fine_carves = 0;
+    int64_t fine_to_super_coalesces = 0;
     int expert_auto_evictions_for_kv = 0;
     int expert_auto_evictions_for_transient = 0;
 

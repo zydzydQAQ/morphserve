@@ -90,6 +90,14 @@ def _adapter_kv_free_bytes(adapter: Any) -> int:
     return max(0, int(fn()))
 
 
+def _adapter_pt_free_bytes(adapter: Any) -> int | None:
+    fn = getattr(adapter, "reported_pt_free_bytes", None)
+    if not callable(fn):
+        return None
+    val = fn()
+    return max(0, int(val)) if val is not None else None
+
+
 def should_use_lazy_host_mirror(policy: EnginePolicyConfig) -> bool:
     """Defer 24.6 GiB host memfd mirror on native 40 GB (`allow_vmm_overflow=True`, `initial_alpha=1.0`)."""
     if not bool(getattr(policy, "use_expert_pager", False)):
@@ -204,11 +212,10 @@ def run_worker_process(
 
         inbox_thread = threading.Thread(target=_inbox_pump, name=f"ms_inbox_r{rank}", daemon=True)
         inbox_thread.start()
-        pt_free_fn = getattr(adapter, "reported_pt_free_bytes", None)
         ack_q.put({
             "op": "WORKER_READY", "rank": rank, "resident_alpha": adapter.resident_alpha(),
             "kv_free_bytes": _adapter_kv_free_bytes(adapter),
-            "pt_free_bytes": (int(pt_free_fn()) if callable(pt_free_fn) else None),
+            "pt_free_bytes": _adapter_pt_free_bytes(adapter),
             "reserved_mib": st.get("peak_reserved_mib", bind_info.get("reserved_mib", 0.0)),
             "mirror_inode": shared_mirror.inode if shared_mirror is not None else None,
             "supports_stream_transfer": bool(adapter.supports_stream_transfer()) if callable(getattr(adapter, "supports_stream_transfer", None)) else False,
@@ -406,11 +413,10 @@ class LocalNodeWorkerHost:
                     peer_mesh = self._mem_bus.endpoint_for(gr)
             self._adapters.append(adapter)
             self._runtimes[gr] = WorkerRuntime(rank=gr, policy=self.policy, adapter=adapter, peer_mesh=peer_mesh, ack_sink=self.on_ack, shm_bus=self._mem_bus, max_ar_batch_size=max(1, int(getattr(self.policy, "max_ar_batch_size", 8))))
-            pt_free_fn = getattr(adapter, "reported_pt_free_bytes", None)
             self._ready_by_rank[gr] = {
                 "rank": gr, "resident_alpha": info.get("resident_alpha", self.policy.initial_alphas.get(gr, 1.0)),
                 "kv_free_bytes": _adapter_kv_free_bytes(adapter),
-                "pt_free_bytes": (int(pt_free_fn()) if callable(pt_free_fn) else None),
+                "pt_free_bytes": _adapter_pt_free_bytes(adapter),
                 "reserved_mib": info.get("reserved_mib", 0.0), "mirror_inode": mirror_inode,
                 "supports_stream_transfer": bool(adapter.supports_stream_transfer()) if callable(getattr(adapter, "supports_stream_transfer", None)) else False,
             }

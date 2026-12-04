@@ -1033,3 +1033,70 @@ def test_step_preemptive_whole_turn_drains_ar_at_dit_step_boundary() -> None:
     assert len(executed) == 7
     assert sched.yield_count == 1
     assert not sched.active_ar_tasks
+
+
+def test_adapter_pt_free_bytes_handles_none_int_and_absent() -> None:
+    """Regression: unconstrained 40 GB adapters return `None` from `reported_pt_free_bytes()`."""
+    from morphserve.engine.worker_proc import _adapter_pt_free_bytes
+
+    class _NonePtAdapter:
+        def reported_pt_free_bytes(self) -> int | None:
+            return None
+
+    class _QuotaPtAdapter:
+        def __init__(self, value: int) -> None:
+            self._value = value
+
+        def reported_pt_free_bytes(self) -> int | None:
+            return self._value
+
+    class _AbsentPtAdapter:
+        pass
+
+    class _NonCallablePtAdapter:
+        reported_pt_free_bytes = 12345
+
+    assert _adapter_pt_free_bytes(_NonePtAdapter()) is None
+    assert _adapter_pt_free_bytes(_QuotaPtAdapter(35 * 1024 * 1024 * 1024)) == 35 * 1024 * 1024 * 1024
+    assert _adapter_pt_free_bytes(_QuotaPtAdapter(0)) == 0
+    assert _adapter_pt_free_bytes(_QuotaPtAdapter(-512)) == 0
+    assert _adapter_pt_free_bytes(_AbsentPtAdapter()) is None
+    assert _adapter_pt_free_bytes(_NonCallablePtAdapter()) is None
+
+
+def test_local_node_worker_host_prepare_handles_none_pt_free_bytes(tmp_path: Any) -> None:
+    """Verify `LocalNodeWorkerHost.prepare_until_mesh` succeeds when `reported_pt_free_bytes()` returns `None`."""
+    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.engine.worker_proc import LocalNodeWorkerHost
+    from morphserve.models import SyntheticCPTGAdapter
+
+    class _AdapterWithOptionalPtFree(SyntheticCPTGAdapter):
+        def __init__(self, rank: int, policy: EnginePolicyConfig, pt_free: int | None) -> None:
+            super().__init__(rank=rank, policy=policy)
+            self._pt_free = pt_free
+
+        def reported_pt_free_bytes(self) -> int | None:
+            return self._pt_free
+
+    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=2, model_family="synthetic")
+    expected_quota_bytes = 4 * 1024 * 1024 * 1024
+    acks: list[dict[str, Any]] = []
+    host = LocalNodeWorkerHost(
+        node_rank=0,
+        gpus_per_node=2,
+        policy=pol,
+        model_dir=tmp_path,
+        bench_root=tmp_path,
+        backend="inproc_mem",
+        on_ack=acks.append,
+        adapter_factory=lambda r, p: _AdapterWithOptionalPtFree(
+            r, p, None if r == 0 else expected_quota_bytes
+        ),
+    )
+    host.prepare_until_mesh()
+    ready = host.finalize_mesh_and_start()
+    try:
+        assert ready["workers"]["0"]["pt_free_bytes"] is None
+        assert ready["workers"]["1"]["pt_free_bytes"] == expected_quota_bytes
+    finally:
+        host.shutdown()

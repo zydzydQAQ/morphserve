@@ -1364,14 +1364,15 @@ def test_ar_token1_async_prefill_skips_edf_update_while_token2_feeds_wall_ms() -
 
 
 def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
-    """Fix C (Bypass 3): Heavy AR deferred behind a live AR admits once wait reaches `min(2000, 0.40 * budget)`,
-    admits cleanly when live AR has long remaining work (> 2500 ms), and never bypasses `can_admit_cmd`."""
+    """Fix C (Bypass 3): Heavy AR arriving while `has_live_ar=True` ALWAYS defers on initial arrival
+    (even when live AR remaining work > 2500 ms), admits once `has_live_ar` clears or wait reaches
+    `min(2500.0, 0.45 * budget)` (oldest wait-exceeded prioritized), and never bypasses `can_admit_cmd`."""
     pipe = _make_pure_python_stub_pipeline(num_layers=28)
     sched = UnifiedPreemptiveScheduler(
         pipe,
         mode="layer_chunk",
         tpot_slo_ms=101.4,
-        guard_ms=20.0,
+        guard_ms=22.0,
         init_layer_ms=10.5,
         init_ar_step_ms=51.0,
     )
@@ -1402,7 +1403,7 @@ def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
         can_admit_cmd=lambda _cmd: allow_vmm[0],
     ) as ps:
         t0 = sched.begin_session_clock()
-        # 1) Short-remaining live AR (10 tokens * 72 ms = 720 ms <= 2500 ms): heavy AR defers up to min(2000, 0.4*budget).
+        # 1) Short-remaining live AR: heavy AR defers up to `min(2500.0, 0.45 * budget)`.
         short_live = ArDecodeTask(
             req_id="live_short", kv_cache=None, curr_tokens=None, pos_ids=None,
             max_tokens=10, end_token_id=None, tpot_slo_ms=101.4,
@@ -1410,7 +1411,7 @@ def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
         )
         sched.active_ar_tasks.append(short_live)
 
-        # Heavy cmd with budget=6000 ms -> cap = min(2000, 2400) = 2000 ms.
+        # Heavy cmd with budget=6000 ms -> cap = min(2500.0, 2700.0) = 2500.0 ms.
         h_big = {"cmd_id": "h_big", "image_paths": ["a.png", "b.png"], "_slo_budget_ms": 6000.0}
         inbox.append(h_big)
         sched.admit_due_arrivals(t0)
@@ -1418,18 +1419,18 @@ def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
         assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_big"]
         assert h_big["_heavy_defer_since_s"] == pytest.approx(t0)
 
-        # At t0 + 1.50 s (1500 ms < 2000 ms): still deferred.
-        sched.admit_due_arrivals(t0 + 1.50)
+        # At t0 + 2.40 s (2400 ms < 2500 ms): still deferred.
+        sched.admit_due_arrivals(t0 + 2.40)
         assert admitted == []
         assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_big"]
 
-        # At t0 + 2.05 s (2050 ms >= 2000 ms): admitted even when active AR slack is tight!
-        sched.admit_due_arrivals(t0 + 2.05)
+        # At t0 + 2.55 s (2550 ms >= 2500 ms): admitted even when active AR slack is tight!
+        sched.admit_due_arrivals(t0 + 2.55)
         assert admitted == ["h_big"]
         assert ps._deferred_cmds == []
         assert "_heavy_defer_since_s" not in h_big
 
-        # 2) Tighter budget heavy AR (budget=2800 ms -> cap = min(2000, 1120) = 1120 ms).
+        # 2) Tighter budget heavy AR (budget=2800 ms -> cap = min(2500.0, 1260.0) = 1260.0 ms).
         sched.active_ar_tasks.clear()
         short_live.last_step_time_s = t0 + 3.0
         sched.active_ar_tasks.append(short_live)
@@ -1437,14 +1438,14 @@ def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
         inbox.append(h_mid)
         sched.admit_due_arrivals(t0 + 3.0)
         assert "h_mid" not in admitted
-        sched.admit_due_arrivals(t0 + 4.00)  # 1000 ms < 1120 ms
+        sched.admit_due_arrivals(t0 + 4.20)  # 1200 ms < 1260 ms
         assert "h_mid" not in admitted
-        sched.admit_due_arrivals(t0 + 4.15)  # 1150 ms >= 1120 ms
+        sched.admit_due_arrivals(t0 + 4.30)  # 1300 ms >= 1260 ms
         assert "h_mid" in admitted
 
-        # 3) Long-remaining live AR (64 tokens * 72 ms = 4608 ms > 2500 ms) with non-tight slack:
-        #    first heavy AR admits on the next yield instead of blocking for 5.4 s, while a second back-to-back
-        #    heavy AR defers up to its cap (`min(2000, 0.40 * budget)`) so `live_long` does not absorb 2 immediate spikes!
+        # 3) Long-remaining live AR (64 tokens * 72 ms = 4608 ms > 2500 ms) with ample slack:
+        #    heavy AR MUST ALWAYS defer on initial arrival (no `live_can_absorb_heavy` ViT stall!)
+        #    until either `has_live_ar` becomes False or wait reaches `min(2500.0, 0.45 * budget)`.
         sched.active_ar_tasks.clear()
         long_live = ArDecodeTask(
             req_id="live_long", kv_cache=None, curr_tokens=None, pos_ids=None,
@@ -1455,52 +1456,81 @@ def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
         h_long = {"cmd_id": "h_long", "image_paths": ["d.png"], "_slo_budget_ms": 6000.0}
         inbox.append(h_long)
         sched.admit_due_arrivals(t0 + 5.0)
+        assert "h_long" not in admitted
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_long"]
+        sched.admit_due_arrivals(t0 + 7.40)  # 2400 ms < 2500 ms
+        assert "h_long" not in admitted
+        sched.admit_due_arrivals(t0 + 7.55)  # 2550 ms >= 2500 ms
         assert "h_long" in admitted
-        assert long_live._heavy_admit_spikes == 1
+        assert ps._deferred_cmds == []
 
-        # Second back-to-back heavy AR while `long_live` already took 1 heavy spike MUST defer until its cap (1120 ms)!
+        # 3a) Early release when `live_long` finishes (`has_live_ar` becomes False) before wait cap.
         sched.active_ar_tasks.clear()
-        long_live.last_step_time_s = t0 + 5.1
+        long_live.last_step_time_s = t0 + 8.0
         sched.active_ar_tasks.append(long_live)
-        h_long2 = {"cmd_id": "h_long2", "image_paths": ["d2.png"], "_slo_budget_ms": 2800.0}
-        inbox.append(h_long2)
-        sched.admit_due_arrivals(t0 + 5.1)
-        assert "h_long2" not in admitted
-        sched.admit_due_arrivals(t0 + 6.0)  # 900 ms < 1120 ms
-        assert "h_long2" not in admitted
-        sched.admit_due_arrivals(t0 + 6.25)  # 1150 ms >= 1120 ms
-        assert "h_long2" in admitted
+        h_release = {"cmd_id": "h_release", "image_paths": ["d2.png"], "_slo_budget_ms": 6000.0}
+        inbox.append(h_release)
+        sched.admit_due_arrivals(t0 + 8.0)
+        assert "h_release" not in admitted
+        sched.active_ar_tasks.clear()
+        sched.admit_due_arrivals(t0 + 8.10)  # Active AR finished -> admits immediately!
+        assert "h_release" in admitted
 
-        # 3b) Priority ordering while `has_live_ar` is True: wait-exceeded heavy command MUST admit ahead of fresh heavy!
+        # 3b) Priority ordering while `has_live_ar` is True: oldest wait-exceeded heavy admits first,
+        #     only 1 heavy admits per poll, and `_slo_budget_ms=None` falls back safely to 6000 ms (cap 2500 ms).
         sched.active_ar_tasks.clear()
         long_live_prio = ArDecodeTask(
             req_id="live_long_prio", kv_cache=None, curr_tokens=None, pos_ids=None,
             max_tokens=64, end_token_id=None, tpot_slo_ms=101.4,
-            arrival_time_s=t0 + 7.0, last_step_time_s=t0 + 7.0,
+            arrival_time_s=t0 + 10.0, last_step_time_s=t0 + 10.0,
         )
         sched.active_ar_tasks.append(long_live_prio)
         h_fresh = {"cmd_id": "h_fresh", "image_paths": ["f1.png"], "_slo_budget_ms": 6000.0}
-        h_expired = {
-            "cmd_id": "h_expired",
+        h_exp_newer = {
+            "cmd_id": "h_exp_newer",
             "image_paths": ["f2.png"],
-            "_slo_budget_ms": None,  # Explicit None falls back safely to 6000 ms (cap = 2000 ms)
-            "_heavy_defer_since_s": t0 + 4.5,  # Waited 2500 ms >= 2000 ms
+            "_slo_budget_ms": None,  # Explicit None falls back safely to 6000 ms (cap = 2500 ms)
+            "_heavy_defer_since_s": t0 + 7.4,  # Waited 2600 ms >= 2500 ms
         }
-        inbox.extend([h_fresh, h_expired])
-        sched.admit_due_arrivals(t0 + 7.0)
-        assert "h_expired" in admitted
+        h_exp_older = {
+            "cmd_id": "h_exp_older",
+            "image_paths": ["f3.png"],
+            "_slo_budget_ms": 6000.0,
+            "_heavy_defer_since_s": t0 + 7.0,  # Waited 3000 ms >= 2500 ms (oldest!)
+        }
+        inbox.extend([h_fresh, h_exp_newer, h_exp_older])
+        sched.admit_due_arrivals(t0 + 10.0)
+        assert admitted[-1] == "h_exp_older"
+        assert "h_exp_newer" not in admitted
+        assert "h_fresh" not in admitted
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_exp_newer", "h_fresh"]
+
+        # Next poll admits `h_exp_newer` (safely parsed `_slo_budget_ms=None`) while `h_fresh` stays deferred.
+        sched.admit_due_arrivals(t0 + 10.05)
+        assert admitted[-1] == "h_exp_newer"
         assert "h_fresh" not in admitted
         assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_fresh"]
         ps._deferred_cmds.clear()
 
+        # 3c) When `has_live_ar` is False with 2 wait-exceeded heavies, oldest admits and second defers (no double ViT stall).
+        sched.active_ar_tasks.clear()
+        h_idle_new = {"cmd_id": "h_idle_new", "image_paths": ["g1.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": t0 + 8.4}
+        h_idle_old = {"cmd_id": "h_idle_old", "image_paths": ["g2.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": t0 + 8.0}
+        inbox.extend([h_idle_new, h_idle_old])
+        sched.admit_due_arrivals(t0 + 11.0)
+        assert admitted[-1] == "h_idle_old"
+        assert "h_idle_new" not in admitted
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_idle_new"]
+        ps._deferred_cmds.clear()
+
         # 4) Unconditional `can_admit_cmd` (strict VMM quota proxy) MUST ALWAYS reject even past heavy cap!
         sched.active_ar_tasks.clear()
-        short_live.last_step_time_s = t0 + 8.0
+        short_live.last_step_time_s = t0 + 12.0
         sched.active_ar_tasks.append(short_live)
         h_vmm = {"cmd_id": "h_vmm", "image_paths": ["e.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": t0}
         allow_vmm[0] = False
         inbox.append(h_vmm)
-        sched.admit_due_arrivals(t0 + 12.0)
+        sched.admit_due_arrivals(t0 + 16.0)
         assert "h_vmm" not in admitted
         assert [c["cmd_id"] for c in ps.rejected_cmds] == ["h_vmm"]
         assert "_heavy_defer_since_s" not in h_vmm

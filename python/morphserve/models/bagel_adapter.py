@@ -1219,7 +1219,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             init_ar_ms = max(51.0, float(self.policy.ar_tpot_slo_ms) / max(float(self.policy.slo_scale_k), 1.0))
             self.sched = UnifiedPreemptiveScheduler(
                 self.pipeline, mode=self.policy.preemption_mode, tpot_slo_ms=self.policy.ar_tpot_slo_ms,
-                guard_ms=20.0, init_layer_ms=10.5, init_ar_step_ms=init_ar_ms, pager=self.pager,
+                guard_ms=22.0, init_layer_ms=10.5, init_ar_step_ms=init_ar_ms, pager=self.pager,
                 max_microbatch_cap=max(1, int(getattr(self.policy, "max_ar_batch_size", 8))),
             )
 
@@ -1239,7 +1239,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             if tpots:
                 self._calibrated_ar_step_ms = max(51.0, min(66.0, float(tpots[-1])))
                 if self.sched is not None:
-                    self.sched.ema_ar_step_ms, self.sched.guard_ms = self._calibrated_ar_step_ms, 20.0
+                    self.sched.ema_ar_step_ms, self.sched.guard_ms = self._calibrated_ar_step_ms, 22.0
                     self.sched.last_effective_chunk_layers = self.sched.compute_adaptive_chunk_layers()
             self.release_context("__warm_ar__")
 

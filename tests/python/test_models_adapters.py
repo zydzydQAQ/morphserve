@@ -5805,14 +5805,14 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
     ad = BagelCPTGAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe_b, naive_cache_cls=cache_cls, device=torch.device("cpu"))
     try:
         ad.bind_runtime_resources()
-        # Fix B: P95 jitter margin `guard_ms == 20.0` and initial `ema_ar_step_ms >= 51.0` (both init & post-warmup).
+        # Fix B: P95 jitter margin `guard_ms == 22.0` and initial `ema_ar_step_ms >= 51.0` (both init & post-warmup).
         assert ad.sched is not None
-        assert ad.sched.guard_ms == pytest.approx(20.0)
+        assert ad.sched.guard_ms == pytest.approx(22.0)
         assert ad.sched.ema_ar_step_ms >= 51.0
-        # At 512px (ema_layer=10.5, ema_ar=51.0, guard=20.0): k=2 and Eq. (4) w_coal(B=2)=95.5 < D_ar=101.4 (non-vacuous!).
+        # At 512px (ema_layer=10.5, ema_ar=51.0, guard=22.0): k=2 and Eq. (4) w_coal(B=2)=97.5 < D_ar=101.4 (non-vacuous!).
         assert ad.sched.compute_adaptive_chunk_layers() == 2
         import ctypes
-        dls_coal = (ctypes.c_double * 2)(10.0 + 0.080, 10.0 + 0.094)
+        dls_coal = (ctypes.c_double * 2)(10.0 + 0.080, 10.0 + 0.096)
         due_i, def_i = (ctypes.c_size_t * 2)(), (ctypes.c_size_t * 2)()
         due_n, def_n = ctypes.c_size_t(0), ctypes.c_size_t(0)
         ad.sched._lib.ms_edf_select_microbatch(
@@ -5827,13 +5827,13 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
         )
         assert int(due_n.value) == 1 and int(def_n.value) == 1
 
-        # Simulate fast warmup TPOT (< 51 ms): warmup MUST clamp `_calibrated_ar_step_ms >= 51.0` and keep `guard_ms == 20.0`.
+        # Simulate fast warmup TPOT (< 51 ms): warmup MUST clamp `_calibrated_ar_step_ms >= 51.0` and keep `guard_ms == 22.0`.
         ad.decode_ar = lambda _cid, max_tokens=3: {"tpots_ms": [12.5, 11.0]}  # type: ignore[method-assign]
         ad.role = "und"
         ad.warmup()
         assert ad._calibrated_ar_step_ms == pytest.approx(51.0)
         assert ad.sched.ema_ar_step_ms == pytest.approx(51.0)
-        assert ad.sched.guard_ms == pytest.approx(20.0)
+        assert ad.sched.guard_ms == pytest.approx(22.0)
 
         # Fix C: Worker-side bounded-deferral guard on tight-slack 1024px DiT (`slack=500`, `est_dit_ms=19000`, `dit_steps=20`).
         acks: list[dict[str, Any]] = []

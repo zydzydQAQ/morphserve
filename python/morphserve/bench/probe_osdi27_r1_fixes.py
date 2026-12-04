@@ -1,7 +1,7 @@
 """OSDI '27 R1 Fixes Wave-A 1x1 A100 Verification Probes.
 
-Provides three targeted, self-contained 1xA100 probes executed by
-`deploy/kairos/scripts/23_osdi27_r1_fixes_1gpu_gate.sh`:
+Provides four targeted, self-contained 1xA100 probe modes (covering 5 live checks)
+executed by `deploy/kairos/scripts/23_osdi27_r1_fixes_1gpu_gate.sh`:
 
   1. `morph-exactness`: Active weight-morphing bit-exactness verification on BOTH
      35 GiB BAGEL and 12 GiB InternVL-U (forced Drop-Clean eviction to alpha=0.0 +
@@ -14,6 +14,9 @@ Provides three targeted, self-contained 1xA100 probes executed by
   3. `vmm-cudagraph-overhead`: Direct 2 MiB 28-layer cold-map latency (`TriPoolVMM`
      `kv_region_ensure`) AND CUDA-Graph VMM fast-path TPOT overhead (`+X.XX ms` for
      2 MiB VMM-backed static KV vs raw PyTorch static KV under `torch.cuda.CUDAGraph`).
+  4. `lazy-mirror-shm`: Native 40 GB lazy `NumaMemfdMirror` SHM footprint across both
+     512px and 1024px DiT + AR, followed by fast pinned-DMA on-demand materialization,
+     bit-exact reload verification, and zero-leak cleanup.
 """
 
 from __future__ import annotations
@@ -156,6 +159,7 @@ def run_morph_exactness_probe(
                 "ar_text_exact": ar_exact,
                 "passed": bool(
                     int(ref_dit.get("loaded_layers", 0)) == 0
+                    and int(st_after_ref.get("expert_auto_evictions_for_transient", 0)) == 0
                     and alpha_after_evict == 0.0
                     and int(morph_dit.get("loaded_layers", 0)) == adapter.pager.num_layers
                     and int(st_after_morph.get("expert_wait_us", 0)) > 0
@@ -244,7 +248,7 @@ def run_morph_exactness_probe(
                     "passed": bool(
                         ref_loaded_layers == 0
                         and alpha_after_evict == 0.0
-                        and int(morph_dit.get("loaded_layers", 0)) > 0
+                        and int(morph_dit.get("loaded_layers", 0)) == adapter.pager.num_layers
                         and int(st_after_morph.get("expert_wait_us", 0)) > 0
                         and cmp_dit["max_abs_diff"] == 0
                         and cmp_dit["ssim"] == 1.0
@@ -282,7 +286,7 @@ def run_coalesce_pingpong_probe(
 
     from morphserve.bench.exactness import pil_sha256
     from morphserve.bench.harness import bagel_prepare_text_ctx
-    from morphserve.bench.validate_module4_preemption import _make_ar_task, _run_dit_nosync
+    from morphserve.bench.validate_module4_preemption import _drain_ar_tasks, _make_ar_task, _run_dit_nosync
     from morphserve.models import load_bagel_pipeline
     from morphserve.worker import BagelExecutionInterceptor, UnifiedPreemptiveScheduler
 
@@ -298,8 +302,16 @@ def run_coalesce_pingpong_probe(
         ar_base_1 = bagel_prepare_text_ctx(pipeline, ar_p1)
         ar_base_2 = bagel_prepare_text_ctx(pipeline, ar_p2)
 
-        # Warmup + solo DiT reference
+        # Warmup DiT + B=1 & B=2 AR decode kernels so Trial 1 has zero cold CUDA/cuBLAS JIT bias.
         _ = _run_dit_nosync(pipeline, dit_main, None, dit_cfg_i, dit_prompt, steps=4, seed=52)
+        _drain_ar_tasks(pipeline, [_make_ar_task(pipeline, ar_base_1, "warm_b1", 2, tpot_slo_ms)])
+        _drain_ar_tasks(
+            pipeline,
+            [
+                _make_ar_task(pipeline, ar_base_1, "warm_b2a", 2, tpot_slo_ms),
+                _make_ar_task(pipeline, ar_base_2, "warm_b2b", 2, tpot_slo_ms),
+            ],
+        )
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         ref_img = _run_dit_nosync(pipeline, dit_main, None, dit_cfg_i, dit_prompt, steps=steps, seed=52)
@@ -375,9 +387,21 @@ def run_coalesce_pingpong_probe(
                 "trials": trial_rows,
             })
 
+        by_arm = {r["arm"]: r for r in rows}
+        arm_b1 = by_arm["layer_chunk_b1_uncoalesced"]
+        arm_b2 = by_arm["layer_chunk_b2_coalesced"]
+        passed = bool(
+            all(r["dit_bit_exact"] for r in rows)
+            and int(arm_b1["batched_ar_yields"]) == 0
+            and int(arm_b1["max_microbatch_size"]) == 1
+            and int(arm_b2["max_microbatch_size"]) >= 2
+            and int(arm_b2["batched_ar_yields"]) > 0
+            and float(arm_b2["ar_tpot_p50_ms"]) < float(arm_b1["ar_tpot_p50_ms"])
+        )
         return {
             "schema": "morphserve.r1_fixes.coalesce_pingpong.v1",
-            "status": "ok",
+            "status": "ok" if passed else "failed",
+            "passed": passed,
             "solo_dit_ms": round(solo_dit_ms, 2),
             "tpot_slo_ms": float(tpot_slo_ms),
             "arrive_offsets_ms": list(arrive_offsets_ms),
@@ -515,9 +539,16 @@ def run_vmm_cudagraph_overhead_probe(
         pt_p50 = _pct(pt_times_ms, 50)
         vmm_p50 = _pct(vmm_times_ms, 50)
         delta_ms = round(vmm_p50 - pt_p50, 3)
+        passed = bool(
+            len(cold_map_ms) >= 5
+            and pt_backend == "cuda_graph"
+            and vmm_backend == "cuda_graph"
+            and max_abs_logit_diff == 0.0
+        )
         return {
             "schema": "morphserve.r1_fixes.vmm_cudagraph_overhead.v1",
-            "status": "ok",
+            "status": "ok" if passed else "failed",
+            "passed": passed,
             "cold_map_2mib_28layers": {
                 "trials": len(cold_map_ms),
                 "p50_ms": _pct(cold_map_ms, 50),
@@ -584,7 +615,7 @@ def run_lazy_mirror_shm_probe(
         lazy_flag = bool((getattr(adapter, "_memory_plan", None) or {}).get("lazy_host_mirror", False))
         alpha_after_bind = float(adapter.resident_alpha())
 
-        # Run live 512px DiT + AR on native 40 GB without ever allocating the 12.3/24.6 GiB host memfd mirror.
+        # Run live 512px DiT + AR + 1024px DiT on native 40 GB without allocating the 12.25/24.5 GiB host memfd mirror.
         adapter.prepare_turn("lazy_dit", {"prompt": prompt, "prepare_for_dit": True, "height": 512, "width": 512})
         lazy_dit = adapter.generate_dit(
             "lazy_dit",
@@ -598,6 +629,17 @@ def run_lazy_mirror_shm_probe(
         adapter.release_context("lazy_ar")
         shm_after_infer_kib = int(read_shmem_kib())
         mirror_none_after_infer = adapter.pager.mirror is None
+
+        # Also verify live 1024x1024 DiT + VAE decode keeps lazy host mirror unmaterialized (~0 GiB SHM)!
+        adapter.prepare_turn("lazy_1024", {"prompt": prompt, "prepare_for_dit": True, "height": 1024, "width": 1024})
+        lazy_1024 = adapter.generate_dit(
+            "lazy_1024",
+            {"ctx_id": "lazy_1024", "prompt": prompt, "height": 1024, "width": 1024, "dit_steps": 2, "seed": seed},
+        )
+        adapter.release_context("lazy_1024")
+        shm_after_1024_kib = int(read_shmem_kib())
+        mirror_none_after_1024 = adapter.pager.mirror is None
+        st_lazy_infer = adapter.vmm.stats_dict()
 
         # Verify on-demand lazy host-mirror materialization when an eviction is explicitly requested.
         t_mat0 = time.perf_counter()
@@ -631,6 +673,7 @@ def run_lazy_mirror_shm_probe(
     kib_to_gib = 1024.0 * 1024.0
     bind_shm_delta_gib = round((shm_after_bind_kib - shm_before_kib) / kib_to_gib, 4)
     infer_shm_delta_gib = round((shm_after_infer_kib - shm_before_kib) / kib_to_gib, 4)
+    infer_1024_shm_delta_gib = round((shm_after_1024_kib - shm_before_kib) / kib_to_gib, 4)
     mat_shm_delta_gib = round((shm_after_mat_kib - shm_before_kib) / kib_to_gib, 4)
     close_shm_delta_gib = round((shm_after_close_kib - shm_before_kib) / kib_to_gib, 4)
 
@@ -640,10 +683,15 @@ def run_lazy_mirror_shm_probe(
         and lazy_flag
         and mirror_none_after_bind
         and mirror_none_after_infer
+        and mirror_none_after_1024
         and alpha_after_bind == 1.0
         and int(lazy_dit.get("loaded_layers", 0)) == 0
+        and int(lazy_1024.get("loaded_layers", 0)) == 0
+        and int(st_lazy_infer.get("expert_auto_evictions_for_transient", 0)) == 0
         and bind_shm_delta_gib < 1.0
         and infer_shm_delta_gib < 1.0
+        and infer_1024_shm_delta_gib < 1.0
+        and close_shm_delta_gib < 1.0
         and mirror_present_after_evict
         and mirror_nbytes_gib >= 11.0
         and abs(alpha_after_evict - 0.5) < 0.05
@@ -661,12 +709,20 @@ def run_lazy_mirror_shm_probe(
         "memory_plan_lazy_host_mirror": lazy_flag,
         "mirror_is_none_after_bind": mirror_none_after_bind,
         "mirror_is_none_after_infer": mirror_none_after_infer,
+        "mirror_is_none_after_1024": mirror_none_after_1024,
         "alpha_after_bind": alpha_after_bind,
         "lazy_dit_loaded_layers": int(lazy_dit.get("loaded_layers", 0)),
+        "lazy_1024_loaded_layers": int(lazy_1024.get("loaded_layers", 0)),
         "lazy_ar_tokens": int(lazy_ar.get("tokens", 0)),
+        "lazy_infer_vmm_stats": {
+            "transient_scope_flushes": int(st_lazy_infer.get("transient_scope_flushes", 0)),
+            "expert_auto_evictions_for_transient": int(st_lazy_infer.get("expert_auto_evictions_for_transient", 0)),
+            "overflow_creates": int(st_lazy_infer.get("overflow_creates", 0)),
+        },
         "shm_before_gib": round(shm_before_kib / kib_to_gib, 4),
         "shm_delta_after_bind_gib": bind_shm_delta_gib,
         "shm_delta_after_infer_gib": infer_shm_delta_gib,
+        "shm_delta_after_1024_gib": infer_1024_shm_delta_gib,
         "on_demand_materialize_ms": materialize_ms,
         "mirror_present_after_evict": mirror_present_after_evict,
         "materialized_mirror_nbytes_gib": mirror_nbytes_gib,

@@ -2289,6 +2289,22 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             if int(torch.cuda.mem_get_info(self.device)[0]) < need_drv and self._cuda_unused_reserved_bytes() >= 384 * MIB:
                                 self._update_hwm()
                                 torch.cuda.empty_cache()
+                            # Under native 40 GB lazy host-mirror mode (`pager.mirror is None`), if `_should_scope_vae(True)`
+                            # will route 1024px VAE decode into Arena-2 with experts pinned, proactively swap only the
+                            # exact idle-KV deficit so Arena-2 never hits OOM and never materializes 12.25 GiB/GPU SHM.
+                            if (
+                                self.policy.use_scoped_vae
+                                and self.pager is not None
+                                and getattr(self.pager, "mirror", None) is None
+                                and callable(getattr(self, "_should_scope_vae_fn", None))
+                                and bool(self._should_scope_vae_fn(True))
+                            ):
+                                prev_res_1024 = int(getattr(self, "_active_vae_resolution", 512) or 512)
+                                self._active_vae_resolution = max(int(img_shape[0]), int(img_shape[1]))
+                                try:
+                                    self._ensure_scoped_vae_vmm_headroom(6144 * MIB, is_decode=True, exclude_ctx_ids=(ctx_id,))
+                                finally:
+                                    self._active_vae_resolution = prev_res_1024
 
                     for vae_attempt in range(3):
                         try:

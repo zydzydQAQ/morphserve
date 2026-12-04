@@ -3315,6 +3315,38 @@ def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
         assert res_1024["status"] == "ok"
         assert (6144 * MIB, True) in headroom_reqs
 
+        # Case 4b: Unconstrained 40 GB lazy host-mirror mode (`pager.mirror is None`) at 1024px MUST also
+        # proactively request `6,144 MiB` Arena-2 headroom when `_should_scope_vae_fn(True)` is True so
+        # idle KV is swapped out instead of triggering Arena-2 OOM fallback -> 12.25 GiB private SHM!
+        headroom_reqs.clear()
+        orig_pager_4b = adapter.pager
+        orig_scope_4b = getattr(adapter, "_should_scope_vae_fn", None)
+        adapter.pager = type(
+            "_LazyPagerStub",
+            (),
+            {
+                "mirror": None,
+                "num_layers": 28,
+                "layer_stride_bytes": 448 * MIB,
+                "total_mirror_bytes": 12544 * MIB,
+                "resident_alpha": lambda self: 1.0,
+                "generation_mode": lambda self, **kw: nullcontext(),
+                "restore_free_super_layers_async": lambda self: 0,
+            },
+        )()
+        adapter._should_scope_vae_fn = lambda is_dec: bool(is_dec)
+        try:
+            res_1024_lazy = adapter.generate_dit(
+                "s_def",
+                {"ctx_id": "s_def", "prompt": "1024 lazy decode", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 11},
+            )
+            assert res_1024_lazy["status"] == "ok"
+            assert (6144 * MIB, True) in headroom_reqs
+        finally:
+            adapter.pager = orig_pager_4b
+            adapter.interceptor.pager = orig_pager_4b
+            adapter._should_scope_vae_fn = orig_scope_4b
+
         # Case 5: `_reclaim_for_oom` returns True when `vmm.flush_kv_swaps()` reaps queued async swaps
         # (quota mode `allow_overflow=False`, `evict_idle_kv_to_host` returns 0 because idle sessions were
         # already SWAP_OUT_QUEUED, and `unused_pt` was already emptied).

@@ -237,28 +237,55 @@ class LayerExpertPager:
             name=f"ms_lazy_{self.spec.name}",
         )
         try:
-            has_torch_cuda = False
-            host_u8 = None
-            for plan in self.plans:
-                base_off = self.layer_offsets_bytes[plan.layer_idx]
-                copy_b = min(int(plan.used_bytes), int(self.layer_strides_bytes[plan.layer_idx]))
-                if copy_b <= 0 or plan.layer_idx >= len(self._va_views):
-                    continue
-                layer_u8_va = self._va_views[plan.layer_idx]
-                if hasattr(layer_u8_va, "detach"):
-                    if getattr(layer_u8_va, "is_cuda", False):
-                        has_torch_cuda = True
-                    if host_u8 is None:
-                        host_u8 = mirror.as_uint8_tensor()
-                    host_u8[base_off : base_off + copy_b].copy_(layer_u8_va[:copy_b].detach(), non_blocking=False)
-                elif len(layer_u8_va) >= copy_b:
-                    mirror.write_bytes(base_off, bytes(layer_u8_va[:copy_b]))
-            del host_u8
-            if has_torch_cuda:
+            is_sim = bool(getattr(self.vmm, "is_simulated", False))
+            has_cuda_va = (
+                (not is_sim)
+                and int(getattr(mirror, "ptr", 0)) != 0
+                and callable(getattr(self.vmm, "expert_layer_va", None))
+                and any(bool(getattr(v, "is_cuda", False)) for v in self._va_views)
+            )
+            if has_cuda_va:
+                from morphserve._core import cuda_memcpy_dtoh
+
+                # Sync any prior D2D writes and CUDA-pin the memfd BEFORE D2H copy so `cuMemcpyDtoH`
+                # streams directly at PCIe DMA bandwidth without PyTorch's pageable bounce buffer.
                 _sync_cuda_stream(self.vmm.device)
-            self.attach_mirror(mirror, owns_mirror=True, mirror_offset=0)
+                mirror.pin_cuda(self.vmm)
+                dev_idx = int(self.vmm.device)
+                mirror_base = int(mirror.ptr)
+                for plan in self.plans:
+                    base_off = self.layer_offsets_bytes[plan.layer_idx]
+                    copy_b = min(int(plan.used_bytes), int(self.layer_strides_bytes[plan.layer_idx]))
+                    if copy_b <= 0 or plan.layer_idx >= len(self._va_views):
+                        continue
+                    src_va = int(self.vmm.expert_layer_va(self.expert_id, plan.layer_idx))
+                    if src_va != 0:
+                        cuda_memcpy_dtoh(dev_idx, mirror_base + base_off, src_va, copy_b)
+            else:
+                has_torch_cuda = False
+                host_u8 = None
+                for plan in self.plans:
+                    base_off = self.layer_offsets_bytes[plan.layer_idx]
+                    copy_b = min(int(plan.used_bytes), int(self.layer_strides_bytes[plan.layer_idx]))
+                    if copy_b <= 0 or plan.layer_idx >= len(self._va_views):
+                        continue
+                    layer_u8_va = self._va_views[plan.layer_idx]
+                    if hasattr(layer_u8_va, "detach"):
+                        if getattr(layer_u8_va, "is_cuda", False):
+                            has_torch_cuda = True
+                        if host_u8 is None:
+                            host_u8 = mirror.as_uint8_tensor()
+                        host_u8[base_off : base_off + copy_b].copy_(layer_u8_va[:copy_b].detach(), non_blocking=False)
+                    elif len(layer_u8_va) >= copy_b:
+                        mirror.write_bytes(base_off, bytes(layer_u8_va[:copy_b]))
+                del host_u8
+                if has_torch_cuda:
+                    _sync_cuda_stream(self.vmm.device)
+            # Register with VMM BEFORE attaching to `self.mirror` so any registration/pin failure leaves
+            # `self.mirror is None` and `self._lazy_pinned_no_mirror == True` (never a dangling closed mirror).
             if callable(getattr(self.vmm, "set_expert_host_mirror", None)):
                 self.vmm.set_expert_host_mirror(self.expert_id, mirror, mirror_offset=0, mirror_nbytes=self.total_mirror_bytes)
+            self.attach_mirror(mirror, owns_mirror=True, mirror_offset=0)
             self._lazy_pinned_no_mirror = False
             if (not self._generation_active) and callable(getattr(self.vmm, "set_expert_pinned", None)):
                 self.vmm.set_expert_pinned(self.expert_id, False)

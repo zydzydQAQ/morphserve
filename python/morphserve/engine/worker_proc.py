@@ -83,6 +83,13 @@ def _instantiate_gpu_adapter(
     return cls(rank=rank, policy=policy, model_dir=model_dir, bench_root=bench_root, numa_node=numa_node, device_index=eff_dev)
 
 
+def _adapter_kv_free_bytes(adapter: Any) -> int:
+    fn = getattr(adapter, "reported_kv_free_bytes", None)
+    if not callable(fn):
+        fn = adapter.available_kv_bytes
+    return max(0, int(fn()))
+
+
 def should_use_lazy_host_mirror(policy: EnginePolicyConfig) -> bool:
     """Defer 24.6 GiB host memfd mirror on native 40 GB (`allow_vmm_overflow=True`, `initial_alpha=1.0`)."""
     if not bool(getattr(policy, "use_expert_pager", False)):
@@ -200,7 +207,7 @@ def run_worker_process(
         pt_free_fn = getattr(adapter, "reported_pt_free_bytes", None)
         ack_q.put({
             "op": "WORKER_READY", "rank": rank, "resident_alpha": adapter.resident_alpha(),
-            "kv_free_bytes": max(0, int(getattr(adapter, "reported_kv_free_bytes", adapter.available_kv_bytes)())),
+            "kv_free_bytes": _adapter_kv_free_bytes(adapter),
             "pt_free_bytes": (int(pt_free_fn()) if callable(pt_free_fn) else None),
             "reserved_mib": st.get("peak_reserved_mib", bind_info.get("reserved_mib", 0.0)),
             "mirror_inode": shared_mirror.inode if shared_mirror is not None else None,
@@ -402,7 +409,7 @@ class LocalNodeWorkerHost:
             pt_free_fn = getattr(adapter, "reported_pt_free_bytes", None)
             self._ready_by_rank[gr] = {
                 "rank": gr, "resident_alpha": info.get("resident_alpha", self.policy.initial_alphas.get(gr, 1.0)),
-                "kv_free_bytes": max(0, int(getattr(adapter, "reported_kv_free_bytes", adapter.available_kv_bytes)())),
+                "kv_free_bytes": _adapter_kv_free_bytes(adapter),
                 "pt_free_bytes": (int(pt_free_fn()) if callable(pt_free_fn) else None),
                 "reserved_mib": info.get("reserved_mib", 0.0), "mirror_inode": mirror_inode,
                 "supports_stream_transfer": bool(adapter.supports_stream_transfer()) if callable(getattr(adapter, "supports_stream_transfer", None)) else False,

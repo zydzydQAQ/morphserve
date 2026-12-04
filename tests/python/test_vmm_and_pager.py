@@ -656,17 +656,42 @@ def test_lazy_host_mirror_bind_and_on_demand_materialization(monkeypatch: pytest
         assert pager.mirror is not None
         assert pager.owns_mirror is True
 
-        # Reset to a fresh lazy pager to also verify `set_residency_alpha(<1.0)` triggers lazy materialization.
+        # Reset to a fresh lazy pager to verify:
+        # (a) Failed `set_expert_host_mirror()` leaves `pager.mirror is None` and `_lazy_pinned_no_mirror is True`
+        #     (never a dangling closed mirror that would allow Drop-Clean eviction of unmirrored GPU weights), and
+        # (b) Successful `set_residency_alpha(<1.0)` triggers lazy materialization cleanly.
         pager.close()
         pager = LayerExpertPager(spec, numa_node=0)
         info2 = pager.bind_vmm(vmm, initial_alpha=1.0)
         assert info2["lazy_host_mirror"] is True
         assert pager.mirror is None
+        orig_set_hm = vmm.set_expert_host_mirror
+
+        def _boom_set_hm(*_a: Any, **_kw: Any) -> None:
+            raise RuntimeError("injected cuMemHostRegister failure")
+
+        monkeypatch.setattr(vmm, "set_expert_host_mirror", _boom_set_hm)
+        with pytest.raises(RuntimeError, match="injected cuMemHostRegister failure"):
+            pager.materialize_host_mirror_from_vmm()
+        assert pager.mirror is None
+        assert pager._lazy_pinned_no_mirror is True
+        monkeypatch.setattr(vmm, "set_expert_host_mirror", orig_set_hm)
+
         # Requesting a Drop-Clean eviction lazily materializes and registers the host mirror first!
         pager.set_residency_alpha(0.5)
         assert pager.mirror is not None
         assert pager.owns_mirror is True
         assert pager.resident_alpha() == pytest.approx(0.5)
+
+        # Verify `worker_proc._adapter_kv_free_bytes` never eagerly evaluates `available_kv_bytes`
+        # when an adapter only exposes `reported_kv_free_bytes()`.
+        from morphserve.engine.worker_proc import _adapter_kv_free_bytes
+
+        class _OnlyReportedAdapter:
+            def reported_kv_free_bytes(self) -> int:
+                return 123456
+
+        assert _adapter_kv_free_bytes(_OnlyReportedAdapter()) == 123456
 
         # Verify `suppress_vae_encode_restore()` suppresses standalone `vae_encode_restore="sync"` reload.
         spec_sync = ExpertPartitionSpec(

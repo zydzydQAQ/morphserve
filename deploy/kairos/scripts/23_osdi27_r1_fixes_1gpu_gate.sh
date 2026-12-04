@@ -6,6 +6,7 @@
 #   (c) Direct uncoalesced B=1 vs coalesced B=2 layer_chunk vs step_preemptive vs step_preemptive_whole_turn
 #       2-AR anti-phase ping-pong microbenchmark
 #   (d) Direct 2 MiB 28-layer cold-map latency + CUDA-Graph VMM fast-path TPOT overhead (+X.XX ms)
+#   (e) Native 40 GB lazy NumaMemfdMirror SHM footprint (512px + 1024px) + pinned-DMA on-demand materialization
 set -euo pipefail
 
 export KAIROS_MAX_PERCENT="${KAIROS_MAX_PERCENT:-80}"
@@ -179,15 +180,21 @@ from pathlib import Path
 import sys
 
 run_dir = Path(sys.argv[1])
-summary = {
-    "schema": "morphserve.r1_fixes.wave_a_gate_summary.v1",
-    "status": "ok",
+probes = {
     "morph_exactness": json.loads((run_dir / "r1-morph-exactness.json").read_text(encoding="utf-8")),
     "coalesce_pingpong": json.loads((run_dir / "r1-coalesce-pingpong.json").read_text(encoding="utf-8")),
     "vmm_cudagraph_overhead": json.loads((run_dir / "r1-vmm-cudagraph-overhead.json").read_text(encoding="utf-8")),
     "lazy_mirror_shm": json.loads((run_dir / "r1-lazy-mirror-shm.json").read_text(encoding="utf-8")),
 }
+all_ok = all(p.get("status") == "ok" for p in probes.values())
+summary = {
+    "schema": "morphserve.r1_fixes.wave_a_gate_summary.v1",
+    "status": "ok" if all_ok else "failed",
+    **probes,
+}
 (run_dir / "r1-fixes-gate-summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
 print(f"[Wave-A] Consolidated summary written to {run_dir / 'r1-fixes-gate-summary.json'}", flush=True)
+if not all_ok:
+    raise SystemExit("error: one or more Wave-A probes reported status != ok")
 PY
 echo "== [Wave-A] ALL CHECKS PASSED"

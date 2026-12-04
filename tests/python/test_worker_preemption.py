@@ -1242,10 +1242,201 @@ def test_ar_decode_task_dit_stall_charge_tracks_prefill_and_amortized_batch_step
         )
         assert sched_bleed._execute_packed_ar_tasks([t_bleed], sync_gpu=False) == 1
         # Step 0 charge is clamped to gpu_step_ms + 5.0 = 55.0 ms (not >= 80 ms wall bleed),
-        # so prefill (150 ms) + step 0 (55 ms) == 205.0 ms (not double-counted!).
+        # so prefill (150 ms) + step 0 (55 ms) == 205.0 ms (not double-counted!), and EDF is skipped on Token 1.
         assert t_bleed.resolved_dit_stall_charge_ms() == pytest.approx(205.0, abs=1.0)
-        assert sched_bleed.ema_ar_step_ms <= 55.0
+        assert t_bleed._prefill_cuda_events is None
+        assert sched_bleed.ema_ar_step_ms == pytest.approx(50.0, abs=1e-6)
     finally:
         ps_mod._record_cuda_timing_event = orig_rec  # type: ignore[assignment]
         ic_bleed.forward_ar_step_batch = orig_fwd  # type: ignore[method-assign]
+
+
+def test_ar_token1_async_prefill_skips_edf_update_while_token2_feeds_wall_ms() -> None:
+    """Fix A: Token-1 async prefill (collapsed `gpu_step_ms` ~7-15 ms) skips EDF update while preserving
+    exact `dit_stall_charge_ms`; Token 2+ clean decode feeds `wall_step_ms` into `ms_edf_record_ar_batch_width`."""
+    from morphserve.worker import preemptive_scheduler as ps_mod
+    from morphserve.worker.bagel_interceptor import BagelExecutionInterceptor
+
+    class _FakeCudaEv:
+        def __init__(self, elapsed_ms: float) -> None:
+            self._elapsed_ms = elapsed_ms
+
+        def elapsed_time(self, _other: Any) -> float:
+            return self._elapsed_ms
+
+    pipe = _make_pure_python_stub_pipeline(num_layers=8)
+    sched = UnifiedPreemptiveScheduler(pipe, mode="layer_chunk", tpot_slo_ms=101.4, guard_ms=20.0, init_ar_step_ms=51.0)
+    ic = BagelExecutionInterceptor.for_pipeline(pipe)
+    orig_fwd = ic.forward_ar_step_batch
+    orig_rec = ps_mod._record_cuda_timing_event
+
+    sleep_s = [0.05]
+
+    def _step_batch(toks: Any, pos: Any, caches: Any) -> tuple[list[int], list[Any]]:
+        time.sleep(sleep_s[0])
+        return [9 for _ in toks], list(caches)
+
+    # Pairs of (ev_s0, ev_s1) for 4 steps:
+    # Step 1 (Token 1, overlapped async prefill): gpu_step_ms = 7.33 ms, wall ~50 ms -> skip EDF, charge 12.33 ms.
+    # Step 2 (Token 2, clean empty stream): gpu_step_ms = 56.0 ms, wall ~62 ms (diff <= 15 ms) -> feed wall_step_ms to EDF.
+    # Step 3 (Token 3, residual stream overlap): gpu_step_ms = 10.0 ms, wall ~50 ms (diff > 15 ms) -> skip EDF, charge 15.0 ms.
+    # Step 4 (B=2 mixed: Token 4 + new Token 1): gpu_step_ms = 54.0 ms, wall ~55 ms -> skip EDF because batch has Token 1!
+    step_evs = iter([
+        _FakeCudaEv(7.33), object(),
+        _FakeCudaEv(56.0), object(),
+        _FakeCudaEv(10.0), object(),
+        _FakeCudaEv(54.0), object(),
+    ])
+    ic.forward_ar_step_batch = _step_batch  # type: ignore[method-assign]
+    ps_mod._record_cuda_timing_event = lambda _dev: next(step_evs, None)  # type: ignore[assignment]
+    try:
+        t1 = ArDecodeTask(
+            req_id="t_tok1", kv_cache=None, curr_tokens=1, pos_ids=0,
+            max_tokens=5, end_token_id=None, tpot_slo_ms=101.4,
+            dit_stall_charge_ms=10.0,
+            _prefill_cuda_events=(_FakeCudaEv(150.0), object(), 10.0),
+        )
+        # Step 1 (Token 1): tiny gpu_step_ms=7.33 MUST NOT slam ema_ar_step_ms down from 51.0!
+        sleep_s[0] = 0.05
+        assert sched._execute_packed_ar_tasks([t1], sync_gpu=False) == 1
+        assert sched.ema_ar_step_ms == pytest.approx(51.0, abs=1e-6)
+        assert t1._prefill_cuda_events is None
+        assert t1.resolved_dit_stall_charge_ms() == pytest.approx(162.33, abs=1.0)
+        assert sched.ar_compute_total_ms == pytest.approx(12.33, abs=0.5)
+
+        # Step 2 (Token 2, clean empty stream): feeds actual wall_step_ms (~62 ms) into EDF!
+        sleep_s[0] = 0.062
+        assert sched._execute_packed_ar_tasks([t1], sync_gpu=False) == 1
+        ema_after_tok2 = sched.ema_ar_step_ms
+        # 0.5 * 51.0 + 0.5 * (~62 ms) >= 56.5 ms (strictly > 0.5 * 51 + 0.5 * 56 = 53.5 if gpu_step_ms were used).
+        assert ema_after_tok2 >= 55.5
+
+        # Step 3 (Token 3, wall - gpu > 15 ms residual overlap): skips EDF update, charges clamped 15.0 ms.
+        sleep_s[0] = 0.05
+        charge_before_tok3 = t1.dit_stall_charge_ms
+        assert sched._execute_packed_ar_tasks([t1], sync_gpu=False) == 1
+        assert sched.ema_ar_step_ms == pytest.approx(ema_after_tok2, abs=1e-6)
+        assert (t1.dit_stall_charge_ms - charge_before_tok3) == pytest.approx(15.0, abs=0.5)
+
+        # Step 4 (B=2 batch where newcomer t2 is on Token 1): skips EDF update!
+        t2 = ArDecodeTask(
+            req_id="t_newcomer", kv_cache=None, curr_tokens=2, pos_ids=0,
+            max_tokens=3, end_token_id=None, tpot_slo_ms=101.4,
+            dit_stall_charge_ms=5.0,
+        )
+        sleep_s[0] = 0.055
+        assert sched._execute_packed_ar_tasks([t1, t2], sync_gpu=False) == 2
+        assert sched.ema_ar_step_ms == pytest.approx(ema_after_tok2, abs=1e-6)
+    finally:
+        ps_mod._record_cuda_timing_event = orig_rec  # type: ignore[assignment]
+        ic.forward_ar_step_batch = orig_fwd  # type: ignore[method-assign]
+
+
+def test_preemption_session_bounded_heavy_deferral_behind_live_ar() -> None:
+    """Fix C (Bypass 3): Heavy AR deferred behind a live AR admits once wait reaches `min(2000, 0.40 * budget)`,
+    admits cleanly when live AR has long remaining work (> 2500 ms), and never bypasses `can_admit_cmd`."""
+    pipe = _make_pure_python_stub_pipeline(num_layers=28)
+    sched = UnifiedPreemptiveScheduler(
+        pipe,
+        mode="layer_chunk",
+        tpot_slo_ms=101.4,
+        guard_ms=20.0,
+        init_layer_ms=10.5,
+        init_ar_step_ms=51.0,
+    )
+    inbox: list[dict[str, Any]] = []
+    admitted: list[str] = []
+    allow_vmm = [True]
+
+    def _poll() -> list[dict[str, Any]]:
+        out = list(inbox)
+        inbox.clear()
+        return out
+
+    def _admit(cmd: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, str]:
+        admitted.append(str(cmd["cmd_id"]))
+        task = ArDecodeTask(
+            req_id=str(cmd["cmd_id"]),
+            kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=int(cmd.get("max_ar_tokens", 2)),
+            end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=now_s, last_step_time_s=now_s,
+        )
+        return task, str(cmd["cmd_id"])
+
+    with PreemptionSession(
+        sched,
+        poll_cmds=_poll,
+        admit_cmd=_admit,
+        can_admit_cmd=lambda _cmd: allow_vmm[0],
+    ) as ps:
+        t0 = sched.begin_session_clock()
+        # 1) Short-remaining live AR (10 tokens * 72 ms = 720 ms <= 2500 ms): heavy AR defers up to min(2000, 0.4*budget).
+        short_live = ArDecodeTask(
+            req_id="live_short", kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=10, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=t0, last_step_time_s=t0,
+        )
+        sched.active_ar_tasks.append(short_live)
+
+        # Heavy cmd with budget=6000 ms -> cap = min(2000, 2400) = 2000 ms.
+        h_big = {"cmd_id": "h_big", "image_paths": ["a.png", "b.png"], "_slo_budget_ms": 6000.0}
+        inbox.append(h_big)
+        sched.admit_due_arrivals(t0)
+        assert admitted == []
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_big"]
+        assert h_big["_heavy_defer_since_s"] == pytest.approx(t0)
+
+        # At t0 + 1.50 s (1500 ms < 2000 ms): still deferred.
+        sched.admit_due_arrivals(t0 + 1.50)
+        assert admitted == []
+        assert [c["cmd_id"] for c in ps._deferred_cmds] == ["h_big"]
+
+        # At t0 + 2.05 s (2050 ms >= 2000 ms): admitted even when active AR slack is tight!
+        sched.admit_due_arrivals(t0 + 2.05)
+        assert admitted == ["h_big"]
+        assert ps._deferred_cmds == []
+        assert "_heavy_defer_since_s" not in h_big
+
+        # 2) Tighter budget heavy AR (budget=2800 ms -> cap = min(2000, 1120) = 1120 ms).
+        sched.active_ar_tasks.clear()
+        short_live.last_step_time_s = t0 + 3.0
+        sched.active_ar_tasks.append(short_live)
+        h_mid = {"cmd_id": "h_mid", "image_paths": ["c.png"], "_slo_budget_ms": 2800.0}
+        inbox.append(h_mid)
+        sched.admit_due_arrivals(t0 + 3.0)
+        assert "h_mid" not in admitted
+        sched.admit_due_arrivals(t0 + 4.00)  # 1000 ms < 1120 ms
+        assert "h_mid" not in admitted
+        sched.admit_due_arrivals(t0 + 4.15)  # 1150 ms >= 1120 ms
+        assert "h_mid" in admitted
+
+        # 3) Long-remaining live AR (64 tokens * 72 ms = 4608 ms > 2500 ms) with non-tight slack:
+        #    heavy AR admits on the next yield instead of blocking for 5.4 s!
+        sched.active_ar_tasks.clear()
+        long_live = ArDecodeTask(
+            req_id="live_long", kv_cache=None, curr_tokens=None, pos_ids=None,
+            max_tokens=64, end_token_id=None, tpot_slo_ms=101.4,
+            arrival_time_s=t0 + 5.0, last_step_time_s=t0 + 5.0,
+        )
+        sched.active_ar_tasks.append(long_live)
+        h_long = {"cmd_id": "h_long", "image_paths": ["d.png"], "_slo_budget_ms": 6000.0}
+        inbox.append(h_long)
+        sched.admit_due_arrivals(t0 + 5.0)
+        assert "h_long" in admitted
+
+        # 4) Unconditional `can_admit_cmd` (strict VMM quota proxy) MUST ALWAYS reject even past heavy cap!
+        sched.active_ar_tasks.clear()
+        short_live.last_step_time_s = t0 + 6.0
+        sched.active_ar_tasks.append(short_live)
+        h_vmm = {"cmd_id": "h_vmm", "image_paths": ["e.png"], "_slo_budget_ms": 6000.0, "_heavy_defer_since_s": t0}
+        allow_vmm[0] = False
+        inbox.append(h_vmm)
+        sched.admit_due_arrivals(t0 + 10.0)
+        assert "h_vmm" not in admitted
+        assert [c["cmd_id"] for c in ps.rejected_cmds] == ["h_vmm"]
+        assert "_heavy_defer_since_s" not in h_vmm
+        sched.active_ar_tasks.clear()
+        ps._deferred_cmds.clear()
+
 

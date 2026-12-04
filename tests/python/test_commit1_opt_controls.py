@@ -995,17 +995,27 @@ def test_r2_exact_ar_compute_charging_and_bounded_deferral_guard() -> None:
             assert mid_defer_short is False
             assert eng._active_dit_slo_critical[0] == 2
 
-            # 3c) Non-intact AR with rem_dit_ms = 15000 > 3500 -> still defers!
+            # 3c) Fix C Bypass 1: Non-intact AR (`budget=2800 -> max_defer=min(5000, 0.8*2800)=2240 ms`)
+            #     preempts when `rem_dit_ms > 2240` (preventing 15-38 s trap!) and defers when `<= 2240`.
             eng._active_dit_slack_budget_ms[0] = 500.0
             eng._active_dit_slo_critical[0] = 0
             eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 15000.0
-            _, mid_non_intact = await eng._execute_ar_phase(
-                pol, 0, "c_dead", turn, prepare_for_dit=False, session_slo_intact=False
+            _, mid_non_intact_preempt = await eng._execute_ar_phase(
+                pol, 0, "c_dead_pre", turn, prepare_for_dit=False, session_slo_intact=False
             )
-            assert mid_non_intact is False
+            assert mid_non_intact_preempt is True
             assert eng._active_dit_slo_critical[0] == 2
 
-            # 3d) Large AR budget (10000 ms) caps max_defer_ms at 3500 ms.
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_slo_critical[0] = 0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 2000.0
+            _, mid_non_intact_defer = await eng._execute_ar_phase(
+                pol, 0, "c_dead_def", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_non_intact_defer is False
+            assert eng._active_dit_slo_critical[0] == 2
+
+            # 3d) Large AR budget (10000 ms): caps intact at 3500 ms and non-intact at 5000 ms.
             pol.ar_ttft_slo_for = lambda **kw: 10000.0
             eng._active_dit_slack_budget_ms[0] = 500.0
             eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 3000.0
@@ -1019,6 +1029,48 @@ def test_r2_exact_ar_compute_charging_and_bounded_deferral_guard() -> None:
                 pol, 0, "c_cap_pre", turn, prepare_for_dit=False, session_slo_intact=True
             )
             assert mid_cap_preempt is True
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 4500.0
+            _, mid_dead_cap_defer = await eng._execute_ar_phase(
+                pol, 0, "c_dead_cap_def", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_dead_cap_defer is False
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 5500.0
+            _, mid_dead_cap_preempt = await eng._execute_ar_phase(
+                pol, 0, "c_dead_cap_pre", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_dead_cap_preempt is True
+
+            # 3d2) Fix C Bypass 2: Overrunning active DiT (`est_end <= now_ms` with `_active_dit_ranks > 0`)
+            #      MUST NOT clamp `rem_dit_ms` to 0.0 and trap arriving AR turns!
+            eng._active_dit_ranks[0] = 1
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 - 2500.0
+            _, mid_overrun_intact = await eng._execute_ar_phase(
+                pol, 0, "c_over_intact", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_overrun_intact is True
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 - 2500.0
+            _, mid_overrun_dead = await eng._execute_ar_phase(
+                pol, 0, "c_over_dead", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_overrun_dead is True
+            # Without an active DiT (`_active_dit_ranks == 0`), stale `est_end <= now_ms` does NOT spuriously override.
+            async def _noop_acquire(**_kw: Any) -> None:
+                return None
+
+            eng._active_dit_ranks[0] = 0
+            eng._gpu_locks = [SimpleNamespace(locked=lambda: True, acquire=_noop_acquire, release=lambda: None)]
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 - 2500.0
+            _, mid_overrun_nodit = await eng._execute_ar_phase(
+                pol, 0, "c_over_nodit", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_overrun_nodit is False
+            eng._active_dit_ranks[0] = 1
+            eng._gpu_locks = [SimpleNamespace(locked=lambda: False)]
 
             # 3e) Mid-DiT preemption shifts `_active_dit_est_end_ms` forward by exact `ar_compute_ms`
             #     so subsequent intact ARs see true extended remaining DiT time (preventing stale-end starvation).

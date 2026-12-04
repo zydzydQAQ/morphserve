@@ -1097,14 +1097,23 @@ class MorphServeClusterEngine:
                 dit_slack_ok = active_dit_slack >= (est_ar_ms + 1500.0 + active_pre * 1200.0)
             if not dit_slack_ok:
                 self._active_dit_slo_critical[resident_gpu] = 2
-            if not dit_slack_ok and bool(session_slo_intact):
                 est_end_map = getattr(self, "_active_dit_est_end_ms", None)
                 est_end = est_end_map.get(resident_gpu) if est_end_map is not None else None
-                rem_dit_ms = max(0.0, float(est_end) - time.perf_counter() * 1000.0) if est_end is not None else 0.0
-                if rem_dit_ms > 0.0:
-                    max_defer_ms = min(3500.0, 0.50 * _ar_budget_ms())
-                    if rem_dit_ms > max_defer_ms:
-                        dit_slack_ok = True
+                max_defer_ms = (
+                    min(3500.0, 0.50 * _ar_budget_ms())
+                    if bool(session_slo_intact)
+                    else min(5000.0, 0.80 * _ar_budget_ms())
+                )
+                if est_end is not None:
+                    now_ms = time.perf_counter() * 1000.0
+                    if float(est_end) <= now_ms and self._active_dit_ranks.get(resident_gpu, 0) > 0:
+                        rem_dit_ms = max(max_defer_ms + 1.0, 5000.0)
+                    else:
+                        rem_dit_ms = max(0.0, float(est_end) - now_ms)
+                else:
+                    rem_dit_ms = 0.0
+                if rem_dit_ms > max_defer_ms:
+                    dit_slack_ok = True
         can_preempt = (
             self._supports_mid_dit_preemption(eff_policy)
             and (self._gpu_locks[resident_gpu].locked() or self._active_dit_ranks.get(resident_gpu, 0) > 0)

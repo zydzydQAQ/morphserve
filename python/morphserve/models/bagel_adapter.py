@@ -1216,10 +1216,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         if bool(getattr(self.policy, "batch_invariant_decode", False)) or bool(getattr(self.policy, "strict_lossless", False)):
             self.interceptor.set_batch_invariant_decode(True)
         if self.policy.preemption_mode != "non_preemptive":
-            init_ar_ms = max(45.0, float(self.policy.ar_tpot_slo_ms) / max(float(self.policy.slo_scale_k), 1.0))
+            init_ar_ms = max(51.0, float(self.policy.ar_tpot_slo_ms) / max(float(self.policy.slo_scale_k), 1.0))
             self.sched = UnifiedPreemptiveScheduler(
                 self.pipeline, mode=self.policy.preemption_mode, tpot_slo_ms=self.policy.ar_tpot_slo_ms,
-                guard_ms=18.0, init_layer_ms=10.5, init_ar_step_ms=init_ar_ms, pager=self.pager,
+                guard_ms=20.0, init_layer_ms=10.5, init_ar_step_ms=init_ar_ms, pager=self.pager,
                 max_microbatch_cap=max(1, int(getattr(self.policy, "max_ar_batch_size", 8))),
             )
 
@@ -1237,9 +1237,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             self._ctx_store["__warm_ar__"] = BagelSessionContext(w_ctx)
             tpots = self.decode_ar("__warm_ar__", max_tokens=3).get("tpots_ms") or []
             if tpots:
-                self._calibrated_ar_step_ms = max(45.0, min(66.0, float(tpots[-1])))
+                self._calibrated_ar_step_ms = max(51.0, min(66.0, float(tpots[-1])))
                 if self.sched is not None:
-                    self.sched.ema_ar_step_ms, self.sched.guard_ms = self._calibrated_ar_step_ms, 18.0
+                    self.sched.ema_ar_step_ms, self.sched.guard_ms = self._calibrated_ar_step_ms, 20.0
                     self.sched.last_effective_chunk_layers = self.sched.compute_adaptive_chunk_layers()
             self.release_context("__warm_ar__")
 
@@ -1980,9 +1980,16 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 avg_step_ms = sum(max(0.0, float(x)) for x in self.sched.step_times_ms) / float(done)
                 if avg_step_ms > 0.0:
                     return max(0.0, float(rem_steps) * avg_step_ms)
+                if est_dit_ms > 0.0:
+                    return max(0.0, float(rem_steps) * (est_dit_ms / float(total_dit_steps)))
             if est_dit_ms <= 0.0:
                 return 0.0
-            return max(0.0, est_dit_ms - max(0.0, time.perf_counter() * 1000.0 - dit_start_ms))
+            ar_stall_ms = float(self.sched.ar_compute_total_ms) if self.sched is not None else 0.0
+            dit_elapsed_ms = max(0.0, (time.perf_counter() * 1000.0 - dit_start_ms) - ar_stall_ms)
+            rem_ms = est_dit_ms - dit_elapsed_ms
+            if rem_ms <= 0.0 and total_dit_steps > 0:
+                return max(est_dit_ms / float(total_dit_steps), 1000.0)
+            return max(0.0, rem_ms)
 
         def _rem_dit_slack() -> float:
             if self.sched is None:
@@ -2006,11 +2013,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             intact = bool(ar_msg.get("_slo_intact", True))
             if _rem_dit_slack() >= est_ms + (800.0 if intact else 2000.0):
                 return True
-            if intact:
-                ar_budget_ms = max(0.0, float(ar_msg.get("_slo_budget_ms", 6000.0)))
-                max_defer_ms = min(3500.0, 0.50 * ar_budget_ms)
-                if _rem_dit_wall_ms() > max_defer_ms:
-                    return True
+            ar_budget_ms = max(0.0, float(ar_msg.get("_slo_budget_ms", 6000.0)))
+            max_defer_ms = min(3500.0, 0.50 * ar_budget_ms) if intact else min(5000.0, 0.80 * ar_budget_ms)
+            if _rem_dit_wall_ms() > max_defer_ms:
+                return True
             return False
 
         def _should_defer_oom(ar_msg: dict[str, Any], exc: BaseException) -> bool:

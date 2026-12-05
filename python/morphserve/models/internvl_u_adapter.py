@@ -893,12 +893,15 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         if not wave_cmds:
             return 0
         try:
+            t_w0 = time.perf_counter()
             batch_outs = self.decode_ar_batch(wave_cmds)
+            per_cmd_ms = max(0.0, (time.perf_counter() - t_w0) * 1000.0) / float(max(1, len(wave_cmds)))
             alpha_now, kv_free_now = self.resident_alpha(), self.available_kv_bytes()
             for cmd, ar_res in zip(wave_cmds, batch_outs):
                 emit_preempt_ack({
                     "cmd_id": cmd.get("cmd_id"), "rank": self.rank, "status": "ok", "ctx_id": str(cmd["ctx_id"]),
                     **ar_res, "resident_alpha": alpha_now, "kv_free_bytes": kv_free_now, "preempted_mid_dit": True,
+                    "ar_compute_ms": round(per_cmd_ms, 2),
                 })
             return len(wave_cmds)
         except BaseException as exc:

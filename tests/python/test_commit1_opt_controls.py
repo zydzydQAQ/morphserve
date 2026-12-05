@@ -895,3 +895,327 @@ def test_unified_vmm_stats_c_and_config_c_field_alignment() -> None:
     cfg_names = [f[0] for f in MsVmmConfigC._fields_]
     assert cfg_names[-1] == "kv_vmm_only"
 
+
+def test_r2_exact_ar_compute_charging_and_bounded_deferral_guard() -> None:
+    """Fix 1 + Fix 2 coordinator seams: exact `ar_compute_ms` charging, fallback cap, and bounded-deferral override."""
+    from morphserve.engine import cluster_engine as ce_mod
+    from morphserve.engine.cluster_engine import MorphServeClusterEngine
+
+    turn = SimpleNamespace(prompt="follow-up", image_paths=[], max_ar_tokens=20, height=512, width=512, dit_steps=20)
+    fake_prof = SimpleNamespace(ar_prefill_ms=125.0, ar_tpot_ms=50.7)
+
+    async def _run() -> None:
+        eng = MorphServeClusterEngine.__new__(MorphServeClusterEngine)
+        eng._active_dit_ranks = {0: 1}
+        eng._active_dit_slo_critical = {0: 0}
+        eng._active_dit_slack_budget_ms = {0: 5000.0}
+        eng._active_dit_est_end_ms = {0: None}
+        eng._active_dit_gen = {0: 1}
+        eng._active_preemptions = {0: 0}
+        eng._inflight_ar_on_gpu = {0: 0}
+        eng._ar_drained_events = [asyncio.Event()]
+        eng._gpu_locks = [SimpleNamespace(locked=lambda: False)]
+        eng.router = SimpleNamespace(
+            set_colocated_ar_count=lambda g, c: None,
+            reserve_ar_queue=lambda g, ms: None,
+            release_ar_queue=lambda g, ms: None,
+            set_active_dit=lambda g, h, est: None,
+        )
+        pol = SimpleNamespace(
+            routing_mode="dual_path",
+            preemption_mode="layer_chunk",
+            cptg_architecture="tight_mot",
+            model_family="bagel",
+            ar_tpot_slo_ms=101.4,
+            gpu_queue_mode="memory_slack",
+            gpu_memory_quota_mib=None,
+            gpu_memory_fraction=None,
+            use_tripool_vmm=True,
+            use_expert_pager=True,
+            enable_dit_slo_preempt_guard=True,
+            ar_ttft_slo_for=lambda **kw: 2800.0,
+        )
+
+        orig_ce_prof = ce_mod.default_operator_profile
+        ce_mod.default_operator_profile = lambda: fake_prof  # type: ignore[assignment]
+        try:
+            # 1) Fix 1: Exact `ar_compute_ms` is charged directly (NOT `dt_pre_ms` and NOT double-divided by `batched_width`).
+            async def _rpc_exact(_gpu: int, _cmd: dict[str, Any]) -> dict[str, Any]:
+                await asyncio.sleep(0.03)
+                return {
+                    "status": "ok", "preempted_mid_dit": True,
+                    "batched_width": 2, "ar_compute_ms": 920.0, "queue_ms": 0.0,
+                }
+
+            eng._rpc = _rpc_exact  # type: ignore[assignment]
+            res1, mid1 = await eng._execute_ar_phase(pol, 0, "c_exact", turn, prepare_for_dit=False)
+            assert res1["status"] == "ok" and mid1 is True
+            assert eng._active_dit_slack_budget_ms[0] == pytest.approx(5000.0 - 920.0, abs=1e-3)
+
+            # 2) Fix 1 fallback: Missing `ar_compute_ms` caps charge at `min(dt_pre_ms / batched_w, est_ar_ms)`.
+            eng._active_dit_slack_budget_ms[0] = 5000.0
+            real_pc = ce_mod.time.perf_counter
+            ticks = iter([100.0, 105.0, 105.0])  # Simulated 5000 ms interleaved wall clock
+
+            async def _rpc_no_compute(_gpu: int, _cmd: dict[str, Any]) -> dict[str, Any]:
+                return {"status": "ok", "preempted_mid_dit": True, "batched_width": 1, "queue_ms": 0.0}
+
+            eng._rpc = _rpc_no_compute  # type: ignore[assignment]
+            orig_pc = ce_mod.time.perf_counter
+            ce_mod.time.perf_counter = lambda: next(ticks)  # type: ignore[assignment]
+            try:
+                _, mid_fb = await eng._execute_ar_phase(pol, 0, "c_fb", turn, prepare_for_dit=False)
+            finally:
+                ce_mod.time.perf_counter = orig_pc  # type: ignore[assignment]
+            assert mid_fb is True
+            # est_ar_ms = 50.7 * 20 = 1014.0 << 5000.0 wall-clock!
+            assert eng._active_dit_slack_budget_ms[0] == pytest.approx(5000.0 - 1014.0, abs=1e-3)
+
+            # 3) Fix 2: Bounded-deferral joint-SLO guard when `dit_slack_ok` is tight (`slack=500.0`).
+            #    AR budget = 2800 ms -> max_defer_ms = min(3500, 0.5*2800) = 1400 ms.
+            eng._rpc = _rpc_exact  # type: ignore[assignment]
+
+            # 3a) Intact AR with rem_dit_ms = 12000 > 1400 -> overrides & preempts, while flagging slo_critical = 2!
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_slo_critical[0] = 0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 12000.0
+            _, mid_override = await eng._execute_ar_phase(
+                pol, 0, "c_ovr", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_override is True
+            assert eng._active_dit_slo_critical[0] == 2
+
+            # 3b) Intact AR with rem_dit_ms = 900 <= 1400 -> defers cleanly.
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_slo_critical[0] = 0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 900.0
+            _, mid_defer_short = await eng._execute_ar_phase(
+                pol, 0, "c_short", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_defer_short is False
+            assert eng._active_dit_slo_critical[0] == 2
+
+            # 3c) Fix C Bypass 1: Non-intact AR (`budget=2800 -> max_defer=min(5000, 0.8*2800)=2240 ms`)
+            #     preempts when `rem_dit_ms > 2240` (preventing 15-38 s trap!) and defers when `<= 2240`.
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_slo_critical[0] = 0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 15000.0
+            _, mid_non_intact_preempt = await eng._execute_ar_phase(
+                pol, 0, "c_dead_pre", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_non_intact_preempt is True
+            assert eng._active_dit_slo_critical[0] == 2
+
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_slo_critical[0] = 0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 2000.0
+            _, mid_non_intact_defer = await eng._execute_ar_phase(
+                pol, 0, "c_dead_def", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_non_intact_defer is False
+            assert eng._active_dit_slo_critical[0] == 2
+
+            # 3d) Large AR budget (10000 ms): caps intact at 3500 ms and non-intact at 5000 ms.
+            pol.ar_ttft_slo_for = lambda **kw: 10000.0
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 3000.0
+            _, mid_cap_defer = await eng._execute_ar_phase(
+                pol, 0, "c_cap_def", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_cap_defer is False
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 4200.0
+            _, mid_cap_preempt = await eng._execute_ar_phase(
+                pol, 0, "c_cap_pre", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_cap_preempt is True
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 4500.0
+            _, mid_dead_cap_defer = await eng._execute_ar_phase(
+                pol, 0, "c_dead_cap_def", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_dead_cap_defer is False
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 + 5500.0
+            _, mid_dead_cap_preempt = await eng._execute_ar_phase(
+                pol, 0, "c_dead_cap_pre", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_dead_cap_preempt is True
+
+            # 3d2) Fix C Bypass 2: Overrunning active DiT (`est_end <= now_ms` with `_active_dit_ranks > 0`)
+            #      MUST NOT clamp `rem_dit_ms` to 0.0 and trap arriving AR turns!
+            eng._active_dit_ranks[0] = 1
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 - 2500.0
+            _, mid_overrun_intact = await eng._execute_ar_phase(
+                pol, 0, "c_over_intact", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_overrun_intact is True
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 - 2500.0
+            _, mid_overrun_dead = await eng._execute_ar_phase(
+                pol, 0, "c_over_dead", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_overrun_dead is True
+
+            # Concurrent AR #2 arriving while AR #1 is already preempting an overrunning DiT MUST NOT be trapped
+            # by AR #1's `reserved_end_shift` pushing an already-expired `est_end` slightly past `now_ms`!
+            orig_rpc_over = eng._rpc
+            gate_over = asyncio.Event()
+            started_over = asyncio.Event()
+
+            async def _rpc_overrun_hold(_gpu: int, cmd: dict[str, Any]) -> dict[str, Any]:
+                if cmd.get("ctx_id") == "c_over_hold1":
+                    started_over.set()
+                    await gate_over.wait()
+                return {"status": "ok", "preempted_mid_dit": True, "batched_width": 1, "ar_compute_ms": 1200.0, "queue_ms": 0.0}
+
+            eng._rpc = _rpc_overrun_hold  # type: ignore[assignment]
+            eng._active_dit_ranks[0] = 1
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            overrun_end_ms = real_pc() * 1000.0 - 500.0
+            eng._active_dit_est_end_ms[0] = overrun_end_ms
+            t_hold1 = asyncio.create_task(
+                eng._execute_ar_phase(pol, 0, "c_over_hold1", turn, prepare_for_dit=False, session_slo_intact=True)
+            )
+            await started_over.wait()
+            # `est_end` MUST stay <= now_ms (unshifted) while AR #1 is in flight, so AR #2 also preempts!
+            assert float(eng._active_dit_est_end_ms[0]) <= real_pc() * 1000.0
+            _, mid_overrun_second = await eng._execute_ar_phase(
+                pol, 0, "c_over_hold2", turn, prepare_for_dit=False, session_slo_intact=False
+            )
+            assert mid_overrun_second is True
+            gate_over.set()
+            _, mid_overrun_first = await t_hold1
+            assert mid_overrun_first is True
+            assert eng._active_dit_est_end_ms[0] == pytest.approx(overrun_end_ms, abs=1e-3)
+            eng._rpc = orig_rpc_over  # type: ignore[assignment]
+            # Without an active DiT (`_active_dit_ranks == 0`), stale `est_end <= now_ms` does NOT spuriously override.
+            async def _noop_acquire(**_kw: Any) -> None:
+                return None
+
+            eng._active_dit_ranks[0] = 0
+            eng._gpu_locks = [SimpleNamespace(locked=lambda: True, acquire=_noop_acquire, release=lambda: None)]
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            eng._active_dit_est_end_ms[0] = real_pc() * 1000.0 - 2500.0
+            _, mid_overrun_nodit = await eng._execute_ar_phase(
+                pol, 0, "c_over_nodit", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_overrun_nodit is False
+            eng._active_dit_ranks[0] = 1
+            eng._gpu_locks = [SimpleNamespace(locked=lambda: False)]
+
+            # 3e) Mid-DiT preemption shifts `_active_dit_est_end_ms` forward by exact `ar_compute_ms`
+            #     so subsequent intact ARs see true extended remaining DiT time (preventing stale-end starvation).
+            pol.ar_ttft_slo_for = lambda **kw: 10000.0  # max_defer_ms = 3500.0
+            base_end_ms = real_pc() * 1000.0 + 3000.0  # Initially 3000 ms remaining (<= 3500 ms)
+            eng._active_dit_slack_budget_ms[0] = 5000.0
+            eng._active_dit_est_end_ms[0] = base_end_ms
+
+            async def _rpc_stall(_gpu: int, _cmd: dict[str, Any]) -> dict[str, Any]:
+                return {"status": "ok", "preempted_mid_dit": True, "batched_width": 1, "ar_compute_ms": 1500.0, "queue_ms": 0.0}
+
+            eng._rpc = _rpc_stall  # type: ignore[assignment]
+            _, mid_stall = await eng._execute_ar_phase(
+                pol, 0, "c_stall1", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_stall is True
+            assert eng._active_dit_est_end_ms[0] == pytest.approx(base_end_ms + 1500.0, abs=1e-3)
+            # Now true remaining DiT time is ~4500 ms > 3500 ms: even with tight slack, next intact AR preempts!
+            eng._active_dit_slack_budget_ms[0] = 500.0
+            _, mid_after_stall = await eng._execute_ar_phase(
+                pol, 0, "c_stall2", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_after_stall is True
+
+            # 3f) Non-mid-DiT completion rolls back `_active_dit_est_end_ms` shift, and NaN `ar_compute_ms` falls back cleanly.
+            end_before_nomid = real_pc() * 1000.0 + 8000.0
+            eng._active_dit_slack_budget_ms[0] = 5000.0
+            eng._active_dit_est_end_ms[0] = end_before_nomid
+
+            async def _rpc_nomid(_gpu: int, _cmd: dict[str, Any]) -> dict[str, Any]:
+                return {"status": "ok", "preempted_mid_dit": False, "batched_width": 1, "ar_compute_ms": 999.0, "queue_ms": 0.0}
+
+            eng._rpc = _rpc_nomid  # type: ignore[assignment]
+            _, mid_no = await eng._execute_ar_phase(
+                pol, 0, "c_nomid", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_no is False
+            assert eng._active_dit_est_end_ms[0] == pytest.approx(end_before_nomid, abs=1e-3)
+            assert eng._active_dit_slack_budget_ms[0] == pytest.approx(5000.0, abs=1e-3)
+
+            async def _rpc_nan(_gpu: int, _cmd: dict[str, Any]) -> dict[str, Any]:
+                return {"status": "ok", "preempted_mid_dit": True, "batched_width": 1, "ar_compute_ms": float("nan"), "queue_ms": 0.0}
+
+            eng._rpc = _rpc_nan  # type: ignore[assignment]
+            eng._active_dit_slack_budget_ms[0] = 5000.0
+            eng._active_dit_est_end_ms[0] = end_before_nomid
+            _, mid_nan = await eng._execute_ar_phase(
+                pol, 0, "c_nan", turn, prepare_for_dit=False, session_slo_intact=True
+            )
+            assert mid_nan is True
+            assert eng._active_dit_slack_budget_ms[0] is not None and eng._active_dit_slack_budget_ms[0] <= 5000.0
+            assert eng._active_dit_est_end_ms[0] is not None and eng._active_dit_est_end_ms[0] >= end_before_nomid
+
+            # 4) `_exec_dit_on_locked_gpu` populates & restores `_active_dit_est_end_ms` and forwards `est_dit_ms`.
+            seen_dit_cmds: list[dict[str, Any]] = []
+            seen_end_during_rpc: list[float | None] = []
+
+            async def _rpc_dit(_gpu: int, cmd: dict[str, Any]) -> dict[str, Any]:
+                seen_dit_cmds.append(dict(cmd))
+                seen_end_during_rpc.append(eng._active_dit_est_end_ms.get(0))
+                return {"status": "ok"}
+
+            eng.policy = pol
+            eng._active_dit_est_end_ms = {0: None}
+            eng._rpc = _rpc_dit  # type: ignore[assignment]
+            dit_res = await eng._exec_dit_on_locked_gpu(
+                0, "dit_ctx", turn, 0, save_tmp=None, ephemeral_gen_ctx=False,
+                needs_return_ship=False, dit_slo_intact=True, dit_slo_slack_ms=4000.0,
+                est_dit_ms=19073.2, guard_enabled=True,
+            )
+            assert dit_res["status"] == "ok"
+            assert seen_dit_cmds[0]["est_dit_ms"] == pytest.approx(19073.2)
+            assert seen_end_during_rpc[0] is not None
+            assert eng._active_dit_est_end_ms[0] is None
+        finally:
+            ce_mod.default_operator_profile = orig_ce_prof
+
+    asyncio.run(_run())
+
+
+def test_vmm_fine_to_super_coalesces_native_suite_report_roundtrip() -> None:
+    """Fix 4: Verify C++ `ctrl.aggregate_report` and Python `ClusterRunReport` natively serialize `vmm_fine_to_super_coalesces`."""
+    from morphserve._core import control_rpc
+    from morphserve.engine.cluster_engine import ClusterRunReport
+    from morphserve.engine.config import EnginePolicyConfig
+
+    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=2)
+    outcomes = [
+        {
+            "session_id": "s0", "quadrant": "interleaved_co_creation", "arrival_offset_s": 1.0,
+            "status": "ok", "e2e_ms": 6200.0, "active_jct_ms": 6200.0, "planned_turns": 1,
+            "ar_ttfts_ms": [180.0], "ar_tpots_ms": [50.0, 52.0], "dit_turns_ms": [5000.0],
+            "dit_turn_heights": [512], "dit_turn_steps": [20],
+            "ar_slo_met": True, "dit_slo_met": True, "joint_slo_met": True,
+        }
+    ]
+    worker_stats = [
+        {"vmm_stats": {"super_to_fine_carves": 19, "fine_to_super_coalesces": 11}},
+        {"vmm_stats": {"super_to_fine_carves": 8, "fine_to_super_coalesces": 6}},
+    ]
+    agg = control_rpc(
+        "ctrl.aggregate_report",
+        {
+            "policy": pol.to_dict(), "suite_name": "suite_a_coalesce_test", "offered_qps": 0.4,
+            "wall_seconds": 10.0, "host_shmem_delta_gib": 0.0, "outcomes": outcomes, "worker_stats": worker_stats,
+        },
+    )
+    assert agg["vmm_super_to_fine_carves"] == 27
+    assert agg["vmm_fine_to_super_coalesces"] == 17
+    rep = ClusterRunReport.from_dict(agg)
+    assert rep.vmm_super_to_fine_carves == 27
+    assert rep.vmm_fine_to_super_coalesces == 17
+    assert rep.to_dict()["vmm_fine_to_super_coalesces"] == 17
+
+

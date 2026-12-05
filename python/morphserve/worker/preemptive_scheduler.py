@@ -6,6 +6,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import dataclass, field
+import math
 import time
 from typing import Any, Callable
 
@@ -48,7 +49,27 @@ class ArDecodeTask:
     last_step_time_s: float = 0.0
     finished: bool = False
     max_batch_width: int = 1
+    dit_stall_charge_ms: float = 0.0
     _curr_tok_int: int | None = field(default=None, repr=False)
+    _prefill_cuda_events: tuple[Any, Any, float] | None = field(default=None, repr=False)
+
+    def resolved_dit_stall_charge_ms(self) -> float:
+        total = float(self.dit_stall_charge_ms)
+        ev_info = self._prefill_cuda_events
+        if ev_info is not None:
+            ev0, ev1, wall_ms = ev_info
+            try:
+                if callable(getattr(ev1, "query", None)) and not ev1.query():
+                    ev1.synchronize()
+                gpu_ms = max(0.0, float(ev0.elapsed_time(ev1)))
+                if gpu_ms > wall_ms:
+                    total += gpu_ms - wall_ms
+                    self.dit_stall_charge_ms = total
+            except Exception:
+                pass
+            finally:
+                self._prefill_cuda_events = None
+        return total
 
     def next_deadline_s(self) -> float:
         base = self.last_step_time_s if self.last_step_time_s > 0.0 else self.arrival_time_s
@@ -384,7 +405,14 @@ class UnifiedPreemptiveScheduler:
         else:
             self.active_ar_tasks.append(task)
 
-    def _record_ar_batch_stats(self, live_tasks: list[ArDecodeTask], batch_ms: float | None) -> int:
+    def _record_ar_batch_stats(
+        self,
+        live_tasks: list[ArDecodeTask],
+        batch_ms: float | None,
+        *,
+        edf_batch_ms: float | None = None,
+        record_edf: bool = True,
+    ) -> int:
         n_served = len(live_tasks)
         for t in live_tasks:
             if n_served > t.max_batch_width:
@@ -395,12 +423,19 @@ class UnifiedPreemptiveScheduler:
         self.ar_batch_width_step_counts[n_served] = self.ar_batch_width_step_counts.get(n_served, 0) + 1
         self.ar_steps_executed += n_served
         if batch_ms is not None:
+            per_task_ms = float(batch_ms) / float(max(1, n_served))
+            for t in live_tasks:
+                t.dit_stall_charge_ms += per_task_ms
             self.ar_compute_total_ms += batch_ms
-            if hasattr(self._lib, "ms_edf_record_ar_batch_width"):
-                self._lib.ms_edf_record_ar_batch_width(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms), ctypes.c_int(n_served))
-            else:
-                self._lib.ms_edf_record_ar_batch(ctypes.c_void_p(self._edf_handle), ctypes.c_double(batch_ms))
-            self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
+            if record_edf:
+                edf_ms = float(batch_ms if edf_batch_ms is None else edf_batch_ms)
+                if hasattr(self._lib, "ms_edf_record_ar_batch_width"):
+                    self._lib.ms_edf_record_ar_batch_width(
+                        ctypes.c_void_p(self._edf_handle), ctypes.c_double(edf_ms), ctypes.c_int(n_served)
+                    )
+                else:
+                    self._lib.ms_edf_record_ar_batch(ctypes.c_void_p(self._edf_handle), ctypes.c_double(edf_ms))
+                self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
         return n_served
 
     def _execute_packed_ar_tasks(self, live_tasks: list[ArDecodeTask], sync_gpu: bool = True) -> int:
@@ -409,16 +444,22 @@ class UnifiedPreemptiveScheduler:
         ic = BagelExecutionInterceptor.for_pipeline(self.pipeline)
         if self.pager is not None:
             ic.bind_pager(self.pager)
+        has_first_or_prefill = any(
+            (len(t.generated_token_ids) == 0) or (t._prefill_cuda_events is not None)
+            for t in live_tasks
+        )
         cur_tok_vals = [
             t._curr_tok_int if t._curr_tok_int is not None else (int(t.curr_tokens.reshape(-1)[0].item()) if hasattr(t.curr_tokens, "reshape") else int(t.curr_tokens))
             for t in live_tasks
         ]
         prev_lens = [_peek_cache_seq_len(t.kv_cache) for t in live_tasks]
+        dev = getattr(self.pipeline, "device", None)
         t0 = time.perf_counter()
         with self.ar_yield_guard():
             def _call_batch():
                 return ic.forward_ar_step_batch([t.curr_tokens for t in live_tasks], [t.pos_ids for t in live_tasks], [t.kv_cache for t in live_tasks])
 
+            ev_s0 = _record_cuda_timing_event(dev)
             try:
                 next_tokens, updated_caches = _call_batch()
             except BaseException as exc:
@@ -428,6 +469,8 @@ class UnifiedPreemptiveScheduler:
                     for t in live_tasks:
                         if callable(getattr(t.kv_cache, "set_fast_ar_mode", None)):
                             t.kv_cache.set_fast_ar_mode(True, reserve_tokens=max(16, t.max_tokens + 4))
+                    t0 = time.perf_counter()
+                    ev_s0 = _record_cuda_timing_event(dev)
                     try:
                         next_tokens, updated_caches = _call_batch()
                     except BaseException:
@@ -436,12 +479,29 @@ class UnifiedPreemptiveScheduler:
                         raise
                 else:
                     raise
+            ev_s1 = _record_cuda_timing_event(dev) if ev_s0 is not None else None
 
             raw_iter = next_tokens.detach().cpu().tolist() if hasattr(next_tokens, "detach") else list(next_tokens)
             next_ids = [int(x) for x in raw_iter]
             if sync_gpu and not bool(getattr(next_tokens, "is_cuda", False)):
-                _sync_cuda_if_present(getattr(self.pipeline, "device", None))
+                _sync_cuda_if_present(dev)
             now_s = time.perf_counter()
+            wall_step_ms = max(0.0, (now_s - t0) * 1000.0)
+            gpu_step_ms: float | None = None
+            step_ms = wall_step_ms
+            if ev_s0 is not None and ev_s1 is not None:
+                try:
+                    if callable(getattr(ev_s1, "query", None)) and not ev_s1.query():
+                        ev_s1.synchronize()
+                    raw_gpu_ms = max(0.0, float(ev_s0.elapsed_time(ev_s1)))
+                    if raw_gpu_ms > 0.0:
+                        gpu_step_ms = raw_gpu_ms
+                        step_ms = max(raw_gpu_ms, min(wall_step_ms, raw_gpu_ms + 5.0))
+                except Exception:
+                    pass
+            overlapped_async_prefill = has_first_or_prefill or (
+                gpu_step_ms is not None and (wall_step_ms - gpu_step_ms) > 15.0
+            )
             for idx, task in enumerate(live_tasks):
                 nxt_id = next_ids[idx]
                 task.generated_token_ids.append(cur_tok_vals[idx])
@@ -453,7 +513,14 @@ class UnifiedPreemptiveScheduler:
                 task.last_step_time_s = now_s
                 if len(task.generated_token_ids) >= task.max_tokens or (task.end_token_id is not None and nxt_id == int(task.end_token_id)):
                     task.finished = True
-            return self._record_ar_batch_stats(live_tasks, (now_s - t0) * 1000.0)
+                if task._prefill_cuda_events is not None:
+                    task.resolved_dit_stall_charge_ms()
+            return self._record_ar_batch_stats(
+                live_tasks,
+                step_ms,
+                edf_batch_ms=wall_step_ms,
+                record_edf=(not overlapped_async_prefill),
+            )
 
     def _run_ar_microbatch(self, tasks: list[ArDecodeTask]) -> int:
         live = [t for t in tasks if not t.finished]
@@ -753,32 +820,103 @@ class PreemptionSession:
         existing_active = list(self.scheduler.active_ar_tasks)
         has_live_ar = bool(existing_active)
         min_dl_s = min((t.next_deadline_s() for t in existing_active), default=0.0)
-        tight_thresh_ms = min(float(self.scheduler.ema_ar_step_ms) + float(self.scheduler.guard_ms) + 28.0, 0.90 * float(self.scheduler.tpot_slo_ms))
-        heavy_aged = [m for m in incoming if self._is_heavy_cmd(m) and ((now_s - self._deferred_since_s.get(id(m), now_s)) >= 0.40)]
-        heavy_waiting_aged = bool(heavy_aged)
-        if heavy_waiting_aged and not has_live_ar:
-            aged_ids = {id(m) for m in heavy_aged}
-            incoming = heavy_aged + [m for m in incoming if id(m) not in aged_ids]
+        ema_ar_ms = max(1.0, float(self.scheduler.ema_ar_step_ms))
+        tight_thresh_ms = min(ema_ar_ms + float(self.scheduler.guard_ms) + 28.0, 0.90 * float(self.scheduler.tpot_slo_ms))
+
+        def _heavy_cap_ms(m: dict[str, Any]) -> float:
+            raw_b = m.get("_slo_budget_ms", 6000.0)
+            if raw_b in (None, "") or isinstance(raw_b, bool):
+                budget_ms = 6000.0
+            else:
+                try:
+                    parsed = float(raw_b)
+                    budget_ms = max(0.0, parsed) if math.isfinite(parsed) else 6000.0
+                except (TypeError, ValueError):
+                    budget_ms = 6000.0
+            return min(2500.0, 0.45 * budget_ms)
+
+        def _heavy_defer_since(m: dict[str, Any]) -> float | None:
+            ts = m.get("_heavy_defer_since_s")
+            if ts is not None and not isinstance(ts, bool):
+                try:
+                    parsed = float(ts)
+                    if math.isfinite(parsed):
+                        return parsed
+                except (TypeError, ValueError):
+                    pass
+            return self._deferred_since_s.get(id(m))
+
+        heavy_exceeded_list = [
+            m
+            for m in incoming
+            if self._is_heavy_cmd(m)
+            and (ts := _heavy_defer_since(m)) is not None
+            and (max(0.0, (now_s - ts) * 1000.0) >= _heavy_cap_ms(m))
+        ]
+        heavy_exceeded_ids = {id(m) for m in heavy_exceeded_list}
+        heavy_aged = [
+            m
+            for m in incoming
+            if self._is_heavy_cmd(m)
+            and (
+                ((ts := _heavy_defer_since(m)) is not None and (now_s - ts) >= 0.40)
+                or id(m) in heavy_exceeded_ids
+            )
+        ]
+        aged_heavy_ids = {id(m) for m in heavy_aged}
+        if aged_heavy_ids and not has_live_ar:
+            heavy_aged_sorted = sorted(
+                heavy_aged,
+                key=lambda m: (
+                    0 if id(m) in heavy_exceeded_ids else 1,
+                    float(ts) if (ts := _heavy_defer_since(m)) is not None else now_s,
+                ),
+            )
+            incoming = heavy_aged_sorted + [m for m in incoming if id(m) not in aged_heavy_ids]
+        elif heavy_exceeded_list and has_live_ar:
+            heavy_exceeded_sorted = sorted(
+                heavy_exceeded_list,
+                key=lambda m: float(ts) if (ts := _heavy_defer_since(m)) is not None else now_s,
+            )
+            incoming = heavy_exceeded_sorted + [m for m in incoming if id(m) not in heavy_exceeded_ids]
 
         tasks: list[ArDecodeTask] = []
         admitted_while_active = 0
+        admitted_heavy = False
+        poll_entry_s = time.perf_counter()
         self.scheduler._poll_has_live_ar = has_live_ar
         try:
             for ar_msg in incoming:
                 self.scheduler._poll_has_live_ar = has_live_ar
                 if (not self._draining or self._enforce_admit_gate_on_drain) and self._can_admit_cmd is not None and (not self._can_admit_cmd(ar_msg)):
                     self._deferred_since_s.pop(id(ar_msg), None)
+                    ar_msg.pop("_heavy_defer_since_s", None)
+                    aged_heavy_ids.discard(id(ar_msg))
                     self.rejected_cmds.append(ar_msg)
                     continue
                 is_heavy = bool(self._is_heavy_cmd(ar_msg))
-                cur_now = time.perf_counter() if admitted_while_active > 0 else now_s
+                cur_now = (now_s + max(0.0, time.perf_counter() - poll_entry_s)) if tasks else now_s
                 if has_live_ar:
                     tight_active_slack = bool(existing_active) and (((min_dl_s - cur_now) * 1000.0) < tight_thresh_ms)
-                    if is_heavy or tight_active_slack or admitted_while_active >= 1 or (heavy_waiting_aged and not is_heavy):
-                        self._deferred_since_s.setdefault(id(ar_msg), cur_now)
+                    heavy_since = _heavy_defer_since(ar_msg) if is_heavy else None
+                    heavy_wait_ms = max(0.0, (cur_now - float(heavy_since)) * 1000.0) if heavy_since is not None else 0.0
+                    heavy_wait_exceeded = is_heavy and (heavy_since is not None) and (heavy_wait_ms >= _heavy_cap_ms(ar_msg))
+                    defer_heavy = is_heavy and (bool(tasks) or (not heavy_wait_exceeded))
+                    if (
+                        defer_heavy
+                        or admitted_heavy
+                        or (tight_active_slack and not heavy_wait_exceeded)
+                        or admitted_while_active >= 1
+                        or (bool(aged_heavy_ids) and not is_heavy)
+                    ):
+                        if is_heavy and _heavy_defer_since(ar_msg) is None:
+                            ar_msg["_heavy_defer_since_s"] = now_s
+                        self._deferred_since_s.setdefault(id(ar_msg), now_s)
                         self._deferred_cmds.append(ar_msg)
                         continue
                 self._deferred_since_s.pop(id(ar_msg), None)
+                ar_msg.pop("_heavy_defer_since_s", None)
+                t_admit0 = time.perf_counter()
                 try:
                     with self.scheduler.ar_yield_guard():
                         task, handle = self._admit_cmd(ar_msg, cur_now)
@@ -792,19 +930,27 @@ class PreemptionSession:
                         if reclaimed > 0:
                             try:
                                 with self.scheduler.ar_yield_guard():
-                                    task, handle = self._admit_cmd(ar_msg, time.perf_counter())
+                                    task, handle = self._admit_cmd(ar_msg, now_s + max(0.0, time.perf_counter() - poll_entry_s))
                                 recovered = True
                             except BaseException as retry_exc:
                                 exc = retry_exc
                     if not recovered:
+                        aged_heavy_ids.discard(id(ar_msg))
                         if self._should_defer_admit_oom is not None and _is_oom_err(exc) and self._should_defer_admit_oom(ar_msg, exc):
                             self._deferred_since_s.pop(id(ar_msg), None)
+                            ar_msg.pop("_heavy_defer_since_s", None)
                             self.rejected_cmds.append(ar_msg)
                         else:
                             self._emit_cmd_abort(ar_msg, exc)
                         continue
+                admit_ms = max(0.0, (time.perf_counter() - t_admit0) * 1000.0)
+                if task.dit_stall_charge_ms <= 0.0 and task._prefill_cuda_events is None:
+                    task.dit_stall_charge_ms += admit_ms
                 self._inflight[id(task)] = handle
                 tasks.append(task)
+                if is_heavy:
+                    admitted_heavy = True
+                    aged_heavy_ids.discard(id(ar_msg))
                 if has_live_ar:
                     admitted_while_active += 1
                 has_live_ar = True
@@ -852,6 +998,7 @@ class PreemptionSession:
         self._deferred_cmds.clear()
         self._deferred_since_s.clear()
         for cmd in deferred:
+            cmd.pop("_heavy_defer_since_s", None)
             self._emit_cmd_abort(cmd, exc)
         if self.scheduler is not None:
             self.scheduler.active_ar_tasks.clear()
@@ -883,6 +1030,7 @@ class PreemptionSession:
         if exc_val is not None and _is_oom_err(exc_val) and self._deferred_cmds:
             for deferred_cmd in self._deferred_cmds:
                 self._deferred_since_s.pop(id(deferred_cmd), None)
+                deferred_cmd.pop("_heavy_defer_since_s", None)
                 self.rejected_cmds.append(deferred_cmd)
             self._deferred_cmds.clear()
         try:

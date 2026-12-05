@@ -525,8 +525,18 @@ WorkerStatsInput WorkerStatsInput::from_json(const nlohmann::json& st) {
         const auto& vs = st["vmm_stats"];
         w.overflow_creates = vs.value("overflow_creates", 0);
         w.super_to_fine_carves = vs.value("super_to_fine_carves", 0);
+        if (vs.contains("fine_to_super_coalesces") && vs["fine_to_super_coalesces"].is_number()) {
+            w.fine_to_super_coalesces = std::max<int64_t>(0, vs["fine_to_super_coalesces"].get<int64_t>());
+        }
         w.expert_auto_evictions_for_kv = vs.value("expert_auto_evictions_for_kv", 0);
         w.expert_auto_evictions_for_transient = vs.value("expert_auto_evictions_for_transient", 0);
+    }
+    if (w.fine_to_super_coalesces == 0) {
+        if (st.contains("vmm_fine_to_super_coalesces") && st["vmm_fine_to_super_coalesces"].is_number()) {
+            w.fine_to_super_coalesces = std::max<int64_t>(0, st["vmm_fine_to_super_coalesces"].get<int64_t>());
+        } else if (st.contains("fine_to_super_coalesces") && st["fine_to_super_coalesces"].is_number()) {
+            w.fine_to_super_coalesces = std::max<int64_t>(0, st["fine_to_super_coalesces"].get<int64_t>());
+        }
     }
     return w;
 }
@@ -588,6 +598,7 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
     int kv_recompute_evictions = 0, kv_recompute_restores = 0;
     double kv_recompute_total_ms = 0.0;
     int overflow_creates = 0, carves = 0, evict_kv = 0, evict_tr = 0;
+    int64_t coalesces = 0;
     std::vector<double> sm_util_samples, mem_util_samples, eff_hbm_util_samples;
     std::vector<std::pair<double, double>> realtime_alpha_samples;
 
@@ -633,6 +644,7 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
         kv_recompute_total_ms += ws.kv_recompute_total_ms;
         overflow_creates += ws.overflow_creates;
         carves += ws.super_to_fine_carves;
+        coalesces += ws.fine_to_super_coalesces;
         evict_kv += ws.expert_auto_evictions_for_kv;
         evict_tr += ws.expert_auto_evictions_for_transient;
     };
@@ -1128,6 +1140,7 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
         {"kv_saved_recompute_ms", 0.0},
         {"vmm_overflow_creates", overflow_creates},
         {"vmm_super_to_fine_carves", carves},
+        {"vmm_fine_to_super_coalesces", coalesces},
         {"vmm_expert_evictions_for_kv", evict_kv},
         {"vmm_expert_evictions_for_transient", evict_tr},
         {"path_a_ships", path_a_ships},

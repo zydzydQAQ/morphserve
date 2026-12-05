@@ -5791,3 +5791,195 @@ def test_dit_slo_preempt_guard_toggle_on_bagel_and_internvlu(tmp_path: Path) -> 
             assert res["status"] == "ok" and res["yield_count"] == expect_yields and [a["cmd_id"] for a in acks] == expect_ids
         finally:
             ad_iv.close()
+
+
+def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Path) -> None:
+    """Fix 1 + Fix 2 + Fix 3 worker seams on `BagelCPTGAdapter` and `InternVLUCPTGAdapter`."""
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_adapter import BagelSessionContext
+    from morphserve.models.internvl_u_adapter import InternVLUCPTGAdapter
+    from morphserve.worker import ArDecodeTask
+
+    pipe_b, cache_cls = _build_bagel_stub(torch, num_layers=4, hidden=8)
+    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, use_tripool_vmm=False, use_expert_pager=False)
+    ad = BagelCPTGAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe_b, naive_cache_cls=cache_cls, device=torch.device("cpu"))
+    try:
+        ad.bind_runtime_resources()
+        # Fix B: P95 jitter margin `guard_ms == 22.0` and initial `ema_ar_step_ms >= 51.0` (both init & post-warmup).
+        assert ad.sched is not None
+        assert ad.sched.guard_ms == pytest.approx(22.0)
+        assert ad.sched.ema_ar_step_ms >= 51.0
+        # At 512px (ema_layer=10.5, ema_ar=51.0, guard=22.0): k=2 and Eq. (4) w_coal(B=2)=97.5 < D_ar=101.4 (non-vacuous!).
+        assert ad.sched.compute_adaptive_chunk_layers() == 2
+        import ctypes
+        dls_coal = (ctypes.c_double * 2)(10.0 + 0.080, 10.0 + 0.096)
+        due_i, def_i = (ctypes.c_size_t * 2)(), (ctypes.c_size_t * 2)()
+        due_n, def_n = ctypes.c_size_t(0), ctypes.c_size_t(0)
+        ad.sched._lib.ms_edf_select_microbatch(
+            ctypes.c_void_p(ad.sched._edf_handle), ctypes.c_double(10.0), dls_coal, ctypes.c_size_t(2),
+            0, due_i, ctypes.byref(due_n), def_i, ctypes.byref(def_n),
+        )
+        assert int(due_n.value) == 2 and int(def_n.value) == 0
+        dls_defer = (ctypes.c_double * 2)(10.0 + 0.080, 10.0 + 0.098)
+        ad.sched._lib.ms_edf_select_microbatch(
+            ctypes.c_void_p(ad.sched._edf_handle), ctypes.c_double(10.0), dls_defer, ctypes.c_size_t(2),
+            0, due_i, ctypes.byref(due_n), def_i, ctypes.byref(def_n),
+        )
+        assert int(due_n.value) == 1 and int(def_n.value) == 1
+
+        # Simulate fast warmup TPOT (< 51 ms): warmup MUST clamp `_calibrated_ar_step_ms >= 51.0` and keep `guard_ms == 22.0`.
+        ad.decode_ar = lambda _cid, max_tokens=3: {"tpots_ms": [12.5, 11.0]}  # type: ignore[method-assign]
+        ad.role = "und"
+        ad.warmup()
+        assert ad._calibrated_ar_step_ms == pytest.approx(51.0)
+        assert ad.sched.ema_ar_step_ms == pytest.approx(51.0)
+        assert ad.sched.guard_ms == pytest.approx(22.0)
+
+        # Fix C: Worker-side bounded-deferral guard on tight-slack 1024px DiT (`slack=500`, `est_dit_ms=19000`, `dit_steps=20`).
+        acks: list[dict[str, Any]] = []
+        ps = ad._make_dit_preempt_session(
+            "dit_1024",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": 19000.0, "dit_steps": 20},
+            (1024, 1024),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        assert ps._can_poll_cmds is not None and ps._can_admit_cmd is not None
+        # Early in 1024px DiT (`rem ~ 19000 > 5000`): polling open; BOTH intact and non-intact AR admitted!
+        assert ps._can_poll_cmds() is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_ok", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 2800.0}) is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is True
+
+        # Late in 1024px DiT (17 of 20 steps done @ 950 ms/step -> `rem = 2850 ms`):
+        # Polling stays open (`2850 > 125`) so `_can_admit` evaluates per-AR bounds:
+        # - Intact: `min(3500, 0.5*budget)` -> text (125) & 512px-image (1400) admit; large (3000) defers.
+        # - Non-intact: `min(5000, 0.8*budget)` -> text (200) & 512px-image (2240) admit; large (4800) defers.
+        ad.sched.step_times_ms = [950.0] * 17
+        assert ps._can_poll_cmds() is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_ok_txt", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_ok_img512", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 2800.0}) is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_ok_big", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is False
+        assert ps._can_admit_cmd({"ctx_id": "ar_dead_txt", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_dead_img512", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is True
+        assert ps._can_admit_cmd({"ctx_id": "ar_dead_big", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is False
+
+        # Very late (`19/20` -> `rem = 950 ms`): non-intact 512px (`max_defer=2240`) defers cleanly while text (`200`) admits.
+        ad.sched.step_times_ms = [950.0] * 19
+        assert ps._can_admit_cmd({"ctx_id": "ar_dead_img512_late", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is False
+        assert ps._can_admit_cmd({"ctx_id": "ar_dead_txt_late", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is True
+
+        # Final step completed (`20/20` -> `rem = 0 <= 125`): polling closes and even text-only intact AR defers.
+        ad.sched.step_times_ms = [950.0] * 20
+        assert ps._can_poll_cmds() is False
+        assert ps._can_admit_cmd({"ctx_id": "ar_ok_done", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is False
+
+        # Fix C Bypass 2 (worker `_rem_dit_wall_ms`): overrunning DiT with remaining steps MUST NOT falsely clamp to 0.0!
+        ad.sched.step_times_ms = [950.0] * 10
+        ps_overrun = ad._make_dit_preempt_session(
+            "dit_overrun",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": 50.0, "dit_steps": 20},
+            (1024, 1024),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        time.sleep(0.06)
+        assert ps_overrun._can_poll_cmds is not None and ps_overrun._can_admit_cmd is not None
+        assert ps_overrun._can_poll_cmds() is True
+        assert ps_overrun._can_admit_cmd({"ctx_id": "ar_over_intact", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is True
+        assert ps_overrun._can_admit_cmd({"ctx_id": "ar_over_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
+
+        # Step-0 overrunning DiT (`step_times_ms == []`, 0 of 20 steps completed yet) MUST ALSO return > 5000 ms
+        # (not 1000 ms, which would trap intact/non-intact image ARs with max_defer_ms in 1400..4800 ms!).
+        ad.sched.step_times_ms = []
+        ps_overrun_step0 = ad._make_dit_preempt_session(
+            "dit_overrun_s0",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": 50.0, "dit_steps": 20},
+            (1024, 1024),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        time.sleep(0.06)
+        assert ps_overrun_step0._can_poll_cmds is not None and ps_overrun_step0._can_admit_cmd is not None
+        assert ps_overrun_step0._can_poll_cmds() is True
+        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_intact", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is True
+        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
+        # Explicit `_slo_budget_ms=None` degrades gracefully to 6000 ms default instead of crashing with TypeError.
+        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_none", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": None}) is True
+
+        # Zeroed `step_times_ms` (e.g. AR stall over-subtract) falls back to `rem_steps * (est_dit_ms / total_dit_steps)`.
+        ad.sched.step_times_ms = [0.0] * 10
+        ps_zero_steps = ad._make_dit_preempt_session(
+            "dit_zero_steps",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": 19000.0, "dit_steps": 20},
+            (1024, 1024),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        assert ps_zero_steps._can_admit_cmd is not None
+        assert ps_zero_steps._can_admit_cmd({"ctx_id": "ar_zero_steps", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
+
+        # Malformed empty `est_dit_ms=""` does not crash `_make_dit_preempt_session`.
+        ad.sched.step_times_ms = []
+        ps_empty_est = ad._make_dit_preempt_session(
+            "dit_empty_est",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": ""},
+            (512, 512),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        assert ps_empty_est._can_poll_cmds is not None and ps_empty_est._can_poll_cmds() is False
+
+        # Strict VMM quota headroom check MUST remain FIRST and UNCONDITIONAL even for intact/non-intact AR mid-1024px DiT!
+        ad.sched.step_times_ms = []
+        ad._is_strict_vmm_quota_mode = lambda: True  # type: ignore[method-assign]
+        ad._has_mid_dit_vmm_headroom_for_ar = lambda _msg, enclosing_ctx_id="": False  # type: ignore[method-assign]
+        ps_vmm = ad._make_dit_preempt_session(
+            "dit_1024_q",
+            {"dit_slo_intact": True, "dit_slo_slack_ms": 500.0, "est_dit_ms": 19000.0, "dit_steps": 20},
+            (1024, 1024),
+            poll_preempt_cmds=lambda: [],
+            emit_preempt_ack=acks.append,
+        )
+        assert ps_vmm._can_admit_cmd is not None
+        assert ps_vmm._can_admit_cmd({"ctx_id": "ar_vmm", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is False
+        assert ps_vmm._can_admit_cmd({"ctx_id": "ar_vmm_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is False
+
+        # Fix 1: `_complete_preempt_task` emits `"ar_compute_ms"` matching `task.dit_stall_charge_ms`.
+        assert ps._on_complete is not None
+        ar_sess = BagelSessionContext({"kv_lens": [4], "ropes": [4], "past_key_values": cache_cls(4)})
+        done_task = ArDecodeTask(
+            req_id="c_ack1", kv_cache=ar_sess.main_ctx["past_key_values"], curr_tokens=None, pos_ids=None,
+            max_tokens=2, end_token_id=None, tpot_slo_ms=101.4,
+            generated_token_ids=[1, 2], token_timestamps_s=[10.0, 10.05], arrival_time_s=9.95,
+            max_batch_width=2, dit_stall_charge_ms=137.45,
+        )
+        ps._on_complete(done_task, ("c_ack1", "ar_ack1", ar_sess))
+        assert len(acks) == 1
+        assert acks[0]["ar_compute_ms"] == pytest.approx(137.45)
+    finally:
+        ad.close()
+
+    # Fix 1 on InternVL-U: `_serve_preempted_wave` includes `ar_compute_ms` in ack payload.
+    pipe_iv = SimpleNamespace(
+        processor=SimpleNamespace(image_gen_processor=SimpleNamespace(merge_size=1, patch_size=1)),
+        image_pipeline=SimpleNamespace(scheduler=None),
+        generation_decoder=None, vlm=None, vae=None,
+    )
+    pol_iv = EnginePolicyConfig.from_preset("morphserve", num_gpus=1, model_family="internvl_u", use_tripool_vmm=False, use_expert_pager=False)
+    ad_iv = InternVLUCPTGAdapter(rank=0, policy=pol_iv, bench_root=tmp_path, pipeline=pipe_iv, device=torch.device("cpu"))
+    try:
+        def _slow_batch(cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            time.sleep(0.01)
+            return [{"text": "hi", "tokens": 2, "ttft_ms": 10.0, "tpots_ms": [5.0], "kv_bytes": 64} for _ in cmds]
+
+        ad_iv.decode_ar_batch = _slow_batch  # type: ignore[method-assign]
+        iv_acks: list[dict[str, Any]] = []
+        n_srv = ad_iv._serve_preempted_wave(
+            [{"cmd_id": "iv1", "ctx_id": "c1"}, {"cmd_id": "iv2", "ctx_id": "c2"}],
+            iv_acks.append,
+        )
+        assert n_srv == 2 and len(iv_acks) == 2
+        assert all("ar_compute_ms" in a and float(a["ar_compute_ms"]) > 0.0 for a in iv_acks)
+    finally:
+        ad_iv.close()
+

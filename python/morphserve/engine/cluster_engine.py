@@ -365,6 +365,7 @@ class ClusterRunReport:
     transient_expert_reloads: int = 0
     vmm_expert_reload_layers: int = 0
     vmm_expert_h2d_bytes: int = 0
+    vmm_fine_to_super_coalesces: int = 0
     modality_sticky_boosts_total: int = 0
 
     def to_dict(self) -> dict[str, Any]:
@@ -412,6 +413,7 @@ class MorphServeClusterEngine:
         self._active_dit_ranks: dict[int, int] = {}
         self._active_dit_slo_critical: dict[int, int] = {}
         self._active_dit_slack_budget_ms: dict[int, float | None] = {}
+        self._active_dit_est_end_ms: dict[int, float | None] = {}
         self._active_dit_gen: dict[int, int] = {}
         self._active_preemptions: dict[int, int] = {}
         self._suites_completed, self._started, self.host_shmem_delta_gib = 0, False, 0.0
@@ -841,6 +843,7 @@ class MorphServeClusterEngine:
         self._active_dit_ranks = {g: 0 for g in range(n_gpus)}
         self._active_dit_slo_critical = {g: 0 for g in range(n_gpus)}
         self._active_dit_slack_budget_ms = {g: None for g in range(n_gpus)}
+        self._active_dit_est_end_ms = {g: None for g in range(n_gpus)}
         self._active_dit_gen = {g: 0 for g in range(n_gpus)}
         self._active_preemptions = {g: 0 for g in range(n_gpus)}
 
@@ -1090,10 +1093,28 @@ class MorphServeClusterEngine:
             active_pre = self._active_preemptions.get(resident_gpu, 0)
             if use_dyn_slack:
                 dit_slack_ok = active_dit_slack >= (est_ar_ms + vmm_handoff_ms + 1500.0 + active_pre * 1200.0)
-                if not dit_slack_ok:
-                    self._active_dit_slo_critical[resident_gpu] = 2
             elif eff_policy.cptg_architecture == "tight_mot":
                 dit_slack_ok = active_dit_slack >= (est_ar_ms + 1500.0 + active_pre * 1200.0)
+            if not dit_slack_ok:
+                self._active_dit_slo_critical[resident_gpu] = 2
+                est_end_map = getattr(self, "_active_dit_est_end_ms", None)
+                est_end = est_end_map.get(resident_gpu) if est_end_map is not None else None
+                ar_budget_ms = max(0.0, _ar_budget_ms())
+                max_defer_ms = (
+                    min(3500.0, 0.50 * ar_budget_ms)
+                    if bool(session_slo_intact)
+                    else min(5000.0, 0.80 * ar_budget_ms)
+                )
+                if est_end is not None:
+                    now_ms = time.perf_counter() * 1000.0
+                    if float(est_end) <= now_ms and self._active_dit_ranks.get(resident_gpu, 0) > 0:
+                        rem_dit_ms = max(max_defer_ms + 1.0, 5000.0)
+                    else:
+                        rem_dit_ms = max(0.0, float(est_end) - now_ms)
+                else:
+                    rem_dit_ms = 0.0
+                if rem_dit_ms > max_defer_ms:
+                    dit_slack_ok = True
         can_preempt = (
             self._supports_mid_dit_preemption(eff_policy)
             and (self._gpu_locks[resident_gpu].locked() or self._active_dit_ranks.get(resident_gpu, 0) > 0)
@@ -1113,6 +1134,12 @@ class MorphServeClusterEngine:
                     2 if rem_slack < (1500.0 + vmm_handoff_ms) else (1 if rem_slack < 6000.0 else 0)
                 )
             t_pre0 = time.perf_counter()
+            est_end_map = getattr(self, "_active_dit_est_end_ms", None)
+            reserved_end_shift = 0.0
+            if est_end_map is not None and est_end_map.get(resident_gpu) is not None:
+                if float(est_end_map[resident_gpu]) > t_pre0 * 1000.0:
+                    reserved_end_shift = reserved_slack if reserved_slack > 0.0 else (est_ar_ms + vmm_handoff_ms)
+                    est_end_map[resident_gpu] = float(est_end_map[resident_gpu]) + reserved_end_shift
             ar_res: dict[str, Any] = {}
             try:
                 cmd = dict(base_cmd, op="EXEC_AR_PREEMPT", tpot_slo_ms=eff_policy.ar_tpot_slo_ms)
@@ -1122,21 +1149,37 @@ class MorphServeClusterEngine:
             finally:
                 dt_pre_ms = max(0.0, (time.perf_counter() - t_pre0) * 1000.0)
                 was_mid_dit_fin = bool(ar_res.get("preempted_mid_dit", True)) and ar_res.get("status") == "ok"
+                actual_charge = 0.0
+                if was_mid_dit_fin:
+                    batched_w = max(1, int(ar_res.get("batched_width", 1) or 1))
+                    raw_ar_compute = float(ar_res.get("ar_compute_ms") or 0.0)
+                    if math.isfinite(raw_ar_compute) and raw_ar_compute > 0.0:
+                        actual_charge = raw_ar_compute + vmm_handoff_ms
+                    else:
+                        actual_charge = min(dt_pre_ms / float(batched_w), est_ar_ms) + vmm_handoff_ms
+                same_dit_gen = self._active_dit_gen.get(resident_gpu, 0) == gen_tok
                 if (
                     use_dyn_slack
                     and reserved_slack > 0.0
-                    and self._active_dit_gen.get(resident_gpu, 0) == gen_tok
+                    and same_dit_gen
                     and self._active_dit_slack_budget_ms.get(resident_gpu) is not None
                 ):
                     if was_mid_dit_fin:
-                        batched_w = max(1, int(ar_res.get("batched_width", 1) or 1))
-                        actual_charge = (dt_pre_ms / float(batched_w)) + vmm_handoff_ms
                         rem_slack = float(self._active_dit_slack_budget_ms[resident_gpu]) + reserved_slack - actual_charge
                     else:
                         rem_slack = float(self._active_dit_slack_budget_ms[resident_gpu]) + reserved_slack
                     self._active_dit_slack_budget_ms[resident_gpu] = rem_slack
                     self._active_dit_slo_critical[resident_gpu] = (
                         2 if rem_slack < (1500.0 + vmm_handoff_ms) else (1 if rem_slack < 6000.0 else 0)
+                    )
+                if (
+                    reserved_end_shift > 0.0
+                    and same_dit_gen
+                    and est_end_map is not None
+                    and est_end_map.get(resident_gpu) is not None
+                ):
+                    est_end_map[resident_gpu] = (
+                        float(est_end_map[resident_gpu]) - reserved_end_shift + (actual_charge if was_mid_dit_fin else 0.0)
                     )
                 self._active_preemptions[resident_gpu] = max(0, self._active_preemptions[resident_gpu] - 1)
                 self.router.set_colocated_ar_count(resident_gpu, self._active_preemptions[resident_gpu])
@@ -1342,6 +1385,12 @@ class MorphServeClusterEngine:
             self._active_dit_slo_critical[dst_gpu] = max(1, prev_crit)
         prev_slack = self._active_dit_slack_budget_ms.get(dst_gpu)
         self._active_dit_slack_budget_ms[dst_gpu] = float(dit_slo_slack_ms) if dit_slo_intact else None
+        if not hasattr(self, "_active_dit_est_end_ms"):
+            self._active_dit_est_end_ms = {}
+        prev_end = self._active_dit_est_end_ms.get(dst_gpu)
+        self._active_dit_est_end_ms[dst_gpu] = (
+            (time.perf_counter() * 1000.0 + float(est_dit_ms)) if float(est_dit_ms) > 0.0 else None
+        )
         if hasattr(self.router, "set_active_dit"):
             self.router.set_active_dit(dst_gpu, int(turn.height), float(est_dit_ms))
         try:
@@ -1350,6 +1399,8 @@ class MorphServeClusterEngine:
                 "dit_steps": turn.dit_steps, "seed": 52 + turn_idx, "save_tmp_image_path": save_tmp,
                 "release_after_dit": ephemeral_gen_ctx and (not needs_return_ship),
             }
+            if float(est_dit_ms) > 0.0:
+                dit_cmd["est_dit_ms"] = round(float(est_dit_ms), 2)
             if dit_slo_intact:
                 dit_cmd.update(dit_slo_intact=True, dit_slo_slack_ms=round(max(0.0, float(dit_slo_slack_ms)), 2))
             dit_res = await self._rpc(dst_gpu, dit_cmd)
@@ -1364,6 +1415,7 @@ class MorphServeClusterEngine:
             self._active_dit_gen[dst_gpu] = self._active_dit_gen.get(dst_gpu, 0) + 1
             self._active_dit_slo_critical[dst_gpu] = prev_crit
             self._active_dit_slack_budget_ms[dst_gpu] = prev_slack
+            self._active_dit_est_end_ms[dst_gpu] = prev_end
             if hasattr(self.router, "set_active_dit"):
                 self.router.set_active_dit(dst_gpu, 0, 0.0)
 

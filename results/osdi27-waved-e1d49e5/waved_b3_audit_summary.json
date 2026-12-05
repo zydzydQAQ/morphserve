@@ -1,0 +1,429 @@
+{
+  "schema": "morphserve.waved.b3_audit_summary.v1",
+  "passed": true,
+  "checks_passed": 228,
+  "issues": [],
+  "provenance": {
+    "schema": "morphserve.waved.kairos_job_provenance.v2_multinode",
+    "subdir": "b3_multinode_16g_q160",
+    "namespace": "user-jjjkairos",
+    "kairos_job_name": "ms-waved-b3-16g-e1d49e5",
+    "state": "Succeeded",
+    "created_at": "2026-12-05T05:54:55Z",
+    "image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+    "replicas": 2,
+    "gpus_per_replica": 8,
+    "total_gpus": 16,
+    "build_commit": "e1d49e567ae25c1a89493b58d50de3c75333349a",
+    "build_short_commit": "e1d49e5",
+    "build_utc": "2026-12-04T21:20:22+00:00",
+    "physical_nodes": [
+      "gpu05",
+      "gpu06"
+    ],
+    "physical_node_by_rank": {
+      "node0": "gpu05",
+      "node1": "gpu06"
+    },
+    "pods": [
+      {
+        "name": "ms-waved-b3-16g-e1d49e5-master-0",
+        "phase": "Succeeded",
+        "node": "gpu05",
+        "restarts": 0
+      },
+      {
+        "name": "ms-waved-b3-16g-e1d49e5-worker-0",
+        "phase": "Succeeded",
+        "node": "gpu06",
+        "restarts": 0
+      }
+    ],
+    "gpu_uuids": [
+      "GPU-488f5047-729a-fdfa-601b-7ba98b88a814",
+      "GPU-4a80f271-d669-dad2-0301-0d7dd15a4095",
+      "GPU-dd208b13-f954-864c-d65a-05fe43dc8613",
+      "GPU-d84c993d-42a5-a56b-86cc-2ad8254c2351",
+      "GPU-50f853c6-0c1d-425b-af23-c022a616c030",
+      "GPU-d48241f7-4e77-e195-59a0-63552f67e285",
+      "GPU-4f488320-12e4-9e69-aee0-d3e9e5dbb452",
+      "GPU-8940ccee-259b-0b4f-f459-b9811246fae9",
+      "GPU-afb5ebb2-a584-abce-e912-6cd50477f4bb",
+      "GPU-c2195fc4-0579-e149-dcd5-8f912dfb44c2",
+      "GPU-a331a424-15be-fa45-6b08-d951d2dce277",
+      "GPU-6c6892f8-1aa0-4c8f-d1ec-bc514adcbd42",
+      "GPU-9bd9082d-b7d4-f4de-cd0a-5788492a5247",
+      "GPU-bb1751f0-c0e1-a4e8-ae83-008e4246cced",
+      "GPU-979da027-ad90-4f70-6203-0e86fce22d4c",
+      "GPU-e6a7b9a6-b668-5e8d-5989-b9934c468d94"
+    ],
+    "gpu_uuids_by_node": {
+      "gpu05": [
+        "GPU-488f5047-729a-fdfa-601b-7ba98b88a814",
+        "GPU-4a80f271-d669-dad2-0301-0d7dd15a4095",
+        "GPU-dd208b13-f954-864c-d65a-05fe43dc8613",
+        "GPU-d84c993d-42a5-a56b-86cc-2ad8254c2351",
+        "GPU-50f853c6-0c1d-425b-af23-c022a616c030",
+        "GPU-d48241f7-4e77-e195-59a0-63552f67e285",
+        "GPU-4f488320-12e4-9e69-aee0-d3e9e5dbb452",
+        "GPU-8940ccee-259b-0b4f-f459-b9811246fae9"
+      ],
+      "gpu06": [
+        "GPU-afb5ebb2-a584-abce-e912-6cd50477f4bb",
+        "GPU-c2195fc4-0579-e149-dcd5-8f912dfb44c2",
+        "GPU-a331a424-15be-fa45-6b08-d951d2dce277",
+        "GPU-6c6892f8-1aa0-4c8f-d1ec-bc514adcbd42",
+        "GPU-9bd9082d-b7d4-f4de-cd0a-5788492a5247",
+        "GPU-bb1751f0-c0e1-a4e8-ae83-008e4246cced",
+        "GPU-979da027-ad90-4f70-6203-0e86fce22d4c",
+        "GPU-e6a7b9a6-b668-5e8d-5989-b9934c468d94"
+      ]
+    },
+    "gpu_uuids_by_rank": {
+      "node0": [
+        "GPU-488f5047-729a-fdfa-601b-7ba98b88a814",
+        "GPU-4a80f271-d669-dad2-0301-0d7dd15a4095",
+        "GPU-dd208b13-f954-864c-d65a-05fe43dc8613",
+        "GPU-d84c993d-42a5-a56b-86cc-2ad8254c2351",
+        "GPU-50f853c6-0c1d-425b-af23-c022a616c030",
+        "GPU-d48241f7-4e77-e195-59a0-63552f67e285",
+        "GPU-4f488320-12e4-9e69-aee0-d3e9e5dbb452",
+        "GPU-8940ccee-259b-0b4f-f459-b9811246fae9"
+      ],
+      "node1": [
+        "GPU-afb5ebb2-a584-abce-e912-6cd50477f4bb",
+        "GPU-c2195fc4-0579-e149-dcd5-8f912dfb44c2",
+        "GPU-a331a424-15be-fa45-6b08-d951d2dce277",
+        "GPU-6c6892f8-1aa0-4c8f-d1ec-bc514adcbd42",
+        "GPU-9bd9082d-b7d4-f4de-cd0a-5788492a5247",
+        "GPU-bb1751f0-c0e1-a4e8-ae83-008e4246cced",
+        "GPU-979da027-ad90-4f70-6203-0e86fce22d4c",
+        "GPU-e6a7b9a6-b668-5e8d-5989-b9934c468d94"
+      ]
+    },
+    "restarts": 0
+  },
+  "fabric_spotcheck": {
+    "schema": "morphserve.phase2.m25_multinode_2x8.v1",
+    "timestamp_utc": "2026-12-05T05:56:01Z",
+    "num_nodes": 2,
+    "gpus_per_node": 8,
+    "world_size": 16,
+    "fabric_measurements": [
+      {
+        "tier": "intra_half_pcie",
+        "src_global_rank": 0,
+        "dst_global_rank": 1,
+        "payload_mib": 24,
+        "ship_median_ms": 3.2,
+        "effective_gbps": 7.86
+      },
+      {
+        "tier": "intra_half_pcie",
+        "src_global_rank": 0,
+        "dst_global_rank": 1,
+        "payload_mib": 192,
+        "ship_median_ms": 24.92,
+        "effective_gbps": 8.08
+      },
+      {
+        "tier": "intra_half_pcie",
+        "src_global_rank": 0,
+        "dst_global_rank": 1,
+        "payload_mib": 1024,
+        "ship_median_ms": 132.23,
+        "effective_gbps": 8.12
+      },
+      {
+        "tier": "intra_node_cross_socket",
+        "src_global_rank": 0,
+        "dst_global_rank": 4,
+        "payload_mib": 24,
+        "ship_median_ms": 3.84,
+        "effective_gbps": 6.55
+      },
+      {
+        "tier": "intra_node_cross_socket",
+        "src_global_rank": 0,
+        "dst_global_rank": 4,
+        "payload_mib": 192,
+        "ship_median_ms": 27.02,
+        "effective_gbps": 7.45
+      },
+      {
+        "tier": "intra_node_cross_socket",
+        "src_global_rank": 0,
+        "dst_global_rank": 4,
+        "payload_mib": 1024,
+        "ship_median_ms": 133.3,
+        "effective_gbps": 8.06
+      },
+      {
+        "tier": "inter_node_fabric",
+        "src_global_rank": 0,
+        "dst_global_rank": 8,
+        "payload_mib": 24,
+        "ship_median_ms": 23.04,
+        "effective_gbps": 1.09
+      },
+      {
+        "tier": "inter_node_fabric",
+        "src_global_rank": 0,
+        "dst_global_rank": 8,
+        "payload_mib": 192,
+        "ship_median_ms": 183.26,
+        "effective_gbps": 1.1
+      },
+      {
+        "tier": "inter_node_fabric",
+        "src_global_rank": 0,
+        "dst_global_rank": 8,
+        "payload_mib": 1024,
+        "ship_median_ms": 955.78,
+        "effective_gbps": 1.12
+      }
+    ],
+    "calibrated_gbps": {
+      "intra_half_pcie": 8.12,
+      "intra_node_cross_socket": 8.06,
+      "inter_node_fabric": 1.12
+    },
+    "cross_node_routing_verification": {
+      "bridge_24mib_decision": {
+        "path": "state_ship",
+        "dst_gpu": 8,
+        "ship_cost_ms": 30.47,
+        "morph_cost_ms": 48.73
+      },
+      "tight_mot_1536mib_decision": {
+        "path": "in_place_morph",
+        "dst_gpu": 0,
+        "ship_cost_ms": 4899.7,
+        "morph_cost_ms": 332.82
+      },
+      "suppressed_cross_node_1gib_kv_ship": true,
+      "routing_pass": true
+    },
+    "ranks_verified": 16,
+    "status": "ok"
+  },
+  "log_audits": {
+    "node0": {
+      "pod_name": "ms-waved-b3-16g-e1d49e5-master-0",
+      "node_rank": 0,
+      "total_lines": 5284,
+      "truncated_at_10k": false,
+      "fatal_error_lines": [],
+      "cuda_alloc_oom_warnings_total": 587,
+      "cuda_alloc_oom_warnings_by_stage": {
+        "morphserve": 5,
+        "prism_tetriserve_whole_turn": 74,
+        "static_nccl_fission_kvswap": 88,
+        "monolithic_kv_swap": 420
+      },
+      "gpu_clean_checks_count": 6,
+      "all_gpu_clean_apps_none": true,
+      "has_build_verified": true,
+      "has_runtime_facts_augmented": true,
+      "has_all_done_rc0": true
+    },
+    "node1": {
+      "pod_name": "ms-waved-b3-16g-e1d49e5-worker-0",
+      "node_rank": 1,
+      "total_lines": 5498,
+      "truncated_at_10k": false,
+      "fatal_error_lines": [],
+      "cuda_alloc_oom_warnings_total": 532,
+      "cuda_alloc_oom_warnings_by_stage": {
+        "morphserve": 9,
+        "prism_tetriserve_whole_turn": 88,
+        "static_nccl_fission_kvswap": 125,
+        "monolithic_kv_swap": 310
+      },
+      "gpu_clean_checks_count": 6,
+      "all_gpu_clean_apps_none": true,
+      "has_build_verified": true,
+      "has_runtime_facts_augmented": true,
+      "has_all_done_rc0": true
+    }
+  },
+  "comparison_table": [
+    {
+      "policy_name": "morphserve",
+      "steady_joint_slo_pct": 26.7,
+      "steady_turn_slo_pct": 45.6,
+      "steady_ar_slo_sess_pct": 78.8,
+      "steady_ar_slo_turn_pct": 89.3,
+      "steady_dit_slo_sess_pct": 9.4,
+      "steady_dit_slo_turn_pct": 15.5,
+      "ar_ttft_p95_ms": 2260.13,
+      "ar_tpot_p95_ms": 99.68,
+      "dit_turn_p95_ms": 244122.66,
+      "active_jct_p95_ms": 490568.21,
+      "all_session_active_jct_p95_ms": 490568.21,
+      "cross_node_ships": 33,
+      "max_cross_node_ship_bytes": 13819904,
+      "max_cross_node_ship_mib": 13.18,
+      "path_a_ships": 330,
+      "path_b_local_hot": 361,
+      "kv_host_swap_outs": 10376,
+      "oom_sessions": 0,
+      "steady_oom_sessions": 0,
+      "steady_state_survival_pct": 100.0,
+      "vmm_fine_to_super_coalesces": 0,
+      "wall_seconds": 752.4,
+      "steady_turn_slo_goodput_rps": 0.7295,
+      "joint_slo_goodput_rps": 0.4267,
+      "peak_nvml_used_mib": 40442.38,
+      "host_shmem_delta_gib": 0.15
+    },
+    {
+      "policy_name": "prism_tetriserve_whole_turn",
+      "steady_joint_slo_pct": 25.0,
+      "steady_turn_slo_pct": 41.3,
+      "steady_ar_slo_sess_pct": 76.9,
+      "steady_ar_slo_turn_pct": 88.4,
+      "steady_dit_slo_sess_pct": 3.3,
+      "steady_dit_slo_turn_pct": 6.0,
+      "ar_ttft_p95_ms": 2339.32,
+      "ar_tpot_p95_ms": 58.54,
+      "dit_turn_p95_ms": 227756.41,
+      "active_jct_p95_ms": 580290.84,
+      "all_session_active_jct_p95_ms": 580290.84,
+      "cross_node_ships": 0,
+      "max_cross_node_ship_bytes": 0,
+      "max_cross_node_ship_mib": 0.0,
+      "path_a_ships": 0,
+      "path_b_local_hot": 0,
+      "kv_host_swap_outs": 17984,
+      "oom_sessions": 0,
+      "steady_oom_sessions": 0,
+      "steady_state_survival_pct": 100.0,
+      "vmm_fine_to_super_coalesces": 0,
+      "wall_seconds": 969.72,
+      "steady_turn_slo_goodput_rps": 0.6612,
+      "joint_slo_goodput_rps": 0.4,
+      "peak_nvml_used_mib": 40442.38,
+      "host_shmem_delta_gib": 0.15
+    },
+    {
+      "policy_name": "prism_tetriserve_cow",
+      "steady_joint_slo_pct": 24.2,
+      "steady_turn_slo_pct": 41.6,
+      "steady_ar_slo_sess_pct": 67.9,
+      "steady_ar_slo_turn_pct": 83.6,
+      "steady_dit_slo_sess_pct": 3.9,
+      "steady_dit_slo_turn_pct": 9.0,
+      "ar_ttft_p95_ms": 2665.31,
+      "ar_tpot_p95_ms": 59.48,
+      "dit_turn_p95_ms": 235460.08,
+      "active_jct_p95_ms": 582776.88,
+      "all_session_active_jct_p95_ms": 582776.88,
+      "cross_node_ships": 0,
+      "max_cross_node_ship_bytes": 0,
+      "max_cross_node_ship_mib": 0.0,
+      "path_a_ships": 0,
+      "path_b_local_hot": 0,
+      "kv_host_swap_outs": 31276,
+      "oom_sessions": 0,
+      "steady_oom_sessions": 0,
+      "steady_state_survival_pct": 100.0,
+      "vmm_fine_to_super_coalesces": 0,
+      "wall_seconds": 871.89,
+      "steady_turn_slo_goodput_rps": 0.6656,
+      "joint_slo_goodput_rps": 0.3867,
+      "peak_nvml_used_mib": 40442.38,
+      "host_shmem_delta_gib": 0.15
+    },
+    {
+      "policy_name": "static_nccl_fission_kvswap",
+      "steady_joint_slo_pct": 7.5,
+      "steady_turn_slo_pct": 27.5,
+      "steady_ar_slo_sess_pct": 35.3,
+      "steady_ar_slo_turn_pct": 59.1,
+      "steady_dit_slo_sess_pct": 1.7,
+      "steady_dit_slo_turn_pct": 4.9,
+      "ar_ttft_p95_ms": 10671.62,
+      "ar_tpot_p95_ms": 55.04,
+      "dit_turn_p95_ms": 462615.83,
+      "active_jct_p95_ms": 856164.25,
+      "all_session_active_jct_p95_ms": 856164.25,
+      "cross_node_ships": 0,
+      "max_cross_node_ship_bytes": 0,
+      "max_cross_node_ship_mib": 0.0,
+      "path_a_ships": 691,
+      "path_b_local_hot": 0,
+      "kv_host_swap_outs": 896,
+      "oom_sessions": 0,
+      "steady_oom_sessions": 0,
+      "steady_state_survival_pct": 100.0,
+      "vmm_fine_to_super_coalesces": 0,
+      "wall_seconds": 1122.25,
+      "steady_turn_slo_goodput_rps": 0.4408,
+      "joint_slo_goodput_rps": 0.12,
+      "peak_nvml_used_mib": 40442.38,
+      "host_shmem_delta_gib": 0.15
+    },
+    {
+      "policy_name": "monolithic_kv_swap",
+      "steady_joint_slo_pct": 4.2,
+      "steady_turn_slo_pct": 14.5,
+      "steady_ar_slo_sess_pct": 2.6,
+      "steady_ar_slo_turn_pct": 16.7,
+      "steady_dit_slo_sess_pct": 9.4,
+      "steady_dit_slo_turn_pct": 13.9,
+      "ar_ttft_p95_ms": 61019.87,
+      "ar_tpot_p95_ms": 60.69,
+      "dit_turn_p95_ms": 255540.35,
+      "active_jct_p95_ms": 582982.96,
+      "all_session_active_jct_p95_ms": 582982.96,
+      "cross_node_ships": 0,
+      "max_cross_node_ship_bytes": 0,
+      "max_cross_node_ship_mib": 0.0,
+      "path_a_ships": 0,
+      "path_b_local_hot": 0,
+      "kv_host_swap_outs": 659,
+      "oom_sessions": 0,
+      "steady_oom_sessions": 0,
+      "steady_state_survival_pct": 100.0,
+      "vmm_fine_to_super_coalesces": 0,
+      "wall_seconds": 953.28,
+      "steady_turn_slo_goodput_rps": 0.2314,
+      "joint_slo_goodput_rps": 0.0667,
+      "peak_nvml_used_mib": 40442.38,
+      "host_shmem_delta_gib": 0.15
+    }
+  ],
+  "reference_comparisons": {
+    "wave2_3cd8760_morphserve": {
+      "steady_joint_slo_pct": 17.1,
+      "steady_turn_slo_pct": 37.6,
+      "steady_ar_slo_sess_pct": 50.0,
+      "steady_ar_slo_turn_pct": 68.2,
+      "steady_dit_slo_sess_pct": 10.6,
+      "steady_dit_slo_turn_pct": 17.6,
+      "ar_ttft_p95_ms": 14453.36,
+      "ar_tpot_p95_ms": 98.86,
+      "dit_turn_p95_ms": 231854.16,
+      "active_jct_p95_ms": 482450.15,
+      "cross_node_ships": 33,
+      "max_cross_node_ship_bytes": 13819904,
+      "oom_sessions": 0,
+      "wall_seconds": 727.77
+    },
+    "pre_wave2_b856dca_monolithic_kv_swap": {
+      "steady_joint_slo_pct": 4.6,
+      "steady_turn_slo_pct": 13.8,
+      "steady_ar_slo_sess_pct": 1.9,
+      "steady_ar_slo_turn_pct": 14.8,
+      "steady_dit_slo_sess_pct": 8.9,
+      "steady_dit_slo_turn_pct": 13.9,
+      "ar_ttft_p95_ms": 57038.52,
+      "ar_tpot_p95_ms": 55.24,
+      "dit_turn_p95_ms": 255972.07,
+      "active_jct_p95_ms": 646500.21,
+      "oom_sessions": 0,
+      "wall_seconds": 1110.79
+    }
+  }
+}

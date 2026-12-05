@@ -1,0 +1,29 @@
+{
+  "build_commit": "e1d49e567ae25c1a89493b58d50de3c75333349a",
+  "build_short_commit": "e1d49e5",
+  "build_utc": "2026-12-04T21:20:22+00:00",
+  "created_at": "2026-12-05T02:28:05Z",
+  "gpu_uuids": [
+    "GPU-afb5ebb2-a584-abce-e912-6cd50477f4bb",
+    "GPU-c2195fc4-0579-e149-dcd5-8f912dfb44c2",
+    "GPU-a331a424-15be-fa45-6b08-d951d2dce277",
+    "GPU-6c6892f8-1aa0-4c8f-d1ec-bc514adcbd42",
+    "GPU-9bd9082d-b7d4-f4de-cd0a-5788492a5247",
+    "GPU-bb1751f0-c0e1-a4e8-ae83-008e4246cced",
+    "GPU-979da027-ad90-4f70-6203-0e86fce22d4c",
+    "GPU-e6a7b9a6-b668-5e8d-5989-b9934c468d94"
+  ],
+  "gpus_per_replica": 8,
+  "image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "kairos_job_name": "ms-waved-b2a-e1d49e5-8g",
+  "namespace": "user-jjjkairos",
+  "physical_node": "gpu06",
+  "pod_name": "ms-waved-b2a-e1d49e5-8g-master-0",
+  "pod_phase": "Succeeded",
+  "replicas": 1,
+  "restarts": 0,
+  "schema": "morphserve.waved.kairos_job_provenance.v1",
+  "state": "Succeeded",
+  "subdir": "b2a_fig7_skew_phaseshift",
+  "total_gpus": 8
+}

@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "13e812d5f94c7250933b53da9598e0ae0dc727e7",
+  "short_commit": "13e812d",
+  "subject": "fix(osdi27-r2): prevent async prefill double-count, align worker can_poll_cmds with per-AR deferral bound, shift active_dit_est_end_ms on preempt & harden null coalesce stats",
+  "built_utc": "2026-12-04T16:57:00+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 323,
+  "bytes": 68086408
+}

@@ -1,0 +1,108 @@
+{
+  "policy": "morphserve",
+  "offered_qps": 0.4,
+  "fine_to_super_coalesces": 0,
+  "vmm_super_to_fine_carves": 0,
+  "kv_host_swap_outs": 0,
+  "vmm_physical_pool_mib": 16512.0,
+  "ar_tpot_p95_ms": 103.13,
+  "host_shmem_delta_gib": 0.15,
+  "per_rank": {
+    "0": {
+      "fine_to_super_coalesces": 0,
+      "super_to_fine_carves": 0,
+      "kv_host_swap_outs": 0,
+      "vmm_physical_pool_mib": 16512.0,
+      "pool_total_bytes": 17314086912,
+      "super_pool_free_handles": 0,
+      "fine_pool_free_pages": 1984,
+      "overflow_creates": 0,
+      "expert_auto_evictions_for_kv": 0,
+      "expert_auto_evictions_for_transient": 0
+    },
+    "1": {
+      "fine_to_super_coalesces": 0,
+      "super_to_fine_carves": 0,
+      "kv_host_swap_outs": 0,
+      "vmm_physical_pool_mib": 16512.0,
+      "pool_total_bytes": 17314086912,
+      "super_pool_free_handles": 0,
+      "fine_pool_free_pages": 1984,
+      "overflow_creates": 60,
+      "expert_auto_evictions_for_kv": 0,
+      "expert_auto_evictions_for_transient": 0
+    },
+    "2": {
+      "fine_to_super_coalesces": 0,
+      "super_to_fine_carves": 0,
+      "kv_host_swap_outs": 0,
+      "vmm_physical_pool_mib": 16512.0,
+      "pool_total_bytes": 17314086912,
+      "super_pool_free_handles": 0,
+      "fine_pool_free_pages": 1984,
+      "overflow_creates": 792,
+      "expert_auto_evictions_for_kv": 0,
+      "expert_auto_evictions_for_transient": 0
+    },
+    "3": {
+      "fine_to_super_coalesces": 0,
+      "super_to_fine_carves": 0,
+      "kv_host_swap_outs": 0,
+      "vmm_physical_pool_mib": 16512.0,
+      "pool_total_bytes": 17314086912,
+      "super_pool_free_handles": 0,
+      "fine_pool_free_pages": 1984,
+      "overflow_creates": 0,
+      "expert_auto_evictions_for_kv": 0,
+      "expert_auto_evictions_for_transient": 0
+    },
+    "4": {
+      "fine_to_super_coalesces": 0,
+      "super_to_fine_carves": 0,
+      "kv_host_swap_outs": 0,
+      "vmm_physical_pool_mib": 16512.0,
+      "pool_total_bytes": 17314086912,
+      "super_pool_free_handles": 0,
+      "fine_pool_free_pages": 1984,
+      "overflow_creates": 580,
+      "expert_auto_evictions_for_kv": 0,
+      "expert_auto_evictions_for_transient": 0
+    },
+    "5": {
+      "fine_to_super_coalesces": 0,
+      "super_to_fine_carves": 0,
+      "kv_host_swap_outs": 0,
+      "vmm_physical_pool_mib": 16512.0,
+      "pool_total_bytes": 17314086912,
+      "super_pool_free_handles": 0,
+      "fine_pool_free_pages": 1984,
+      "overflow_creates": 0,
+      "expert_auto_evictions_for_kv": 0,
+      "expert_auto_evictions_for_transient": 0
+    },
+    "6": {
+      "fine_to_super_coalesces": 0,
+      "super_to_fine_carves": 0,
+      "kv_host_swap_outs": 0,
+      "vmm_physical_pool_mib": 16512.0,
+      "pool_total_bytes": 17314086912,
+      "super_pool_free_handles": 0,
+      "fine_pool_free_pages": 1984,
+      "overflow_creates": 256,
+      "expert_auto_evictions_for_kv": 0,
+      "expert_auto_evictions_for_transient": 0
+    },
+    "7": {
+      "fine_to_super_coalesces": 0,
+      "super_to_fine_carves": 0,
+      "kv_host_swap_outs": 0,
+      "vmm_physical_pool_mib": 16512.0,
+      "pool_total_bytes": 17314086912,
+      "super_pool_free_handles": 0,
+      "fine_pool_free_pages": 1984,
+      "overflow_creates": 0,
+      "expert_auto_evictions_for_kv": 0,
+      "expert_auto_evictions_for_transient": 0
+    }
+  }
+}

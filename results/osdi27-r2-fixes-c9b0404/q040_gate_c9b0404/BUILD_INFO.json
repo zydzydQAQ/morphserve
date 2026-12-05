@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "c9b04046f7b7bda04682bd2035e1e93b04a30cee",
+  "short_commit": "c9b0404",
+  "subject": "fix(osdi27-r2): harden step-0 DiT overrun, concurrent overrun shift, OOM retry clock & heavy-AR deferral priority/multi-spike guard",
+  "built_utc": "2026-12-04T18:49:12+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 323,
+  "bytes": 68114672
+}

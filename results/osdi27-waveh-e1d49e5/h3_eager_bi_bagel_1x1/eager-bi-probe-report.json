@@ -1,0 +1,93 @@
+{
+  "schema": "morphserve.osdi27.eager_bi_probe.v1",
+  "timestamp_utc": "2026-12-06T04:10:15Z",
+  "hostname": "ms-waveh-h1-2mib-bi-e1d49e5-8g-master-0",
+  "kairos_run_id": "waveh_h1_2mib_bi_e1d49e5",
+  "triton_cuda_backend": true,
+  "ctx_len": 1024,
+  "batch_sizes": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "warmup": 5,
+  "iters": 30,
+  "production_eager_interceptor": {
+    "B=1": {
+      "stock_eager_p50_ms": 50.493,
+      "stock_eager_p95_ms": 52.415,
+      "bi_eager_p50_ms": 54.348,
+      "bi_eager_p95_ms": 74.335,
+      "delta_ms": 3.855,
+      "overhead_pct": 7.63
+    },
+    "B=2": {
+      "stock_eager_p50_ms": 57.153,
+      "stock_eager_p95_ms": 60.24,
+      "bi_eager_p50_ms": 61.316,
+      "bi_eager_p95_ms": 64.083,
+      "delta_ms": 4.163,
+      "overhead_pct": 7.28
+    },
+    "B=4": {
+      "stock_eager_p50_ms": 63.885,
+      "stock_eager_p95_ms": 65.227,
+      "bi_eager_p50_ms": 66.905,
+      "bi_eager_p95_ms": 69.861,
+      "delta_ms": 3.02,
+      "overhead_pct": 4.73
+    },
+    "B=8": {
+      "stock_eager_p50_ms": 75.812,
+      "stock_eager_p95_ms": 79.005,
+      "bi_eager_p50_ms": 78.977,
+      "bi_eager_p95_ms": 80.506,
+      "delta_ms": 3.165,
+      "overhead_pct": 4.17
+    }
+  },
+  "static_kv_eager": {
+    "B=1": {
+      "stock_eager_static_p50_ms": 48.593,
+      "bi_eager_static_p50_ms": 50.934,
+      "delta_ms": 2.341,
+      "overhead_pct": 4.82,
+      "bi_b1_bit_exact": true,
+      "bi_b1_max_abs_diff": 0.0,
+      "cublas_b1_bit_exact": true,
+      "cublas_b1_max_abs_diff": 0.0
+    },
+    "B=2": {
+      "stock_eager_static_p50_ms": 49.193,
+      "bi_eager_static_p50_ms": 54.466,
+      "delta_ms": 5.273,
+      "overhead_pct": 10.72,
+      "bi_b1_bit_exact": true,
+      "bi_b1_max_abs_diff": 0.0,
+      "cublas_b1_bit_exact": false,
+      "cublas_b1_max_abs_diff": 3.71875
+    },
+    "B=4": {
+      "stock_eager_static_p50_ms": 50.528,
+      "bi_eager_static_p50_ms": 57.781,
+      "delta_ms": 7.253,
+      "overhead_pct": 14.35,
+      "bi_b1_bit_exact": true,
+      "bi_b1_max_abs_diff": 0.0,
+      "cublas_b1_bit_exact": false,
+      "cublas_b1_max_abs_diff": 2.984375
+    },
+    "B=8": {
+      "stock_eager_static_p50_ms": 49.652,
+      "bi_eager_static_p50_ms": 62.143,
+      "delta_ms": 12.491,
+      "overhead_pct": 25.16,
+      "bi_b1_bit_exact": true,
+      "bi_b1_max_abs_diff": 0.0,
+      "cublas_b1_bit_exact": false,
+      "cublas_b1_max_abs_diff": 3.017578
+    }
+  },
+  "status": "ok"
+}

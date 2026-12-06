@@ -34,7 +34,7 @@ from morphserve.bench.run_phase2_bagel_main import (
     run_suite_a_qps_and_ablations,
     run_suite_b_skews_and_parity,
 )
-from morphserve.engine.config import EnginePolicyConfig, WorkerBudgetPlanner, build_ablation_configs
+from morphserve.engine.config import EnginePolicyConfig, WorkerBudgetPlanner, build_ablation_configs, is_valid_policy_name
 from morphserve.engine.workload import build_time_window_suite
 
 
@@ -128,9 +128,12 @@ def _run_single_ablation_variant(
     )
     ab_ov["enable_dit_slo_preempt_guard"] = False
     ab_map = dict(build_ablation_configs(num_gpus=num_gpus, **ab_ov))
-    if variant_name not in ab_map:
+    if variant_name in ab_map:
+        ab_cfg = ab_map[variant_name]
+    elif is_valid_policy_name(variant_name):
+        ab_cfg = EnginePolicyConfig.from_preset(variant_name, num_gpus=num_gpus, **ab_ov)
+    else:
         raise ValueError(f"Unknown ablation variant '{variant_name}'; valid={sorted(ab_map)}")
-    ab_cfg = ab_map[variant_name]
     if gpu_memory_quota_mib is not None and float(gpu_memory_quota_mib) > 0.0:
         q_key = "morphserve" if (ab_cfg.use_tripool_vmm and ab_cfg.use_expert_pager) else ab_cfg.policy_name
         ab_cfg = ab_cfg.with_overrides(

@@ -570,6 +570,7 @@ def test_adopt5_dynamic_dit_slack_epoch_guard_and_batched_width() -> None:
             gpu_memory_fraction=None,
             use_tripool_vmm=True,
             use_expert_pager=(preemption_mode == "layer_chunk"),
+            enable_dit_slo_preempt_guard=True,
         )
 
         async def _fake_rpc(gpu: int, cmd: dict[str, Any]) -> dict[str, Any]:

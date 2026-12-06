@@ -1,0 +1,12 @@
+{
+  "schema": "kairos.cluster-build.v1",
+  "project": "MORPHSERVE",
+  "commit": "ce8ce09feeb4e1eee0d9ae041ac94e9f2dca0e53",
+  "short_commit": "ce8ce09",
+  "subject": "feat(consolidation): Guard-3 layer slack, resolution-aware AR routing, Guard-5 default OFF, Gamma(CV) sweep, and 6-category results layout",
+  "built_utc": "2026-12-06T08:31:36+00:00",
+  "runtime_image": "192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2",
+  "build_cmd": "bash \"$SRC_DIR/deploy/kairos/scripts/build_stage.sh\"",
+  "files": 403,
+  "bytes": 59884573
+}

@@ -173,13 +173,13 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_prism.gpu_queue_max_bypasses == 5);
     MS_CHECK(p_prism.super_pool_mib == 0 && p_prism.fine_kv_pool_mib == 256);
     MS_CHECK(p_shm.use_idle_kv_swap == false);
-    MS_CHECK(p_shm.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_shm.gpu_queue_mode == "fcfs");
     MS_CHECK(!p_shm.enable_work_stealing && !p_shm.enable_speculative_loopback && !p_shm.enable_soft_role_affinity);
     MS_CHECK(p_naive.use_idle_kv_swap == false);
-    MS_CHECK(p_naive.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_naive.gpu_queue_mode == "fcfs");
     MS_CHECK(!p_naive.enable_work_stealing && !p_naive.enable_speculative_loopback && !p_naive.enable_soft_role_affinity);
     MS_CHECK(p44.use_idle_kv_swap == false);
-    MS_CHECK(p44.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p44.gpu_queue_mode == "fcfs");
     MS_CHECK(!p44.enable_work_stealing && !p44.enable_speculative_loopback && !p44.enable_soft_role_affinity);
     MS_CHECK(std::abs(p_ms.warmup_window_s - 60.0) < 1e-9);
     MS_CHECK(std::abs(p_ms.steady_window_s - 150.0) < 1e-9);
@@ -211,9 +211,9 @@ void test_policy_presets_and_overrides() {
     const PolicyConfig p_prism_ivlu_b = PolicyConfig::from_preset(
         "prism_tetriserve_coloc", 8, {{"model_family", "internvl_u"}, {"gpu_memory_quota_mib", 12288.0}});
     MS_CHECK(p_prism_ivlu_a.preemption_mode == "step_preemptive");
-    MS_CHECK(p_prism_ivlu_a.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_prism_ivlu_a.gpu_queue_mode == "fcfs");
     MS_CHECK(p_prism_ivlu_b.preemption_mode == "step_preemptive");
-    MS_CHECK(p_prism_ivlu_b.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_prism_ivlu_b.gpu_queue_mode == "fcfs");
 
     // Live KV recompute, static-fission+KVSwap & graceful-admission variant presets are accepted without changing `kValidPolicies` size (7).
     MS_CHECK(kValidPolicies.size() == 7);

@@ -145,11 +145,12 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
         if (policy_.max_wait_aging_ms > 0.0 && waited >= policy_.max_wait_aging_ms) {
             return true;
         }
-        // Only trigger early bypass-count anti-starvation while the waiter is still SLO-feasible AND
-        // promoting it ahead of shorter same-priority feasible waiters will not push them past their
-        // SLO deadlines (bounded worst-case aging `max_wait_aging_ms` / `2x` still guarantees fairness).
+        // Only trigger early bypass-count anti-starvation while the waiter is still SLO-feasible;
+        // for memory-fitting heavy turns bypassed by SRPT under tight-SLO overload, do not prematurely
+        // kill shorter same-priority feasible waiters before `max_wait_aging_ms` (memory-exceeding
+        // `!fits_mem` waiters still promote immediately on `max_bypasses` to prevent memory starvation).
         return policy_.max_bypasses > 0 && w.bypass_count >= policy_.max_bypasses && is_feasible(w) &&
-               !bypass_kills_shorter_feasible(w);
+               (!fits_mem(w) || !bypass_kills_shorter_feasible(w));
     };
 
     // Never allow a lower-priority starving waiter (e.g. `op_priority=1` DiT) to invert

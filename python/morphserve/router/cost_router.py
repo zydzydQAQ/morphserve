@@ -351,6 +351,7 @@ class DualPathMorphRouter:
         architecture: str = "tight_mot",
         feasible_queue_wait_ms: Mapping[int, float] | None = None,
         active_dit_slo_critical: Mapping[int, int] | None = None,
+        active_dit_height: Mapping[int, int] | None = None,
     ) -> int:
         req: dict[str, Any] = {
             "num_gpus": int(num_gpus),
@@ -367,6 +368,8 @@ class DualPathMorphRouter:
             req["feasible_queue_wait_ms"] = {str(k): float(v) for k, v in feasible_queue_wait_ms.items()}
         if active_dit_slo_critical:
             req["active_dit_slo_critical"] = {str(k): int(v) for k, v in active_dit_slo_critical.items()}
+        if active_dit_height:
+            req["active_dit_height"] = {str(k): int(v) for k, v in active_dit_height.items()}
         chosen = int(self._op_with_workers("select_initial_gpu", req, workers, gpu_busy or {})["gpu_id"])
         if chosen < 0:
             raise RuntimeError("select_initial_gpu returned negative gpu_id")

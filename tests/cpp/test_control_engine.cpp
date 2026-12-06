@@ -336,22 +336,24 @@ void test_policy_presets_and_overrides() {
         MS_CHECK(std::abs(cfg.dit_slo_scale_k - 3.5) < 1e-9);
     }
 
-    // Whole-turn Prism+TetriServe, +Guard, +CoW, DiT-SLO guard ablation, fixed-split +KVSwap, and Pillar-2 presets.
-    const PolicyConfig p_ms_guard = PolicyConfig::from_preset("morphserve", 8);
+    // Whole-turn Prism+TetriServe, +Guard, +CoW, DiT-SLO guard default-OFF & explicit opt-in, fixed-split +KVSwap, and Pillar-2 presets.
+    const PolicyConfig p_ms_default = PolicyConfig::from_preset("morphserve", 8);
+    const PolicyConfig p_ms_guard_ov = PolicyConfig::from_preset("morphserve", 8, {{"enable_dit_slo_preempt_guard", true}});
     const PolicyConfig p_no_guard = PolicyConfig::from_preset("no_dit_slo_guard", 8);
     const PolicyConfig p_prism_orig = PolicyConfig::from_preset("prism_tetriserve_coloc", 8);
     const PolicyConfig p_prism_wt = PolicyConfig::from_preset("prism_tetriserve_whole_turn", 8);
     const PolicyConfig p_prism_wt_g = PolicyConfig::from_preset("prism_tetriserve_wt_guard", 8);
     const PolicyConfig p_prism_cow = PolicyConfig::from_preset("prism_tetriserve_cow", 8);
-    MS_CHECK(p_ms_guard.enable_dit_slo_preempt_guard);
+    MS_CHECK(!p_ms_default.enable_dit_slo_preempt_guard);
+    MS_CHECK(p_ms_guard_ov.enable_dit_slo_preempt_guard);
     MS_CHECK(!p_no_guard.enable_dit_slo_preempt_guard && p_no_guard.preemption_mode == "layer_chunk" && p_no_guard.use_tripool_vmm);
-    MS_CHECK(p_prism_orig.preemption_mode == "step_preemptive" && !p_prism_orig.use_module3_cow_loopback && p_prism_orig.enable_dit_slo_preempt_guard);
+    MS_CHECK(p_prism_orig.preemption_mode == "step_preemptive" && !p_prism_orig.use_module3_cow_loopback && !p_prism_orig.enable_dit_slo_preempt_guard);
     MS_CHECK(p_prism_wt.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt.use_module3_cow_loopback &&
              p_prism_wt.kv_vmm_only && !p_prism_wt.enable_dit_slo_preempt_guard);
     MS_CHECK(p_prism_wt_g.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt_g.use_module3_cow_loopback &&
              p_prism_wt_g.kv_vmm_only && p_prism_wt_g.enable_dit_slo_preempt_guard);
     MS_CHECK(p_prism_cow.preemption_mode == "step_preemptive_whole_turn" && p_prism_cow.use_module3_cow_loopback &&
-             p_prism_cow.kv_vmm_only && p_prism_cow.enable_dit_slo_preempt_guard);
+             p_prism_cow.kv_vmm_only && !p_prism_cow.enable_dit_slo_preempt_guard);
     MS_CHECK(PolicyConfig::from_json(p_no_guard.to_json()).enable_dit_slo_preempt_guard == false);
     MS_CHECK(PolicyConfig::from_json(p_prism_wt_g.to_json()).enable_dit_slo_preempt_guard == true);
 
@@ -2043,6 +2045,115 @@ void test_wp1_bagel_budget_report_aggregator_and_dit_reassign() {
     MS_CHECK(std::abs(router.get_worker_state(0).queue_wait_ms - 0.0) < 1e-6);
 }
 
+void test_resolution_aware_ar_routing() {
+    using namespace morphserve::control;
+
+    const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
+
+    // (a) Backward compatibility with omitted / empty `active_dit_height`:
+    //     non-DiT GPU (tier 0) beats active-DiT GPU (tier 1), and equal active-DiT GPUs
+    //     tie-break via round-robin identically to legacy behavior.
+    {
+        DualPathMorphRouter router(topo);
+        router.init_workers(
+            2,
+            [](int) { return "hybrid"; },
+            {{0, 1.0}, {1, 1.0}},
+            {{0, 16 * kGiB}, {1, 16 * kGiB}});
+        const std::map<int, bool> both_busy = {{0, true}, {1, true}};
+        const std::map<int, int> no_pre = {{0, 0}, {1, 0}};
+
+        const int pick_legacy_omitted = router.select_initial_gpu(
+            2, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+            both_busy, {{0, 1}, {1, 0}}, no_pre, 4, "tight_mot");
+        MS_CHECK(pick_legacy_omitted == 1);
+
+        const int rr_a = router.select_initial_gpu(
+            2, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+            both_busy, {{0, 1}, {1, 1}}, no_pre, 4, "tight_mot", {}, {}, {});
+        const int rr_b = router.select_initial_gpu(
+            2, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+            both_busy, {{0, 1}, {1, 1}}, no_pre, 4, "tight_mot", {}, {}, {});
+        MS_CHECK(rr_a == 0 && rr_b == 1);
+    }
+
+    // (b) Incoming `ar_only` and `cot_then_dit` pick 512^2 DiT GPU (tier 1) over 1024^2 DiT GPU (tier 2),
+    //     regardless of GPU index / round-robin cursor position.
+    {
+        DualPathMorphRouter router(topo);
+        router.init_workers(
+            2,
+            [](int) { return "hybrid"; },
+            {{0, 1.0}, {1, 1.0}},
+            {{0, 16 * kGiB}, {1, 16 * kGiB}});
+        const std::map<int, bool> both_busy = {{0, true}, {1, true}};
+        const std::map<int, int> both_dit = {{0, 1}, {1, 1}};
+        const std::map<int, int> no_pre = {{0, 0}, {1, 0}};
+
+        const int pick_512_gpu1 = router.select_initial_gpu(
+            2, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+            both_busy, both_dit, no_pre, 4, "tight_mot", {}, {}, {{0, 1024}, {1, 512}});
+        MS_CHECK(pick_512_gpu1 == 1);
+
+        const int pick_cot_512_gpu1 = router.select_initial_gpu(
+            2, "dual_path", "layer_chunk", {}, "cot_then_dit", nullptr,
+            both_busy, both_dit, no_pre, 4, "tight_mot", {}, {}, {{0, 1024}, {1, 512}});
+        MS_CHECK(pick_cot_512_gpu1 == 1);
+
+        DualPathMorphRouter router_rev(topo);
+        router_rev.init_workers(
+            2,
+            [](int) { return "hybrid"; },
+            {{0, 1.0}, {1, 1.0}},
+            {{0, 16 * kGiB}, {1, 16 * kGiB}});
+        // Advance rr_cursor_ to 1 (favoring GPU 1 on ties).
+        MS_CHECK(
+            router_rev.select_initial_gpu(
+                2, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+                {{0, false}, {1, false}}, {}, {}, 4, "tight_mot") == 0);
+        const int pick_512_gpu0 = router_rev.select_initial_gpu(
+            2, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+            both_busy, both_dit, no_pre, 4, "tight_mot", {}, {}, {{0, 512}, {1, 1024}});
+        MS_CHECK(pick_512_gpu0 == 0);
+
+        const int pick_768 = router_rev.select_initial_gpu(
+            2, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+            both_busy, both_dit, no_pre, 4, "tight_mot", {}, {}, {{0, 768}, {1, 1024}});
+        MS_CHECK(pick_768 == 0);
+    }
+
+    // (c) Incoming AR picks non-DiT GPU (tier 0) over both 512^2 (tier 1) and 1024^2 (tier 2) DiT GPUs,
+    //     even if `active_dit_height` contains a stale entry for the non-DiT GPU.
+    {
+        DualPathMorphRouter router(topo);
+        router.init_workers(
+            3,
+            [](int) { return "hybrid"; },
+            {{0, 1.0}, {1, 1.0}, {2, 1.0}},
+            {{0, 16 * kGiB}, {1, 16 * kGiB}, {2, 16 * kGiB}});
+        const std::map<int, bool> all_busy = {{0, true}, {1, true}, {2, true}};
+        const std::map<int, int> no_pre = {{0, 0}, {1, 0}, {2, 0}};
+
+        const int pick_non_dit = router.select_initial_gpu(
+            3, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+            all_busy, {{0, 1}, {1, 1}, {2, 0}}, no_pre, 4, "tight_mot", {}, {},
+            {{0, 1024}, {1, 512}});
+        MS_CHECK(pick_non_dit == 2);
+
+        const int pick_non_dit_stale_h = router.select_initial_gpu(
+            3, "dual_path", "layer_chunk", {}, "cot_then_dit", nullptr,
+            all_busy, {{0, 1}, {1, 1}, {2, 0}}, no_pre, 4, "tight_mot", {}, {},
+            {{0, 1024}, {1, 512}, {2, 1024}});
+        MS_CHECK(pick_non_dit_stale_h == 2);
+
+        const int pick_512_among_3 = router.select_initial_gpu(
+            3, "dual_path", "layer_chunk", {}, "ar_only", nullptr,
+            all_busy, {{0, 1}, {1, 1}, {2, 1}}, no_pre, 4, "tight_mot", {}, {},
+            {{0, 1024}, {1, 512}, {2, 1024}});
+        MS_CHECK(pick_512_among_3 == 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2059,6 +2170,7 @@ int main() {
     test_innov4_session_utility_queue_scheduler();
     test_innov5_soft_role_affinity_clustering();
     test_wp1_bagel_budget_report_aggregator_and_dit_reassign();
+    test_resolution_aware_ar_routing();
 
     if (g_failures > 0) {
         std::cerr << "[FAILED] test_control_engine (" << g_failures << " checks failed)\n";

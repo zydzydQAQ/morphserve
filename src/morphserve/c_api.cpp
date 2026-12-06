@@ -586,7 +586,8 @@ json dispatch_router_op(ctrl::DualPathMorphRouter& router, const std::string& op
             j.value("max_preemptions_per_gpu", 4),
             j.value("architecture", std::string("tight_mot")),
             parse_int_map_t<double>(j, "feasible_queue_wait_ms"),
-            parse_int_map_t<int>(j, "active_dit_slo_critical"));
+            parse_int_map_t<int>(j, "active_dit_slo_critical"),
+            parse_int_map_t<int>(j, "active_dit_height"));
         return {{"gpu_id", g}};
     }
     if (op == "select_static_gen_gpu") {

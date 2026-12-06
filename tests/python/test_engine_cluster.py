@@ -191,10 +191,12 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
     p_wt_g = EnginePolicyConfig.from_preset("prism_tetriserve_wt_guard", num_gpus=8)
     p_no_g = EnginePolicyConfig.from_preset("no_dit_slo_guard", num_gpus=8)
     p_cow = EnginePolicyConfig.from_preset("prism_tetriserve_cow", num_gpus=8)
+    p_ms_g = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, enable_dit_slo_preempt_guard=True)
     assert p_wt.preemption_mode == "step_preemptive_whole_turn" and p_wt.eff_use_cow_cfg is False and p_wt.enable_dit_slo_preempt_guard is False
     assert p_wt_g.preemption_mode == "step_preemptive_whole_turn" and p_wt_g.eff_use_cow_cfg is False and p_wt_g.enable_dit_slo_preempt_guard is True
-    assert p_no_g.preemption_mode == "layer_chunk" and p_no_g.enable_dit_slo_preempt_guard is False and p_ms.enable_dit_slo_preempt_guard is True
-    assert p_cow.preemption_mode == "step_preemptive_whole_turn" and p_cow.eff_use_cow_cfg is True and p_cow.eff_use_gpu_loopback is True
+    assert p_no_g.preemption_mode == "layer_chunk" and p_no_g.enable_dit_slo_preempt_guard is False and p_ms.enable_dit_slo_preempt_guard is False
+    assert p_ms_g.enable_dit_slo_preempt_guard is True
+    assert p_cow.preemption_mode == "step_preemptive_whole_turn" and p_cow.eff_use_cow_cfg is True and p_cow.eff_use_gpu_loopback is True and p_cow.enable_dit_slo_preempt_guard is False
 
     # Fixed-split +KVSwap presets and selectable Pillar-2 ablations round-trip through JSON cleanly.
     for pname, und_n, gen_n in (

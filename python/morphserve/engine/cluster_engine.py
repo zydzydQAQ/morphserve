@@ -367,6 +367,8 @@ class ClusterRunReport:
     vmm_expert_h2d_bytes: int = 0
     vmm_fine_to_super_coalesces: int = 0
     modality_sticky_boosts_total: int = 0
+    actual_arrival_cv: float = 0.0
+    steady_arrival_cv: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -411,6 +413,7 @@ class MorphServeClusterEngine:
         self._inflight_ar_on_gpu: dict[int, int] = {}
         self._ar_drained_events: list[asyncio.Event] = []
         self._active_dit_ranks: dict[int, int] = {}
+        self._active_dit_heights: dict[int, list[int]] = {}
         self._active_dit_slo_critical: dict[int, int] = {}
         self._active_dit_slack_budget_ms: dict[int, float | None] = {}
         self._active_dit_est_end_ms: dict[int, float | None] = {}
@@ -841,6 +844,7 @@ class MorphServeClusterEngine:
                 ev.set()
         self._inflight_ar_on_gpu = {g: 0 for g in range(n_gpus)}
         self._active_dit_ranks = {g: 0 for g in range(n_gpus)}
+        self._active_dit_heights = {g: [] for g in range(n_gpus)}
         self._active_dit_slo_critical = {g: 0 for g in range(n_gpus)}
         self._active_dit_slack_budget_ms = {g: None for g in range(n_gpus)}
         self._active_dit_est_end_ms = {g: None for g in range(n_gpus)}
@@ -962,6 +966,10 @@ class MorphServeClusterEngine:
             out[g] = wait_ms
         return out
 
+    def _active_dit_height_map(self) -> dict[int, int]:
+        heights_map = getattr(self, "_active_dit_heights", None) or {}
+        return {g: max(hs) for g, hs in heights_map.items() if hs}
+
     def _pick_initial_gpu(self, eff_policy: EnginePolicyConfig, modality_plan: str, *, session_slo_intact: bool = True) -> int:
         return self.router.select_initial_gpu(
             num_gpus=eff_policy.num_gpus, routing_mode=eff_policy.routing_mode,
@@ -972,6 +980,7 @@ class MorphServeClusterEngine:
             architecture=eff_policy.cptg_architecture,
             feasible_queue_wait_ms=self._feasible_wait_map(eff_policy, session_slo_intact=session_slo_intact),
             active_dit_slo_critical=self._active_dit_slo_critical,
+            active_dit_height=self._active_dit_height_map(),
         )
 
     def _pick_oom_retry_gpu(self, eff_policy: EnginePolicyConfig, failed_gpu: int) -> int:
@@ -1078,7 +1087,7 @@ class MorphServeClusterEngine:
             **({"vlm_history": vlm_history} if vlm_history else {}),
         }
 
-        dit_slo_guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
+        dit_slo_guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
         active_dit_slack = self._active_dit_slack_budget_ms.get(resident_gpu) if dit_slo_guard_on else None
         use_dyn_slack = bool(dit_slo_guard_on and self._supports_mid_dit_preemption(eff_policy))
         is_quota_bridge_vmm = bool(
@@ -1366,16 +1375,25 @@ class MorphServeClusterEngine:
         est_dit_ms: float = 0.0,
         guard_enabled: bool | None = None,
     ) -> dict[str, Any]:
-        eff_guard = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", True)) if guard_enabled is None else bool(guard_enabled)
+        eff_guard = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False)) if guard_enabled is None else bool(guard_enabled)
         if not eff_guard:
             dit_slo_intact = False
             dit_slo_slack_ms = 0.0
             slo_critical = False
-        self._active_dit_ranks[dst_gpu] += 1
+        dit_height = int(turn.height)
+        eff_est_dit_ms = float(est_dit_ms)
+        eff_slack_ms = float(dit_slo_slack_ms)
+        if not hasattr(self, "_active_dit_heights"):
+            self._active_dit_heights = {}
+        if not hasattr(self, "_active_dit_est_end_ms"):
+            self._active_dit_est_end_ms = {}
+        self._active_dit_ranks[dst_gpu] = self._active_dit_ranks.get(dst_gpu, 0) + 1
+        dit_heights_list = self._active_dit_heights.setdefault(dst_gpu, [])
+        dit_heights_list.append(dit_height)
         self._active_dit_gen[dst_gpu] = self._active_dit_gen.get(dst_gpu, 0) + 1
         prev_crit = self._active_dit_slo_critical.get(dst_gpu, 0)
         if dit_slo_intact:
-            if float(dit_slo_slack_ms) < 1500.0:
+            if eff_slack_ms < 1500.0:
                 self._active_dit_slo_critical[dst_gpu] = 2
             elif slo_critical:
                 self._active_dit_slo_critical[dst_gpu] = max(1, prev_crit)
@@ -1384,25 +1402,23 @@ class MorphServeClusterEngine:
         elif slo_critical:
             self._active_dit_slo_critical[dst_gpu] = max(1, prev_crit)
         prev_slack = self._active_dit_slack_budget_ms.get(dst_gpu)
-        self._active_dit_slack_budget_ms[dst_gpu] = float(dit_slo_slack_ms) if dit_slo_intact else None
-        if not hasattr(self, "_active_dit_est_end_ms"):
-            self._active_dit_est_end_ms = {}
+        self._active_dit_slack_budget_ms[dst_gpu] = eff_slack_ms if dit_slo_intact else None
         prev_end = self._active_dit_est_end_ms.get(dst_gpu)
         self._active_dit_est_end_ms[dst_gpu] = (
-            (time.perf_counter() * 1000.0 + float(est_dit_ms)) if float(est_dit_ms) > 0.0 else None
+            (time.perf_counter() * 1000.0 + eff_est_dit_ms) if eff_est_dit_ms > 0.0 else None
         )
-        if hasattr(self.router, "set_active_dit"):
-            self.router.set_active_dit(dst_gpu, int(turn.height), float(est_dit_ms))
         try:
+            if hasattr(self.router, "set_active_dit"):
+                self.router.set_active_dit(dst_gpu, dit_height, eff_est_dit_ms)
             dit_cmd: dict[str, Any] = {
                 "op": "EXEC_DIT", "ctx_id": dit_ctx_id, "prompt": turn.prompt, "height": turn.height, "width": turn.width,
                 "dit_steps": turn.dit_steps, "seed": 52 + turn_idx, "save_tmp_image_path": save_tmp,
                 "release_after_dit": ephemeral_gen_ctx and (not needs_return_ship),
             }
-            if float(est_dit_ms) > 0.0:
-                dit_cmd["est_dit_ms"] = round(float(est_dit_ms), 2)
+            if eff_est_dit_ms > 0.0:
+                dit_cmd["est_dit_ms"] = round(eff_est_dit_ms, 2)
             if dit_slo_intact:
-                dit_cmd.update(dit_slo_intact=True, dit_slo_slack_ms=round(max(0.0, float(dit_slo_slack_ms)), 2))
+                dit_cmd.update(dit_slo_intact=True, dit_slo_slack_ms=round(max(0.0, eff_slack_ms), 2))
             dit_res = await self._rpc(dst_gpu, dit_cmd)
             if ephemeral_gen_ctx and dit_res.get("status") != "ok":
                 try:
@@ -1411,13 +1427,17 @@ class MorphServeClusterEngine:
                     pass
             return dit_res
         finally:
-            self._active_dit_ranks[dst_gpu] -= 1
+            self._active_dit_ranks[dst_gpu] = max(0, self._active_dit_ranks.get(dst_gpu, 1) - 1)
+            try:
+                dit_heights_list.remove(dit_height)
+            except ValueError:
+                pass
             self._active_dit_gen[dst_gpu] = self._active_dit_gen.get(dst_gpu, 0) + 1
             self._active_dit_slo_critical[dst_gpu] = prev_crit
             self._active_dit_slack_budget_ms[dst_gpu] = prev_slack
             self._active_dit_est_end_ms[dst_gpu] = prev_end
             if hasattr(self.router, "set_active_dit"):
-                self.router.set_active_dit(dst_gpu, 0, 0.0)
+                self.router.set_active_dit(dst_gpu, max(dit_heights_list) if dit_heights_list else 0, 0.0)
 
     async def _retry_or_fail_oom(
         self,
@@ -1871,7 +1891,7 @@ class MorphServeClusterEngine:
                             if pre_held_dst_lock and dst_gpu == resident_gpu:
                                 turn_is_dual_local = True
                                 try:
-                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
+                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
                                     sl, in_now, crit = _compute_dit_slo_flags(
                                         dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
                                         guard_enabled=guard_on,
@@ -1916,7 +1936,7 @@ class MorphServeClusterEngine:
                                         ship_ms_list.append(float(ship.get("ship_ms", 0.0)))
                                         turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", ship.get("ship_ms", 0.0)))
                                         turn_q_ms += float(ship.get("queue_ms", 0.0))
-                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
+                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
                                         sl, in_now, crit = _compute_dit_slo_flags(
                                             dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
                                             guard_enabled=guard_on,
@@ -1937,7 +1957,7 @@ class MorphServeClusterEngine:
                                 )
                                 turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                 try:
-                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
+                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
                                     sl, in_now, crit = _compute_dit_slo_flags(
                                         dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
                                         guard_enabled=guard_on,
@@ -2061,7 +2081,7 @@ class MorphServeClusterEngine:
                                             ship_ms_list.append(float(steal_ship.get("ship_ms", 0.0)))
                                             turn_kv_xfer_ms += float(steal_ship.get("kv_transfer_ms", steal_ship.get("ship_ms", 0.0)))
                                             turn_q_ms += float(steal_ship.get("queue_ms", 0.0))
-                                            guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
+                                            guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
                                             sl, in_now, crit = _compute_dit_slo_flags(
                                                 dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
                                                 guard_enabled=guard_on,
@@ -2083,7 +2103,7 @@ class MorphServeClusterEngine:
                                         )
                                         turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                         try:
-                                            guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
+                                            guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
                                             sl, in_now, crit = _compute_dit_slo_flags(
                                                 dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
                                                 guard_enabled=guard_on,
@@ -2097,7 +2117,7 @@ class MorphServeClusterEngine:
                                             self._gpu_locks[dst_gpu].release()
                                 else:
                                     try:
-                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", True))
+                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
                                         sl, in_now, crit = _compute_dit_slo_flags(
                                             dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
                                             guard_enabled=guard_on,

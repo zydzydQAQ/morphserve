@@ -1648,6 +1648,7 @@ def test_internvlu_dit_slo_budget_preemption_guard(tmp_path: Path) -> None:
         use_tripool_vmm=False,
         use_expert_pager=False,
         preemption_mode="layer_chunk",
+        enable_dit_slo_preempt_guard=True,
     )
     ad = InternVLUCPTGAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, device=torch.device("cpu"))
     try:
@@ -5712,17 +5713,18 @@ def test_dit_slo_preempt_guard_toggle_on_bagel_and_internvlu(tmp_path: Path) -> 
     torch = pytest.importorskip("torch")
     from morphserve.models.internvl_u_adapter import InternVLUCPTGAdapter
 
-    # 1. BAGEL: guard ON (`morphserve` / `prism_tetriserve_wt_guard`) installs can_poll/can_admit gates;
-    #    guard OFF (`no_dit_slo_guard` / `prism_tetriserve_whole_turn`) disables latency guard while keeping
-    #    strict VMM quota safety gate intact when `_is_strict_vmm_quota_mode()` is True.
+    # 1. BAGEL: global default is guard OFF (`morphserve` / `no_dit_slo_guard` / `prism_tetriserve_whole_turn`);
+    #    explicit guard ON (`morphserve` with override / `prism_tetriserve_wt_guard`) installs can_poll/can_admit gates
+    #    while keeping strict VMM quota safety gate intact when `_is_strict_vmm_quota_mode()` is True.
     pipe_b, cache_cls = _build_bagel_stub(torch, num_layers=2, hidden=8)
-    for preset, expect_guard in (
-        ("morphserve", True),
-        ("no_dit_slo_guard", False),
-        ("prism_tetriserve_whole_turn", False),
-        ("prism_tetriserve_wt_guard", True),
+    for preset, extra_ov, expect_guard in (
+        ("morphserve", {}, False),
+        ("morphserve", {"enable_dit_slo_preempt_guard": True}, True),
+        ("no_dit_slo_guard", {}, False),
+        ("prism_tetriserve_whole_turn", {}, False),
+        ("prism_tetriserve_wt_guard", {}, True),
     ):
-        pol = EnginePolicyConfig.from_preset(preset, num_gpus=8, use_tripool_vmm=False, use_expert_pager=False)
+        pol = EnginePolicyConfig.from_preset(preset, num_gpus=8, use_tripool_vmm=False, use_expert_pager=False, **extra_ov)
         assert pol.enable_dit_slo_preempt_guard is expect_guard
         ad = BagelCPTGAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe_b, naive_cache_cls=cache_cls, device=torch.device("cpu"))
         try:
@@ -5759,9 +5761,10 @@ def test_dit_slo_preempt_guard_toggle_on_bagel_and_internvlu(tmp_path: Path) -> 
                 self.scheduler.step()
             return SimpleNamespace(images=[Image.new("RGB", (32, 32), color=(10, 20, 30))])
 
-    for iv_preset, expect_yields, expect_ids in (
-        ("morphserve", 0, []),
-        ("no_dit_slo_guard", 1, ["ar_low"]),
+    for iv_preset, iv_ov, expect_yields, expect_ids in (
+        ("morphserve", {"enable_dit_slo_preempt_guard": True}, 0, []),
+        ("morphserve", {}, 1, ["ar_low"]),
+        ("no_dit_slo_guard", {}, 1, ["ar_low"]),
     ):
         pipe_iv = SimpleNamespace(
             processor=SimpleNamespace(image_gen_processor=SimpleNamespace(merge_size=1, patch_size=1)),
@@ -5771,7 +5774,7 @@ def test_dit_slo_preempt_guard_toggle_on_bagel_and_internvlu(tmp_path: Path) -> 
             vae=None,
         )
         pol_iv = EnginePolicyConfig.from_preset(
-            iv_preset, num_gpus=1, model_family="internvl_u", use_tripool_vmm=False, use_expert_pager=False
+            iv_preset, num_gpus=1, model_family="internvl_u", use_tripool_vmm=False, use_expert_pager=False, **iv_ov
         )
         ad_iv = InternVLUCPTGAdapter(rank=0, policy=pol_iv, bench_root=tmp_path, pipeline=pipe_iv, device=torch.device("cpu"))
         try:
@@ -5801,7 +5804,9 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
     from morphserve.worker import ArDecodeTask
 
     pipe_b, cache_cls = _build_bagel_stub(torch, num_layers=4, hidden=8)
-    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, use_tripool_vmm=False, use_expert_pager=False)
+    pol = EnginePolicyConfig.from_preset(
+        "morphserve", num_gpus=8, use_tripool_vmm=False, use_expert_pager=False, enable_dit_slo_preempt_guard=True
+    )
     ad = BagelCPTGAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe_b, naive_cache_cls=cache_cls, device=torch.device("cpu"))
     try:
         ad.bind_runtime_resources()

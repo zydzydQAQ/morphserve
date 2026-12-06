@@ -1784,7 +1784,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
         dev_type, is_cuda = getattr(self.device, "type", "cuda"), self._is_cuda_device()
         strict_vmm_quota = self._is_strict_vmm_quota_mode()
-        dit_slo_guard_on = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", True))
+        dit_slo_guard_on = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False))
         dit_slo_intact = dit_slo_guard_on and bool(cmd.get("dit_slo_intact", False))
         dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0))) if dit_slo_intact else 0.0
         dit_start_ms = time.perf_counter() * 1000.0

@@ -148,6 +148,7 @@ class UnifiedPreemptiveScheduler:
         self._step_executor, self.on_oom_reclaim = step_executor, on_oom_reclaim
         self.on_dit_step_done = on_dit_step_done
         self._poll_has_live_ar: bool = False
+        self._last_finish_admitted: int = 0
 
         self._tpot_slo_ms, self._guard_ms, self._max_microbatch_cap = float(tpot_slo_ms), float(guard_ms), max(1, int(max_microbatch_cap))
         self.active_ar_tasks: deque[ArDecodeTask] = deque()
@@ -537,7 +538,7 @@ class UnifiedPreemptiveScheduler:
         served = self._run_ar_microbatch(batch)
         for task in batch:
             self._finalize_task_if_done(task)
-        self.admit_due_arrivals(time.perf_counter())
+        self._last_finish_admitted = self.admit_due_arrivals(time.perf_counter())
         if count_yield and served > 0:
             self.yield_count += 1
         return served
@@ -593,11 +594,14 @@ class UnifiedPreemptiveScheduler:
         return self._finish_batch([snap[int(due_idx[i])] for i in range(int(due_cnt.value))], count_yield=True)
 
     def _service_due_with_recheck(self, next_unit_ms: float) -> None:
+        self._last_finish_admitted = 0
         self.service_due_ar_tasks(force_all_urgent=False)
         if self.active_ar_tasks:
             recheck_now = time.perf_counter()
             min_slack_ms = min((t.next_deadline_s() - recheck_now) * 1000.0 for t in self.active_ar_tasks)
-            if min_slack_ms < 0.85 * self.tpot_slo_ms and self._should_yield_now(recheck_now, next_unit_ms=next_unit_ms):
+            if (self._last_finish_admitted > 0 or min_slack_ms < 0.85 * self.tpot_slo_ms) and self._should_yield_now(
+                recheck_now, next_unit_ms=next_unit_ms
+            ):
                 self.service_due_ar_tasks(force_all_urgent=False)
         self._mark_sync_checkpoint(time.perf_counter(), true_sync=True)
 
@@ -821,19 +825,36 @@ class PreemptionSession:
         has_live_ar = bool(existing_active)
         min_dl_s = min((t.next_deadline_s() for t in existing_active), default=0.0)
         ema_ar_ms = max(1.0, float(self.scheduler.ema_ar_step_ms))
-        tight_thresh_ms = min(ema_ar_ms + float(self.scheduler.guard_ms) + 28.0, 0.90 * float(self.scheduler.tpot_slo_ms))
+        guard_ms = float(self.scheduler.guard_ms)
+        last_b = getattr(self.scheduler, "_last_num_branches", None)
+        if self._draining:
+            ema_lay_ms = 0.0
+        elif last_b is not None and callable(getattr(self.scheduler, "_active_layer_ema_ms", None)):
+            ema_lay_ms = max(0.0, float(self.scheduler._active_layer_ema_ms(last_b)))
+        else:
+            ema_lay_ms = max(0.0, float(getattr(self.scheduler, "ema_layer_ms", 0.0)))
+        # Guard (3): require remaining active-AR slack to cover the next DiT layer, AR decode step,
+        # jitter guard, and light prefill (~12 ms) without capping at `0.90 * tpot_slo_ms` (which
+        # previously allowed mid-layer prefills during ~40 ms/L 1024^2 DiT to violate 101.4 ms TPOT).
+        post_decode_thresh_ms = ema_ar_ms + guard_ms + 12.0
+        tight_thresh_ms = post_decode_thresh_ms + ema_lay_ms
+
+        def _parse_budget_ms(m: dict[str, Any], default_ms: float) -> float:
+            raw_b = m.get("_slo_budget_ms", default_ms)
+            if raw_b in (None, "") or isinstance(raw_b, bool):
+                return default_ms
+            try:
+                parsed = float(raw_b)
+                return max(0.0, parsed) if math.isfinite(parsed) else default_ms
+            except (TypeError, ValueError):
+                return default_ms
 
         def _heavy_cap_ms(m: dict[str, Any]) -> float:
-            raw_b = m.get("_slo_budget_ms", 6000.0)
-            if raw_b in (None, "") or isinstance(raw_b, bool):
-                budget_ms = 6000.0
-            else:
-                try:
-                    parsed = float(raw_b)
-                    budget_ms = max(0.0, parsed) if math.isfinite(parsed) else 6000.0
-                except (TypeError, ValueError):
-                    budget_ms = 6000.0
-            return min(2500.0, 0.45 * budget_ms)
+            return min(2500.0, 0.45 * _parse_budget_ms(m, 6000.0))
+
+        def _light_cap_ms(m: dict[str, Any]) -> float:
+            budget_ms = _parse_budget_ms(m, 1500.0)
+            return min(1500.0, max(100.0, 0.45 * budget_ms)) if budget_ms > 0.0 else 1500.0
 
         def _heavy_defer_since(m: dict[str, Any]) -> float | None:
             ts = m.get("_heavy_defer_since_s")
@@ -897,15 +918,27 @@ class PreemptionSession:
                 is_heavy = bool(self._is_heavy_cmd(ar_msg))
                 cur_now = (now_s + max(0.0, time.perf_counter() - poll_entry_s)) if tasks else now_s
                 if has_live_ar:
-                    tight_active_slack = bool(existing_active) and (((min_dl_s - cur_now) * 1000.0) < tight_thresh_ms)
+                    active_slack_ms = ((min_dl_s - cur_now) * 1000.0) if existing_active else float("inf")
+                    tight_active_slack = bool(existing_active) and (active_slack_ms < tight_thresh_ms)
                     heavy_since = _heavy_defer_since(ar_msg) if is_heavy else None
                     heavy_wait_ms = max(0.0, (cur_now - float(heavy_since)) * 1000.0) if heavy_since is not None else 0.0
                     heavy_wait_exceeded = is_heavy and (heavy_since is not None) and (heavy_wait_ms >= _heavy_cap_ms(ar_msg))
+                    light_since = self._deferred_since_s.get(id(ar_msg)) if not is_heavy else None
+                    light_wait_ms = max(0.0, (cur_now - float(light_since)) * 1000.0) if light_since is not None else 0.0
+                    # Bounded starvation escape for light ARs deferred under heavy layers (e.g. 1024^2):
+                    # only trigger at post-decode fresh slack so active AR never absorbs a prefill right before decode.
+                    post_decode_slack = (not existing_active) or (active_slack_ms >= post_decode_thresh_ms)
+                    light_wait_exceeded = (
+                        (not is_heavy)
+                        and (light_since is not None)
+                        and (light_wait_ms >= _light_cap_ms(ar_msg))
+                        and post_decode_slack
+                    )
                     defer_heavy = is_heavy and (bool(tasks) or (not heavy_wait_exceeded))
                     if (
                         defer_heavy
                         or admitted_heavy
-                        or (tight_active_slack and not heavy_wait_exceeded)
+                        or (tight_active_slack and not heavy_wait_exceeded and not light_wait_exceeded)
                         or admitted_while_active >= 1
                         or (bool(aged_heavy_ids) and not is_heavy)
                     ):

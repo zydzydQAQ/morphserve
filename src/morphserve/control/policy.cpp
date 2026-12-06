@@ -384,7 +384,7 @@ PolicyConfig PolicyConfig::from_preset(
         cfg.enable_speculative_loopback = false;  // Gate 2B empirically proved speculative loopback is net-negative under load (-2.2 pp Turn SLO).
         cfg.enable_soft_role_affinity = false;
         cfg.enable_graceful_admission_control = false;
-        cfg.enable_dit_slo_preempt_guard = (policy_name != "no_dit_slo_guard");
+        cfg.enable_dit_slo_preempt_guard = false;
         cfg.preemption_mode = (fam == "internvl_u" && is_ivlu_capped) ? "step_preemptive" : "layer_chunk";
         cfg.cost_model_mode = "atlas_3d";
         cfg.gpu_queue_mode = "memory_slack";
@@ -441,7 +441,7 @@ PolicyConfig PolicyConfig::from_preset(
             (policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_wt_guard" ||
              policy_name == "prism_tetriserve_cow");
         cfg.preemption_mode = is_whole_turn ? "step_preemptive_whole_turn" : "step_preemptive";
-        cfg.enable_dit_slo_preempt_guard = (policy_name != "prism_tetriserve_whole_turn");
+        cfg.enable_dit_slo_preempt_guard = (policy_name == "prism_tetriserve_wt_guard");
         if (policy_name == "prism_tetriserve_cow") {
             cfg.use_module3_cow_loopback = (fam != "internvl_u");
         }

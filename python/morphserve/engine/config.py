@@ -128,7 +128,7 @@ class EnginePolicyConfig:
     enable_speculative_loopback: bool = False
     enable_soft_role_affinity: bool = False
     enable_graceful_admission_control: bool = False
-    enable_dit_slo_preempt_guard: bool = True
+    enable_dit_slo_preempt_guard: bool = False
     preemption_mode: str = "layer_chunk"  # "non_preemptive" | "step_preemptive" | "step_preemptive_whole_turn" | "layer_chunk"
     cost_model_mode: str = "atlas_3d"  # "atlas_3d" | "pipeline_analytical" | "legacy_analytical"
     gpu_queue_mode: str = "memory_slack"  # "memory_slack" | "fcfs"

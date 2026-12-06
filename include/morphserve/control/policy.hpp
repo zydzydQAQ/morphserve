@@ -74,7 +74,7 @@ struct PolicyConfig {
     bool enable_speculative_loopback = false;
     bool enable_soft_role_affinity = false;
     bool enable_graceful_admission_control = false;
-    bool enable_dit_slo_preempt_guard = true;
+    bool enable_dit_slo_preempt_guard = false;
     std::string preemption_mode = "layer_chunk";
     std::string cost_model_mode = "atlas_3d";  // "atlas_3d" | "pipeline_analytical" | "legacy_analytical"
     std::string gpu_queue_mode = "memory_slack";  // "memory_slack" | "fcfs"

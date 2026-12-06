@@ -142,7 +142,8 @@ public:
         int max_preemptions_per_gpu = 4,
         const std::string& architecture = "tight_mot",
         const std::map<int, double>& feasible_queue_wait_ms = {},
-        const std::map<int, int>& active_dit_slo_critical = {});
+        const std::map<int, int>& active_dit_slo_critical = {},
+        const std::map<int, int>& active_dit_height = {});
 
     int select_static_gen_gpu(
         const std::string& routing_mode,

@@ -482,7 +482,8 @@ int DualPathMorphRouter::select_initial_gpu(
     int max_preemptions_per_gpu,
     const std::string& architecture,
     const std::map<int, double>& feasible_queue_wait_ms,
-    const std::map<int, int>& active_dit_slo_critical) {
+    const std::map<int, int>& active_dit_slo_critical,
+    const std::map<int, int>& active_dit_height) {
     std::lock_guard<std::mutex> lock(mu_);
     const auto& w_map = ext_workers ? *ext_workers : worker_states_;
     const int n = std::max(1, num_gpus);
@@ -497,6 +498,10 @@ int DualPathMorphRouter::select_initial_gpu(
     auto dit_cnt = [&](int g) { return map_get(active_dit_ranks, g, 0); };
     auto pre_cnt = [&](int g) { return map_get(active_preemptions, g, 0); };
     auto dit_crit = [&](int g) { return std::clamp(map_get(active_dit_slo_critical, g, 0), 0, 2); };
+    auto dit_preempt_tier = [&](int g) {
+        if (dit_cnt(g) <= 0) return 0;
+        return (map_get(active_dit_height, g, 0) >= 1024) ? 2 : 1;
+    };
     auto eff_queue_ms = [&](int g) {
         const double raw_q = w_map.at(g).queue_wait_ms;
         if (auto fit = feasible_queue_wait_ms.find(g); fit != feasible_queue_wait_ms.end()) {
@@ -573,7 +578,7 @@ int DualPathMorphRouter::select_initial_gpu(
                         return std::make_tuple(
                             crit,
                             ld,
-                            dit_cnt(g) > 0 ? 1 : 0,
+                            dit_preempt_tier(g),
                             dit_crit(g),
                             is_ar_only ? ar_alpha_tier(g) : 0,
                             q_tie,

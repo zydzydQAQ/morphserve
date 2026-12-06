@@ -351,6 +351,29 @@ SessionTurnCounts evaluate_session_turn_counts(
     return c;
 }
 
+double compute_arrival_cv(std::vector<double> arrivals) {
+    if (arrivals.size() < 3) return 0.0;
+    std::sort(arrivals.begin(), arrivals.end());
+    const size_t n_gaps = arrivals.size() - 1;
+    std::vector<double> gaps;
+    gaps.reserve(n_gaps);
+    double sum = 0.0;
+    for (size_t i = 1; i < arrivals.size(); ++i) {
+        const double g = std::max(0.0, arrivals[i] - arrivals[i - 1]);
+        gaps.push_back(g);
+        sum += g;
+    }
+    const double mean = sum / static_cast<double>(n_gaps);
+    if (mean <= 1e-12) return 0.0;
+    double sq_diff_sum = 0.0;
+    for (double g : gaps) {
+        const double d = g - mean;
+        sq_diff_sum += d * d;
+    }
+    const double sample_var = sq_diff_sum / static_cast<double>(n_gaps - 1);
+    return std::sqrt(std::max(0.0, sample_var)) / mean;
+}
+
 nlohmann::json failure_aware_quantile(const std::vector<double>& survivors, size_t total_units, double q_pct) {
     if (total_units == 0 || survivors.empty()) return nullptr;
     const double surv_frac = static_cast<double>(survivors.size()) / static_cast<double>(total_units);
@@ -731,6 +754,15 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
     const double actual_arrival_qps = (n_outcomes == 0) ? 0.0 : (static_cast<double>(n_outcomes) / eff_full_s);
     const double actual_steady_arrival_qps = (steady_sessions_cnt == 0) ? 0.0 : (static_cast<double>(steady_sessions_cnt) / eff_steady_s);
 
+    std::vector<double> all_arrivals;
+    all_arrivals.reserve(n_outcomes);
+    for (const auto& o : parsed_outcomes) all_arrivals.push_back(o.arrival_offset_s);
+    std::vector<double> steady_arrivals;
+    steady_arrivals.reserve(core_indices.size());
+    for (size_t idx : core_indices) steady_arrivals.push_back(parsed_outcomes[idx].arrival_offset_s);
+    const double actual_arrival_cv = compute_arrival_cv(std::move(all_arrivals));
+    const double steady_arrival_cv = compute_arrival_cv(std::move(steady_arrivals));
+
     size_t ok_cnt = 0, oom_cnt = 0, err_cnt = 0, joint_cnt = 0;
     size_t total_planned_turns = 0, total_completed_turns = 0, total_turn_joint_ok = 0;
     int path_a_ships = 0, path_b_morphs = 0, path_b_weight_morphs = 0, path_b_local_hot = 0;
@@ -1060,6 +1092,8 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
         {"offered_qps", round_3(offered_qps)},
         {"actual_arrival_qps", round_4(actual_arrival_qps)},
         {"actual_steady_arrival_qps", round_4(actual_steady_arrival_qps)},
+        {"actual_arrival_cv", round_4(actual_arrival_cv)},
+        {"steady_arrival_cv", round_4(steady_arrival_cv)},
         {"wall_seconds", round_2(wall_s)},
         {"total_sessions", n_outcomes},
         {"completed_sessions", ok_cnt},

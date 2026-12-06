@@ -43,7 +43,7 @@ from morphserve.engine.config import (
     build_ablation_configs,
     is_valid_policy_name,
 )
-from morphserve.engine.workload import build_time_window_suite, hamilton_apportion
+from morphserve.engine.workload import build_time_window_suite, compute_arrival_cv, hamilton_apportion
 
 DEFAULT_MAIN_SESSIONS = 96
 DEFAULT_ABLATION_SESSIONS = 80
@@ -131,8 +131,10 @@ def _v2_time_window_policy_overrides(
     think_dist: str = "lognormal",
     think_median_s: float = 6.0,
     think_sigma: float = 0.75,
+    slo_scale_k: float | None = None,
+    dit_slo_scale_k: float | None = None,
 ) -> dict[str, Any]:
-    return {
+    ov: dict[str, Any] = {
         "inter_turn_think_s_range": think_range,
         "think_time_dist": think_dist,
         "think_time_median_s": float(think_median_s),
@@ -143,6 +145,11 @@ def _v2_time_window_policy_overrides(
         "steady_window_s": float(steady_s),
         "cooldown_s": float(cooldown_s),
     }
+    if slo_scale_k is not None:
+        ov["slo_scale_k"] = float(slo_scale_k)
+    if dit_slo_scale_k is not None:
+        ov["dit_slo_scale_k"] = float(dit_slo_scale_k)
+    return ov
 
 
 def _policy_with_optional_bagel_quota(
@@ -166,13 +173,29 @@ def _load_dual_traces(bench_root: Path) -> tuple[list[float], list[float]]:
 
 
 def _window_run_opts(suite: WorkloadSuite, **extra: Any) -> RunWindowOptions:
+    filtered = {k: v for k, v in extra.items() if v is not None}
     return RunWindowOptions(
         steady_window_mode="time",
         warmup_window_s=float(suite.warmup_s),
         steady_window_s=effective_steady_window_s(suite),
         cooldown_s=float(suite.cooldown_s),
-        **extra,
+        **filtered,
     )
+
+
+def _attach_arrival_cv_telemetry(compact: dict[str, Any], suite: WorkloadSuite) -> None:
+    """Populate `actual_arrival_cv` and `steady_arrival_cv` from suite offsets if absent from `ClusterRunReport`."""
+    all_offsets = [float(s.arrival_offset_s) for s in suite.sessions]
+    if compact.get("actual_arrival_cv") is None:
+        compact["actual_arrival_cv"] = round(compute_arrival_cv(all_offsets), 4)
+    if compact.get("steady_arrival_cv") is None:
+        ws_s = max(0.0, float(compact.get("steady_window_start_s", suite.warmup_s)))
+        we_s = float(compact.get("steady_window_end_s", ws_s + effective_steady_window_s(suite)))
+        if we_s > ws_s + 1e-6:
+            steady_offsets = [t for t in all_offsets if (ws_s - 1e-9) <= t <= (we_s + 1e-9)]
+        else:
+            steady_offsets = list(all_offsets)
+        compact["steady_arrival_cv"] = round(compute_arrival_cv(steady_offsets), 4)
 
 
 def _attach_quota_verification(
@@ -197,6 +220,8 @@ def _run_qps_sweep_policies(
     gpu_memory_quota_mib: float | None,
     tmp_prefix: str,
     log_tag: str,
+    slo_scale_k: float | None = None,
+    dit_slo_scale_k: float | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
     for preset in policies:
@@ -204,7 +229,13 @@ def _run_qps_sweep_policies(
             preset, num_gpus=num_gpus, base_ov=base_ov, gpu_memory_quota_mib=gpu_memory_quota_mib
         )
         specs = [
-            SuiteRunSpec(suite=suites_by_qps[float(q)], target_qps=float(q), run_options=_window_run_opts(suites_by_qps[float(q)]))
+            SuiteRunSpec(
+                suite=suites_by_qps[float(q)],
+                target_qps=float(q),
+                run_options=_window_run_opts(
+                    suites_by_qps[float(q)], slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k
+                ),
+            )
             for q in qps_points
         ]
 
@@ -213,10 +244,12 @@ def _run_qps_sweep_policies(
             _p: str = preset, _pol: EnginePolicyConfig = policy, _qb: dict[str, float] | None = q_budget,
         ) -> None:
             _attach_quota_verification(compact, _pol, gpu_memory_quota_mib, _qb)
+            _attach_arrival_cv_telemetry(compact, spec.suite)
             errs = compact.get("error_samples") or ()
             print(
                 f"[{log_tag}] policy={_p} n={len(spec.suite.sessions)} qps={spec.target_qps} "
-                f"actual_qps={rep.actual_steady_arrival_qps:.3f} turn_slo={rep.steady_turn_slo_attainment_pct}% "
+                f"actual_qps={rep.actual_steady_arrival_qps:.3f} arr_cv={float(compact.get('actual_arrival_cv', 0.0)):.3f} "
+                f"steady_cv={float(compact.get('steady_arrival_cv', 0.0)):.3f} turn_slo={rep.steady_turn_slo_attainment_pct}% "
                 f"turn_gp={rep.steady_turn_slo_goodput_rps:.3f} sess_slo={rep.joint_slo_attainment_pct}% "
                 f"steady_surv={rep.steady_state_survival_pct}% active_jct_p95={rep.active_jct_p95_ms}ms "
                 f"ar_tpot_p95={rep.ar_tpot_p95_ms}ms dit_p95={rep.dit_turn_p95_ms}ms "
@@ -266,6 +299,11 @@ def run_suite_a_qps_and_ablations(
     gpu_memory_quota_mib: float | None = None,
     skip_ablations: bool = False,
     ablations_only: bool = False,
+    arrival_pattern: str = "dual_trace",
+    arrival_cv: float | None = None,
+    arrival_seed: int = 2026,
+    slo_scale_k: float | None = None,
+    dit_slo_scale_k: float | None = None,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -273,18 +311,22 @@ def run_suite_a_qps_and_ablations(
     """Suite A (1x8 GPUs): Interleaved-Bench v2 240s time-windowed QPS sweep + LOO M1-M4 ablations & refs."""
     output_dir.mkdir(parents=True, exist_ok=True)
     raw_main = load_main_mix_suite(bench_root)
-    burst_deltas, gentd_deltas = _load_dual_traces(bench_root)
+    burst_deltas, gentd_deltas = _load_dual_traces(bench_root) if arrival_pattern == "dual_trace" else (None, None)
 
     def _build_q(q: float) -> WorkloadSuite:
         return build_time_window_suite(
             raw_main, float(q), burst_deltas, gentd_deltas,
             arrival_duration_s=arrival_duration_s, min_sessions=min_sessions, min_steady_sessions=min_steady_sessions,
             max_sessions=max_sessions, warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s,
+            arrival_pattern=arrival_pattern, arrival_cv=arrival_cv, arrival_seed=arrival_seed,
         )
 
     suites_by_qps = {float(q): _build_q(float(q)) for q in qps_points}
     ablation_suite = suites_by_qps.get(float(ablation_qps)) or _build_q(float(ablation_qps))
-    v2_ov = _v2_time_window_policy_overrides(warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s)
+    v2_ov = _v2_time_window_policy_overrides(
+        warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s,
+        slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
+    )
     runner = BenchmarkRunner(
         model_dir=model_dir, bench_root=bench_root, tmp_root_base=local_tmp_base(),
         engine_factory=engine_factory, fleet_factory=fleet_factory,
@@ -294,14 +336,16 @@ def run_suite_a_qps_and_ablations(
         qps_sweep_results = _run_qps_sweep_policies(
             runner, suites_by_qps, qps_points, policies, num_gpus=num_gpus, base_ov=v2_ov,
             gpu_memory_quota_mib=gpu_memory_quota_mib, tmp_prefix="ms_m23a", log_tag="M2.3-QPS-v2",
+            slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
         )
 
     ablation_results: list[dict[str, Any]] = []
     if (not skip_ablations) or ablations_only:
         ab_ov = _v2_time_window_policy_overrides(
-            warmup_s=float(ablation_suite.warmup_s), steady_s=effective_steady_window_s(ablation_suite), cooldown_s=float(ablation_suite.cooldown_s)
+            warmup_s=float(ablation_suite.warmup_s), steady_s=effective_steady_window_s(ablation_suite),
+            cooldown_s=float(ablation_suite.cooldown_s), slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
         )
-        ab_run_opts = _window_run_opts(ablation_suite)
+        ab_run_opts = _window_run_opts(ablation_suite, slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k)
         ab_specs: list[tuple[str, EnginePolicyConfig]] = list(build_ablation_configs(num_gpus=num_gpus, **ab_ov))
         seen = {name for name, _ in ab_specs}
         for ref_preset in SINGLE_POINT_REFERENCE_POLICIES:
@@ -322,6 +366,7 @@ def run_suite_a_qps_and_ablations(
         for ab_name, ab_cfg in ab_specs:
             def _log_ab(spec: SuiteRunSpec, rep: Any, compact: dict[str, Any], _n: str = ab_name, _c: EnginePolicyConfig = ab_cfg) -> None:
                 _attach_quota_verification(compact, _c, gpu_memory_quota_mib)
+                _attach_arrival_cv_telemetry(compact, spec.suite)
                 errs = compact.get("error_samples") or ()
                 print(
                     f"[M2.3-ABLATION-v2] {_n} n={len(spec.suite.sessions)} qps={ablation_qps} "
@@ -352,6 +397,11 @@ def run_suite_a_qps_and_ablations(
         "steady_s": float(steady_s), "cooldown_s": float(cooldown_s),
         "min_sessions": int(min_sessions), "min_steady_sessions": int(min_steady_sessions), "max_sessions_cap": max_sessions,
         "gpu_memory_quota_mib": None if gpu_memory_quota_mib is None else float(gpu_memory_quota_mib),
+        "arrival_pattern": str(arrival_pattern),
+        "arrival_cv": None if arrival_cv is None else float(arrival_cv),
+        "arrival_seed": int(arrival_seed),
+        "slo_scale_k": None if slo_scale_k is None else float(slo_scale_k),
+        "dit_slo_scale_k": None if dit_slo_scale_k is None else float(dit_slo_scale_k),
         "sessions_by_qps": {str(q): len(suites_by_qps[float(q)].sessions) for q in qps_points},
         "ablation_sessions_per_point": len(ablation_suite.sessions),
         "ablation_design": "leave_one_out_vs_full_morphserve",
@@ -385,6 +435,11 @@ def run_suite_a_lowqps_and_cdf(
     policies: tuple[str, ...] = MAIN_QPS_POLICIES,
     gpu_memory_quota_mib: float | None = None,
     merge_suite_a_report: Path | None = None,
+    arrival_pattern: str = "dual_trace",
+    arrival_cv: float | None = None,
+    arrival_seed: int = 2026,
+    slo_scale_k: float | None = None,
+    dit_slo_scale_k: float | None = None,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -392,7 +447,7 @@ def run_suite_a_lowqps_and_cdf(
     """Suite A Low-to-Knee QPS Sweep (`0.05..0.80` RPS) via time-windowed `build_time_window_suite`."""
     output_dir.mkdir(parents=True, exist_ok=True)
     raw_main = load_main_mix_suite(bench_root)
-    burst_deltas, gentd_deltas = _load_dual_traces(bench_root)
+    burst_deltas, gentd_deltas = _load_dual_traces(bench_root) if arrival_pattern == "dual_trace" else (None, None)
     suites_by_qps = {
         float(q): build_time_window_suite(
             raw_main, float(q), burst_deltas, gentd_deltas,
@@ -400,6 +455,7 @@ def run_suite_a_lowqps_and_cdf(
             min_sessions=int(min_sessions) if float(q) <= 0.15 else min(int(min_sessions), 40),
             min_steady_sessions=min_steady_sessions, max_sessions=max_sessions,
             warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s,
+            arrival_pattern=arrival_pattern, arrival_cv=arrival_cv, arrival_seed=arrival_seed,
         )
         for q in qps_points
     }
@@ -409,8 +465,12 @@ def run_suite_a_lowqps_and_cdf(
     )
     qps_sweep_results = _run_qps_sweep_policies(
         runner, suites_by_qps, qps_points, policies, num_gpus=num_gpus,
-        base_ov=_v2_time_window_policy_overrides(warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s),
+        base_ov=_v2_time_window_policy_overrides(
+            warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s,
+            slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
+        ),
         gpu_memory_quota_mib=gpu_memory_quota_mib, tmp_prefix="ms_m23low", log_tag="M2.3-LOWQPS-v2",
+        slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
     )
 
     combined = list(qps_sweep_results)
@@ -427,6 +487,11 @@ def run_suite_a_lowqps_and_cdf(
         "num_gpus": num_gpus, "steady_window_mode": "time",
         "arrival_duration_s": float(arrival_duration_s), "warmup_s": float(warmup_s),
         "steady_s": float(steady_s), "cooldown_s": float(cooldown_s), "min_sessions": int(min_sessions),
+        "arrival_pattern": str(arrival_pattern),
+        "arrival_cv": None if arrival_cv is None else float(arrival_cv),
+        "arrival_seed": int(arrival_seed),
+        "slo_scale_k": None if slo_scale_k is None else float(slo_scale_k),
+        "dit_slo_scale_k": None if dit_slo_scale_k is None else float(dit_slo_scale_k),
         "sessions_by_qps": {str(q): len(suites_by_qps[float(q)].sessions) for q in qps_points},
         "qps_points": [float(q) for q in qps_points],
         "sustainable_qps_summary": compute_sustainable_qps_summary(combined),
@@ -453,17 +518,23 @@ def run_think_time_sweep(
     max_sessions: int | None = None,
     policies: tuple[str, ...] = DEFAULT_THINK_TIME_POLICIES,
     gpu_memory_quota_mib: float | None = None,
+    arrival_pattern: str = "dual_trace",
+    arrival_cv: float | None = None,
+    arrival_seed: int = 2026,
+    slo_scale_k: float | None = None,
+    dit_slo_scale_k: float | None = None,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
 ) -> dict[str, Any]:
     """Fixed knee-QPS sweep of constant inter-turn think times verifying KV residency & swap scaling."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    burst_deltas, gentd_deltas = _load_dual_traces(bench_root)
+    burst_deltas, gentd_deltas = _load_dual_traces(bench_root) if arrival_pattern == "dual_trace" else (None, None)
     window_suite = build_time_window_suite(
         load_main_mix_suite(bench_root), float(offered_qps), burst_deltas, gentd_deltas,
         arrival_duration_s=arrival_duration_s, min_sessions=min_sessions, min_steady_sessions=min_steady_sessions,
         max_sessions=max_sessions, warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s,
+        arrival_pattern=arrival_pattern, arrival_cv=arrival_cv, arrival_seed=arrival_seed,
     )
     eff_steady_s = effective_steady_window_s(window_suite)
     runner = BenchmarkRunner(
@@ -477,6 +548,7 @@ def run_think_time_sweep(
         init_ov = _v2_time_window_policy_overrides(
             warmup_s=float(window_suite.warmup_s), steady_s=eff_steady_s, cooldown_s=float(window_suite.cooldown_s),
             think_range=(0.0, 0.0), think_dist="constant", think_median_s=0.0, think_sigma=0.0,
+            slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
         )
         policy, _ = _policy_with_optional_bagel_quota(preset, num_gpus=num_gpus, base_ov=init_ov, gpu_memory_quota_mib=gpu_memory_quota_mib)
         specs = [
@@ -485,6 +557,7 @@ def run_think_time_sweep(
                 run_options=_window_run_opts(
                     window_suite, inter_turn_think_s_range=(max(0.0, float(t)), max(0.0, float(t))),
                     think_time_dist="constant", think_time_median_s=max(0.0, float(t)), think_time_sigma=0.0,
+                    slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
                 ),
                 extra_fields={"think_time_s": max(0.0, float(t))},
             )
@@ -558,6 +631,11 @@ def run_suite_b_skews_and_parity(
     min_steady_sessions: int = 0,
     gpu_memory_quota_mib: float | None = None,
     skip_accuracy: bool = False,
+    arrival_pattern: str = "dual_trace",
+    arrival_cv: float | None = None,
+    arrival_seed: int = 2026,
+    slo_scale_k: float | None = None,
+    dit_slo_scale_k: float | None = None,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
@@ -574,7 +652,9 @@ def run_suite_b_skews_and_parity(
     # Part 1: Continuous 360s Online Modality Phase-Shift
     phase_suite = _load_or_build_phase_shift_suite(bench_root, burst_deltas, gentd_deltas, target_qps=phase_shift_qps, phase_duration_s=120.0)
     phase_ov = _v2_time_window_policy_overrides(
-        warmup_s=float(phase_suite.warmup_s), steady_s=float(phase_suite.steady_s), cooldown_s=float(getattr(phase_suite, "cooldown_s", 0.0))
+        warmup_s=float(phase_suite.warmup_s), steady_s=float(phase_suite.steady_s),
+        cooldown_s=float(getattr(phase_suite, "cooldown_s", 0.0)),
+        slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
     )
     phase_shift_results: list[dict[str, Any]] = []
     for preset in phase_shift_policies:
@@ -605,18 +685,29 @@ def run_suite_b_skews_and_parity(
             (
                 tag,
                 build_time_window_suite(
-                    WorkloadSuite.load_json(bench_root / rel), float(skew_qps), burst_deltas, gentd_deltas,
+                    WorkloadSuite.load_json(bench_root / rel), float(skew_qps),
+                    burst_deltas if arrival_pattern == "dual_trace" else None,
+                    gentd_deltas if arrival_pattern == "dual_trace" else None,
                     arrival_duration_s=arrival_duration_s, min_sessions=min_sessions, min_steady_sessions=min_steady_sessions,
                     max_sessions=skew_sessions if skew_sessions > 0 else None, warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s,
+                    arrival_pattern=arrival_pattern, arrival_cv=arrival_cv, arrival_seed=arrival_seed,
                 ),
             )
             for tag, rel in (("ar80_dit20", "suites/skew_ar80_dit20.json"), ("ar50_dit50", "suites/skew_ar50_dit50.json"), ("ar20_dit80", "suites/skew_ar20_dit80.json"))
         ]
-        sk_ov = _v2_time_window_policy_overrides(warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s)
+        sk_ov = _v2_time_window_policy_overrides(
+            warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s,
+            slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k,
+        )
         for preset in policies:
             policy, _ = _policy_with_optional_bagel_quota(preset, num_gpus=num_gpus, base_ov=sk_ov, gpu_memory_quota_mib=gpu_memory_quota_mib)
             sk_specs = [
-                SuiteRunSpec(suite=sk_s, target_qps=float(skew_qps), run_options=_window_run_opts(sk_s), extra_fields={"skew_tag": tag})
+                SuiteRunSpec(
+                    suite=sk_s,
+                    target_qps=float(skew_qps),
+                    run_options=_window_run_opts(sk_s, slo_scale_k=slo_scale_k, dit_slo_scale_k=dit_slo_scale_k),
+                    extra_fields={"skew_tag": tag},
+                )
                 for tag, sk_s in skew_suites
             ]
 
@@ -805,11 +896,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skew-sessions", type=int, default=None)
     parser.add_argument("--merge-suite-a-report", type=Path, default=None)
     parser.add_argument("--allow-eval-download", action="store_true")
+    parser.add_argument(
+        "--arrival-pattern",
+        choices=("dual_trace", "gamma"),
+        default="dual_trace",
+        help="Arrival schedule generator: 'dual_trace' (BurstGPT+GenTD26 default) or 'gamma' (synthetic Gamma(CV)).",
+    )
+    parser.add_argument("--arrival-cv", type=float, default=None, help="Target inter-arrival CV for --arrival-pattern gamma.")
+    parser.add_argument("--arrival-seed", type=int, default=2026, help="PRNG seed for --arrival-pattern gamma.")
+    parser.add_argument("--slo-scale-k", type=float, default=None, help="AR SLO scale multiplier k_ar (TTFT/TPOT).")
+    parser.add_argument("--dit-slo-scale-k", type=float, default=None, help="DiT SLO scale multiplier k_dit (512/1024).")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.arrival_cv is not None and float(args.arrival_cv) < 0.0:
+        raise ValueError(f"--arrival-cv must be >= 0.0, got {args.arrival_cv}")
     parsed_qps = tuple(parse_csv_floats(args.qps_points))
     parsed_policies = tuple(parse_csv_strings(args.policies))
     invalid = [p for p in parsed_policies if not is_valid_policy_name(p)]
@@ -820,6 +923,8 @@ def main(argv: list[str] | None = None) -> int:
         arrival_duration_s=args.arrival_duration_s, warmup_s=args.warmup_s, steady_s=args.steady_s,
         cooldown_s=args.cooldown_s, min_sessions=args.min_sessions, min_steady_sessions=args.min_steady_sessions,
         gpu_memory_quota_mib=args.gpu_memory_quota_mib,
+        arrival_pattern=args.arrival_pattern, arrival_cv=args.arrival_cv, arrival_seed=args.arrival_seed,
+        slo_scale_k=args.slo_scale_k, dit_slo_scale_k=args.dit_slo_scale_k,
     )
     if args.mode == "suite_a":
         rep = run_suite_a_qps_and_ablations(

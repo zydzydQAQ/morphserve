@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 import json
 import math
 from pathlib import Path
+import random
 from typing import Any
 
 
@@ -304,6 +305,81 @@ def assign_dual_trace_arrivals(
     return sessions
 
 
+def compute_arrival_cv(offsets: Sequence[float]) -> float:
+    """Compute empirical coefficient of variation (sample std / mean) of sorted inter-arrival gaps."""
+    if len(offsets) < 3:
+        return 0.0
+    ordered = sorted(float(x) for x in offsets)
+    gaps = [max(0.0, ordered[i] - ordered[i - 1]) for i in range(1, len(ordered))]
+    n_gaps = len(gaps)
+    if n_gaps < 2:
+        return 0.0
+    mean_gap = sum(gaps) / float(n_gaps)
+    if mean_gap <= 1e-12:
+        return 0.0
+    sample_var = sum((g - mean_gap) ** 2 for g in gaps) / float(n_gaps - 1)
+    return math.sqrt(max(0.0, sample_var)) / mean_gap
+
+
+def generate_gamma_arrivals(
+    target_qps: float,
+    count: int,
+    cv: float,
+    *,
+    seed: int = 2026,
+    target_span_s: float | None = None,
+) -> list[float]:
+    """Generate synthetic Gamma(CV) arrival offsets bypassing 30s block forcing and winsorizing.
+
+    - For `cv <= 0.0`: deterministic evenly-spaced offsets (`CV = 0.0`).
+    - For `cv > 0.0`: draws `count - 1` i.i.d. gaps from `Gamma(alpha=1/cv^2, beta=cv^2/target_qps)`.
+    - If `target_span_s` is given, scales all gaps by a single positive constant so `offsets[-1] == target_span_s`,
+      preserving the empirical inter-arrival CV identically (0.0% distortion).
+    """
+    n = int(count)
+    if n <= 0:
+        return []
+    if n == 1:
+        return [0.0]
+    eff_qps = max(float(target_qps), 1e-6)
+    eff_cv = float(cv)
+    if not math.isfinite(eff_cv) or eff_cv < 0.0:
+        raise ValueError(f"cv must be finite and >= 0.0, got {cv!r}")
+    if target_span_s is not None and float(target_span_s) <= 0.0:
+        return [0.0] * n
+    if eff_cv <= 0.0:
+        eff_span = float(target_span_s) if target_span_s is not None else (float(n - 1) / eff_qps)
+        step = eff_span / float(n - 1)
+        return [0.0] + [round(i * step, 6) for i in range(1, n - 1)] + [round(eff_span, 6)]
+
+    rng = random.Random(int(seed))
+    cv2 = eff_cv * eff_cv
+    alpha = 1.0 / cv2
+    beta = cv2 / eff_qps
+    gaps = [max(0.0, float(rng.gammavariate(alpha, beta))) for _ in range(n - 1)]
+    raw_sum = sum(gaps)
+    if target_span_s is not None:
+        eff_span = float(target_span_s)
+        if raw_sum <= 1e-12:
+            step = eff_span / float(n - 1)
+            return [0.0] + [round(i * step, 6) for i in range(1, n - 1)] + [round(eff_span, 6)]
+        scale = eff_span / raw_sum
+        acc = 0.0
+        offsets = [0.0]
+        for g in gaps:
+            acc += g * scale
+            offsets.append(round(min(acc, eff_span), 6))
+        offsets[-1] = round(eff_span, 6)
+        return offsets
+
+    acc = 0.0
+    offsets = [0.0]
+    for g in gaps:
+        acc += g
+        offsets.append(round(acc, 6))
+    return offsets
+
+
 def build_time_window_suite(
     base_suite: WorkloadSuite,
     target_qps: float,
@@ -317,8 +393,16 @@ def build_time_window_suite(
     warmup_s: float = 60.0,
     steady_s: float | None = None,
     cooldown_s: float | None = None,
+    arrival_pattern: str = "dual_trace",
+    arrival_cv: float | None = None,
+    arrival_seed: int = 2026,
 ) -> WorkloadSuite:
     """Build a fixed-duration time-window suite preserving quadrant proportions and exact arrival rate."""
+    if arrival_pattern not in ("dual_trace", "gamma"):
+        raise ValueError(f"unsupported arrival_pattern={arrival_pattern!r}; expected 'dual_trace' or 'gamma'")
+    eff_gamma_cv = 1.0 if arrival_cv is None else float(arrival_cv)
+    if arrival_pattern == "gamma" and (not math.isfinite(eff_gamma_cv) or eff_gamma_cv < 0.0):
+        raise ValueError(f"arrival_cv must be finite and >= 0.0 for arrival_pattern='gamma', got {arrival_cv!r}")
     eff_qps, eff_dur, eff_warmup = max(float(target_qps), 1e-4), max(0.0, float(arrival_duration_s)), max(0.0, float(warmup_s))
     if cooldown_s is not None:
         eff_cooldown = max(0.0, float(cooldown_s))
@@ -374,15 +458,26 @@ def build_time_window_suite(
             cloned = deepcopy(tmpl)
             cloned.session_id, cloned.arrival_offset_s = cand_id, 0.0
             expanded.append(cloned)
-        if burstgpt_deltas and gentd26_deltas:
+        if arrival_pattern == "gamma":
+            offsets = generate_gamma_arrivals(
+                eff_qps,
+                len(expanded),
+                eff_gamma_cv,
+                seed=int(arrival_seed),
+                target_span_s=target_span,
+            )
+            for idx_s, s_item in enumerate(expanded):
+                s_item.arrival_offset_s = offsets[idx_s]
+        elif burstgpt_deltas and gentd26_deltas:
             assign_dual_trace_arrivals(expanded, burstgpt_deltas, gentd26_deltas, target_qps=eff_qps, target_span_s=target_span, phase_spans=phase_spans)
         else:
             step = (target_span / float(len(expanded) - 1)) if len(expanded) > 1 else 0.0
             for idx_s, s_item in enumerate(expanded):
                 s_item.arrival_offset_s = round(idx_s * step, 4)
 
+    out_trace_source = f"gamma_cv{eff_gamma_cv:g}" if arrival_pattern == "gamma" else base_suite.trace_source
     return WorkloadSuite(
-        name=base_suite.name, trace_source=base_suite.trace_source, base_qps=eff_qps, sessions=expanded,
+        name=base_suite.name, trace_source=out_trace_source, base_qps=eff_qps, sessions=expanded,
         schema="morphserve.interleaved_bench.v2", warmup_s=eff_warmup, steady_s=round(eff_steady, 3),
         cooldown_s=round(eff_cooldown, 3),
         arrival_duration_s=round(target_span, 3) if target_span > 0.0 else float(arrival_duration_s),
@@ -396,6 +491,8 @@ __all__ = [
     "WorkloadSuite",
     "assign_dual_trace_arrivals",
     "build_time_window_suite",
+    "compute_arrival_cv",
+    "generate_gamma_arrivals",
     "hamilton_apportion",
     "scale_arrivals_to_qps",
 ]

@@ -32,7 +32,7 @@ void set_non_morphserve_baseline_defaults(PolicyConfig& cfg, int num_gpus, doubl
     cfg.enable_dit_slo_preempt_guard = false;
     cfg.preemption_mode = "non_preemptive";
     cfg.cost_model_mode = "legacy_analytical";
-    cfg.gpu_queue_mode = "memory_slack";
+    cfg.gpu_queue_mode = "fcfs";
     cfg.gpu_queue_max_aging_ms = 45000.0;
     cfg.gpu_queue_max_bypasses = 5;
     cfg.kv_eviction_mode = "swap";

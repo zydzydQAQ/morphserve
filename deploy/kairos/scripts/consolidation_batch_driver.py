@@ -368,6 +368,76 @@ def run_batch(batch_name: str, *, model_dir: Path, bench_root: Path, output_root
                     arrival_pattern="gamma", arrival_cv=cv, arrival_seed=2026,
                 )
                 summary["completed_cells"].append(tag)
+
+    elif batch_name == "r1_rate40_and_ps":
+        # Route-A Batch R1 (14 runs): 40 GB rate_scale paired Crossfade + FCFS Prism-WT across 6 QPS + 360s Phase-Shift
+        for q in (0.15, 0.20, 0.25, 0.40, 0.80, 1.10):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            for pol in PAIRED_2_POLICIES:
+                tag = f"rate40/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus, min_steady_sessions=80,
+                )
+                summary["completed_cells"].append(tag)
+        for pol in PAIRED_2_POLICIES:
+            tag = f"phase_shift_q080/{pol}"
+            _run_phase_shift_cell(
+                tag=tag, policy=pol, qps=0.80, model_dir=model_dir, bench_root=bench_root,
+                out_dir=output_root / tag, num_gpus=num_gpus,
+            )
+            summary["completed_cells"].append(tag)
+
+    elif batch_name == "r2_rate35_and_abl35":
+        # Route-A Batch R2 (14 runs): 35 GiB Fix-A2 Headroom-Gated Scoped-VAE + FCFS baselines + same-node 35 GiB ablations
+        quota_mib = 35.0 * 1024.0
+        for q, pols in (
+            (0.20, PAIRED_2_POLICIES),
+            (0.40, PAIRED_2_POLICIES),
+            (0.80, CORE_4_POLICIES),
+            (1.10, PAIRED_2_POLICIES),
+        ):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            for pol in pols:
+                tag = f"rate35/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus,
+                    gpu_memory_quota_mib=quota_mib, min_steady_sessions=80,
+                )
+                summary["completed_cells"].append(tag)
+        for ab_var in ("no_m1_tripool_vmm", "no_m1_scoped_vae", "no_m2_dual_path", "no_pacer_only", "no_numa_only"):
+            tag = f"abl35_q080/{ab_var}"
+            _run_single_ablation_variant(
+                variant_name=ab_var, model_dir=model_dir, bench_root=bench_root,
+                out_dir=output_root / tag, num_gpus=num_gpus, qps=0.80,
+                gpu_memory_quota_mib=quota_mib,
+            )
+            summary["completed_cells"].append(tag)
+
+    elif batch_name == "r3_slo_and_bursty":
+        # Route-A Batch R3 (18 runs): Fix-A3 slo_scale (5 pts x 2) + FCFS bursty_cv (4 CVs x 2)
+        for k_ar, k_dit in ((1.8, 2.0), (2.0, 2.5), (2.0, 3.0), (2.5, 3.5), (3.0, 4.0)):
+            k_tag = f"kar{k_ar:.1f}_kdit{k_dit:.1f}".replace(".", "p")
+            for pol in PAIRED_2_POLICIES:
+                tag = f"slo_scale_q040/{k_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=0.40, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus,
+                    min_steady_sessions=80, slo_scale_k=k_ar, dit_slo_scale_k=k_dit,
+                )
+                summary["completed_cells"].append(tag)
+        for cv, min_st in ((1.0, 80), (2.0, 80), (4.0, 120), (6.0, 120)):
+            cv_tag = f"cv{cv:.1f}".replace(".", "p")
+            for pol in PAIRED_2_POLICIES:
+                tag = f"bursty_cv_q025/{cv_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=0.25, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus,
+                    min_steady_sessions=min_st,
+                    arrival_pattern="gamma", arrival_cv=cv, arrival_seed=2026,
+                )
+                summary["completed_cells"].append(tag)
     else:
         raise ValueError(f"Unsupported batch '{batch_name}'")
 
@@ -380,7 +450,19 @@ def run_batch(batch_name: str, *, model_dir: Path, bench_root: Path, output_root
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="MorphServe Tier-1 Consolidation Batch Driver")
-    ap.add_argument("--batch", required=True, choices=("b1_rate40_and_ps", "b2_rate35_and_abl35", "b3_slo_scale", "b4_bursty_cv"))
+    ap.add_argument(
+        "--batch",
+        required=True,
+        choices=(
+            "b1_rate40_and_ps",
+            "b2_rate35_and_abl35",
+            "b3_slo_scale",
+            "b4_bursty_cv",
+            "r1_rate40_and_ps",
+            "r2_rate35_and_abl35",
+            "r3_slo_and_bursty",
+        ),
+    )
     ap.add_argument("--model-dir", type=Path, required=True)
     ap.add_argument("--bench-root", type=Path, required=True)
     ap.add_argument("--output-root", type=Path, required=True)

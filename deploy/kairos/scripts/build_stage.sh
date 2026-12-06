@@ -109,7 +109,7 @@ for top_doc in CMakeLists.txt README.md pyproject.toml; do
   fi
 done
 
-if [ -d "${SRC_DIR}/results" ]; then
+if [ "${MORPHSERVE_STAGE_RESULTS:-0}" = "1" ] && [ -d "${SRC_DIR}/results" ]; then
   rm -rf "${INSTALL_TMP}/results"
   mkdir -p "${INSTALL_TMP}/results"
   if command -v rsync >/dev/null 2>&1; then

@@ -157,16 +157,16 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_ms_1g.enable_speculative_loopback == false);
     MS_CHECK(p_ms_1g.enable_soft_role_affinity == false);
     MS_CHECK(p_mono.use_idle_kv_swap == false);
-    MS_CHECK(p_mono.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_mono.gpu_queue_mode == "fcfs");
     MS_CHECK(!p_mono.batch_invariant_decode && !p_mono.enable_work_stealing &&
              !p_mono.enable_speculative_loopback && !p_mono.enable_soft_role_affinity);
     MS_CHECK(p_mono_swap.use_idle_kv_swap == true);
-    MS_CHECK(p_mono_swap.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_mono_swap.gpu_queue_mode == "fcfs");
     MS_CHECK(!p_mono_swap.enable_work_stealing && !p_mono_swap.enable_speculative_loopback &&
              !p_mono_swap.enable_soft_role_affinity);
     MS_CHECK(p_mono_swap.routing_mode == p_mono.routing_mode && !p_mono_swap.use_tripool_vmm && !p_mono_swap.use_scoped_vae);
     MS_CHECK(p_prism.use_idle_kv_swap == true);
-    MS_CHECK(p_prism.gpu_queue_mode == "memory_slack");
+    MS_CHECK(p_prism.gpu_queue_mode == "fcfs");
     MS_CHECK(!p_prism.batch_invariant_decode && !p_prism.enable_work_stealing &&
              !p_prism.enable_speculative_loopback && !p_prism.enable_soft_role_affinity);
     MS_CHECK(std::abs(p_prism.gpu_queue_max_aging_ms - 45000.0) < 1e-9);
@@ -1642,6 +1642,22 @@ void test_gpu_wait_queue_scheduler() {
     };
     const auto g_hard = guard_sched.select_and_pop(q_hard, 92000.0, 8LL * kGiB);
     MS_CHECK(g_hard.has_value() && g_hard->waiter_id == 74 && g_hard->starvation_promoted);
+
+    // Fix A3: Early bypass-count anti-starvation (before `max_wait_aging_ms`) MUST NOT let a heavy 1024px waiter
+    // (19.1s) murder a shorter feasible 512px waiter (5.0s, 12.4s SLO under tight k_dit=2.5), while still
+    // promoting once shorter waiters have slack to absorb it OR once `max_wait_aging_ms` expires.
+    std::vector<GpuQueueWaiter> q_tight_byp = {
+        {78, 1000.0, 1LL * kGiB, 19100.0, 48700.0, 1, 6, true},  // heavy 1024px, waited=20s < 45s, feasible (slack=+8.6s)
+        {79, 20000.0, 1LL * kGiB, 5000.0, 32400.0, 1, 0, true},  // fresh 512px (now=21s: 21+19.1+5=45.1s > 32.4s!)
+    };
+    const auto g_tb = guard_sched.select_and_pop(q_tight_byp, 21000.0, 8LL * kGiB);
+    MS_CHECK(g_tb.has_value() && g_tb->waiter_id == 79 && !g_tb->starvation_promoted);
+    std::vector<GpuQueueWaiter> q_loose_byp = {
+        {80, 1000.0, 1LL * kGiB, 19100.0, 68700.0, 1, 6, true},  // heavy 1024px, bypasses=6
+        {81, 20000.0, 1LL * kGiB, 5000.0, 50000.0, 1, 0, true},  // loose 512px (21+19.1+5=45.1s <= 50.0s!)
+    };
+    const auto g_lb = guard_sched.select_and_pop(q_loose_byp, 21000.0, 8LL * kGiB);
+    MS_CHECK(g_lb.has_value() && g_lb->waiter_id == 80 && g_lb->starvation_promoted);
 
     // JSON roundtrip & backward-compatible defaults for session_slo_intact (no remaining_turns oracle field).
     const auto rt_j = GpuQueueWaiter{99, 10.0, 2LL * kGiB, 100.0, 500.0, 1, 0, false}.to_json();

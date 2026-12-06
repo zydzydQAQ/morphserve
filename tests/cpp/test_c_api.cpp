@@ -224,7 +224,7 @@ void test_policy_and_sim_override_forwarding() {
         "policy.from_preset", R"({"policy_name":"monolithic_kv_swap","num_gpus":8})"));
     MS_CHECK(mono_swap.at("policy_name").get<std::string>() == "monolithic_kv_swap");
     MS_CHECK(mono_swap.at("use_idle_kv_swap").get<bool>() == true);
-    MS_CHECK(mono_swap.at("gpu_queue_mode").get<std::string>() == "memory_slack");
+    MS_CHECK(mono_swap.at("gpu_queue_mode").get<std::string>() == "fcfs");
     MS_CHECK(mono_swap.at("batch_invariant_decode").get<bool>() == false);
     MS_CHECK(mono_swap.at("enable_work_stealing").get<bool>() == false);
     MS_CHECK(mono_swap.at("enable_speculative_loopback").get<bool>() == false);

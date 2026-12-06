@@ -1171,13 +1171,16 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             else int(getattr(self, "_active_vae_batch_size", 1) or 1),
                         )
                         if self._quota_constrained:
-                            if eff_res >= 1024 or eff_batch >= 2:
+                            if getattr(self, "_force_scoped_vae_once", False) or eff_batch >= 2:
                                 return True
                             pt_cap_mib = float((getattr(self, "_memory_plan", None) or {}).get("pytorch_cap_mib") or 0.0)
                             if pt_cap_mib <= 0.0:
                                 return True
                             pt_cap_b = int(pt_cap_mib * MIB)
-                            thresh_b = (3584 * MIB) if is_decode else (2048 * MIB)
+                            if is_decode:
+                                thresh_b = (4096 * MIB) if eff_res >= 1024 else (3584 * MIB)
+                            else:
+                                thresh_b = (2560 * MIB) if eff_res >= 1024 else (2048 * MIB)
                             res_b = int(torch.cuda.memory_reserved(self.device))
                             if (pt_cap_b - res_b) >= thresh_b:
                                 return False
@@ -2453,14 +2456,32 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                     self._active_vae_resolution = prev_res_1024
                                     self._active_vae_batch_size = prev_bs_1024
 
-                    for vae_attempt in range(3):
-                        try:
-                            vae_decode_ev_pair, vae_decode_wall_ms = self._decode_dit_latents(session, latents[0], img_shape, want_pil=want_pil, save_tmp_path=save_tmp_path)
-                            break
-                        except BaseException as exc:
-                            if vae_attempt < 2 and is_oom_exception(exc) and self._reclaim_cuda_and_vmm_for_oom((ctx_id,), exc=exc, allow_kv_swap=use_idle_kv_swap):
-                                continue
-                            raise
+                    prev_force_scoped = bool(getattr(self, "_force_scoped_vae_once", False))
+                    try:
+                        for vae_attempt in range(3):
+                            try:
+                                vae_decode_ev_pair, vae_decode_wall_ms = self._decode_dit_latents(session, latents[0], img_shape, want_pil=want_pil, save_tmp_path=save_tmp_path)
+                                break
+                            except BaseException as exc:
+                                if vae_attempt < 2 and is_oom_exception(exc):
+                                    if (
+                                        bool(getattr(self, "_quota_constrained", False))
+                                        and self.policy.use_scoped_vae
+                                        and self.vmm is not None
+                                        and self.pager is not None
+                                        and not bool(getattr(self, "_force_scoped_vae_once", False))
+                                    ):
+                                        self._force_scoped_vae_once = True
+                                        if is_cuda and self._cuda_unused_reserved_bytes() >= 128 * MIB:
+                                            self._update_hwm()
+                                            torch.cuda.empty_cache()
+                                        self._ensure_scoped_vae_vmm_headroom(4096 * MIB, is_decode=True, exclude_ctx_ids=(ctx_id,))
+                                        continue
+                                    if self._reclaim_cuda_and_vmm_for_oom((ctx_id,), exc=exc, allow_kv_swap=use_idle_kv_swap):
+                                        continue
+                                raise
+                    finally:
+                        self._force_scoped_vae_once = prev_force_scoped
             finally:
                 if is_cuda:
                     try:

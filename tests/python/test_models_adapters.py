@@ -2177,8 +2177,10 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
     assert plan_q35["pytorch_cap_mib"] == pytest.approx(19968.0, abs=0.1)
     assert plan_q35["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q35["prefer_kv_swap_over_expert_evict"] is False
-    # Resolution- & PyTorch-headroom-aware quota VAE gating: 512px avoids Arena-2 thrashing when
-    # PyTorch headroom >= 3584 MiB (decode) / 2048 MiB (encode), while 1024px or tight headroom forces Arena 2!
+    # Resolution- & PyTorch-headroom-aware quota VAE gating (Fix A2):
+    #   - 512px avoids Arena-2 thrashing when PyTorch headroom >= 3584 MiB (decode) / 2048 MiB (encode)
+    #   - 1024px batch-1 avoids Arena-2 thrashing when PyTorch headroom >= 4096 MiB (decode) / 2560 MiB (encode),
+    #     and immediately enters Arena-2 when headroom dips < 4096 MiB, batch >= 2, or `_force_scoped_vae_once` is set!
     orig_alloc_q = torch.cuda.memory_allocated
     orig_res_q = torch.cuda.memory_reserved
     orig_empty_q = torch.cuda.empty_cache
@@ -2190,8 +2192,18 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
         assert ad_q35._should_scope_vae_fn(True) is False
         assert ad_q35._should_scope_vae_fn(False) is False
         ad_q35._active_vae_resolution = 1024
+        assert ad_q35._should_scope_vae_fn(True) is False
+        assert ad_q35._should_scope_vae_fn(False) is False
+        # Batch >= 2 or OOM-retry latch MUST unconditionally enter Arena-2 even with 4568 MiB free.
+        assert ad_q35._should_scope_vae_fn(True, height=1024, width=1024, batch_size=2) is True
+        ad_q35._force_scoped_vae_once = True
         assert ad_q35._should_scope_vae_fn(True) is True
-        assert ad_q35._should_scope_vae_fn(False) is True
+        ad_q35._force_scoped_vae_once = False
+        # Headroom dips to 3768 MiB (< 4096 MiB 1024px decode threshold, >= 2560 MiB encode threshold):
+        torch.cuda.memory_allocated = lambda dev=None: 16200 * MIB  # type: ignore[assignment]  # 3768 MiB free
+        torch.cuda.memory_reserved = lambda dev=None: 16200 * MIB  # type: ignore[assignment]
+        assert ad_q35._should_scope_vae_fn(True) is True
+        assert ad_q35._should_scope_vae_fn(False) is False
         ad_q35._active_vae_resolution = 512
         torch.cuda.memory_allocated = lambda dev=None: 17000 * MIB  # type: ignore[assignment]  # 2968 MiB free
         torch.cuda.memory_reserved = lambda dev=None: 17000 * MIB  # type: ignore[assignment]
@@ -3398,6 +3410,34 @@ def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
             adapter.pager = orig_pager_4b
             adapter.interceptor.pager = orig_pager_4b
             adapter._should_scope_vae_fn = orig_scope_4b
+
+        # Case 4c (Fix A2): Under `_quota_constrained=True`, if fast-path PyTorch 1024px VAE decode
+        # hits OOM on attempt 0, `generate_dit` latches `_force_scoped_vae_once=True`, reclaims 4096 MiB
+        # VMM headroom, retries cleanly inside Scoped-VAE Arena-2, and resets `_force_scoped_vae_once=False`.
+        headroom_reqs.clear()
+        orig_dec_4c = adapter._decode_dit_latents
+        seen_force_flags: list[bool] = []
+
+        def _oom_then_ok_decode(*args, **kwargs):
+            seen_force_flags.append(bool(getattr(adapter, "_force_scoped_vae_once", False)))
+            if len(seen_force_flags) == 1:
+                raise RuntimeError("CUDA out of memory during fast-path 1024px VAE decode")
+            return orig_dec_4c(*args, **kwargs)
+
+        adapter._decode_dit_latents = _oom_then_ok_decode  # type: ignore[method-assign]
+        adapter._quota_constrained = True
+        try:
+            res_4c = adapter.generate_dit(
+                "s_def",
+                {"ctx_id": "s_def", "prompt": "1024 oom fallback", "height": 1024, "width": 1024, "dit_steps": 1, "seed": 13},
+            )
+            assert res_4c["status"] == "ok"
+            assert seen_force_flags == [False, True]
+            assert (4096 * MIB, True) in headroom_reqs
+            assert bool(getattr(adapter, "_force_scoped_vae_once", False)) is False
+        finally:
+            adapter._decode_dit_latents = orig_dec_4c  # type: ignore[method-assign]
+            adapter._quota_constrained = False
 
         # Case 5: `_reclaim_for_oom` returns True when `vmm.flush_kv_swaps()` reaps queued async swaps
         # (quota mode `allow_overflow=False`, `evict_idle_kv_to_host` returns 0 because idle sessions were

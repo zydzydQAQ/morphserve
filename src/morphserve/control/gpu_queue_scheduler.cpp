@@ -121,15 +121,35 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
         const double waited = std::max(0.0, now_ms - w.enqueue_ms);
         return policy_.max_wait_aging_ms > 0.0 && waited >= 2.0 * policy_.max_wait_aging_ms;
     };
+    auto bypass_kills_shorter_feasible = [&](const GpuQueueWaiter& w) noexcept {
+        const double w_exec = std::max(0.0, w.est_exec_ms);
+        if (w_exec <= 0.0) {
+            return false;
+        }
+        for (const auto& other : waiters) {
+            if (other.waiter_id == w.waiter_id || other.op_priority != w.op_priority) {
+                continue;
+            }
+            if (!fits_mem(other) || !is_feasible(other) || other.slo_deadline_ms <= 0.0) {
+                continue;
+            }
+            const double o_exec = std::max(0.0, other.est_exec_ms);
+            if (o_exec < w_exec && (now_ms + w_exec + o_exec) > other.slo_deadline_ms) {
+                return true;
+            }
+        }
+        return false;
+    };
     auto is_starving = [&](const GpuQueueWaiter& w) noexcept {
         const double waited = std::max(0.0, now_ms - w.enqueue_ms);
         if (policy_.max_wait_aging_ms > 0.0 && waited >= policy_.max_wait_aging_ms) {
             return true;
         }
-        // Only trigger bypass-count anti-starvation while the waiter is still SLO-feasible;
-        // already-expired heavy turns rely on the hard `max_wait_aging_ms` ceiling so they
-        // do not cascade SLO misses across fresh feasible sessions during short bursts.
-        return policy_.max_bypasses > 0 && w.bypass_count >= policy_.max_bypasses && is_feasible(w);
+        // Only trigger early bypass-count anti-starvation while the waiter is still SLO-feasible AND
+        // promoting it ahead of shorter same-priority feasible waiters will not push them past their
+        // SLO deadlines (bounded worst-case aging `max_wait_aging_ms` / `2x` still guarantees fairness).
+        return policy_.max_bypasses > 0 && w.bypass_count >= policy_.max_bypasses && is_feasible(w) &&
+               !bypass_kills_shorter_feasible(w);
     };
 
     // Never allow a lower-priority starving waiter (e.g. `op_priority=1` DiT) to invert

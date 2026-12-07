@@ -9,6 +9,8 @@ if [ "${RANK:-0}" != "0" ]; then
   export KAIROS_DISABLE_TEE="${KAIROS_DISABLE_TEE:-1}"
 fi
 
+export KAIROS_MAX_USED_GIB="${KAIROS_MAX_USED_GIB:-850}"
+export KAIROS_MAX_PERCENT="${KAIROS_MAX_PERCENT:-85}"
 source /shared/data/MORPHSERVE/scripts/morphserve_common.sh
 
 if [ "${RANK:-0}" != "0" ] && [ "${KAIROS_DISABLE_NODE_TEE:-0}" != "1" ]; then
@@ -56,6 +58,10 @@ _cleanup() {
 }
 trap _cleanup EXIT
 
+# Single-process import pre-warm on each node before 8x mp.spawn workers start.
+echo "== Pre-warming Python/vLLM-Omni import cache on rank ${RANK:-0} ..."
+python3 -c "import torch, transformers, diffusers, vllm, vllm_omni; from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache" || true
+
 python3 -m morphserve.bench.validate_phase2_multinode_2x8 \
   --mode "${MODE_2X8}" \
   --model-dir "${MODEL_DIR}" \
@@ -64,6 +70,7 @@ python3 -m morphserve.bench.validate_phase2_multinode_2x8 \
   --output-dir "${RUN_DIR}" \
   --gpus-per-node 8 \
   ${MORPHSERVE_2X8_SESSIONS:+--num-sessions "${MORPHSERVE_2X8_SESSIONS}"} \
+  ${MORPHSERVE_MIN_STEADY_SESSIONS:+--min-steady-sessions "${MORPHSERVE_MIN_STEADY_SESSIONS}"} \
   ${MORPHSERVE_2X8_POLICIES:+--policies "${MORPHSERVE_2X8_POLICIES}"}
 
 _stop_node0_sampler

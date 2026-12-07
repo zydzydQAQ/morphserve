@@ -733,3 +733,37 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
     ad.pager.set_residency_alpha = lambda _a: None  # type: ignore[attr-defined]
     ad.warmup()
     assert len(warm_cmds) == 1 and warm_cmds[0]["vae_batch_size"] == 1
+
+
+def test_worker_init_timeout_default_and_failed_start_shutdown(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Verify 900s configurable init timeout and guaranteed fleet teardown when `engine.start()` fails midway."""
+    from morphserve.engine.cluster_engine import MorphServeClusterEngine
+    from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.engine.worker_proc import LocalNodeWorkerHost
+
+    monkeypatch.delenv("MORPHSERVE_WORKER_INIT_TIMEOUT_S", raising=False)
+    assert LocalNodeWorkerHost._default_init_timeout_s() == 900.0
+    monkeypatch.setenv("MORPHSERVE_WORKER_INIT_TIMEOUT_S", "1200")
+    assert LocalNodeWorkerHost._default_init_timeout_s() == 1200.0
+
+    shutdown_calls = {"n": 0}
+
+    class _FailingFleet:
+        def start(self, **_kw: Any) -> dict[str, Any]:
+            raise TimeoutError("simulated READY_FOR_NCCL timeout")
+
+        def send(self, _rank: int, _payload: dict[str, Any]) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            shutdown_calls["n"] += 1
+
+    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=2)
+    eng = MorphServeClusterEngine(
+        policy=pol, model_dir=tmp_path, bench_root=tmp_path, tmp_root=tmp_path / "run", fleet=_FailingFleet()  # type: ignore[arg-type]
+    )
+    with pytest.raises(TimeoutError, match="READY_FOR_NCCL"):
+        eng.start()
+    assert shutdown_calls["n"] >= 1
+    eng.shutdown()
+    assert shutdown_calls["n"] >= 2

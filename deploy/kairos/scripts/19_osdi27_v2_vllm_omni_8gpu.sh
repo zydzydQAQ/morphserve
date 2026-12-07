@@ -5,7 +5,8 @@
 #   bash /shared/data/MORPHSERVE/scripts/19_osdi27_v2_vllm_omni_8gpu.sh
 set -euo pipefail
 
-export KAIROS_MAX_PERCENT="${KAIROS_MAX_PERCENT:-80}"
+export KAIROS_MAX_USED_GIB="${KAIROS_MAX_USED_GIB:-850}"
+export KAIROS_MAX_PERCENT="${KAIROS_MAX_PERCENT:-85}"
 source /shared/data/MORPHSERVE/scripts/morphserve_common.sh
 
 kairos_check_shared_storage
@@ -48,18 +49,30 @@ _cleanup() {
 }
 trap _cleanup EXIT
 
+# Single-process import pre-warm: populates local overlayfs/NFS page cache serially before 8x mp.spawn.
+echo "== Pre-warming Python/vLLM-Omni import cache (single process) ..."
+python3 -c "import torch, transformers, diffusers, vllm, vllm_omni; from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache" || true
+
+MIN_STEADY="${MORPHSERVE_MIN_STEADY_SESSIONS:-80}"
+
 for qps in ${QPS_LIST}; do
   kairos_check_shared_storage
   qtag="qps$(echo "${qps}" | tr '.' '_')"
-  echo "== [Vanilla vLLM-Omni 8-GPU] suite=${SUITE_PATH} backend=${BACKEND} offered_qps=${qps}"
+  out_json="${OUT_BASE}/vanilla_vllm_omni_${qtag}.json"
+  if [ -s "${out_json}" ] && python3 -c "import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if d.get('status')=='ok' else 1)" "${out_json}" 2>/dev/null; then
+    echo "== [SKIP-DONE] Vanilla vLLM-Omni 8-GPU offered_qps=${qps} -> ${out_json}"
+    continue
+  fi
+  echo "== [Vanilla vLLM-Omni 8-GPU] suite=${SUITE_PATH} backend=${BACKEND} offered_qps=${qps} min_steady=${MIN_STEADY}"
   python3 -m morphserve.bench.run_vllm_omni_baseline_8gpu \
     --suite "${SUITE_PATH}" \
     --model-dir "${BAGEL_DIR}" \
     --bench-root "${BENCH_DIR}" \
     --num-gpus "${NUM_GPUS}" \
     --offered-qps "${qps}" \
+    --min-steady-sessions "${MIN_STEADY}" \
     --backend "${BACKEND}" \
-    --output "${OUT_BASE}/vanilla_vllm_omni_${qtag}.json"
+    --output "${out_json}"
 done
 
 echo "== Vanilla vLLM-Omni 8-GPU sweep finished: ${OUT_BASE}"

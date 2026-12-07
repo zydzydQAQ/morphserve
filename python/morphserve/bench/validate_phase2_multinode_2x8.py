@@ -38,7 +38,7 @@ from morphserve.engine import (
     TcpMultinodeWorkerFleet,
     run_multinode_worker_daemon,
 )
-from morphserve.engine.workload import build_time_window_suite
+from morphserve.engine.workload import build_time_window_suite, compute_arrival_cv
 from morphserve.router import CPTGRequestSpec, ClusterTopologyProfile, DualPathMorphRouter, PcieHalfGroup, WorkerState
 from morphserve.runtime.peer_transport import DirectNcclMesh
 from morphserve.vmm import TriPoolVMM
@@ -360,6 +360,7 @@ def run_multinode_e2e_benchmark(
         for pol_name in policies:
             cfg = EnginePolicyConfig.from_preset(
                 pol_name, num_gpus=world_size, model_family=eff_family, ar_tpot_slo_mode="turn_p95",
+                enable_dit_slo_preempt_guard=False,
                 steady_window_mode=window_mode, warmup_window_s=float(suite.warmup_s), steady_window_s=eff_steady_s, cooldown_s=eff_cool_s, **think_ov,
             )
             specs = [
@@ -382,8 +383,17 @@ def run_multinode_e2e_benchmark(
                     for s_row in rep.sessions:
                         for b in s_row.get("cross_node_ship_bytes_list") or ():
                             ms_max_inter_ship_bytes = max(ms_max_inter_ship_bytes, int(b))
+                all_offs = [float(s.arrival_offset_s) for s in spec.suite.sessions]
+                ws_s = max(0.0, float(rep.steady_window_start_s))
+                we_s = float(rep.steady_window_end_s)
+                st_offs = [t for t in all_offs if (ws_s - 1e-9) <= t <= (we_s + 1e-9)] if we_s > ws_s + 1e-6 else list(all_offs)
+                actual_cv = round(compute_arrival_cv(all_offs), 4)
+                steady_cv = round(compute_arrival_cv(st_offs), 4)
+                compact.setdefault("actual_arrival_cv", actual_cv)
+                compact.setdefault("steady_arrival_cv", steady_cv)
                 entry = {
                     "offered_qps": q_val, "actual_steady_arrival_qps": float(rep.actual_steady_arrival_qps),
+                    "actual_arrival_cv": actual_cv, "steady_arrival_cv": steady_cv,
                     "steady_state_window_mode": str(rep.steady_state_window_mode),
                     "steady_window_start_s": float(rep.steady_window_start_s), "steady_window_end_s": float(rep.steady_window_end_s),
                     "steady_state_sessions": int(rep.steady_state_sessions), "steady_oom_sessions": int(rep.steady_oom_sessions),

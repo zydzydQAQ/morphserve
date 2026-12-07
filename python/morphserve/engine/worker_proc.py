@@ -312,9 +312,20 @@ class LocalNodeWorkerHost:
         self._emit_fault(dead_ranks, f"node {self.node_rank} worker process exited unexpectedly: {detail}")
         return dead_ranks
 
-    def _drain_local_mp_acks(self, expected_desc: str, timeout_s: float = 360.0) -> dict[int, dict[str, Any]]:
+    @staticmethod
+    def _default_init_timeout_s() -> float:
+        raw = os.environ.get("MORPHSERVE_WORKER_INIT_TIMEOUT_S", "").strip()
+        if raw:
+            try:
+                return max(30.0, float(raw))
+            except ValueError:
+                pass
+        return 900.0
+
+    def _drain_local_mp_acks(self, expected_desc: str, timeout_s: float | None = None) -> dict[int, dict[str, Any]]:
         collected: dict[int, dict[str, Any]] = {}
-        deadline = time.monotonic() + float(timeout_s)
+        eff_timeout = self._default_init_timeout_s() if timeout_s is None else float(timeout_s)
+        deadline = time.monotonic() + eff_timeout
         while len(collected) < len(self.global_ranks):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"node {self.node_rank} timed out waiting for {expected_desc}; got {sorted(collected.keys())}")
@@ -378,18 +389,22 @@ class LocalNodeWorkerHost:
                             os.environ["CUDA_VISIBLE_DEVICES"] = prev_vis
                 self._procs[gr] = proc
 
-            sample_grp = self.topology.half_group_of(self.global_ranks[0])
-            if (not should_use_lazy_host_mirror(self.policy)) and self.policy.use_shared_numa_mirror and self.policy.use_expert_pager and len(sample_grp.gpu_ids) >= 2:
-                leaders: dict[str, dict[str, Any]] = {}
-                for m in self._drain_local_mp_acks("INIT_LEADER_MIRROR/FOLLOWER").values():
-                    if m.get("op") == "INIT_LEADER_MIRROR":
-                        info = {k: m[k] for k in ("pid", "fd", "nbytes", "inode")}
-                        if "group_id" in m:
-                            leaders[str(m["group_id"])] = info
-                        leaders[str(m["numa_node"])] = info
-                for gr in self.global_ranks:
-                    self._cmd_qs[gr].put({"op": "ATTACH_SHARED_MIRROR", "leaders": leaders})
-            self._drain_local_mp_acks("READY_FOR_NCCL")
+            try:
+                sample_grp = self.topology.half_group_of(self.global_ranks[0])
+                if (not should_use_lazy_host_mirror(self.policy)) and self.policy.use_shared_numa_mirror and self.policy.use_expert_pager and len(sample_grp.gpu_ids) >= 2:
+                    leaders: dict[str, dict[str, Any]] = {}
+                    for m in self._drain_local_mp_acks("INIT_LEADER_MIRROR/FOLLOWER").values():
+                        if m.get("op") == "INIT_LEADER_MIRROR":
+                            info = {k: m[k] for k in ("pid", "fd", "nbytes", "inode")}
+                            if "group_id" in m:
+                                leaders[str(m["group_id"])] = info
+                            leaders[str(m["numa_node"])] = info
+                    for gr in self.global_ranks:
+                        self._cmd_qs[gr].put({"op": "ATTACH_SHARED_MIRROR", "leaders": leaders})
+                self._drain_local_mp_acks("READY_FOR_NCCL")
+            except BaseException:
+                self.shutdown()
+                raise
             return {"node_rank": self.node_rank, "tcp_endpoints": {}}
 
         world_n = int(self.policy.num_gpus)
@@ -471,11 +486,25 @@ class LocalNodeWorkerHost:
                     q.put({"op": "SHUTDOWN", "cmd_id": f"shut_{gr}"})
                 except Exception:
                     pass
+            join_deadline = time.monotonic() + 25.0
             for proc in self._procs.values():
-                proc.join(timeout=25.0)
-                if proc.is_alive():
+                proc.join(timeout=max(0.05, join_deadline - time.monotonic()))
+            alive = [proc for proc in self._procs.values() if proc.is_alive()]
+            for proc in alive:
+                try:
                     proc.terminate()
-                    proc.join(timeout=5.0)
+                except Exception:
+                    pass
+            term_deadline = time.monotonic() + 5.0
+            for proc in alive:
+                proc.join(timeout=max(0.05, term_deadline - time.monotonic()))
+            for proc in alive:
+                if proc.is_alive():
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    proc.join(timeout=2.0)
             self._stop_ack.set()
             if self._ack_thread is not None:
                 self._ack_thread.join(timeout=2.0)

@@ -933,6 +933,12 @@ class MorphServeClusterEngine:
             os.environ["MORPHSERVE_LAZY_HOST_MIRROR"] = "0"
         try:
             init_summary = self.fleet.start(on_ack=self._handle_worker_ack, on_worker_fault=self._handle_worker_fault)
+        except BaseException:
+            try:
+                self.fleet.shutdown()
+            except Exception:
+                pass
+            raise
         finally:
             if override_lazy_env:
                 os.environ.pop("MORPHSERVE_LAZY_HOST_MIRROR", None)
@@ -2540,11 +2546,12 @@ class MorphServeClusterEngine:
             if hasattr(lk, "close"):
                 lk.close()
         self._gpu_locks = []
-        if not self._started:
-            return
-        self.fleet.shutdown()
-        shutil.rmtree(self.tmp_root, ignore_errors=True)
-        self._started = False
+        try:
+            self.fleet.shutdown()
+        finally:
+            if self._started:
+                shutil.rmtree(self.tmp_root, ignore_errors=True)
+            self._started = False
 
 
 __all__ = [

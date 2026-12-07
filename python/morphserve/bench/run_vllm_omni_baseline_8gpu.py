@@ -33,7 +33,7 @@ from morphserve.bench.interleaved_bench import (
     load_gentd26_interarrivals,
 )
 from morphserve.engine import EnginePolicyConfig, SessionOutcome
-from morphserve.engine.workload import build_time_window_suite
+from morphserve.engine.workload import build_time_window_suite, compute_arrival_cv
 from morphserve.models.base import _GpuNvmlPoller
 
 MIB = 1024**2
@@ -144,6 +144,7 @@ def _build_aligned_suite(
     cooldown_s: float = DEFAULT_COOLDOWN_S,
     min_sessions: int = DEFAULT_MIN_SESSIONS,
     min_steady_sessions: int = 0,
+    arrival_seed: int = 2026,
 ) -> WorkloadSuite:
     try:
         src_dir = resolve_sources_dir(bench_root)
@@ -153,7 +154,7 @@ def _build_aligned_suite(
                 raw_suite, float(offered_qps), load_burstgpt_interarrivals(b_csv), load_gentd26_interarrivals(g_csv),
                 arrival_duration_s=float(arrival_duration_s), min_sessions=int(min_sessions),
                 min_steady_sessions=int(min_steady_sessions), warmup_s=float(warmup_s),
-                steady_s=float(steady_s), cooldown_s=float(cooldown_s),
+                steady_s=float(steady_s), cooldown_s=float(cooldown_s), arrival_seed=int(arrival_seed),
             )
     except Exception:
         pass
@@ -795,11 +796,10 @@ def run_vllm_omni_baseline(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Execute or dry-run vanilla stock `vLLM-Omni` across `num_gpus` GPUs on an Interleaved-Bench v2 suite."""
-    del seed
     scaled_suite = _build_aligned_suite(
         WorkloadSuite.load_json(suite_path), bench_root=bench_root, offered_qps=offered_qps,
         arrival_duration_s=arrival_duration_s, warmup_s=warmup_s, steady_s=steady_s, cooldown_s=cooldown_s,
-        min_sessions=min_sessions, min_steady_sessions=min_steady_sessions,
+        min_sessions=min_sessions, min_steady_sessions=min_steady_sessions, arrival_seed=seed,
     )
     eff_steady_s = effective_steady_window_s(scaled_suite)
     policy = EnginePolicyConfig.from_preset(
@@ -851,17 +851,39 @@ def run_vllm_omni_baseline(
         ]
         for p in procs:
             p.start()
-        for _ in range(num_gpus):
-            msg = ack_q.get(timeout=600.0)
-            if msg.get("status") != "ok":
-                for q_c in cmd_qs:
+        raw_to = os.environ.get("MORPHSERVE_WORKER_INIT_TIMEOUT_S", "").strip()
+        try:
+            init_timeout_s = max(60.0, float(raw_to)) if raw_to else 900.0
+        except ValueError:
+            init_timeout_s = 900.0
+        try:
+            for _ in range(num_gpus):
+                msg = ack_q.get(timeout=init_timeout_s)
+                if msg.get("status") != "ok":
+                    raise RuntimeError(f"vanilla vLLM-Omni worker {msg.get('rank')} failed init: {msg.get('error')}")
+                rk = int(msg.get("rank", 0))
+                if 0 <= rk < num_gpus:
+                    peak_by_rank[rk] = max(peak_by_rank[rk], float(msg.get("peak_reserved_mib", 0.0)))
+        except BaseException:
+            for q_c in cmd_qs:
+                try:
                     q_c.put(None)
-                for q_r in release_qs:
+                except Exception:
+                    pass
+            for q_r in release_qs:
+                try:
                     q_r.put(None)
-                raise RuntimeError(f"vanilla vLLM-Omni worker {msg.get('rank')} failed init: {msg.get('error')}")
-            rk = int(msg.get("rank", 0))
-            if 0 <= rk < num_gpus:
-                peak_by_rank[rk] = max(peak_by_rank[rk], float(msg.get("peak_reserved_mib", 0.0)))
+                except Exception:
+                    pass
+            for p in procs:
+                if p.is_alive():
+                    p.terminate()
+            for p in procs:
+                p.join(timeout=5.0)
+                if p.is_alive():
+                    p.kill()
+                    p.join(timeout=2.0)
+            raise
 
         pending: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
         waiter_lock, rank_lock, img_lock = threading.Lock(), threading.Lock(), threading.Lock()
@@ -1046,10 +1068,17 @@ def run_vllm_omni_baseline(
         )
     if peak_nvml_by_rank:
         agg["peak_nvml_by_rank_mib"] = peak_nvml_by_rank
+    all_offsets = [float(s.arrival_offset_s) for s in scaled_suite.sessions]
+    ws_s = max(0.0, float(agg.get("steady_window_start_s", scaled_suite.warmup_s)))
+    we_s = float(agg.get("steady_window_end_s", ws_s + effective_steady_window_s(scaled_suite)))
+    steady_offsets = [t for t in all_offsets if (ws_s - 1e-9) <= t <= (we_s + 1e-9)] if we_s > ws_s + 1e-6 else list(all_offsets)
     agg.update({
         "backend": eff_backend, "morphserve_hooks_enabled": False, "symmetric_vit_fix_enabled": True,
         "think_range_s": list(think_range), "think_dist": str(think_dist),
-        "think_median_s": float(think_median_s), "think_sigma": float(think_sigma), "status": "ok",
+        "think_median_s": float(think_median_s), "think_sigma": float(think_sigma),
+        "actual_arrival_cv": round(compute_arrival_cv(all_offsets), 4),
+        "steady_arrival_cv": round(compute_arrival_cv(steady_offsets), 4),
+        "status": "ok",
     })
     if output_path is not None:
         write_json_report(output_path, agg)

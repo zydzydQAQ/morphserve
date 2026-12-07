@@ -42,6 +42,10 @@ _cleanup() {
 }
 trap _cleanup EXIT
 
+# Single-process import pre-warm: populates local overlayfs/NFS page cache serially before 8x mp.spawn.
+echo "== Pre-warming Python/vLLM-Omni import cache (single process) ..."
+python3 -c "import torch, transformers, diffusers, vllm, vllm_omni; from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache" || true
+
 python3 "${BUILD}/deploy/kairos/scripts/consolidation_batch_driver.py" \
   --batch "${CONSOLIDATION_BATCH}" \
   --model-dir "${MODEL_DIR}" \

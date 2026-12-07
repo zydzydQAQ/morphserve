@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import queue
 import socket
@@ -164,8 +165,16 @@ class MultinodeCoordinatorHub:
     def send_to_remote(self, node_rank: int, msg: Mapping[str, Any]) -> None:
         self._remote_channels[int(node_rank)].send_json(msg)
 
-    def recv_ctrl_from_remote(self, node_rank: int, expected_op: str, timeout_s: float = 420.0) -> dict[str, Any]:
-        msg = self._ctrl_queues[int(node_rank)].get(timeout=timeout_s)
+    def recv_ctrl_from_remote(self, node_rank: int, expected_op: str, timeout_s: float | None = None) -> dict[str, Any]:
+        if timeout_s is None:
+            raw = os.environ.get("MORPHSERVE_WORKER_INIT_TIMEOUT_S", "").strip()
+            try:
+                eff_timeout = max(60.0, float(raw)) if raw else 900.0
+            except ValueError:
+                eff_timeout = 900.0
+        else:
+            eff_timeout = float(timeout_s)
+        msg = self._ctrl_queues[int(node_rank)].get(timeout=eff_timeout)
         if msg.get("op") == "NODE_ERROR":
             raise RuntimeError(f"remote node {node_rank} error: {msg.get('error')}\n{msg.get('traceback', '')}")
         if msg.get("op") != expected_op:

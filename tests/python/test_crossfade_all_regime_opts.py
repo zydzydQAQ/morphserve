@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -98,6 +99,12 @@ class _StubScheduler:
     def _reset_pacing(self, *, record_anchor: bool = False) -> None:
         del record_anchor
 
+    def begin_session_clock(self) -> None:
+        self._last_sync_s = time.perf_counter()
+        self._queued_gpu_ms = 0.0
+        self._layers_since_sync = 0.0
+        self._last_sync_is_true_sync = True
+
     def _mark_sync_checkpoint(self, now_s: float, *, true_sync: bool = True) -> None:
         self._last_sync_s = now_s
         self._queued_gpu_ms = 0.0
@@ -132,9 +139,9 @@ class _StubScheduler:
         earliest = min(t.next_deadline_s() for t in self.active_ar_tasks)
         return (now_s - earliest) * 1000.0 + float(next_unit_ms) + self.ema_ar_step_ms + self.guard_ms >= 0.0
 
-    def service_due_ar_tasks(self, force_all_urgent: bool = False, *, count_yield: bool = True) -> int:
+    def service_due_ar_tasks(self, force_all_urgent: bool = False) -> int:
         del force_all_urgent
-        now_s = 100.0
+        now_s = time.perf_counter()
         self.admit_due_arrivals(now_s)
         if not self.active_ar_tasks:
             return 0
@@ -150,8 +157,7 @@ class _StubScheduler:
                 if callable(self.on_task_complete):
                     self.on_task_complete(t)
         self._last_finish_admitted = self.admit_due_arrivals(now_s)
-        if count_yield:
-            self.yield_count += 1
+        self.yield_count += 1
         return len(batch)
 
 
@@ -174,8 +180,6 @@ def test_sublayer_post_mlp_override_unblocks_guard3_light_prefill_without_breaki
     """At 1024^2 (~40 ms/L), post-MLP next unit is ~14 ms (Attn), lowering Guard-3 threshold from 125 ms to 99 ms < 101.4 ms."""
     sched = _StubScheduler(tpot_slo_ms=101.4, guard_ms=22.0, ema_layer_ms=40.0, ema_ar_step_ms=51.0)
     now_s = 50.0
-    # Active AR task just completed a decode step -> fresh 101.4 ms slack.
-    sched.active_ar_tasks.append(_make_task("lead", now_s, max_tokens=16, tpot_slo_ms=101.4))
 
     inbox = [{"cmd_id": "light_new", "ctx_id": "c_new", "prompt": "hi"}]
     sess = PreemptionSession(
@@ -184,6 +188,8 @@ def test_sublayer_post_mlp_override_unblocks_guard3_light_prefill_without_breaki
         admit_cmd=lambda m, ts: (_make_task(str(m["cmd_id"]), ts, max_tokens=8), m["cmd_id"]),
     )
     with sess:
+        # Active AR task just completed a decode step -> fresh 101.4 ms slack.
+        sched.active_ar_tasks.append(_make_task("lead", now_s, max_tokens=16, tpot_slo_ms=101.4))
         # 1. Post-Attn boundary (`next_unit = 0.65 * 40 = 26 ms` -> `thresh = 51+22+12+26 = 111 ms > 101.4 ms`): deferred!
         sched._next_sub_unit_ms_override = 26.0
         admitted_mid = sess._poll_external(now_s)
@@ -220,10 +226,11 @@ def test_poll_external_prevents_multi_light_burst_stacking_under_tight_slo() -> 
 
 def test_three_zone_dit_slack_adaptive_ar_burst_and_heavy_fast_drain() -> None:
     """Zone 1 (>=4.5s) and Zone 3 (<=-3s) burst active AR in 1 yield; Zone 2 stays 1-token unless fast-draining short tail for waiting heavy ViT."""
+    t0 = time.perf_counter()
     # Zone 1: ample DiT slack (+18 s) -> drains 6-token AR turn in 1 yield (5 burst steps).
     s_ample = _StubScheduler()
     s_ample.rem_dit_slack_fn = lambda: 18000.0
-    s_ample.active_ar_tasks.append(_make_task("ar_low_qps", 100.0, max_tokens=6))
+    s_ample.active_ar_tasks.append(_make_task("ar_low_qps", t0, max_tokens=6))
     s_ample._service_due_with_recheck(14.0)
     assert len(s_ample.active_ar_tasks) == 0
     assert len(s_ample.completed_ar_tasks) == 1
@@ -233,7 +240,7 @@ def test_three_zone_dit_slack_adaptive_ar_burst_and_heavy_fast_drain() -> None:
     # Zone 2: knife-edge saveable DiT (+2.0 s) with no waiting heavy -> strict 1-token EDF interleaving.
     s_saveable = _StubScheduler()
     s_saveable.rem_dit_slack_fn = lambda: 2000.0
-    s_saveable.active_ar_tasks.append(_make_task("ar_mid", 100.0, max_tokens=6))
+    s_saveable.active_ar_tasks.append(_make_task("ar_mid", time.perf_counter(), max_tokens=6))
     s_saveable._service_due_with_recheck(14.0)
     assert len(s_saveable.active_ar_tasks) == 1
     assert len(s_saveable.active_ar_tasks[0].generated_token_ids) == 1
@@ -243,8 +250,8 @@ def test_three_zone_dit_slack_adaptive_ar_burst_and_heavy_fast_drain() -> None:
     # Zone 2 + Heavy ViT waiting behind short 5-token AR tail with +2.0 s slack -> fast-drains & admits heavy immediately!
     s_heavy = _StubScheduler()
     s_heavy.rem_dit_slack_fn = lambda: 2000.0
-    s_heavy.active_ar_tasks.append(_make_task("ar_tail", 100.0, max_tokens=5))
-    heavy_q = [_make_task("vqa_heavy", 100.0, max_tokens=4)]
+    s_heavy.active_ar_tasks.append(_make_task("ar_tail", time.perf_counter(), max_tokens=5))
+    heavy_q = [_make_task("vqa_heavy", time.perf_counter(), max_tokens=4)]
     s_heavy.has_deferred_heavy_ar = lambda: bool(heavy_q)
     s_heavy.external_arrival_poll = lambda _ts: ([heavy_q.pop(0)] if (not s_heavy.active_ar_tasks and heavy_q) else [])
     s_heavy._service_due_with_recheck(14.0)
@@ -255,7 +262,7 @@ def test_three_zone_dit_slack_adaptive_ar_burst_and_heavy_fast_drain() -> None:
     # Zone 3: already-expired DiT (-12 s) -> bursts without layer-ping-pong sync tax.
     s_expired = _StubScheduler()
     s_expired.rem_dit_slack_fn = lambda: -12000.0
-    s_expired.active_ar_tasks.append(_make_task("ar_overload", 100.0, max_tokens=6))
+    s_expired.active_ar_tasks.append(_make_task("ar_overload", time.perf_counter(), max_tokens=6))
     s_expired._service_due_with_recheck(14.0)
     assert len(s_expired.completed_ar_tasks) == 1
     assert s_expired.yield_count == 1
@@ -456,8 +463,17 @@ def test_guard_off_live_dit_slack_sponge_criticality_and_multiturn_ar_escape() -
         captured_guard_kw: list[dict[str, Any]] = []
 
         @asynccontextmanager
-        async def _fake_nccl_guard(src_g: int, dst_g: int, old_c: str, new_c: str, inc_dup: bool, **kw: Any):
-            captured_guard_kw.append({"src": src_g, "dst": dst_g, "old": old_c, "new": new_c, "inc_dup": inc_dup, **kw})
+        async def _fake_nccl_guard(
+            src_g: int,
+            dst_g: int,
+            old_c: str,
+            new_c: str,
+            include_cfg_dup: bool = False,
+            **kw: Any,
+        ):
+            captured_guard_kw.append(
+                {"src": src_g, "dst": dst_g, "old": old_c, "new": new_c, "include_cfg_dup": include_cfg_dup, **kw}
+            )
             yield {"status": "ok", "kv_transfer_ms": 18.5, "queue_ms": 0.5, "bytes": 120 * 1024**2, "kv_free_bytes": 3 * 1024**3, "telemetry_seq": 1}
 
         eng._nccl_transfer_guard = _fake_nccl_guard  # type: ignore[method-assign]

@@ -640,7 +640,7 @@ class UnifiedPreemptiveScheduler:
             if (self._last_finish_admitted > 0 or min_slack_ms < 0.85 * self.tpot_slo_ms) and self._should_yield_now(
                 recheck_now, next_unit_ms=next_unit_ms
             ):
-                self.service_due_ar_tasks(force_all_urgent=False, count_yield=False)
+                self.service_due_ar_tasks(force_all_urgent=False)
         extra_budget = self._compute_burst_step_budget()
         if extra_budget > 0:
             for _ in range(extra_budget):
@@ -649,14 +649,18 @@ class UnifiedPreemptiveScheduler:
                 cur_budget = self._compute_burst_step_budget()
                 if cur_budget <= 0:
                     break
-                served = self.service_due_ar_tasks(force_all_urgent=True, count_yield=False)
+                prev_yc = self.yield_count
+                served = self.service_due_ar_tasks(force_all_urgent=True)
+                self.yield_count = prev_yc
                 if served <= 0:
                     break
                 self.burst_ar_steps_executed += 1
             if not self.active_ar_tasks and callable(self.has_deferred_heavy_ar) and self.has_deferred_heavy_ar():
                 # Active AR just drained to EOS: immediately admit the waiting heavy ViT prefill cleanly.
                 if self.admit_due_arrivals(time.perf_counter()) > 0 and self.active_ar_tasks:
-                    self.service_due_ar_tasks(force_all_urgent=False, count_yield=False)
+                    prev_yc = self.yield_count
+                    self.service_due_ar_tasks(force_all_urgent=False)
+                    self.yield_count = prev_yc
         self._mark_sync_checkpoint(time.perf_counter(), true_sync=True)
 
     def should_split_sublayer(self, *, num_branches: int | None = None) -> bool:

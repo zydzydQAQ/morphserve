@@ -603,21 +603,24 @@ class UnifiedPreemptiveScheduler:
 
     def _compute_burst_step_budget(self) -> int:
         """Compute extra back-to-back AR decode steps when DiT slack or heavy-prefill drain permits."""
-        if not self.active_ar_tasks:
+        active = getattr(self, "active_ar_tasks", None)
+        if not active:
             return 0
         max_rem_toks = max(
-            (max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in self.active_ar_tasks),
+            (max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in active),
             default=0,
         )
         if max_rem_toks <= 0:
             return 0
         rem_dit_slack: float | None = None
-        if callable(self.rem_dit_slack_fn):
+        rem_fn = getattr(self, "rem_dit_slack_fn", None)
+        if callable(rem_fn):
             try:
-                rem_dit_slack = self.rem_dit_slack_fn()
+                rem_dit_slack = rem_fn()
             except Exception:
                 rem_dit_slack = None
-        heavy_waiting = bool(callable(self.has_deferred_heavy_ar) and self.has_deferred_heavy_ar())
+        heavy_fn = getattr(self, "has_deferred_heavy_ar", None)
+        heavy_waiting = bool(callable(heavy_fn) and heavy_fn())
 
         # Zone 1: Ample DiT SLO cushion even after active AR finishes -> drain uninterrupted (~52 ms TPOT).
         if rem_dit_slack is not None and rem_dit_slack >= 4500.0:
@@ -641,6 +644,8 @@ class UnifiedPreemptiveScheduler:
                 recheck_now, next_unit_ms=next_unit_ms
             ):
                 self.service_due_ar_tasks(force_all_urgent=False)
+        heavy_fn = getattr(self, "has_deferred_heavy_ar", None)
+        had_heavy_waiting = bool(callable(heavy_fn) and heavy_fn())
         extra_budget = self._compute_burst_step_budget()
         if extra_budget > 0:
             for _ in range(extra_budget):
@@ -649,33 +654,40 @@ class UnifiedPreemptiveScheduler:
                 cur_budget = self._compute_burst_step_budget()
                 if cur_budget <= 0:
                     break
-                prev_yc = self.yield_count
+                has_yc = hasattr(self, "yield_count")
+                prev_yc = int(self.yield_count) if has_yc else 0
                 served = self.service_due_ar_tasks(force_all_urgent=True)
-                self.yield_count = prev_yc
+                if has_yc:
+                    self.yield_count = prev_yc
                 if served <= 0:
                     break
-                self.burst_ar_steps_executed += 1
-            if not self.active_ar_tasks and callable(self.has_deferred_heavy_ar) and self.has_deferred_heavy_ar():
+                self.burst_ar_steps_executed = int(getattr(self, "burst_ar_steps_executed", 0)) + 1
+            if not self.active_ar_tasks and callable(heavy_fn) and heavy_fn():
                 # Active AR just drained to EOS: immediately admit the waiting heavy ViT prefill cleanly.
-                if self.admit_due_arrivals(time.perf_counter()) > 0 and self.active_ar_tasks:
-                    prev_yc = self.yield_count
-                    self.service_due_ar_tasks(force_all_urgent=False)
+                self.admit_due_arrivals(time.perf_counter())
+            if had_heavy_waiting and self.active_ar_tasks and any(len(t.generated_token_ids) == 0 for t in self.active_ar_tasks):
+                # Give newly admitted post-drain heavy AR its first token & fresh TPOT window before resuming DiT.
+                has_yc = hasattr(self, "yield_count")
+                prev_yc = int(self.yield_count) if has_yc else 0
+                self.service_due_ar_tasks(force_all_urgent=False)
+                if has_yc:
                     self.yield_count = prev_yc
         self._mark_sync_checkpoint(time.perf_counter(), true_sync=True)
 
     def should_split_sublayer(self, *, num_branches: int | None = None) -> bool:
         """Return True when heavy multi-branch layers (e.g. ~40 ms 1024^2 CFG) should expose Attn/MLP residual yields."""
-        if self.mode != "layer_chunk":
+        if getattr(self, "mode", "layer_chunk") != "layer_chunk":
             return False
-        eff_b = max(1, int(num_branches)) if num_branches is not None else self._primary_branches
+        eff_b = max(1, int(num_branches)) if num_branches is not None else int(getattr(self, "_primary_branches", 3))
         cur_ema = self._active_layer_ema_ms(eff_b)
-        if cur_ema < 22.0 and not self._step0_h2d_streaming:
+        if cur_ema < 22.0 and not bool(getattr(self, "_step0_h2d_streaming", False)):
             return False
-        if self.active_ar_tasks or self._pending_arrivals:
+        if getattr(self, "active_ar_tasks", None) or getattr(self, "_pending_arrivals", None):
             return True
-        if callable(self.has_pending_external_ar):
+        pend_fn = getattr(self, "has_pending_external_ar", None)
+        if callable(pend_fn):
             try:
-                return bool(self.has_pending_external_ar())
+                return bool(pend_fn())
             except Exception:
                 return False
         return False
@@ -691,23 +703,23 @@ class UnifiedPreemptiveScheduler:
         num_branches: int | None = None,
     ) -> None:
         del layer_idx, num_layers, t_sub_start_s
-        dev = getattr(self.pipeline, "device", None)
-        eff_b = max(1, int(num_branches)) if num_branches is not None else self._primary_branches
-        self._primary_branches = max(self._primary_branches, eff_b)
-        if self._last_num_branches is not None and eff_b != self._last_num_branches:
+        dev = getattr(getattr(self, "pipeline", None), "device", None)
+        eff_b = max(1, int(num_branches)) if num_branches is not None else int(getattr(self, "_primary_branches", 3))
+        self._primary_branches = max(int(getattr(self, "_primary_branches", 1)), eff_b)
+        if getattr(self, "_last_num_branches", None) is not None and eff_b != self._last_num_branches:
             self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
             self._layers_since_sync, self._last_sync_is_true_sync = 0.0, False
         self._last_num_branches = eff_b
 
         cur_ema = self._active_layer_ema_ms(eff_b)
-        base_ms = max(cur_ema, 24.0) if self._step0_h2d_streaming else cur_ema
+        base_ms = max(cur_ema, 24.0) if bool(getattr(self, "_step0_h2d_streaming", False)) else cur_ema
         done_ms = max(1.0, float(sub_fraction) * base_ms)
         next_ms = max(1.0, float(next_fraction) * base_ms)
         self._queued_gpu_ms += done_ms
         self._layers_since_sync += float(sub_fraction)
-        self.sublayer_yield_checks += 1
+        self.sublayer_yield_checks = int(getattr(self, "sublayer_yield_checks", 0)) + 1
 
-        prev_override = self._next_sub_unit_ms_override
+        prev_override = getattr(self, "_next_sub_unit_ms_override", None)
         self._next_sub_unit_ms_override = next_ms
         try:
             proj_now = max(time.perf_counter(), self._last_sync_s + self._queued_gpu_ms / 1000.0)
@@ -715,7 +727,7 @@ class UnifiedPreemptiveScheduler:
             if should_yield:
                 _sync_cuda_if_present(dev)
                 real_now = time.perf_counter()
-                if self._last_sync_is_true_sync and self._layers_since_sync >= 0.95 and not self._step0_h2d_streaming and self._last_sync_s > 0.0:
+                if self._last_sync_is_true_sync and self._layers_since_sync >= 0.95 and not bool(getattr(self, "_step0_h2d_streaming", False)) and self._last_sync_s > 0.0:
                     self._record_layer_obs((real_now - self._last_sync_s) * 1000.0 / float(self._layers_since_sync), eff_b)
                 self._mark_sync_checkpoint(real_now, true_sync=True)
                 self._reset_pacing(record_anchor=False)

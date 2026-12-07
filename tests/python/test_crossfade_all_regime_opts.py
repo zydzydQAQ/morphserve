@@ -105,6 +105,17 @@ class _StubScheduler:
         self._layers_since_sync = 0.0
         self._last_sync_is_true_sync = True
 
+    def on_gen_layer_complete(
+        self,
+        layer_idx: int,
+        num_layers: int,
+        t_layer_start_s: float,
+        *,
+        num_branches: int | None = None,
+    ) -> None:
+        del layer_idx, num_layers, t_layer_start_s, num_branches
+        self._layers_since_sync += 1.0
+
     def _mark_sync_checkpoint(self, now_s: float, *, true_sync: bool = True) -> None:
         self._last_sync_s = now_s
         self._queued_gpu_ms = 0.0

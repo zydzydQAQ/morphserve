@@ -1066,7 +1066,9 @@ class PreemptionSession:
             incoming = heavy_exceeded_sorted + [m for m in incoming if id(m) not in heavy_exceeded_ids]
 
         tasks: list[ArDecodeTask] = []
+        had_existing_active = bool(existing_active)
         admitted_while_active = 0
+        admitted_idle_lights = 0
         admitted_heavy = False
         poll_entry_s = time.perf_counter()
         self.scheduler._poll_has_live_ar = has_live_ar
@@ -1099,11 +1101,15 @@ class PreemptionSession:
                         and post_decode_slack
                     )
                     defer_heavy = is_heavy and (bool(tasks) or (not heavy_wait_exceeded))
+                    idle_burst_cap_hit = (not had_existing_active) and (not is_heavy) and (
+                        admitted_idle_lights >= 4 or (cur_now - now_s) >= 0.120
+                    )
                     if (
                         defer_heavy
                         or admitted_heavy
                         or (tight_active_slack and not heavy_wait_exceeded and not light_wait_exceeded)
                         or admitted_while_active >= 1
+                        or idle_burst_cap_hit
                         or (bool(aged_heavy_ids) and not is_heavy)
                     ):
                         if is_heavy and _heavy_defer_since(ar_msg) is None:
@@ -1145,14 +1151,12 @@ class PreemptionSession:
                     task.dit_stall_charge_ms += admit_ms
                 self._inflight[id(task)] = handle
                 tasks.append(task)
-                was_live = has_live_ar
-                live_tasks.append(task)
-                t_dl = task.next_deadline_s()
-                min_dl_s = t_dl if len(live_tasks) == 1 else min(min_dl_s, t_dl)
                 if is_heavy:
                     admitted_heavy = True
                     aged_heavy_ids.discard(id(ar_msg))
-                if was_live:
+                elif not had_existing_active:
+                    admitted_idle_lights += 1
+                if had_existing_active:
                     admitted_while_active += 1
                 has_live_ar = True
         finally:

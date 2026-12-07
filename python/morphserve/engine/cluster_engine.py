@@ -1150,8 +1150,10 @@ class MorphServeClusterEngine:
             elif eff_policy.cptg_architecture == "tight_mot":
                 dit_slack_ok = active_dit_slack >= (est_ar_ms + 1500.0 + active_pre * 1200.0)
             if not dit_slack_ok:
-                self._active_dit_slo_critical[resident_gpu] = _dit_sponge_crit_tier(
-                    float(active_dit_slack), vmm_handoff_ms=vmm_handoff_ms
+                self._active_dit_slo_critical[resident_gpu] = (
+                    2
+                    if dit_slo_guard_on
+                    else _dit_sponge_crit_tier(float(active_dit_slack), vmm_handoff_ms=vmm_handoff_ms)
                 )
                 est_end_map = getattr(self, "_active_dit_est_end_ms", None)
                 est_end = est_end_map.get(resident_gpu) if est_end_map is not None else None
@@ -1186,9 +1188,14 @@ class MorphServeClusterEngine:
                 reserved_slack = est_ar_ms + vmm_handoff_ms
                 rem_slack = float(self._active_dit_slack_budget_ms[resident_gpu]) - reserved_slack
                 self._active_dit_slack_budget_ms[resident_gpu] = rem_slack
-                self._active_dit_slo_critical[resident_gpu] = _dit_sponge_crit_tier(
-                    rem_slack, vmm_handoff_ms=vmm_handoff_ms
-                )
+                if dit_slo_guard_on:
+                    self._active_dit_slo_critical[resident_gpu] = (
+                        2 if rem_slack < (1500.0 + vmm_handoff_ms) else (1 if rem_slack < (6000.0 + vmm_handoff_ms) else 0)
+                    )
+                else:
+                    self._active_dit_slo_critical[resident_gpu] = _dit_sponge_crit_tier(
+                        rem_slack, vmm_handoff_ms=vmm_handoff_ms
+                    )
             t_pre0 = time.perf_counter()
             est_end_map = getattr(self, "_active_dit_est_end_ms", None)
             reserved_end_shift = 0.0
@@ -1225,9 +1232,14 @@ class MorphServeClusterEngine:
                     else:
                         rem_slack = float(self._active_dit_slack_budget_ms[resident_gpu]) + reserved_slack
                     self._active_dit_slack_budget_ms[resident_gpu] = rem_slack
-                    self._active_dit_slo_critical[resident_gpu] = _dit_sponge_crit_tier(
-                        rem_slack, vmm_handoff_ms=vmm_handoff_ms
-                    )
+                    if dit_slo_guard_on:
+                        self._active_dit_slo_critical[resident_gpu] = (
+                            2 if rem_slack < (1500.0 + vmm_handoff_ms) else (1 if rem_slack < (6000.0 + vmm_handoff_ms) else 0)
+                        )
+                    else:
+                        self._active_dit_slo_critical[resident_gpu] = _dit_sponge_crit_tier(
+                            rem_slack, vmm_handoff_ms=vmm_handoff_ms
+                        )
                 if (
                     reserved_end_shift > 0.0
                     and same_dit_gen
@@ -1595,7 +1607,7 @@ class MorphServeClusterEngine:
         dit_heights_list.append(dit_height)
         self._active_dit_gen[dst_gpu] = self._active_dit_gen.get(dst_gpu, 0) + 1
         prev_crit = self._active_dit_slo_critical.get(dst_gpu, 0)
-        if live_sl_ms is not None:
+        if live_sl_ms is not None and not eff_guard:
             self._active_dit_slo_critical[dst_gpu] = _dit_sponge_crit_tier(live_sl_ms)
         elif dit_slo_intact:
             if 0.0 <= eff_slack_ms < 1500.0:

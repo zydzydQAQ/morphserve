@@ -215,24 +215,29 @@ def test_sublayer_post_mlp_override_unblocks_guard3_light_prefill_without_breaki
 
 
 def test_poll_external_prevents_multi_light_burst_stacking_under_tight_slo() -> None:
-    """When `existing_active` is empty and 2 light AR requests arrive together under tight 91.3 ms SLO, only 1 prefill runs before Token-1 decode."""
+    """At idle start, <=4 simultaneous light ARs batch together into `[B<=4, D]` before Token-1 while capping mega-bursts at 4; once active AR is decoding under tight 91.3 ms SLO, mid-decode light arrivals defer to protect TPOT."""
     sched = _StubScheduler(tpot_slo_ms=91.26, guard_ms=22.0, ema_layer_ms=10.5, ema_ar_step_ms=51.0)
     now_s = 10.0
-    burst = [
-        {"cmd_id": "b0", "ctx_id": "c0", "prompt": "p0"},
-        {"cmd_id": "b1", "ctx_id": "c1", "prompt": "p1"},
-    ]
+    burst = [{"cmd_id": f"b{i}", "ctx_id": f"c{i}", "prompt": f"p{i}"} for i in range(6)]
     sess = PreemptionSession(
         sched,  # type: ignore[arg-type]
         poll_cmds=lambda: [burst.pop(0) for _ in range(len(burst))],
         admit_cmd=lambda m, ts: (_make_task(str(m["cmd_id"]), ts, max_tokens=6, tpot_slo_ms=91.26), m["cmd_id"]),
     )
     with sess:
-        admitted = sess._poll_external(now_s)
-        # `tight_thresh_ms = 51 + 22 + 12 + 10.5 = 95.5 ms > 91.26 ms`: b0 enters when idle,
-        # updates `live_tasks` & `min_dl_s`, and protects b0's Token-1 budget by deferring b1!
-        assert [t.req_id for t in admitted] == ["b0"]
-        assert [m["cmd_id"] for m in sess._deferred_cmds] == ["b1"]
+        # 1. Idle start (`existing_active` empty): batches up to 4 lights for `[B=4, D]` Token-1 decode and defers b4, b5!
+        admitted_idle = sess._poll_external(now_s)
+        assert [t.req_id for t in admitted_idle] == ["b0", "b1", "b2", "b3"]
+        assert [m["cmd_id"] for m in sess._deferred_cmds] == ["b4", "b5"]
+
+        # 2. Active decode under tight 91.26 ms SLO (`tight_thresh = 51+22+12+10.5 = 95.5 ms > 91.26 ms`): defers b4, b5!
+        for t in admitted_idle:
+            t.generated_token_ids.append(1)
+            t.last_step_time_s = now_s
+            sched.active_ar_tasks.append(t)
+        admitted_mid = sess._poll_external(now_s)
+        assert admitted_mid == []
+        assert [m["cmd_id"] for m in sess._deferred_cmds] == ["b4", "b5"]
 
 
 def test_three_zone_dit_slack_adaptive_ar_burst_and_heavy_fast_drain() -> None:

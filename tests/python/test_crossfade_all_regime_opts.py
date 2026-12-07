@@ -513,7 +513,9 @@ def test_guard_off_live_dit_slack_sponge_criticality_and_multiturn_ar_escape() -
         )
         await asyncio.sleep(0)
 
-        # 2. Multi-turn (`turn_idx=1`) AR session on GPU 0 (running 1024^2 DiT) escapes to idle GPU 1 via lockless stream transfer!
+        # 2. Multi-turn (`turn_idx=1`) AR session on GPU 0:
+        #    - When uncongested (`active_pre_src=0`) or `ar_use_prev_img=True` (`SpeculativeLoopbackCache`), stays local!
+        #    - When congested (`active_pre_src=2` on 1024^2 DiT with `ar_has_img=True`, `ar_use_prev_img=False`), escapes!
         captured_guard_kw: list[dict[str, Any]] = []
 
         @asynccontextmanager
@@ -532,6 +534,46 @@ def test_guard_off_live_dit_slack_sponge_criticality_and_multiturn_ar_escape() -
 
         eng._nccl_transfer_guard = _fake_nccl_guard  # type: ignore[method-assign]
         ar_turn = SimpleNamespace(prompt="edit vqa", max_ar_tokens=24, image_paths=["img.png"], height=512, width=512)
+
+        # Uncongested (`active_pre_src=0`): stays on GPU 0 so idle GPU 1 remains free for DiTs.
+        stay_gpu, stay_cid, did_esc_idle, _, _, _ = await eng._maybe_escape_tight_mot_ar(
+            eff_policy=pol,  # type: ignore[arg-type]
+            sess_id="s42",
+            turn_idx=1,
+            attempt=0,
+            resident_gpu=0,
+            ctx_id="s42_c0",
+            kv_bytes=120 * 1024**2,
+            turn=ar_turn,  # type: ignore[arg-type]
+            ar_has_img=True,
+            ar_num_img=1,
+            ar_image_res=512,
+            session_slo_intact=True,
+            sunk_compute_ms=1200.0,
+        )
+        assert did_esc_idle is False and stay_gpu == 0 and stay_cid == "s42_c0"
+
+        # Congested (`active_pre_src=2` on 1024^2 DiT) WITH `ar_use_prev_img=True`: preserves SpeculativeLoopbackCache!
+        eng._active_preemptions[0] = 2
+        _, _, did_esc_prev, _, _, _ = await eng._maybe_escape_tight_mot_ar(
+            eff_policy=pol,  # type: ignore[arg-type]
+            sess_id="s42",
+            turn_idx=1,
+            attempt=0,
+            resident_gpu=0,
+            ctx_id="s42_c0",
+            kv_bytes=120 * 1024**2,
+            turn=ar_turn,  # type: ignore[arg-type]
+            ar_has_img=True,
+            ar_num_img=1,
+            ar_image_res=512,
+            session_slo_intact=True,
+            sunk_compute_ms=1200.0,
+            ar_use_prev_img=True,
+        )
+        assert did_esc_prev is False
+
+        # Congested (`active_pre_src=2` on 1024^2 DiT) without `ar_use_prev_img`: escapes cleanly to GPU 1!
         new_gpu, new_cid, escaped, xfer_ms, q_ms, esc_b = await eng._maybe_escape_tight_mot_ar(
             eff_policy=pol,  # type: ignore[arg-type]
             sess_id="s42",
@@ -546,6 +588,7 @@ def test_guard_off_live_dit_slack_sponge_criticality_and_multiturn_ar_escape() -
             ar_image_res=512,
             session_slo_intact=True,
             sunk_compute_ms=1200.0,
+            ar_use_prev_img=False,
         )
         assert escaped is True
         assert new_gpu == 1

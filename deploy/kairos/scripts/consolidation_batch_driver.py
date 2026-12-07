@@ -639,6 +639,19 @@ def run_batch(batch_name: str, *, model_dir: Path, bench_root: Path, output_root
                     out_dir=output_root / tag, num_gpus=num_gpus, min_steady_sessions=80,
                 )
                 summary["completed_cells"].append(tag)
+
+    elif batch_name == "osdi_ab_lowq_verify":
+        # Fast same-node paired verification of low-QPS points q in {0.20, 0.15} x {Crossfade, Prism-WT, Prism-WT+Queue}
+        tri_pols = ("morphserve", "prism_tetriserve_whole_turn", "prism_tetriserve_wt_queue")
+        for q in (0.20, 0.15):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            for pol in tri_pols:
+                tag = f"rate40/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus, min_steady_sessions=80,
+                )
+                summary["completed_cells"].append(tag)
     else:
         raise ValueError(f"Unsupported batch '{batch_name}'")
 
@@ -669,6 +682,7 @@ def main(argv: list[str] | None = None) -> int:
             "osdi_w4a_b2_and_slo",
             "osdi_w4b_bursty_and_seeds",
             "osdi_ab_hard_points",
+            "osdi_ab_lowq_verify",
         ),
     )
     ap.add_argument("--model-dir", type=Path, required=True)

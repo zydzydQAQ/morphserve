@@ -1408,6 +1408,7 @@ class MorphServeClusterEngine:
         ar_image_res: int,
         session_slo_intact: bool,
         sunk_compute_ms: float,
+        ar_use_prev_img: bool = False,
     ) -> tuple[int, str, bool, float, float, int]:
         """Escape a congested `resident_gpu` on `turn_idx > 0` AR via lockless background streaming NCCL."""
         if (
@@ -1426,16 +1427,19 @@ class MorphServeClusterEngine:
         inflight_ar_src = int(self._inflight_ar_on_gpu.get(src, 0))
         src_locked = bool(self._gpu_locks[src].locked())
 
-        # Compute causal staying penalty on `src`: only consider escape under real contention.
+        # Compute causal staying penalty on `src`: only escape under true multi-AR contention so
+        # low-QPS sessions keep in-HBM `SpeculativeLoopbackCache` (`ar_use_prev_img`) and leave
+        # idle peer GPUs free for incoming DiTs.
         stay_penalty_ms = 0.0
         if (src_locked or dit_cnt_src > 0) and active_pre_src >= 4:
             stay_penalty_ms = 5000.0
-        elif dit_cnt_src > 0 and ar_has_img and active_pre_src >= 1:
-            stay_penalty_ms = 900.0
-        elif dit_cnt_src > 0 and dit_h_src >= 1024:
-            stay_penalty_ms = 500.0 if (active_pre_src >= 1 or ar_has_img) else 320.0
-        elif dit_cnt_src == 0 and inflight_ar_src >= 2:
-            stay_penalty_ms = 350.0
+        elif not ar_use_prev_img:
+            if dit_cnt_src > 0 and active_pre_src >= 3:
+                stay_penalty_ms = 900.0
+            elif dit_cnt_src > 0 and ar_has_img and active_pre_src >= 2 and dit_h_src >= 1024:
+                stay_penalty_ms = 700.0
+            elif dit_cnt_src == 0 and inflight_ar_src >= 3:
+                stay_penalty_ms = 500.0
         if stay_penalty_ms <= 0.0:
             return resident_gpu, ctx_id, False, 0.0, 0.0, kv_bytes
 
@@ -1848,6 +1852,7 @@ class MorphServeClusterEngine:
                             ar_image_res=(turn_image_res or 512),
                             session_slo_intact=session_slo_intact,
                             sunk_compute_ms=sess_sunk_compute_ms,
+                            ar_use_prev_img=turn_use_prev_image,
                         )
                         if ar_esc_shipped:
                             path_a_ships += 1

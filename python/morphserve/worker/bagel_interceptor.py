@@ -146,6 +146,7 @@ class BagelExecutionInterceptor:
         self.batch_invariant_gemm_calls = 0
         self.ar_q1_fast_attn_calls = self.ar_vmm_inplace_appends = 0
         self.ar_batched_step_calls = self.ar_batched_tokens_total = self.max_ar_batch_width_seen = 0
+        self.sublayer_split_layers = 0
 
     def reset_cfg_telemetry(self) -> None:
         self.merge_calls = self.shared_attn_calls = self.cascade_split_calls = self.unpadded_single_branch_calls = 0
@@ -582,7 +583,82 @@ class BagelExecutionInterceptor:
                 extra = {"mode": "gen", "packed_vae_token_indexes": packed_vae_token_indexes, "packed_text_indexes": packed_text_indexes} if getattr(lm, "use_moe", False) else {}
                 num_layers = len(lm.layers)
                 num_b = int(len(query_lens)) if (query_lens is not None and hasattr(query_lens, "__len__") and len(query_lens) > 0) else 1
+                use_moe_gen = bool(getattr(lm, "use_moe", False)) and packed_text_indexes is not None and packed_vae_token_indexes is not None
+                seq_tokens = (
+                    int(packed_query_sequence.shape[0])
+                    if (packed_query_sequence is not None and hasattr(packed_query_sequence, "shape") and len(packed_query_sequence.shape) >= 2)
+                    else 0
+                )
                 for layer_idx, decoder_layer in enumerate(lm.layers):
+                    can_sublayer = (
+                        use_moe_gen
+                        and seq_tokens >= 6144
+                        and hasattr(decoder_layer, "input_layernorm")
+                        and hasattr(decoder_layer, "self_attn")
+                        and hasattr(decoder_layer, "post_attention_layernorm")
+                        and hasattr(decoder_layer, "mlp")
+                        and hasattr(decoder_layer, "mlp_moe_gen")
+                        and callable(getattr(sched, "should_split_sublayer", None))
+                        and bool(sched.should_split_sublayer(num_branches=num_b))
+                    )
+                    if can_sublayer:
+                        import torch
+
+                        if ic.pager is not None:
+                            ic.pager.wait_layer_if_needed(
+                                layer_idx,
+                                "forward" if ic.pager.spec.install_module_hooks else "interceptor_gen",
+                            )
+                        ic.sublayer_split_layers += 1
+                        t_a0 = time.perf_counter()
+                        residual = packed_query_sequence
+                        normed = decoder_layer.input_layernorm(
+                            packed_query_sequence, packed_text_indexes, packed_vae_token_indexes
+                        )
+                        attn_out, past_key_values = decoder_layer.self_attn(
+                            packed_query_sequence=normed,
+                            query_lens=query_lens,
+                            packed_query_position_embeddings=pos_emb,
+                            past_key_values=past_key_values,
+                            update_past_key_values=update_past_key_values,
+                            is_causal=is_causal,
+                            mode="gen",
+                            packed_vae_token_indexes=packed_vae_token_indexes,
+                            packed_text_indexes=packed_text_indexes,
+                        )
+                        packed_query_sequence = residual + attn_out
+                        sched.on_gen_sublayer_complete(
+                            layer_idx=layer_idx,
+                            num_layers=num_layers,
+                            t_sub_start_s=t_a0,
+                            sub_fraction=0.35,
+                            next_fraction=0.65,
+                            num_branches=num_b,
+                        )
+                        t_m0 = time.perf_counter()
+                        residual = packed_query_sequence
+                        target_dtype = (
+                            torch.bfloat16
+                            if getattr(packed_query_sequence, "is_cuda", False)
+                            else packed_query_sequence.dtype
+                        )
+                        packed_normed = decoder_layer.post_attention_layernorm(
+                            packed_query_sequence, packed_text_indexes, packed_vae_token_indexes
+                        ).to(target_dtype)
+                        mlp_out = torch.zeros_like(packed_query_sequence).to(target_dtype)
+                        mlp_out[packed_text_indexes] = decoder_layer.mlp(packed_normed[packed_text_indexes])
+                        mlp_out[packed_vae_token_indexes] = decoder_layer.mlp_moe_gen(packed_normed[packed_vae_token_indexes])
+                        packed_query_sequence = residual + mlp_out
+                        next_frac = 0.35 if (layer_idx + 1 < num_layers) else 1.0
+                        sched.on_gen_sublayer_complete(
+                            layer_idx=layer_idx,
+                            num_layers=num_layers,
+                            t_sub_start_s=t_m0,
+                            sub_fraction=0.65,
+                            next_fraction=next_frac,
+                            num_branches=num_b,
+                        )
+                        continue
                     if ic.pager is not None and not ic.pager.spec.install_module_hooks:
                         ic.pager.wait_layer_if_needed(layer_idx, "interceptor_gen")
                     t_l0 = time.perf_counter()

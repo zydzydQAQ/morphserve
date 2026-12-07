@@ -1680,6 +1680,34 @@ void test_gpu_wait_queue_scheduler() {
     const auto g_lb = guard_sched.select_and_pop(q_loose_byp, 21000.0, 8LL * kGiB);
     MS_CHECK(g_lb.has_value() && g_lb->waiter_id == 80 && g_lb->starvation_promoted);
 
+    // `!fits_mem` 2x bypass buffer under production `max_bypasses >= 4`:
+    //   - At 6 bypasses (>= 5, < 10), a `!fits_mem` heavy 1024px waiter that would kill a fitting feasible
+    //     512px waiter holds off; once it reaches 10 bypasses (`2 * max_bypasses`), it promotes to reclaim HBM.
+    std::vector<GpuQueueWaiter> q_nf_buf = {
+        {82, 1000.0, 12LL * kGiB, 19100.0, 48700.0, 1, 6, true},
+        {83, 20000.0, 1LL * kGiB, 5000.0, 32400.0, 1, 0, true},
+    };
+    const auto g_nfb1 = guard_sched.select_and_pop(q_nf_buf, 21000.0, 8LL * kGiB);
+    MS_CHECK(g_nfb1.has_value() && g_nfb1->waiter_id == 83 && !g_nfb1->starvation_promoted);
+    std::vector<GpuQueueWaiter> q_nf_prom = {
+        {84, 1000.0, 12LL * kGiB, 19100.0, 48700.0, 1, 10, true},
+        {85, 20000.0, 1LL * kGiB, 5000.0, 32400.0, 1, 0, true},
+    };
+    const auto g_nfb2 = guard_sched.select_and_pop(q_nf_prom, 21000.0, 8LL * kGiB);
+    MS_CHECK(g_nfb2.has_value() && g_nfb2->waiter_id == 84 && g_nfb2->starvation_promoted);
+
+    // Causal `completed_turns` tie-break within equal SRPT duration tier under overload:
+    //   - Waiter 86 (`turn_0`, `completed_turns=0`, tighter slack=+2.0s) vs Waiter 87 (`turn_3`,
+    //     `completed_turns=3`, slack=+4.0s), both 5000ms `512^2` DiT turns under overload with heavy 88:
+    //     Waiter 87 (`completed_turns=3`) wins to lock in Session SLO while shorter 3000ms still beats 5000ms.
+    std::vector<GpuQueueWaiter> q_causal_fin = {
+        {86, 100.0, 1LL * kGiB, 5000.0, 12000.0, 1, 0, true, /*completed_turns=*/0},
+        {87, 110.0, 1LL * kGiB, 5000.0, 14000.0, 1, 0, true, /*completed_turns=*/3},
+        {88, 120.0, 1LL * kGiB, 19000.0, 28000.0, 1, 0, true, /*completed_turns=*/3},
+    };
+    const auto g_cf = sess_sched.select_and_pop(q_causal_fin, 5000.0, 8LL * kGiB);
+    MS_CHECK(g_cf.has_value() && g_cf->waiter_id == 87);
+
     // JSON roundtrip & backward-compatible defaults for session_slo_intact (no remaining_turns oracle field).
     const auto rt_j = GpuQueueWaiter{99, 10.0, 2LL * kGiB, 100.0, 500.0, 1, 0, false}.to_json();
     MS_CHECK(!rt_j.contains("remaining_turns"));
@@ -2188,6 +2216,14 @@ void test_resolution_aware_ar_routing() {
             all_busy, {{0, 1}, {1, 1}, {2, 1}}, no_pre, 4, "tight_mot", {}, {},
             {{0, 1024}, {1, 512}, {2, 1024}});
         MS_CHECK(pick_512_among_3 == 1);
+
+        // `sticky_least_loaded` baseline does NOT consume Module-2 `active_dit_height` / `active_dit_slo_critical`:
+        // with rr_cursor at 2 (after picking 1), equal load across {0, 1, 2} picks GPU 2 in pure round-robin order.
+        const int pick_sticky_rr = router.select_initial_gpu(
+            3, "sticky_least_loaded", "step_preemptive_whole_turn", {}, "ar_only", nullptr,
+            all_busy, {{0, 1}, {1, 1}, {2, 1}}, no_pre, 4, "tight_mot", {}, {{2, 2}},
+            {{0, 1024}, {1, 512}, {2, 1024}});
+        MS_CHECK(pick_sticky_rr == 2);
     }
 }
 

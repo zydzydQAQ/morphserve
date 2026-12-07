@@ -78,7 +78,14 @@ def _select_waiter_python_fallback(
         return int(
             min(
                 top,
-                key=lambda w: (max(1.0, float(w.get("est_exec_ms", 1.0))), _slack(w), float(w["enqueue_ms"]), int(w["waiter_id"])),
+                key=lambda w: (
+                    int(max(1.0, float(w.get("est_exec_ms", 1.0))) // 250.0),
+                    -max(0, int(w.get("completed_turns", 0))),
+                    max(1.0, float(w.get("est_exec_ms", 1.0))),
+                    _slack(w),
+                    float(w["enqueue_ms"]),
+                    int(w["waiter_id"]),
+                ),
             )["waiter_id"]
         )
     return int(

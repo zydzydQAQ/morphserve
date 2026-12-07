@@ -556,6 +556,7 @@ int DualPathMorphRouter::select_initial_gpu(
             return finish(idle.front());
         }
         if (preemption_mode != "non_preemptive") {
+            const bool is_dual = (routing_mode == "dual_path");
             std::vector<int> elig;
             for (int g = 0; g < n; ++g) {
                 if (pre_cnt(g) < max_preemptions_per_gpu && w_map.at(g).kv_free_bytes >= min_kv_b) elig.push_back(g);
@@ -570,17 +571,18 @@ int DualPathMorphRouter::select_initial_gpu(
                 std::sort(elig.begin(), elig.end(), [&](int a, int b) {
                     auto key = [&](int g) {
                         const int ld = eff_ar_load(g);
-                        const int dc = dit_crit(g);
+                        const int dc = is_dual ? dit_crit(g) : 0;
                         const int crit = (dc >= 2) ? 2 : ((dc == 1 || ld >= 2) ? 1 : 0);
+                        const int p_tier = is_dual ? dit_preempt_tier(g) : (dit_cnt(g) > 0 ? 1 : 0);
                         const double q_tie = is_ar_only
                                                  ? ((dit_cnt(g) == 0) ? round_3(w_map.at(g).queue_wait_ms) : 0.0)
                                                  : eff_queue_ms(g);
                         return std::make_tuple(
                             crit,
                             ld,
-                            dit_preempt_tier(g),
-                            dit_crit(g),
-                            is_ar_only ? ar_alpha_tier(g) : 0,
+                            p_tier,
+                            dc,
+                            (is_dual && is_ar_only) ? ar_alpha_tier(g) : 0,
                             q_tie,
                             pos_mod(g - cur, n));
                     };

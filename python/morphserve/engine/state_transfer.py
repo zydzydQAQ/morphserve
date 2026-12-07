@@ -105,6 +105,8 @@ class ClusterStateShipper:
         dst_session_slo_intact: bool = True,
         dst_completed_turns: int = 0,
         dst_sunk_compute_ms: float = 0.0,
+        force_stream_transfer: bool = False,
+        abort_on_src_lock_needed: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Async context manager executing decoupled NCCL transfer (chunked streaming for large tight_mot KV, pipelined single-shot for compact bridges)."""
         gpu_locks = self._get_gpu_locks()
@@ -122,7 +124,8 @@ class ClusterStateShipper:
         src_queue_ms = 0.0
 
         use_chunked = bool(
-            int(est_state_bytes) > int(self.stream_threshold_bytes)
+            (bool(force_stream_transfer) or int(est_state_bytes) > int(self.stream_threshold_bytes))
+            and int(est_state_bytes) > 0
             and self.cptg_architecture == "tight_mot"
             and bool(self._supports_stream_transfer_fn(src_gpu, dst_gpu))
         )
@@ -156,6 +159,8 @@ class ClusterStateShipper:
                     pack_ms += max(0.0, (time.perf_counter() - t_p0) * 1000.0)
                     if pin_res.get("status") != "needs_recompute":
                         break
+                    if abort_on_src_lock_needed:
+                        break
                     if holding_dst_lock:
                         holding_dst_lock = False
                         dst_lock_held = False
@@ -176,6 +181,9 @@ class ClusterStateShipper:
                     holding_dst_lock = True
 
                 if pin_res.get("status") in ("unsupported", "needs_recompute") or pin_res.get("error") == "stream_send_unsupported":
+                    if abort_on_src_lock_needed:
+                        yield {"status": "aborted_needs_src_lock", "packed_ok": False, "src_ctx_preserved": True, "src_ctx_released": False}
+                        return
                     fallback_to_pack = True
                 elif pin_res.get("status") != "ok":
                     yield dict(pin_res, packed_ok=False, src_ctx_preserved=True, src_ctx_released=False)

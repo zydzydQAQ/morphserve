@@ -1991,6 +1991,17 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         dit_slo_guard_on = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False))
         dit_slo_intact = dit_slo_guard_on and bool(cmd.get("dit_slo_intact", False))
         dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0))) if dit_slo_intact else 0.0
+        raw_live_slack = cmd.get("live_dit_slack_ms")
+        live_dit_slack_init_ms: float | None = None
+        if raw_live_slack is not None and not isinstance(raw_live_slack, bool):
+            try:
+                parsed_live_slack = float(raw_live_slack)
+                if math.isfinite(parsed_live_slack):
+                    live_dit_slack_init_ms = parsed_live_slack
+            except (TypeError, ValueError):
+                live_dit_slack_init_ms = None
+        elif dit_slo_intact:
+            live_dit_slack_init_ms = dit_slo_slack_ms
         dit_start_ms = time.perf_counter() * 1000.0
         raw_est_dit_ms = cmd.get("est_dit_ms")
         parsed_est_dit_ms = 0.0
@@ -2211,6 +2222,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             rem_toks = max((max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in self.sched.active_ar_tasks), default=0)
             return dit_slo_slack_ms - float(self.sched.ar_compute_total_ms) - float(rem_toks) * float(self.sched.ema_ar_step_ms)
 
+        def _live_rem_dit_slack() -> float | None:
+            if live_dit_slack_init_ms is None:
+                return None
+            if self.sched is None:
+                return live_dit_slack_init_ms
+            rem_toks = max((max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in self.sched.active_ar_tasks), default=0)
+            return float(live_dit_slack_init_ms) - float(self.sched.ar_compute_total_ms) - float(rem_toks) * float(self.sched.ema_ar_step_ms)
+
         def _can_admit(ar_msg: dict[str, Any]) -> bool:
             if strict_vmm_quota and not self._has_mid_dit_vmm_headroom_for_ar(ar_msg, enclosing_ctx_id=ctx_id):
                 return False
@@ -2297,6 +2316,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             init_layer_ms=self._calibrated_layer_ms_by_hw.get(hw_key, 37.0 if hw_key[0] >= 1024 else 10.5),
             preserve_layer_calibration=(hw_key in self._calibrated_layer_ms_by_hw),
             init_ar_step_ms=self._calibrated_ar_step_ms,
+            rem_dit_slack_fn=(
+                _live_rem_dit_slack
+                if (self.sched is not None and self.sched.mode == "layer_chunk" and live_dit_slack_init_ms is not None)
+                else None
+            ),
         )
 
     def _decode_dit_latents(

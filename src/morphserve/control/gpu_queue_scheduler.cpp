@@ -1,6 +1,7 @@
 #include "morphserve/control/gpu_queue_scheduler.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <limits>
 #include <tuple>
 
@@ -147,10 +148,20 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
         }
         // Only trigger early bypass-count anti-starvation while the waiter is still SLO-feasible;
         // for memory-fitting heavy turns bypassed by SRPT under tight-SLO overload, do not prematurely
-        // kill shorter same-priority feasible waiters before `max_wait_aging_ms` (memory-exceeding
-        // `!fits_mem` waiters still promote immediately on `max_bypasses` to prevent memory starvation).
-        return policy_.max_bypasses > 0 && w.bypass_count >= policy_.max_bypasses && is_feasible(w) &&
-               (!fits_mem(w) || !bypass_kills_shorter_feasible(w));
+        // kill shorter same-priority feasible waiters before `max_wait_aging_ms`. For memory-exceeding
+        // `!fits_mem` waiters under production burst policies (`max_bypasses >= 4`), apply a `2x` bypass
+        // buffer when promoting them would murder a shorter fitting feasible waiter, while promoting at
+        // `1x max_bypasses` whenever shorter feasible waiters remain safe.
+        if (policy_.max_bypasses <= 0 || !is_feasible(w)) {
+            return false;
+        }
+        const bool kills_shorter = bypass_kills_shorter_feasible(w);
+        if (fits_mem(w)) {
+            return !kills_shorter && (w.bypass_count >= policy_.max_bypasses);
+        }
+        const int eff_max_byp =
+            (kills_shorter && policy_.max_bypasses >= 4) ? (2 * policy_.max_bypasses) : policy_.max_bypasses;
+        return w.bypass_count >= eff_max_byp;
     };
 
     // Never allow a lower-priority starving waiter (e.g. `op_priority=1` DiT) to invert
@@ -295,12 +306,16 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
                 }
                 chosen = best_util;
             } else {
-                // Under true overload, prioritize shortest current-turn `est_exec_ms` (e.g., 512px before
-                // 1024px), then tightest feasible slack, then FIFO arrival (`enqueue_ms`, `waiter_id`).
+                // Under true overload, prioritize shortest current-turn duration tier (`250 ms` buckets,
+                // e.g. 512px before 1024px), then higher causal `completed_turns` so nearly-finished
+                // intact multi-turn sessions lock in Session SLO at zero Turn-SLO cost, then exact
+                // `est_exec_ms`, tightest feasible slack, and FIFO arrival (`enqueue_ms`, `waiter_id`).
                 auto srpt_key = [&](const GpuQueueWaiter& w) noexcept {
                     const double exec_ms = std::max(1.0, w.est_exec_ms);
+                    const int64_t exec_tier = static_cast<int64_t>(exec_ms / 250.0);
+                    const int neg_completed = -std::max(0, w.completed_turns);
                     const double slack = effective_slack_ms(w, now_ms);
-                    return std::make_tuple(exec_ms, slack, w.enqueue_ms, w.waiter_id);
+                    return std::make_tuple(exec_tier, neg_completed, exec_ms, slack, w.enqueue_ms, w.waiter_id);
                 };
                 size_t best_srpt = top_group.front();
                 for (size_t idx : top_group) {

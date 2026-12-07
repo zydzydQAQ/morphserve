@@ -594,6 +594,41 @@ def run_batch(batch_name: str, *, model_dir: Path, bench_root: Path, output_root
                         min_steady_sessions=80, arrival_seed=seed,
                     )
                     summary["completed_cells"].append(tag)
+
+    elif batch_name == "osdi_ab_hard_points":
+        # Targeted 18-run same-node paired A/B verification across all weak/hard points:
+        #   1) 40 GB rate_scale q in {0.15, 0.20, 1.10} x {Crossfade, Prism-WT, Prism-WT+Queue} (9 runs)
+        #   2) 40 GB slo_scale q=0.40 (k_ar=1.8, k_dit=2.0) x {Crossfade, Prism-WT, Prism-WT+Queue} (3 runs)
+        #   3) 40 GB bursty_cv q=0.25 Gamma CV in {2.0, 4.0} x {Crossfade, Prism-WT, Prism-WT+Queue} (6 runs)
+        tri_pols = ("morphserve", "prism_tetriserve_whole_turn", "prism_tetriserve_wt_queue")
+        for q in (0.15, 0.20, 1.10):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            for pol in tri_pols:
+                tag = f"rate40/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus, min_steady_sessions=80,
+                )
+                summary["completed_cells"].append(tag)
+        for pol in tri_pols:
+            tag = f"slo_scale_q040/kar1p8_kdit2p0/{pol}"
+            _run_suite_a_cell(
+                tag=tag, policy=pol, qps=0.40, model_dir=model_dir, bench_root=bench_root,
+                out_dir=output_root / tag, num_gpus=num_gpus,
+                min_steady_sessions=80, slo_scale_k=1.8, dit_slo_scale_k=2.0,
+            )
+            summary["completed_cells"].append(tag)
+        for cv, min_st in ((2.0, 80), (4.0, 120)):
+            cv_tag = f"cv{cv:.1f}".replace(".", "p")
+            for pol in tri_pols:
+                tag = f"bursty_cv_q025/{cv_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=0.25, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus,
+                    min_steady_sessions=min_st,
+                    arrival_pattern="gamma", arrival_cv=cv, arrival_seed=2026,
+                )
+                summary["completed_cells"].append(tag)
     else:
         raise ValueError(f"Unsupported batch '{batch_name}'")
 
@@ -623,6 +658,7 @@ def main(argv: list[str] | None = None) -> int:
             "osdi_w3_rate35_and_abl35",
             "osdi_w4a_b2_and_slo",
             "osdi_w4b_bursty_and_seeds",
+            "osdi_ab_hard_points",
         ),
     )
     ap.add_argument("--model-dir", type=Path, required=True)

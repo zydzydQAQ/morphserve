@@ -591,7 +591,6 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
         )
     )
     assert sent_cmds[-1]["vae_batch_size"] == 2
-    eng2.stop()
 
     eng1 = MorphServeClusterEngine(pol8, tmp_path, tmp_path, tmp_path / "t1", fleet=_FakeFleet(), vae_batch_size=1)
     eng1._rpc = _fake_rpc  # type: ignore[method-assign]

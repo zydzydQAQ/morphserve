@@ -656,6 +656,7 @@ def test_adopt5_dynamic_dit_slack_epoch_guard_and_batched_width() -> None:
             gpu_memory_fraction=None,
             use_tripool_vmm=True,
             use_expert_pager=use_pager,
+            enable_dit_slo_preempt_guard=True,
             ar_ttft_slo_for=lambda **kw: 250.0,
         )
 

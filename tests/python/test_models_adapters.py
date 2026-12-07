@@ -2241,8 +2241,19 @@ def test_bagel_unconstrained_40gb_vmm_sizing_and_quota_isolation(monkeypatch: py
     assert plan_q34["prefer_kv_swap_over_expert_evict"] is False
     assert vmm_q34["prefer_kv_swap_over_expert_evict"] is False
     ad_q34._active_vae_resolution = 1024
-    assert ad_q34._should_scope_vae_fn(True) is True
-    assert ad_q34._should_scope_vae_fn(False) is True
+    orig_alloc_34 = torch.cuda.memory_allocated
+    orig_res_34 = torch.cuda.memory_reserved
+    orig_empty_34 = torch.cuda.empty_cache
+    try:
+        torch.cuda.empty_cache = lambda: None  # type: ignore[assignment]
+        torch.cuda.memory_allocated = lambda dev=None: 15400 * MIB  # type: ignore[assignment]  # 4056 MiB free (< 4096 MiB 1024px decode!)
+        torch.cuda.memory_reserved = lambda dev=None: 15400 * MIB  # type: ignore[assignment]
+        assert ad_q34._should_scope_vae_fn(True) is True
+        assert ad_q34._should_scope_vae_fn(False) is False
+    finally:
+        torch.cuda.memory_allocated = orig_alloc_34  # type: ignore[assignment]
+        torch.cuda.memory_reserved = orig_res_34  # type: ignore[assignment]
+        torch.cuda.empty_cache = orig_empty_34  # type: ignore[assignment]
 
     plan_q34_1g, _, _ = _run_plan("morphserve", with_pager=True, free_mib=24256, quota_gib=34.0, num_gpus=1)
     assert plan_q34_1g["quota_constrained"] is True
@@ -3425,6 +3436,8 @@ def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
             return orig_dec_4c(*args, **kwargs)
 
         adapter._decode_dit_latents = _oom_then_ok_decode  # type: ignore[method-assign]
+        orig_pager_4c = adapter.pager
+        adapter.pager = type("_DummyPager4c", (), {"generation_mode": lambda self, **kw: nullcontext(), "restore_free_super_layers_async": lambda self: 0})()
         adapter._quota_constrained = True
         try:
             res_4c = adapter.generate_dit(
@@ -3437,6 +3450,7 @@ def test_bagel_generate_dit_pending_deferral_oom_retry_and_scoped_decode_target(
             assert bool(getattr(adapter, "_force_scoped_vae_once", False)) is False
         finally:
             adapter._decode_dit_latents = orig_dec_4c  # type: ignore[method-assign]
+            adapter.pager = orig_pager_4c
             adapter._quota_constrained = False
 
         # Case 5: `_reclaim_for_oom` returns True when `vmm.flush_kv_swaps()` reaps queued async swaps

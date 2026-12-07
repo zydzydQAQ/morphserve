@@ -53,7 +53,9 @@ def test_kairos_job_specs_dns1035_and_schema_compliance() -> None:
     assert len(job_files) >= 7
 
     dns_re = re.compile(r"^[a-z][a-z0-9-]{0,50}[a-z0-9]$")
-    script_re = re.compile(r"/shared/data/MORPHSERVE/scripts/([^\s\"']+\.sh)")
+    script_re = re.compile(
+        r"(?:/shared/data/MORPHSERVE/scripts/|/shared/code/MORPHSERVE/builds/[^/\s\"']+/deploy/kairos/scripts/)([^\s\"']+\.sh)"
+    )
     available_scripts = {p.name for p in SCRIPTS_DIR.glob("*.sh")}
 
     for jf in job_files:

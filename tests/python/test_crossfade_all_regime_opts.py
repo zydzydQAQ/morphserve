@@ -542,3 +542,36 @@ def test_python_fallback_queue_overload_causal_completed_turns_tie_break() -> No
     )
     assert picked == 11
 
+
+def test_bagel_adapter_make_dit_preempt_session_wires_live_dit_slack() -> None:
+    """`BagelCPTGAdapter._make_dit_preempt_session` parses signed `live_dit_slack_ms` and wires `rem_dit_slack_fn` cleanly under `Guard=OFF`."""
+    try:
+        import torch  # noqa: F401
+    except ImportError:
+        return
+    from morphserve.models.bagel_adapter import BagelCPTGAdapter
+
+    adapter = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
+    adapter.device = SimpleNamespace(type="cpu")
+    adapter.policy = SimpleNamespace(enable_dit_slo_preempt_guard=False, ar_tpot_slo_ms=101.4)
+    sched = _StubScheduler()
+    sched.ar_compute_total_ms = 250.0  # type: ignore[attr-defined]
+    adapter.sched = sched  # type: ignore[assignment]
+    adapter._calibrated_layer_ms_by_hw = {(1024, 1024): 40.0}
+    adapter._calibrated_ar_step_ms = 51.0
+    adapter._is_cuda_device = lambda: False  # type: ignore[method-assign]
+    adapter._is_strict_vmm_quota_mode = lambda: False  # type: ignore[method-assign]
+    adapter._auto_idle_kv_swap_enabled = lambda: False  # type: ignore[method-assign]
+
+    sess = adapter._make_dit_preempt_session(
+        "ctx_dit",
+        {"height": 1024, "width": 1024, "dit_steps": 20, "live_dit_slack_ms": -12500.0},
+        (1024, 1024),
+        poll_preempt_cmds=lambda: [],
+        emit_preempt_ack=lambda _: None,
+    )
+    with sess:
+        assert callable(sched.rem_dit_slack_fn)
+        assert sched.rem_dit_slack_fn() == -12750.0
+
+

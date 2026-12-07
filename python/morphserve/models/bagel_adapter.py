@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 import gc
+import math
 import os
 from pathlib import Path
 import threading

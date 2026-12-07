@@ -253,9 +253,9 @@ def test_three_zone_dit_slack_adaptive_ar_burst_and_heavy_fast_drain() -> None:
     assert s_ample.yield_count == 1
     assert s_ample.burst_ar_steps_executed == 5
 
-    # Zone 2: knife-edge saveable DiT (+2.0 s) with no waiting heavy -> strict 1-token EDF interleaving.
+    # Zone 2: knife-edge saveable DiT (+0.6 s in (-500, +1200) ms) with no waiting heavy -> strict 1-token EDF interleaving.
     s_saveable = _StubScheduler()
-    s_saveable.rem_dit_slack_fn = lambda: 2000.0
+    s_saveable.rem_dit_slack_fn = lambda: 600.0
     s_saveable.active_ar_tasks.append(_make_task("ar_mid", time.perf_counter(), max_tokens=6))
     s_saveable._service_due_with_recheck(14.0)
     assert len(s_saveable.active_ar_tasks) == 1
@@ -263,9 +263,9 @@ def test_three_zone_dit_slack_adaptive_ar_burst_and_heavy_fast_drain() -> None:
     assert s_saveable.yield_count == 1
     assert s_saveable.burst_ar_steps_executed == 0
 
-    # Zone 2 + Heavy ViT waiting behind short 5-token AR tail with +2.0 s slack -> fast-drains & admits heavy immediately!
+    # Zone 2 + Heavy ViT waiting behind short 5-token AR tail with +0.6 s slack -> fast-drains & admits heavy immediately!
     s_heavy = _StubScheduler()
-    s_heavy.rem_dit_slack_fn = lambda: 2000.0
+    s_heavy.rem_dit_slack_fn = lambda: 600.0
     s_heavy.active_ar_tasks.append(_make_task("ar_tail", time.perf_counter(), max_tokens=5))
     heavy_q = [_make_task("vqa_heavy", time.perf_counter(), max_tokens=4)]
     s_heavy.has_deferred_heavy_ar = lambda: bool(heavy_q)
@@ -474,6 +474,44 @@ def test_guard_off_live_dit_slack_sponge_criticality_and_multiturn_ar_escape() -
         assert eng._active_dit_slack_budget_ms[0] == -15000.0
         assert sent_cmds[-1][1]["live_dit_slack_ms"] == -15000.0
         assert "dit_slo_intact" not in sent_cmds[-1][1]
+
+        # 1b. Also verify a 512^2 DiT (`live_dit_slack_ms = +5000.0`) under `Guard=OFF` keeps `_active_dit_slo_critical == 0`
+        #     so 512^2 DiT GPUs are NEVER deprioritized behind 1024^2 DiT GPUs (`+19000 ms` slack) in `select_initial_gpu`!
+        dit_512 = SimpleNamespace(prompt="gen512", height=512, width=512, dit_steps=20)
+        dit_512_task = asyncio.create_task(
+            eng._exec_dit_on_locked_gpu(
+                1,
+                "ctx_dit512",
+                dit_512,
+                0,
+                save_tmp=None,
+                ephemeral_gen_ctx=False,
+                needs_return_ship=False,
+                est_dit_ms=5000.0,
+                guard_enabled=False,
+                live_dit_slack_ms=5000.0,
+            )
+        )
+        await asyncio.sleep(0)
+        assert eng._active_dit_slo_critical[1] == 0
+        dit_gate.set()
+        await dit_512_task
+        dit_gate.clear()
+        dit_task = asyncio.create_task(
+            eng._exec_dit_on_locked_gpu(
+                0,
+                "ctx_dit_re",
+                dit_turn,
+                1,
+                save_tmp=None,
+                ephemeral_gen_ctx=False,
+                needs_return_ship=False,
+                est_dit_ms=19000.0,
+                guard_enabled=False,
+                live_dit_slack_ms=-15000.0,
+            )
+        )
+        await asyncio.sleep(0)
 
         # 2. Multi-turn (`turn_idx=1`) AR session on GPU 0 (running 1024^2 DiT) escapes to idle GPU 1 via lockless stream transfer!
         captured_guard_kw: list[dict[str, Any]] = []

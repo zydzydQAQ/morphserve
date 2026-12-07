@@ -622,15 +622,16 @@ class UnifiedPreemptiveScheduler:
         heavy_fn = getattr(self, "has_deferred_heavy_ar", None)
         heavy_waiting = bool(callable(heavy_fn) and heavy_fn())
 
-        # Zone 1: Ample DiT SLO cushion even after active AR finishes -> drain uninterrupted (~52 ms TPOT).
-        if rem_dit_slack is not None and rem_dit_slack >= 4500.0:
-            return min(32, max_rem_toks)
-        # Zone 3: Enclosing DiT is already irreversibly past its SLO (>3 s overdue) -> avoid 30x stream-sync ping-pong.
-        if rem_dit_slack is not None and rem_dit_slack <= -3000.0:
-            return min(16, max_rem_toks)
-        # Heavy ViT prefill queued behind a short remaining active AR tail: fast-drain active AR to EOS so the
-        # heavy prefill enters 2-3x sooner with zero mid-decode TPOT spike.
-        if heavy_waiting and max_rem_toks <= 12 and (rem_dit_slack is None or rem_dit_slack >= 1500.0 or rem_dit_slack <= -1500.0):
+        # Zone 1: Sufficient DiT SLO cushion (>= 1.2 s) -> by conservation of GPU work, AR finishes before DiT
+        # anyway, so burst-draining active AR cuts TPOT from ~85-102 ms to ~53 ms and eliminates stream-sync ping-pongs.
+        if rem_dit_slack is not None and rem_dit_slack >= 1200.0:
+            return min(24, max_rem_toks)
+        # Zone 3: Enclosing DiT is already past its SLO (<= -0.5 s) -> avoid layer-by-layer stream-sync tax.
+        if rem_dit_slack is not None and rem_dit_slack <= -500.0:
+            return min(24, max_rem_toks)
+        # Zone 2 (-0.5 s < slack < 1.2 s) + Heavy ViT prefill queued behind a short remaining active AR tail:
+        # fast-drain active AR to EOS so the heavy prefill enters immediately with zero mid-decode TPOT spike.
+        if heavy_waiting and max_rem_toks <= 12:
             return max_rem_toks
         return 0
 
@@ -648,24 +649,35 @@ class UnifiedPreemptiveScheduler:
         had_heavy_waiting = bool(callable(heavy_fn) and heavy_fn())
         extra_budget = self._compute_burst_step_budget()
         if extra_budget > 0:
-            for _ in range(extra_budget):
-                if not self.active_ar_tasks:
-                    break
-                cur_budget = self._compute_burst_step_budget()
-                if cur_budget <= 0:
-                    break
-                has_yc = hasattr(self, "yield_count")
-                prev_yc = int(self.yield_count) if has_yc else 0
-                served = self.service_due_ar_tasks(force_all_urgent=True)
-                if has_yc:
-                    self.yield_count = prev_yc
-                if served <= 0:
-                    break
-                self.burst_ar_steps_executed = int(getattr(self, "burst_ar_steps_executed", 0)) + 1
+            prev_sub_override = getattr(self, "_next_sub_unit_ms_override", None)
+            try:
+                for step_i in range(extra_budget):
+                    if not self.active_ar_tasks:
+                        break
+                    cur_budget = self._compute_burst_step_budget()
+                    if cur_budget <= 0:
+                        break
+                    # While at least one more AR burst step follows immediately, no DiT unit executes between
+                    # these two AR tokens, so arriving light ARs can safely join `[B, D]` without `next_unit_ms` stall.
+                    if cur_budget >= 2 and (step_i + 1) < extra_budget:
+                        self._next_sub_unit_ms_override = 0.0
+                    else:
+                        self._next_sub_unit_ms_override = prev_sub_override
+                    has_yc = hasattr(self, "yield_count")
+                    prev_yc = int(self.yield_count) if has_yc else 0
+                    served = self.service_due_ar_tasks(force_all_urgent=True)
+                    if has_yc:
+                        self.yield_count = prev_yc
+                    if served <= 0:
+                        break
+                    self.burst_ar_steps_executed = int(getattr(self, "burst_ar_steps_executed", 0)) + 1
+            finally:
+                self._next_sub_unit_ms_override = prev_sub_override
+            now_heavy_waiting = had_heavy_waiting or bool(callable(heavy_fn) and heavy_fn())
             if not self.active_ar_tasks and callable(heavy_fn) and heavy_fn():
                 # Active AR just drained to EOS: immediately admit the waiting heavy ViT prefill cleanly.
                 self.admit_due_arrivals(time.perf_counter())
-            if had_heavy_waiting and self.active_ar_tasks and any(len(t.generated_token_ids) == 0 for t in self.active_ar_tasks):
+            if now_heavy_waiting and self.active_ar_tasks and any(len(t.generated_token_ids) == 0 for t in self.active_ar_tasks):
                 # Give newly admitted post-drain heavy AR its first token & fresh TPOT window before resuming DiT.
                 has_yc = hasattr(self, "yield_count")
                 prev_yc = int(self.yield_count) if has_yc else 0

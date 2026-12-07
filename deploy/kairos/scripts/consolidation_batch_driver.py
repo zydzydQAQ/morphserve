@@ -596,12 +596,13 @@ def run_batch(batch_name: str, *, model_dir: Path, bench_root: Path, output_root
                     summary["completed_cells"].append(tag)
 
     elif batch_name == "osdi_ab_hard_points":
-        # Targeted 18-run same-node paired A/B verification across all weak/hard points:
-        #   1) 40 GB rate_scale q in {0.15, 0.20, 1.10} x {Crossfade, Prism-WT, Prism-WT+Queue} (9 runs)
-        #   2) 40 GB slo_scale q=0.40 (k_ar=1.8, k_dit=2.0) x {Crossfade, Prism-WT, Prism-WT+Queue} (3 runs)
-        #   3) 40 GB bursty_cv q=0.25 Gamma CV in {2.0, 4.0} x {Crossfade, Prism-WT, Prism-WT+Queue} (6 runs)
+        # Targeted same-node paired A/B verification ordered fastest-first for early quantitative signal:
+        #   1) 40 GB rate_scale q in {1.10, 0.40} x {Crossfade, Prism-WT, Prism-WT+Queue} (6 runs, ~22 min)
+        #   2) 40 GB slo_scale q=0.40 (k_ar=1.8, k_dit=2.0) x {Crossfade, Prism-WT, Prism-WT+Queue} (3 runs, ~14 min)
+        #   3) 40 GB bursty_cv q=0.25 Gamma CV in {2.0, 4.0} x {Crossfade, Prism-WT, Prism-WT+Queue} (6 runs, ~42 min)
+        #   4) 40 GB rate_scale q in {0.20, 0.15} x {Crossfade, Prism-WT, Prism-WT+Queue} (6 runs, ~60 min)
         tri_pols = ("morphserve", "prism_tetriserve_whole_turn", "prism_tetriserve_wt_queue")
-        for q in (0.15, 0.20, 1.10):
+        for q in (1.10, 0.40):
             q_tag = f"q{q:.2f}".replace(".", "p")
             for pol in tri_pols:
                 tag = f"rate40/{q_tag}/{pol}"
@@ -627,6 +628,15 @@ def run_batch(batch_name: str, *, model_dir: Path, bench_root: Path, output_root
                     out_dir=output_root / tag, num_gpus=num_gpus,
                     min_steady_sessions=min_st,
                     arrival_pattern="gamma", arrival_cv=cv, arrival_seed=2026,
+                )
+                summary["completed_cells"].append(tag)
+        for q in (0.20, 0.15):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            for pol in tri_pols:
+                tag = f"rate40/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus, min_steady_sessions=80,
                 )
                 summary["completed_cells"].append(tag)
     else:

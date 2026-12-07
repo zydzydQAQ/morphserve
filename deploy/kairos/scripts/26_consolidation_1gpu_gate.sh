@@ -111,6 +111,10 @@ fi
 echo "== [Consolidation Gate / Step 2] Running full Python pytest suite"
 (
   cd "${PYTEST_WS}"
+  if [ -n "${PYTEST_FAST_TARGETS:-}" ]; then
+    echo "== [Consolidation Gate / Step 2a] Fail-fast targeted pytest: ${PYTEST_FAST_TARGETS}"
+    python3 -m pytest -q ${PYTEST_FAST_TARGETS} 2>&1 | tee "${RUN_DIR}/pytest-fast.txt"
+  fi
   python3 -m pytest -q tests/python 2>&1 | tee "${RUN_DIR}/pytest-gate.txt"
 )
 

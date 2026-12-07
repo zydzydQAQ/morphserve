@@ -574,8 +574,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
     def _is_strict_vmm_quota_mode(self) -> bool:
         if self.vmm is None:
             return False
+        pol = getattr(self, "policy", None)
         return bool(
-            (not bool(getattr(self.policy, "allow_vmm_overflow", True)))
+            (not bool(getattr(pol, "allow_vmm_overflow", True)))
             or bool(getattr(self, "_quota_constrained", False))
             or (not bool(getattr(self.vmm, "allow_overflow", True)))
         )
@@ -865,6 +866,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         deadline_s = time.perf_counter() + max(0.0, float(wait_for_pins_s))
         first_pass = True
         while True:
+            with self._ctx_lock:
+                pinned_before = any(cnt > 0 and cid not in excl_set for cid, cnt in self._active_ctx_pins.items())
             if self._drain_pending_releases() > 0:
                 reclaimed_total += 1
             self._flush_vmm_kv_swaps()
@@ -914,10 +917,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         reclaimed_total += 1
                     break
             now_s = time.perf_counter()
-            if now_s >= deadline_s:
-                break
             with self._ctx_lock:
                 other_pinned = any(cnt > 0 and cid not in excl_set for cid, cnt in self._active_ctx_pins.items())
+            if pinned_before and not other_pinned:
+                # An overlapping XFER pin dropped during eviction or gc.collect(); retry eviction immediately!
+                continue
+            if now_s >= deadline_s:
+                break
             if not other_pinned and not callable(getattr(self, "_release_drain_cb", None)):
                 break
             time.sleep(min(0.01, max(0.001, deadline_s - now_s)))

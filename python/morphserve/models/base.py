@@ -951,7 +951,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         return self.resident_alpha()
 
     def resident_alpha(self) -> float:
-        if self.pager is not None and self.vmm is not None:
+        if self.pager is not None and self.vmm is not None and callable(getattr(self.pager, "resident_alpha", None)):
             return round(self.pager.resident_alpha(), 3)
         return round(float(self.policy.initial_alphas.get(self.rank, 1.0)), 3)
 

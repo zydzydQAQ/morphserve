@@ -138,16 +138,21 @@ def test_40gb_kv_vmm_only_elastic_floor_symmetry(monkeypatch: pytest.MonkeyPatch
         if has_pager:
             ad.pager = SimpleNamespace(
                 mirror=None,
-                total_mirror_bytes=12544 * MIB,
+                total_mirror_bytes=unfreed_exp_mib * MIB,
                 num_layers=28,
                 layer_stride_bytes=448 * MIB,
                 bind_vmm=lambda *_a, **_kw: None,
                 set_scope_vae_gate=lambda _fn: None,
+                needs_lazy_d2d_migration=lambda: unfreed_exp_mib > 0,
+                unfreed_param_bytes=lambda: unfreed_exp_mib * MIB,
             )
             ad._aligned_pager_mirror_mib = lambda _h: 12544  # type: ignore[method-assign]
         else:
             ad.pager = None
             ad._aligned_pager_mirror_mib = lambda _h: 0  # type: ignore[method-assign]
+        ad.pipeline = SimpleNamespace(bagel=None)
+        ad._nvml_poller = None
+        ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
 
         captured: dict[str, Any] = {}
 
@@ -165,14 +170,12 @@ def test_40gb_kv_vmm_only_elastic_floor_symmetry(monkeypatch: pytest.MonkeyPatch
 
         monkeypatch.setattr(ba, "TriPoolVMM", _CaptureVMM)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (free_drv_mib * MIB, 40442 * MIB))
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 0)
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 0)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d=None: 0)
         monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
         monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
 
-        # Simulate identical total `avail_drv_b = (free_drv_mib + unfreed_exp_mib) * MIB`.
-        if has_pager:
-            # `lazy_d2d` adds `self.pager.total_mirror_bytes` as `unfreed_exp_b`
-            ad.pager.total_mirror_bytes = unfreed_exp_mib * MIB
         ad.bind_runtime_resources()
         return {"plan": dict(ad._memory_plan), "vmm_kwargs": captured}
 
@@ -436,6 +439,9 @@ def test_35gib_should_scope_vae_and_quota_defrag_hardening(monkeypatch: pytest.M
     ad._max_reserved_mib = 0.0
     ad._vmm_initial_pool_mib = 0.0
     ad._should_scope_vae_fn = None
+    ad.pipeline = SimpleNamespace(bagel=None)
+    ad._nvml_poller = None
+    ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
     ad._is_cuda_device = lambda: True  # type: ignore[method-assign]
     ad._cuda_unused_reserved_bytes = lambda: 0  # type: ignore[method-assign]
     ad._update_hwm = lambda: None  # type: ignore[method-assign]
@@ -466,6 +472,7 @@ def test_35gib_should_scope_vae_and_quota_defrag_hardening(monkeypatch: pytest.M
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (20000 * MIB, 40442 * MIB))
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 15600 * MIB)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 15600 * MIB)
+    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d=None: 15600 * MIB)
     monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda *_a, **_kw: None)
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     ad.bind_runtime_resources()
@@ -574,7 +581,7 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
         return {"status": "ok"}
 
     eng2._rpc = _fake_rpc  # type: ignore[method-assign]
-    turn = InterleavedTurn(turn_id=0, kind="dit_gen", prompt="draw a cat", height=1024, width=1024, dit_steps=4)
+    turn = InterleavedTurn(turn_idx=0, modality_plan="dit_t2i", prompt="draw a cat", height=1024, width=1024, dit_steps=4)
     asyncio.run(
         eng2._exec_dit_on_locked_gpu(
             dst_gpu=0, dit_ctx_id="s0", turn=turn, turn_idx=0, save_tmp=None,
@@ -598,6 +605,9 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
     pol1 = EnginePolicyConfig.from_preset("morphserve", num_gpus=1)
     ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
     ad.rank = 0
+    ad.cuda_device_index = 0
+    ad._nvml_poller = None
+    ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
     ad.policy = pol1
     ad.pipeline = pipe
     ad.device = torch.device("cpu")
@@ -650,6 +660,12 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
 
         def restore_free_super_layers_async(self) -> int:
             return 0
+
+        def generation_mode(self, **_kw: Any) -> Any:
+            return nullcontext()
+
+        def resident_alpha(self) -> float:
+            return 1.0
 
     class _Native40gbVmm:
         allow_overflow = True

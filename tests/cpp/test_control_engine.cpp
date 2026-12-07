@@ -307,9 +307,9 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(rt.gpu_memory_quota_mib.has_value() && std::abs(*rt.gpu_memory_quota_mib - 12288.0) < 1e-9);
     MS_CHECK(rt.max_ar_batch_size == 1);
 
-    // Decoupled Leave-One-Out M1-M4 + Queue + Work-Stealing + Fine-Grained M3/Coalesce ablations propagate overrides.
+    // Decoupled Leave-One-Out M1-M4 + Queue + Work-Stealing + Fine-Grained M3/Coalesce/SubStep ablations propagate overrides.
     const auto abl = build_ablation_configs(8, {{"dit_slo_scale_k", 3.5}});
-    MS_CHECK(abl.size() == 12);
+    MS_CHECK(abl.size() == 13);
     MS_CHECK(abl[0].first == "full_morphserve" && abl[0].second.use_tripool_vmm && abl[0].second.preemption_mode == "layer_chunk" &&
              abl[0].second.cost_model_mode == "atlas_3d" && abl[0].second.enable_work_stealing &&
              !abl[0].second.enable_speculative_loopback && !abl[0].second.enable_soft_role_affinity);
@@ -332,30 +332,49 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(abl[9].first == "no_cow_only" && !abl[9].second.eff_use_cow_cfg() && abl[9].second.eff_use_gpu_loopback());
     MS_CHECK(abl[10].first == "no_loopback_only" && abl[10].second.eff_use_cow_cfg() && !abl[10].second.eff_use_gpu_loopback());
     MS_CHECK(abl[11].first == "no_ar_coalesce" && abl[11].second.max_ar_batch_size == 1 && abl[11].second.preemption_mode == "layer_chunk");
+    MS_CHECK(abl[12].first == "no_substep_preempt" && abl[12].second.preemption_mode == "step_preemptive_whole_turn" &&
+             abl[12].second.use_tripool_vmm && abl[12].second.gpu_queue_mode == "memory_slack" &&
+             !abl[12].second.enable_dit_slo_preempt_guard);
     for (const auto& [_, cfg] : abl) {
         MS_CHECK(std::abs(cfg.dit_slo_scale_k - 3.5) < 1e-9);
     }
 
-    // Whole-turn Prism+TetriServe, +Guard, +CoW, DiT-SLO guard default-OFF & explicit opt-in, fixed-split +KVSwap, and Pillar-2 presets.
+    // Whole-turn Prism+TetriServe, +Guard, +Queue, +CoW, DiT-SLO guard default-OFF & explicit opt-in, fixed-split +KVSwap, and Pillar-2 presets.
     const PolicyConfig p_ms_default = PolicyConfig::from_preset("morphserve", 8);
     const PolicyConfig p_ms_guard_ov = PolicyConfig::from_preset("morphserve", 8, {{"enable_dit_slo_preempt_guard", true}});
     const PolicyConfig p_no_guard = PolicyConfig::from_preset("no_dit_slo_guard", 8);
     const PolicyConfig p_prism_orig = PolicyConfig::from_preset("prism_tetriserve_coloc", 8);
     const PolicyConfig p_prism_wt = PolicyConfig::from_preset("prism_tetriserve_whole_turn", 8);
     const PolicyConfig p_prism_wt_g = PolicyConfig::from_preset("prism_tetriserve_wt_guard", 8);
+    const PolicyConfig p_prism_wt_q = PolicyConfig::from_preset("prism_tetriserve_wt_queue", 8);
     const PolicyConfig p_prism_cow = PolicyConfig::from_preset("prism_tetriserve_cow", 8);
+    const PolicyConfig p_no_substep = PolicyConfig::from_preset("no_substep_preempt", 8);
+    const PolicyConfig p_no_queue = PolicyConfig::from_preset("no_queue_sched", 8);
     MS_CHECK(!p_ms_default.enable_dit_slo_preempt_guard);
     MS_CHECK(p_ms_guard_ov.enable_dit_slo_preempt_guard);
     MS_CHECK(!p_no_guard.enable_dit_slo_preempt_guard && p_no_guard.preemption_mode == "layer_chunk" && p_no_guard.use_tripool_vmm);
     MS_CHECK(p_prism_orig.preemption_mode == "step_preemptive" && !p_prism_orig.use_module3_cow_loopback && !p_prism_orig.enable_dit_slo_preempt_guard);
     MS_CHECK(p_prism_wt.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt.use_module3_cow_loopback &&
-             p_prism_wt.kv_vmm_only && !p_prism_wt.enable_dit_slo_preempt_guard);
+             p_prism_wt.kv_vmm_only && p_prism_wt.use_idle_kv_swap && p_prism_wt.gpu_queue_mode == "fcfs" &&
+             !p_prism_wt.enable_dit_slo_preempt_guard);
     MS_CHECK(p_prism_wt_g.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt_g.use_module3_cow_loopback &&
              p_prism_wt_g.kv_vmm_only && p_prism_wt_g.enable_dit_slo_preempt_guard);
+    MS_CHECK(p_prism_wt_q.preemption_mode == "step_preemptive_whole_turn" && !p_prism_wt_q.use_module3_cow_loopback &&
+             p_prism_wt_q.kv_vmm_only && p_prism_wt_q.use_idle_kv_swap && p_prism_wt_q.gpu_queue_mode == "memory_slack" &&
+             !p_prism_wt_q.enable_dit_slo_preempt_guard);
     MS_CHECK(p_prism_cow.preemption_mode == "step_preemptive_whole_turn" && p_prism_cow.use_module3_cow_loopback &&
              p_prism_cow.kv_vmm_only && !p_prism_cow.enable_dit_slo_preempt_guard);
+    MS_CHECK(p_no_substep.preemption_mode == "step_preemptive_whole_turn" && p_no_substep.use_tripool_vmm &&
+             p_no_substep.use_expert_pager && p_no_substep.routing_mode == "dual_path" &&
+             p_no_substep.gpu_queue_mode == "memory_slack" && !p_no_substep.enable_dit_slo_preempt_guard);
+    MS_CHECK(p_no_queue.gpu_queue_mode == "fcfs" && p_no_queue.preemption_mode == "layer_chunk" &&
+             p_no_queue.use_tripool_vmm && p_no_queue.routing_mode == "dual_path" &&
+             !p_no_queue.enable_dit_slo_preempt_guard);
     MS_CHECK(PolicyConfig::from_json(p_no_guard.to_json()).enable_dit_slo_preempt_guard == false);
     MS_CHECK(PolicyConfig::from_json(p_prism_wt_g.to_json()).enable_dit_slo_preempt_guard == true);
+    MS_CHECK(PolicyConfig::from_json(p_prism_wt_q.to_json()).gpu_queue_mode == "memory_slack");
+    MS_CHECK(PolicyConfig::from_json(p_no_substep.to_json()).preemption_mode == "step_preemptive_whole_turn");
+    MS_CHECK(PolicyConfig::from_json(p_no_queue.to_json()).gpu_queue_mode == "fcfs");
 
     const PolicyConfig p_2u6g_sw = PolicyConfig::from_preset("static_2u6g_kvswap", 8);
     const PolicyConfig p_4u4g_sw = PolicyConfig::from_preset("static_4u4g_kvswap", 8);
@@ -375,16 +394,18 @@ void test_policy_presets_and_overrides() {
     MS_CHECK(p_no_pn.routing_mode == "dual_path" && !p_no_pn.use_h2d_pacer && !p_no_pn.use_shared_numa_mirror);
     MS_CHECK(p_no_p.routing_mode == "dual_path" && !p_no_p.use_h2d_pacer && p_no_p.use_shared_numa_mirror);
     MS_CHECK(p_no_n.routing_mode == "dual_path" && p_no_n.use_h2d_pacer && !p_no_n.use_shared_numa_mirror);
-    for (const char* q35_pol : {"no_dit_slo_guard", "no_m2_dual_path", "no_m2_dualpath", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only"}) {
+    for (const char* q35_pol : {"no_dit_slo_guard", "no_m2_dual_path", "no_m2_dualpath", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only", "no_substep_preempt", "no_queue_sched"}) {
         const auto q35 = WorkerBudgetPlanner::compute_bagel_quota_overrides(q35_pol, 8, 35.0);
         MS_CHECK(q35.at("overrides").at("super_pool_mib").get<int>() == 12544);
         MS_CHECK(q35.at("overrides").at("fine_kv_pool_mib").get<int>() == 1920);
         MS_CHECK(q35.at("overrides").at("allow_vmm_overflow").get<bool>() == false);
     }
-    const auto q35_wtg = WorkerBudgetPlanner::compute_bagel_quota_overrides("prism_tetriserve_wt_guard", 8, 35.0);
-    MS_CHECK(q35_wtg.at("overrides").at("super_pool_mib").get<int>() == 0);
-    MS_CHECK(q35_wtg.at("overrides").at("fine_kv_pool_mib").get<int>() == 2048);
-    MS_CHECK(q35_wtg.at("overrides").at("allow_vmm_overflow").get<bool>() == false);
+    for (const char* q35_prism : {"prism_tetriserve_wt_guard", "prism_tetriserve_wt_queue"}) {
+        const auto q35_wt = WorkerBudgetPlanner::compute_bagel_quota_overrides(q35_prism, 8, 35.0);
+        MS_CHECK(q35_wt.at("overrides").at("super_pool_mib").get<int>() == 0);
+        MS_CHECK(q35_wt.at("overrides").at("fine_kv_pool_mib").get<int>() == 2048);
+        MS_CHECK(q35_wt.at("overrides").at("allow_vmm_overflow").get<bool>() == false);
+    }
 
     const auto splits = build_static_split_configs(8, {{"dit_slo_scale_k", 2.5}});
     MS_CHECK(splits.size() == 4);

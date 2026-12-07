@@ -26,6 +26,7 @@ from morphserve.bench.harness import BenchmarkRunner, SuiteRunSpec, local_tmp_ba
 from morphserve.bench.run_phase2_bagel_main import (
     _attach_arrival_cv_telemetry,
     _attach_quota_verification,
+    _engine_factory_with_vae_bs,
     _load_dual_traces,
     _v2_time_window_policy_overrides,
     _window_run_opts,
@@ -93,6 +94,8 @@ def _run_single_ablation_variant(
     qps: float,
     gpu_memory_quota_mib: float | None = None,
     min_steady_sessions: int = 80,
+    vae_batch_size: int = 1,
+    extra_overrides: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     report_path = out_dir / "m23-suite-a-report.json"
     if _is_done(report_path):
@@ -128,7 +131,9 @@ def _run_single_ablation_variant(
     )
     ab_ov["enable_dit_slo_preempt_guard"] = False
     ab_map = dict(build_ablation_configs(num_gpus=num_gpus, **ab_ov))
-    if variant_name in ab_map:
+    if variant_name == "uniform_2mib":
+        ab_cfg = EnginePolicyConfig.from_preset("morphserve", num_gpus=num_gpus, **ab_ov)
+    elif variant_name in ab_map:
         ab_cfg = ab_map[variant_name]
     elif is_valid_policy_name(variant_name):
         ab_cfg = EnginePolicyConfig.from_preset(variant_name, num_gpus=num_gpus, **ab_ov)
@@ -141,16 +146,26 @@ def _run_single_ablation_variant(
                 q_key, num_gpus=num_gpus, constrained_gib=float(gpu_memory_quota_mib) / 1024.0
             )[0]
         )
+    if variant_name == "uniform_2mib":
+        ab_cfg = ab_cfg.with_overrides(super_handle_mib=2)
+    if extra_overrides:
+        ab_cfg = ab_cfg.with_overrides(**extra_overrides)
 
-    runner = BenchmarkRunner(model_dir=model_dir, bench_root=bench_root, tmp_root_base=local_tmp_base())
+    runner = BenchmarkRunner(
+        model_dir=model_dir,
+        bench_root=bench_root,
+        tmp_root_base=local_tmp_base(),
+        engine_factory=_engine_factory_with_vae_bs(None, int(vae_batch_size)),
+    )
     run_opts = _window_run_opts(suite)
     spec = SuiteRunSpec(suite=suite, target_qps=float(qps), run_options=run_opts)
 
     def _on_res(sp: SuiteRunSpec, rep: Any, compact: dict[str, Any]) -> None:
         _attach_quota_verification(compact, ab_cfg, gpu_memory_quota_mib)
         _attach_arrival_cv_telemetry(compact, sp.suite)
+        compact["vae_batch_size"] = int(vae_batch_size)
         print(
-            f"[CONS-ABL] {variant_name} q={qps} quota={gpu_memory_quota_mib} "
+            f"[CONS-ABL] {variant_name} q={qps} quota={gpu_memory_quota_mib} b={vae_batch_size} "
             f"turn={rep.steady_turn_slo_attainment_pct}% sess={rep.joint_slo_attainment_pct}% "
             f"ttft95={rep.ar_ttft_p95_ms}ms tpot95={rep.ar_tpot_p95_ms}ms jct95={rep.active_jct_p95_ms}ms "
             f"oom={rep.steady_oom_sessions}/{rep.oom_sessions} err={rep.error_sessions}",
@@ -160,7 +175,7 @@ def _run_single_ablation_variant(
     rows = runner.run_policy_sweep(
         ab_cfg,
         [spec],
-        tmp_tag=f"ms_cons_abl_{variant_name}",
+        tmp_tag=f"ms_cons_abl_{variant_name}_b{int(vae_batch_size)}",
         max_error_samples=5,
         include_cdf_outcomes=True,
         on_result=_on_res,
@@ -174,6 +189,7 @@ def _run_single_ablation_variant(
         "effective_policy_config": ab_cfg.to_dict(),
         "num_gpus": num_gpus,
         "gpu_memory_quota_mib": gpu_memory_quota_mib,
+        "vae_batch_size": int(vae_batch_size),
         "qps_points": [float(qps)],
         "qps_sweep": rows,
         "status": "ok" if all(int(r.get("error_sessions", 0)) == 0 for r in rows) else "check_failed",
@@ -199,6 +215,7 @@ def _run_suite_a_cell(
     arrival_seed: int = 2026,
     slo_scale_k: float | None = None,
     dit_slo_scale_k: float | None = None,
+    vae_batch_size: int = 1,
 ) -> dict[str, Any]:
     report_path = out_dir / "m23-suite-a-report.json"
     if _is_done(report_path):
@@ -212,8 +229,8 @@ def _run_suite_a_cell(
     )
     _clean_ephemeral()
     print(
-        f"\n== [START] {tag} | pol={policy} q={qps} quota={gpu_memory_quota_mib} "
-        f"arr={arrival_pattern} cv={arrival_cv} k_ar={slo_scale_k} k_dit={dit_slo_scale_k} "
+        f"\n== [START] {tag} | pol={policy} q={qps} quota={gpu_memory_quota_mib} b={vae_batch_size} "
+        f"arr={arrival_pattern} cv={arrival_cv} seed={arrival_seed} k_ar={slo_scale_k} k_dit={dit_slo_scale_k} "
         f"min_steady={min_steady_sessions} | /shared={used_g}G ({pct}%)",
         flush=True,
     )
@@ -233,6 +250,7 @@ def _run_suite_a_cell(
         arrival_seed=arrival_seed,
         slo_scale_k=slo_scale_k,
         dit_slo_scale_k=dit_slo_scale_k,
+        vae_batch_size=int(vae_batch_size),
     )
     _clean_ephemeral()
     return rep
@@ -438,6 +456,144 @@ def run_batch(batch_name: str, *, model_dir: Path, bench_root: Path, output_root
                     arrival_pattern="gamma", arrival_cv=cv, arrival_seed=2026,
                 )
                 summary["completed_cells"].append(tag)
+
+    elif batch_name == "osdi_w1a_rate40_paired":
+        # OSDI '27 Final W1a (15 runs): Same-node 40 GB un-smoothed dual_trace Crossfade + Prism-WT (6 QPS)
+        # + symmetric Prism-WT+Queue at key points (0.20, 0.40, 0.80)
+        for q in (0.15, 0.20, 0.25, 0.40, 0.80, 1.10):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            pols = ("morphserve", "prism_tetriserve_whole_turn", "prism_tetriserve_wt_queue") if q in (0.20, 0.40, 0.80) else PAIRED_2_POLICIES
+            for pol in pols:
+                tag = f"rate40/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus, min_steady_sessions=80,
+                )
+                summary["completed_cells"].append(tag)
+
+    elif batch_name == "osdi_w1b_rate40_sec":
+        # OSDI '27 Final W1b (12 runs): Secondary baselines Mono-KVSwap + Static-Fis.+Swap across 6 QPS (un-smoothed dual_trace)
+        for q in (0.15, 0.20, 0.25, 0.40, 0.80, 1.10):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            for pol in ("monolithic_kv_swap", "static_nccl_fission_kvswap"):
+                tag = f"rate40/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus, min_steady_sessions=80,
+                )
+                summary["completed_cells"].append(tag)
+
+    elif batch_name == "osdi_w2_abl40_and_ps":
+        # OSDI '27 Final W2 (15 runs): Same-node 40 GB q=0.40 full LOO (9 variants incl. -SubStep, -AllPreempt, -Queue)
+        # + Same-node 360s Phase-Shift q=0.80 (6 policies incl. Prism-WT+Queue and 3 static +KVSwap splits)
+        for ab_var in (
+            "full_morphserve",
+            "no_substep_preempt",
+            "no_m4_layer_chunk",
+            "no_ar_coalesce",
+            "no_queue_sched",
+            "no_m1_tripool_vmm",
+            "no_m2_dual_path",
+            "no_cow_only",
+            "no_loopback_only",
+        ):
+            tag = f"abl40_q040/{ab_var}"
+            _run_single_ablation_variant(
+                variant_name=ab_var, model_dir=model_dir, bench_root=bench_root,
+                out_dir=output_root / tag, num_gpus=num_gpus, qps=0.40,
+            )
+            summary["completed_cells"].append(tag)
+        for pol in (
+            "morphserve",
+            "prism_tetriserve_whole_turn",
+            "prism_tetriserve_wt_queue",
+            "static_nccl_fission_kvswap",
+            "static_2u6g_kvswap",
+            "static_6u2g_kvswap",
+        ):
+            tag = f"phase_shift_q080/{pol}"
+            _run_phase_shift_cell(
+                tag=tag, policy=pol, qps=0.80, model_dir=model_dir, bench_root=bench_root,
+                out_dir=output_root / tag, num_gpus=num_gpus,
+            )
+            summary["completed_cells"].append(tag)
+
+    elif batch_name == "osdi_w3_rate35_and_abl35":
+        # OSDI '27 Final W3 (22 runs): Same-node 35 GiB rate_scale (4 QPS x 4 core) + uniform 2 MiB + 5 LOO ablations
+        quota_mib = 35.0 * 1024.0
+        for q in (0.20, 0.40, 0.80, 1.10):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            for pol in CORE_4_POLICIES:
+                tag = f"rate35/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus,
+                    gpu_memory_quota_mib=quota_mib, min_steady_sessions=80,
+                )
+                summary["completed_cells"].append(tag)
+        for ab_var in ("uniform_2mib", "no_m1_tripool_vmm", "no_m1_scoped_vae", "no_m2_dual_path", "no_pacer_only", "no_numa_only"):
+            tag = f"abl35_q080/{ab_var}"
+            _run_single_ablation_variant(
+                variant_name=ab_var, model_dir=model_dir, bench_root=bench_root,
+                out_dir=output_root / tag, num_gpus=num_gpus, qps=0.80,
+                gpu_memory_quota_mib=quota_mib,
+            )
+            summary["completed_cells"].append(tag)
+
+    elif batch_name == "osdi_w4a_b2_and_slo":
+        # OSDI '27 Final W4a (18 runs): Native 40 GB b=2 batch-2 VAE real HBM wall (8 runs) + online slo_scale (10 runs)
+        for q in (0.20, 0.40):
+            q_tag = f"q{q:.2f}".replace(".", "p")
+            for pol in ("morphserve", "prism_tetriserve_whole_turn", "monolithic_kv_swap"):
+                tag = f"b2_vae_40gb/{q_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus,
+                    min_steady_sessions=80, vae_batch_size=2,
+                )
+                summary["completed_cells"].append(tag)
+            tag_nv = f"b2_vae_40gb/{q_tag}/no_m1_tripool_vmm"
+            _run_single_ablation_variant(
+                variant_name="no_m1_tripool_vmm", model_dir=model_dir, bench_root=bench_root,
+                out_dir=output_root / tag_nv, num_gpus=num_gpus, qps=q, vae_batch_size=2,
+            )
+            summary["completed_cells"].append(tag_nv)
+        for k_ar, k_dit in ((1.8, 2.0), (2.0, 2.5), (2.0, 3.0), (2.5, 3.5), (3.0, 4.0)):
+            k_tag = f"kar{k_ar:.1f}_kdit{k_dit:.1f}".replace(".", "p")
+            for pol in PAIRED_2_POLICIES:
+                tag = f"slo_scale_q040/{k_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=0.40, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus,
+                    min_steady_sessions=80, slo_scale_k=k_ar, dit_slo_scale_k=k_dit,
+                )
+                summary["completed_cells"].append(tag)
+
+    elif batch_name == "osdi_w4b_bursty_and_seeds":
+        # OSDI '27 Final W4b (20 runs): Gamma(CV=1..6) x {Crossfade, Prism-WT, Prism-WT+Queue} (12 runs)
+        # + 40 GB seeds {2027, 2028} at q={0.20, 0.40} x {Crossfade, Prism-WT} (8 runs)
+        for cv, min_st in ((1.0, 80), (2.0, 80), (4.0, 120), (6.0, 120)):
+            cv_tag = f"cv{cv:.1f}".replace(".", "p")
+            for pol in ("morphserve", "prism_tetriserve_whole_turn", "prism_tetriserve_wt_queue"):
+                tag = f"bursty_cv_q025/{cv_tag}/{pol}"
+                _run_suite_a_cell(
+                    tag=tag, policy=pol, qps=0.25, model_dir=model_dir, bench_root=bench_root,
+                    out_dir=output_root / tag, num_gpus=num_gpus,
+                    min_steady_sessions=min_st,
+                    arrival_pattern="gamma", arrival_cv=cv, arrival_seed=2026,
+                )
+                summary["completed_cells"].append(tag)
+        for seed in (2027, 2028):
+            for q in (0.20, 0.40):
+                q_tag = f"q{q:.2f}".replace(".", "p")
+                for pol in PAIRED_2_POLICIES:
+                    tag = f"rate40_seeds/s{seed}/{q_tag}/{pol}"
+                    _run_suite_a_cell(
+                        tag=tag, policy=pol, qps=q, model_dir=model_dir, bench_root=bench_root,
+                        out_dir=output_root / tag, num_gpus=num_gpus,
+                        min_steady_sessions=80, arrival_seed=seed,
+                    )
+                    summary["completed_cells"].append(tag)
     else:
         raise ValueError(f"Unsupported batch '{batch_name}'")
 
@@ -461,6 +617,12 @@ def main(argv: list[str] | None = None) -> int:
             "r1_rate40_and_ps",
             "r2_rate35_and_abl35",
             "r3_slo_and_bursty",
+            "osdi_w1a_rate40_paired",
+            "osdi_w1b_rate40_sec",
+            "osdi_w2_abl40_and_ps",
+            "osdi_w3_rate35_and_abl35",
+            "osdi_w4a_b2_and_slo",
+            "osdi_w4b_bursty_and_seeds",
         ),
     )
     ap.add_argument("--model-dir", type=Path, required=True)

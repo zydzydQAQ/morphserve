@@ -498,13 +498,14 @@ void TriPoolVMM::carve_one_super_handle_locked() {
 
 uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::mutex>* opt_lock, int32_t exclude_region_id) {
     bool evicted_expert_this_call = false;
+    bool drv_overflow_exhausted = false;
     while (free_fine_handles_.empty()) {
         if (drain_one_queued_swap_out_locked(/*allow_online_coalesce=*/false)) continue;
         const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
-        const bool can_grow_fine =
+        const bool within_max_pool =
             cfg_.allow_overflow && cfg_.max_pool_bytes > 0 && (cur_pool_b + min_gran_) <= cfg_.max_pool_bytes;
         const size_t reserved_super = missing_expert_handles_locked();
-        // Never bypass `reserved_super` via `!can_grow_fine`: excess unreserved super-handles carve first,
+        // Never bypass `reserved_super` via `!within_max_pool`: excess unreserved super-handles carve first,
         // while reserved super-handles are protected ahead of overflow growth and thinking-KV swap.
         if (!free_super_handles_.empty() && free_super_handles_.size() > reserved_super) {
             carve_one_super_handle_locked();
@@ -515,11 +516,25 @@ uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::
             if (stop_streamer_) throw std::runtime_error("TriPool shutting down during KV page allocation");
             continue;
         }
+        // On real CUDA devices, avoid encroaching on the driver's PyTorch/cuDNN reserve
+        // (`driver_free_overflow_bytes()`) whenever idle thinking KV can be swapped instead.
+        // This prevents the 40 GB thrashing loop where VMM consumes free driver headroom down
+        // to ~0 MiB only to dump and recreate thousands of 2 MiB overflow handles on DiT/VAE.
+        bool can_grow_fine = within_max_pool && !drv_overflow_exhausted;
+        if (can_grow_fine && !backend_->is_simulated() &&
+            total_evictable_thinking_pages_locked(exclude_region_id) > 0 &&
+            backend_->driver_free_overflow_bytes() < min_gran_) {
+            can_grow_fine = false;
+        }
         if (can_grow_fine) {
-            free_fine_handles_.push_back(backend_->create_phys_handle(min_gran_));
-            ++fine_pool_total_;
-            ++sc_.overflow_creates;
-            break;
+            try {
+                free_fine_handles_.push_back(backend_->create_phys_handle(min_gran_));
+                ++fine_pool_total_;
+                ++sc_.overflow_creates;
+                break;
+            } catch (const VmmOutOfMemoryError&) {
+                drv_overflow_exhausted = true;
+            }
         }
         const size_t pinned_reserved_super = missing_pinned_or_loading_expert_handles_locked();
         // Swap idle thinking KV before carving reserved super-handles or evicting experts, EXCEPT when
@@ -545,10 +560,11 @@ uint64_t TriPoolVMM::pop_fine_handle_locked(void* stream, std::unique_lock<std::
         }
         const uint64_t post_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
         const bool over_cap = (cfg_.max_pool_bytes > 0) && ((post_b + min_gran_) > cfg_.max_pool_bytes);
-        if (!cfg_.allow_overflow || over_cap) {
+        if (!cfg_.allow_overflow || over_cap || drv_overflow_exhausted) {
             throw VmmOutOfMemoryError(
-                over_cap ? "TriPool physical pool reached max_pool_bytes cap for KV page"
-                         : "TriPool physical pool exhausted for KV page (allow_overflow=0)");
+                drv_overflow_exhausted ? "TriPool physical pool exhausted CUDA driver memory for KV page"
+                : (over_cap ? "TriPool physical pool reached max_pool_bytes cap for KV page"
+                            : "TriPool physical pool exhausted for KV page (allow_overflow=0)"));
         }
         free_fine_handles_.push_back(backend_->create_phys_handle(min_gran_));
         ++fine_pool_total_;
@@ -832,7 +848,8 @@ size_t TriPoolVMM::reclaim_thinking_kv_locked(
     for (const auto& [sid, s] : kv_sessions_) {
         if (is_excluded(sid) || s.pinned_active) continue;
         const uint64_t idle_ns = (now_ns > s.last_access_ns) ? (now_ns - s.last_access_ns) : 0;
-        if (!s.thinking && idle_ns < min_idle_ns) continue;
+        const bool past_min_idle = s.thinking || idle_ns >= min_idle_ns;
+        if (!past_min_idle && !sync) continue;
         bool has_resident = false;
         for (int32_t rid : s.region_ids) {
             if (rid >= 0 && static_cast<size_t>(rid) < kv_regions_.size()) {
@@ -843,7 +860,10 @@ size_t TriPoolVMM::reclaim_thinking_kv_locked(
                 }
             }
         }
-        if (has_resident) cands.push_back(Candidate{s.thinking ? 0 : 1, s.last_access_ns, sid});
+        if (has_resident) {
+            const int prio = s.thinking ? 0 : (past_min_idle ? 1 : 2);
+            cands.push_back(Candidate{prio, s.last_access_ns, sid});
+        }
     }
     std::sort(cands.begin(), cands.end(), [](const Candidate& a, const Candidate& b) {
         if (a.priority != b.priority) return a.priority < b.priority;
@@ -1798,7 +1818,10 @@ size_t TriPoolVMM::ensure_expert_headroom(
     if (!initialized_ || needed_bytes == 0) return 0;
     if (expert_id >= 0 && static_cast<size_t>(expert_id) >= experts_.size()) return 0;
 
-    auto compute_avail = [&](uint64_t& out_avail_now, uint64_t& out_inflight) {
+    const uint64_t aligned_needed =
+        ((static_cast<uint64_t>(needed_bytes) + super_bytes_ - 1) / super_bytes_) * super_bytes_;
+
+    auto compute_avail = [&](uint64_t& out_avail_now, uint64_t& out_inflight, uint64_t& out_rem_fine_b) {
         const KvBudgetSnapshot snap = compute_kv_budget_locked(/*for_dit=*/true);
         uint64_t other_unpinned = 0;
         for (const auto& bank : experts_) {
@@ -1812,12 +1835,19 @@ size_t TriPoolVMM::ensure_expert_headroom(
             const uint64_t drv_free = backend_->driver_free_overflow_bytes();
             if (cfg_.max_pool_bytes > 0) {
                 const uint64_t cap_rem = (cfg_.max_pool_bytes > snap.pool_total_bytes) ? (cfg_.max_pool_bytes - snap.pool_total_bytes) : 0;
-                growth = (drv_free > 0) ? std::min(cap_rem, drv_free) : cap_rem;
+                growth = backend_->is_simulated() ? cap_rem : std::min(cap_rem, drv_free);
             } else {
                 growth = drv_free;
             }
+            growth = (growth / super_bytes_) * super_bytes_;
         }
-        out_avail_now = snap.pool_free_bytes + other_unpinned + growth;
+        // Only full super-handles or complete `sub_pages_` fine bundles can back an expert super-slot;
+        // counting stranded `< sub_pages_` fine pages can leave the final missing layer 1 slot short.
+        const uint64_t usable_free_slots =
+            static_cast<uint64_t>(free_super_handles_.size()) +
+            static_cast<uint64_t>(free_fine_handles_.size() / sub_pages_);
+        out_rem_fine_b = static_cast<uint64_t>(free_fine_handles_.size() % sub_pages_) * min_gran_;
+        out_avail_now = usable_free_slots * super_bytes_ + other_unpinned + growth;
         out_inflight = snap.inflight_swap_bytes;
     };
 
@@ -1825,17 +1855,25 @@ size_t TriPoolVMM::ensure_expert_headroom(
     if (const size_t wm = compute_watermark_reclaim_target_locked(true, 0); wm > 0) {
         total_reclaimed += reclaim_thinking_kv_locked(wm, false, exclude_session_ids, num_excludes, stream, lock);
     }
-    uint64_t avail_now = 0, inflight_swap = 0;
-    compute_avail(avail_now, inflight_swap);
-    if (avail_now + inflight_swap < needed_bytes) {
-        total_reclaimed += reclaim_thinking_kv_locked(
-            static_cast<size_t>(needed_bytes - (avail_now + inflight_swap)), true, exclude_session_ids, num_excludes, stream, lock);
-        compute_avail(avail_now, inflight_swap);
+    uint64_t avail_now = 0, inflight_swap = 0, rem_fine_b = 0;
+    compute_avail(avail_now, inflight_swap, rem_fine_b);
+    if (avail_now < aligned_needed && (inflight_swap > 0 || has_finishing_swap_locked())) {
+        backend_->ensure_context();
+        flush_swaps_locked(lock);
+        compute_avail(avail_now, inflight_swap, rem_fine_b);
     }
-    if (avail_now < needed_bytes && (inflight_swap > 0 || has_finishing_swap_locked())) {
+    if (avail_now < aligned_needed) {
+        const uint64_t slot_deficit_b = aligned_needed - avail_now;
+        const uint64_t fine_reclaim_b = (slot_deficit_b > rem_fine_b) ? (slot_deficit_b - rem_fine_b) : min_gran_;
+        total_reclaimed += reclaim_thinking_kv_locked(
+            static_cast<size_t>(fine_reclaim_b), true, exclude_session_ids, num_excludes, stream, lock);
+        compute_avail(avail_now, inflight_swap, rem_fine_b);
+    }
+    if (avail_now < aligned_needed && (inflight_swap > 0 || has_finishing_swap_locked())) {
         backend_->ensure_context();
         flush_swaps_locked(lock);
     }
+    try_coalesce_online_locked();
     return total_reclaimed;
 }
 
@@ -2368,7 +2406,16 @@ bool TriPoolVMM::try_grow_super_handle_locked(SuperSlot& out) {
     if (!cfg_.allow_overflow || cfg_.max_pool_bytes == 0) return false;
     const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
     if (cur_pool_b + super_bytes_ > cfg_.max_pool_bytes) return false;
-    out = SuperSlot{backend_->create_phys_handle(super_bytes_), {}};
+    // On real CUDA devices, never throw out of `acquire_super_slot_locked` before trying
+    // zero-syscall fine bundling, thinking-KV swap, and Drop-Clean Arena-3 expert eviction!
+    if (!backend_->is_simulated() && backend_->driver_free_overflow_bytes() < super_bytes_) {
+        return false;
+    }
+    try {
+        out = SuperSlot{backend_->create_phys_handle(super_bytes_), {}};
+    } catch (const VmmOutOfMemoryError&) {
+        return false;
+    }
     ++super_pool_total_;
     peak_super_handles_ = std::max(peak_super_handles_, super_pool_total_);
     ++sc_.overflow_creates;
@@ -2385,8 +2432,8 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
             free_super_handles_.pop_back();
             return SuperSlot{h, {}};
         }
-        if (for_transient && try_grow_super_handle_locked(grown)) return grown;
         if (free_fine_handles_.size() >= base_fine_pages_ + sub_pages_) return pop_fine_bundle_locked();
+        if (for_transient && try_grow_super_handle_locked(grown)) return grown;
         if (drain_one_queued_swap_out_locked()) continue;
         if (opt_lock && has_finishing_swap_locked()) {
             cv_ready_.wait(*opt_lock, [&] { return !has_finishing_swap_locked() || stop_streamer_; });
@@ -2408,6 +2455,14 @@ TriPoolVMM::SuperSlot TriPoolVMM::acquire_super_slot_locked(
             (cfg_.allow_overflow || (free_fine_handles_.size() + total_evictable_thinking_pages_locked() >= sub_pages_)) &&
             evict_one_thinking_kv_region_locked(stream, -1)) {
             continue;
+        }
+        // Final synchronous reclaim of any remaining unpinned idle KV sessions (e.g., recently unpinned
+        // sessions whose `reg.evictable` flag wasn't set yet) before declaring fixed-pool exhaustion.
+        if (allow_base_fine_bundle && opt_lock != nullptr) {
+            void* kv_sync_stream = (stream == h2d_stream_) ? nullptr : stream;
+            if (reclaim_thinking_kv_locked(super_bytes_, /*sync=*/true, nullptr, 0, kv_sync_stream, *opt_lock) > 0) {
+                continue;
+            }
         }
         break;
     }
@@ -2518,7 +2573,11 @@ void TriPoolVMM::extend_transient_mapped_locked(size_t add_handles, void* stream
         if (cfg_.allow_overflow && cfg_.max_pool_bytes > 0) {
             const uint64_t cur_pool_b = super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
             if (cfg_.max_pool_bytes > cur_pool_b) {
-                avail += static_cast<size_t>((cfg_.max_pool_bytes - cur_pool_b) / super_bytes_);
+                uint64_t grow_b = cfg_.max_pool_bytes - cur_pool_b;
+                if (!backend_->is_simulated()) {
+                    grow_b = std::min(grow_b, backend_->driver_free_overflow_bytes());
+                }
+                avail += static_cast<size_t>(grow_b / super_bytes_);
             }
         }
         const size_t rem_fine = free_fine_handles_.size() % sub_pages_;

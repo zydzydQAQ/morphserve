@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import math
 
+from pathlib import Path
+
 import pytest
 
 from morphserve.bench import run_phase2_bagel_main
-from morphserve.engine.config import EnginePolicyConfig, RunWindowOptions
+from morphserve.engine.config import (
+    EnginePolicyConfig,
+    RunWindowOptions,
+    SELECTABLE_POLICIES,
+    VARIANT_POLICIES,
+    build_ablation_configs,
+    is_valid_policy_name,
+)
 from morphserve.engine.workload import (
     InterleavedSession,
     InterleavedTurn,
@@ -148,6 +157,144 @@ def test_build_time_window_suite_gamma_and_dual_trace_backward_compat() -> None:
 
     with pytest.raises(ValueError):
         build_time_window_suite(base, 0.25, None, None, arrival_pattern="unknown_pattern")
+
+    # Seed determinism and divergence for un-smoothed `dual_trace`, plus legacy `dual_trace_paced` alias.
+    s_seed26 = build_time_window_suite(base, 0.40, burst_deltas, gentd_deltas, arrival_duration_s=240.0, arrival_seed=2026)
+    s_seed26_dup = build_time_window_suite(base, 0.40, burst_deltas, gentd_deltas, arrival_duration_s=240.0, arrival_seed=2026)
+    s_seed27 = build_time_window_suite(base, 0.40, burst_deltas, gentd_deltas, arrival_duration_s=240.0, arrival_seed=2027)
+    s_paced = build_time_window_suite(base, 0.40, burst_deltas, gentd_deltas, arrival_duration_s=240.0, arrival_pattern="dual_trace_paced")
+    assert [s.arrival_offset_s for s in s_seed26.sessions] == [s.arrival_offset_s for s in s_seed26_dup.sessions]
+    assert [s.arrival_offset_s for s in s_seed26.sessions] != [s.arrival_offset_s for s in s_seed27.sessions]
+    assert len(s_paced.sessions) == len(s_seed26.sessions)
+
+
+def test_unsmoothed_dual_trace_preserves_empirical_burstiness_and_steady_counts() -> None:
+    """Default `dual_trace` preserves true heavy-tailed burstiness (steady CV > 1.5) while hitting
+    target steady session counts cleanly and deterministically across seeds and QPS rates."""
+    # Construct a 65% AR / 35% DiT base suite matching Interleaved-Bench v2 (`main_mix_v2_80`).
+    v2_sessions: list[InterleavedSession] = []
+    idx = 0
+    for quad, cnt in (
+        ("interleaved_co_creation", 24),
+        ("multiturn_edit", 20),
+        ("multi_image_vqa", 20),
+        ("visual_cot_highres", 16),
+    ):
+        for i in range(cnt):
+            plan = (
+                "ar_only"
+                if quad in ("interleaved_co_creation", "multi_image_vqa")
+                else ("dit_edit" if quad == "multiturn_edit" else ("cot_then_dit" if i % 2 == 0 else "dit_t2i"))
+            )
+            v2_sessions.append(
+                InterleavedSession(
+                    session_id=f"{quad}_{idx:03d}",
+                    quadrant=quad,
+                    source_dataset="unit_v2",
+                    arrival_offset_s=0.0,
+                    turns=[InterleavedTurn(turn_idx=0, modality_plan=plan, prompt=f"p_{idx}")],
+                )
+            )
+            idx += 1
+    v2_base = WorkloadSuite(name="unit_v2_65_35", trace_source="burstgpt+gentd26", base_qps=0.6, sessions=v2_sessions)
+
+    # Synthetic heavy-tailed trace (CV ~ 2.6 AR / 4.5 DiT) always available offline.
+    syn_ar = [0.25] * 140 + [0.75] * 40 + [2.5] * 14 + [10.0] * 5 + [22.0]
+    syn_dit = [0.10] * 150 + [0.40] * 35 + [2.0] * 10 + [15.0] * 4 + [35.0]
+    m_ar, m_dit = sum(syn_ar) / len(syn_ar), sum(syn_dit) / len(syn_dit)
+    syn_ar = [d / m_ar for d in syn_ar]
+    syn_dit = [d / m_dit for d in syn_dit]
+
+    unsmoothed = build_time_window_suite(
+        v2_base, 0.80, syn_ar, syn_dit, arrival_duration_s=240.0, min_sessions=40, min_steady_sessions=80, arrival_seed=2026
+    )
+    paced = build_time_window_suite(
+        v2_base, 0.80, syn_ar, syn_dit, arrival_duration_s=240.0, min_sessions=40, min_steady_sessions=80, arrival_pattern="dual_trace_paced"
+    )
+    ws, we = unsmoothed.warmup_s, unsmoothed.warmup_s + unsmoothed.steady_s
+    st_unsmoothed = [s.arrival_offset_s for s in unsmoothed.sessions if ws - 1e-6 <= s.arrival_offset_s <= we + 1e-6]
+    st_paced = [s.arrival_offset_s for s in paced.sessions if ws - 1e-6 <= s.arrival_offset_s <= we + 1e-6]
+    assert len(st_unsmoothed) >= 119
+    assert compute_arrival_cv(st_unsmoothed) > 1.5
+    assert compute_arrival_cv(st_unsmoothed) > compute_arrival_cv(st_paced) + 0.5
+
+    # When real BurstGPT + GenTD26 traces exist in the repo, verify all 6 QPS points x 3 seeds directly.
+    sources_dir = Path(__file__).resolve().parents[2] / "data" / "bench_sources"
+    b_csv = sources_dir / "burstgpt_1_sample.csv"
+    g_csv = sources_dir / "gentd26_lora_request_trace.csv"
+    if b_csv.is_file() and g_csv.is_file():
+        from morphserve.bench.interleaved_bench import load_burstgpt_interarrivals, load_gentd26_interarrivals
+
+        b_real = load_burstgpt_interarrivals(b_csv, max_events=2000)
+        g_real = load_gentd26_interarrivals(g_csv, max_events=2000)
+        for seed in (2026, 2027, 2028):
+            for qps in (0.15, 0.20, 0.25, 0.40, 0.80, 1.10):
+                tw = build_time_window_suite(
+                    v2_base,
+                    qps,
+                    b_real,
+                    g_real,
+                    arrival_duration_s=240.0,
+                    min_sessions=40,
+                    min_steady_sessions=80,
+                    warmup_s=60.0,
+                    steady_s=150.0,
+                    cooldown_s=30.0,
+                    arrival_seed=seed,
+                )
+                all_offs = [s.arrival_offset_s for s in tw.sessions]
+                w0, w1 = tw.warmup_s, tw.warmup_s + tw.steady_s
+                st_offs = [t for t in all_offs if w0 - 1e-6 <= t <= w1 + 1e-6]
+                assert len(st_offs) >= 79, f"seed={seed} q={qps}: steady_sessions={len(st_offs)} < 79"
+                assert compute_arrival_cv(all_offs) > 1.5, f"seed={seed} q={qps}: actual_cv <= 1.5"
+                assert compute_arrival_cv(st_offs) > 1.5, f"seed={seed} q={qps}: steady_cv <= 1.5"
+
+
+def test_new_evaluation_and_ablation_presets_python_registry() -> None:
+    """Verify `prism_tetriserve_wt_queue`, `no_substep_preempt`, and `no_queue_sched` are registered
+    in Python `config.py` and match C++ preset/ablation semantics when `libmorphserve_core.so` is present."""
+    for name in ("prism_tetriserve_wt_queue", "no_substep_preempt", "no_queue_sched"):
+        assert name in VARIANT_POLICIES
+        assert name in SELECTABLE_POLICIES
+        assert is_valid_policy_name(name) is True
+
+    from morphserve._core import resolve_core_so
+
+    try:
+        resolve_core_so(auto_build=False)
+    except FileNotFoundError:
+        return
+
+    p_ms = EnginePolicyConfig.from_preset("morphserve", num_gpus=8)
+    p_wt = EnginePolicyConfig.from_preset("prism_tetriserve_whole_turn", num_gpus=8)
+    p_wt_q = EnginePolicyConfig.from_preset("prism_tetriserve_wt_queue", num_gpus=8)
+    p_no_sub = EnginePolicyConfig.from_preset("no_substep_preempt", num_gpus=8)
+    p_no_q = EnginePolicyConfig.from_preset("no_queue_sched", num_gpus=8)
+
+    # `prism_tetriserve_wt_queue` matches `prism_tetriserve_whole_turn` except `gpu_queue_mode="memory_slack"`.
+    assert p_wt.gpu_queue_mode == "fcfs"
+    assert p_wt_q.gpu_queue_mode == "memory_slack"
+    assert p_wt_q.enable_dit_slo_preempt_guard is False
+    assert p_wt_q.kv_vmm_only is True
+    assert p_wt_q.preemption_mode == "step_preemptive_whole_turn"
+    assert p_wt_q.use_idle_kv_swap is True
+    assert p_wt_q.with_overrides(policy_name="prism_tetriserve_whole_turn", gpu_queue_mode="fcfs") == p_wt
+
+    # `no_substep_preempt` matches `morphserve` except `preemption_mode="step_preemptive_whole_turn"`.
+    assert p_no_sub.preemption_mode == "step_preemptive_whole_turn"
+    assert p_no_sub.enable_dit_slo_preempt_guard is False
+    assert p_no_sub.with_overrides(policy_name="morphserve", preemption_mode="layer_chunk") == p_ms
+
+    # `no_queue_sched` works identically via `from_preset` and `build_ablation_configs`.
+    assert p_no_q.gpu_queue_mode == "fcfs"
+    assert p_no_q.enable_dit_slo_preempt_guard is False
+    assert p_no_q.with_overrides(policy_name="morphserve", gpu_queue_mode="memory_slack") == p_ms
+
+    abl = dict(build_ablation_configs(num_gpus=8))
+    assert "no_substep_preempt" in abl
+    assert abl["no_substep_preempt"] == p_no_sub
+    assert abl["no_queue_sched"] == p_no_q
+    assert abl["no_m4_layer_chunk"].preemption_mode == "non_preemptive"
 
 
 def test_cli_flags_and_global_guard5_default_off() -> None:

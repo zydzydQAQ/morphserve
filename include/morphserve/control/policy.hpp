@@ -29,7 +29,7 @@ inline constexpr std::array<const char*, 3> kStaticSplitPolicies = {
     "static_6und_2gen",
 };
 
-inline constexpr std::array<const char*, 15> kVariantPolicies = {
+inline constexpr std::array<const char*, 18> kVariantPolicies = {
     "morphserve_kv_recompute",
     "static_nccl_fission_kvswap",
     "static_2u6g_kvswap",
@@ -38,6 +38,7 @@ inline constexpr std::array<const char*, 15> kVariantPolicies = {
     "graceful_admission_coloc",
     "prism_tetriserve_whole_turn",
     "prism_tetriserve_wt_guard",
+    "prism_tetriserve_wt_queue",
     "prism_tetriserve_cow",
     "no_dit_slo_guard",
     "no_m2_dual_path",
@@ -45,6 +46,8 @@ inline constexpr std::array<const char*, 15> kVariantPolicies = {
     "no_m2_pacer_numa",
     "no_pacer_only",
     "no_numa_only",
+    "no_substep_preempt",
+    "no_queue_sched",
 };
 
 bool is_valid_policy_name(const std::string& policy_name) noexcept;

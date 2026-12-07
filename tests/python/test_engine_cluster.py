@@ -166,6 +166,7 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
         "no_cow_only",
         "no_loopback_only",
         "no_ar_coalesce",
+        "no_substep_preempt",
     }
     assert ablations["full_morphserve"].use_tripool_vmm is True
     assert ablations["no_m1_tripool_vmm"].use_tripool_vmm is False
@@ -186,14 +187,24 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
     assert ablations["no_cow_only"].eff_use_cow_cfg is False and ablations["no_cow_only"].eff_use_gpu_loopback is True
     assert ablations["no_loopback_only"].eff_use_cow_cfg is True and ablations["no_loopback_only"].eff_use_gpu_loopback is False
     assert ablations["no_ar_coalesce"].max_ar_batch_size == 1
+    assert ablations["no_substep_preempt"].preemption_mode == "step_preemptive_whole_turn"
+    assert ablations["no_substep_preempt"].use_tripool_vmm is True
+    assert ablations["no_substep_preempt"].gpu_queue_mode == "memory_slack"
+    assert ablations["no_substep_preempt"].enable_dit_slo_preempt_guard is False
 
     p_wt = EnginePolicyConfig.from_preset("prism_tetriserve_whole_turn", num_gpus=8)
     p_wt_g = EnginePolicyConfig.from_preset("prism_tetriserve_wt_guard", num_gpus=8)
+    p_wt_q = EnginePolicyConfig.from_preset("prism_tetriserve_wt_queue", num_gpus=8)
     p_no_g = EnginePolicyConfig.from_preset("no_dit_slo_guard", num_gpus=8)
     p_cow = EnginePolicyConfig.from_preset("prism_tetriserve_cow", num_gpus=8)
+    p_no_sub = EnginePolicyConfig.from_preset("no_substep_preempt", num_gpus=8)
+    p_no_q = EnginePolicyConfig.from_preset("no_queue_sched", num_gpus=8)
     p_ms_g = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, enable_dit_slo_preempt_guard=True)
-    assert p_wt.preemption_mode == "step_preemptive_whole_turn" and p_wt.eff_use_cow_cfg is False and p_wt.enable_dit_slo_preempt_guard is False
+    assert p_wt.preemption_mode == "step_preemptive_whole_turn" and p_wt.eff_use_cow_cfg is False and p_wt.enable_dit_slo_preempt_guard is False and p_wt.gpu_queue_mode == "fcfs"
     assert p_wt_g.preemption_mode == "step_preemptive_whole_turn" and p_wt_g.eff_use_cow_cfg is False and p_wt_g.enable_dit_slo_preempt_guard is True
+    assert p_wt_q.preemption_mode == "step_preemptive_whole_turn" and p_wt_q.kv_vmm_only is True and p_wt_q.use_idle_kv_swap is True and p_wt_q.enable_dit_slo_preempt_guard is False and p_wt_q.gpu_queue_mode == "memory_slack"
+    assert p_no_sub == ablations["no_substep_preempt"]
+    assert p_no_q == ablations["no_queue_sched"]
     assert p_no_g.preemption_mode == "layer_chunk" and p_no_g.enable_dit_slo_preempt_guard is False and p_ms.enable_dit_slo_preempt_guard is False
     assert p_ms_g.enable_dit_slo_preempt_guard is True
     assert p_cow.preemption_mode == "step_preemptive_whole_turn" and p_cow.eff_use_cow_cfg is True and p_cow.eff_use_gpu_loopback is True and p_cow.enable_dit_slo_preempt_guard is False
@@ -208,7 +219,7 @@ def test_policy_config_presets_serialization_ablations_and_run_window_options(tm
         assert ps.routing_mode == "static_nccl_fission" and ps.use_idle_kv_swap is True
         assert len(ps.static_und_ranks) == und_n and len(ps.static_gen_ranks) == gen_n
         assert EnginePolicyConfig.from_json(ps.to_json()) == ps
-    for pname in ("no_m2_dual_path", "no_m2_dualpath", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only", "no_dit_slo_guard", "prism_tetriserve_wt_guard"):
+    for pname in ("no_m2_dual_path", "no_m2_dualpath", "no_m2_pacer_numa", "no_pacer_only", "no_numa_only", "no_dit_slo_guard", "prism_tetriserve_wt_guard", "prism_tetriserve_wt_queue", "no_substep_preempt", "no_queue_sched"):
         pc = EnginePolicyConfig.from_preset(pname, num_gpus=8)
         assert EnginePolicyConfig.from_json(pc.to_json()) == pc
     assert EnginePolicyConfig.from_preset("no_m2_dualpath", num_gpus=8).routing_mode == "sticky_least_loaded"

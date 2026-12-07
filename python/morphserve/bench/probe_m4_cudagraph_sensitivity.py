@@ -769,14 +769,27 @@ def _hook_bagel_gen_layers(
         lm_model.forward = orig_forward
 
 
-def _run_dit_denoise_steps(pipeline: Any, prep: dict[str, Any], device: Any) -> float:
+def _run_dit_denoise_steps_with_latent(
+    pipeline: Any,
+    prep: dict[str, Any],
+    device: Any,
+    *,
+    init_noise_override: Any | None = None,
+) -> tuple[float, Any]:
+    """Run BAGEL DiT denoising steps and return `(wall_ms, final_latent_cpu)`."""
     import torch
 
     gp = prep["gen_params"]
+    gen_in = dict(prep["generation_input"])
+    if init_noise_override is not None:
+        gen_in["packed_init_noises"] = init_noise_override.clone()
+    elif "packed_init_noises" in gen_in and hasattr(gen_in["packed_init_noises"], "clone"):
+        gen_in["packed_init_noises"] = gen_in["packed_init_noises"].clone()
+
     torch.cuda.synchronize(device)
     t0 = time.perf_counter()
     with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-        _latents, *_ = pipeline.bagel.generate_image(
+        latents, *_ = pipeline.bagel.generate_image(
             past_key_values=prep["gen_context"]["past_key_values"],
             cfg_text_past_key_values=prep["cfg_text_context"]["past_key_values"],
             cfg_img_past_key_values=prep["cfg_img_context"]["past_key_values"],
@@ -787,7 +800,7 @@ def _run_dit_denoise_steps(pipeline: Any, prep: dict[str, Any], device: Any) -> 
             cfg_interval=gp.cfg_interval,
             cfg_renorm_min=gp.cfg_renorm_min,
             cfg_renorm_type=gp.cfg_renorm_type,
-            **prep["generation_input"],
+            **gen_in,
             cfg_text_packed_position_ids=prep["cfg_text_packed_position_ids"],
             cfg_img_packed_position_ids=prep["cfg_img_packed_position_ids"],
             return_trajectory_latents=False,
@@ -795,7 +808,463 @@ def _run_dit_denoise_steps(pipeline: Any, prep: dict[str, Any], device: Any) -> 
             scheduler_kwargs=pipeline.scheduler_kwargs,
         )
     torch.cuda.synchronize(device)
-    return (time.perf_counter() - t0) * 1000.0
+    wall_ms = (time.perf_counter() - t0) * 1000.0
+    lat0 = latents[0] if isinstance(latents, (list, tuple)) else latents
+    return wall_ms, lat0.detach().cpu().clone()
+
+
+def _run_dit_denoise_steps(pipeline: Any, prep: dict[str, Any], device: Any) -> float:
+    wall_ms, _ = _run_dit_denoise_steps_with_latent(pipeline, prep, device)
+    return wall_ms
+
+
+def _decode_latent_to_pil(pipeline: Any, lat_cpu: Any, image_shape: Any, device: Any) -> Any:
+    """Decode one CPU latent tensor through BAGEL's FLUX VAE while keeping VRAM peak minimal."""
+    import torch
+
+    gc.collect()
+    torch.cuda.empty_cache()
+    lat_gpu = lat_cpu.to(device=device)
+    try:
+        with torch.inference_mode():
+            out = pipeline._build_image_output(lat_gpu, image_shape)
+        img = out.output["payload"]["image"]
+        return img.convert("RGB")
+    finally:
+        del lat_gpu
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
+def _compare_latent_and_image_exactness(
+    lat_ref_cpu: Any,
+    lat_cand_cpu: Any,
+    img_ref_pil: Any | None = None,
+    img_cand_pil: Any | None = None,
+) -> dict[str, Any]:
+    """Compute exact latent + decoded RGB PIL image parity metrics (SHA256, max_abs_diff, SSIM)."""
+    import torch
+    from morphserve.bench.exactness import compute_ssim_rgb, pil_sha256, tensor_sha256
+
+    diff = (lat_ref_cpu.float() - lat_cand_cpu.float()).abs()
+    sha_lat_ref = tensor_sha256(lat_ref_cpu)
+    sha_lat_cand = tensor_sha256(lat_cand_cpu)
+    out: dict[str, Any] = {
+        "latent_bit_exact": bool(torch.equal(lat_ref_cpu, lat_cand_cpu)),
+        "latent_max_abs_diff": round(float(diff.max().item()), 8),
+        "latent_mean_abs_diff": round(float(diff.mean().item()), 8),
+        "latent_sha256_ref": sha_lat_ref,
+        "latent_sha256_cand": sha_lat_cand,
+        "latent_sha256_match": bool(sha_lat_ref == sha_lat_cand),
+    }
+    if img_ref_pil is not None and img_cand_pil is not None:
+        sha_img_ref = pil_sha256(img_ref_pil)
+        sha_img_cand = pil_sha256(img_cand_pil)
+        rgb_m = compute_ssim_rgb(img_ref_pil, img_cand_pil)
+        out.update(
+            {
+                "image_sha256_ref": sha_img_ref,
+                "image_sha256_cand": sha_img_cand,
+                "image_sha256_match": bool(sha_img_ref == sha_img_cand),
+                "rgb_max_abs_diff_u8": int(rgb_m["max_abs_diff_u8"]),
+                "rgb_mae_u8": float(rgb_m["mae_u8"]),
+                "psnr_db": float(rgb_m["psnr_db"]),
+                "ssim": float(rgb_m["ssim"]),
+            }
+        )
+    return out
+
+
+def _run_check_d_cfg_branch_for_resolution(
+    pipeline: Any,
+    ar_b1_runner: _StaticKvBagelArRunner,
+    ar_b2_runner: _StaticKvBagelArRunner | None,
+    *,
+    resolution: int,
+    dit_steps: int,
+    ar_tokens_per_req: int,
+    t0_cg_b1_ms: float,
+    t0_cg_b2_ms: float,
+    interactive_sla_ms: float,
+    guard_ms: float,
+    device: Any,
+    decode_vae_exactness: bool = True,
+    seed: int = 52,
+) -> dict[str, Any]:
+    """Check (d): Isolated per-CFG-branch / sub-layer timing, live 1-AR & 2-AR anti-phase CG preemption,
+    DiT step overhead vs stock 3-way CFG, and B=1 image SHA256/max_abs_diff/SSIM exactness."""
+    import torch
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from morphserve.bench.harness import bagel_prepare_text_ctx
+    from morphserve.worker.cg_cfg_branch_preempt import (
+        CgPreemptionDriver,
+        QuantumBoundaryInfo,
+        evaluate_cfg_branch_feasibility_matrix,
+        hook_bagel_cfg_branch_preemption,
+        summarize_samples_ms,
+    )
+
+    eff_steps = max(2, int(dit_steps))
+    num_denoise_steps = max(1, eff_steps - 1)
+    d_2x_cg_ms = 2.0 * float(t0_cg_b1_ms)
+    res_out: dict[str, Any] = {
+        "resolution": f"{resolution}x{resolution}",
+        "height": int(resolution),
+        "width": int(resolution),
+        "dit_steps_param": eff_steps,
+        "num_denoise_steps": num_denoise_steps,
+        "ar_tokens_per_req": int(ar_tokens_per_req),
+        "t0_cg_b1_ms": round(float(t0_cg_b1_ms), 3),
+        "t0_cg_b2_ms": round(float(t0_cg_b2_ms), 3),
+        "d_2x_cg_ms": round(d_2x_cg_ms, 3),
+        "interactive_sla_ms": round(float(interactive_sla_ms), 3),
+        "guard_ms": round(float(guard_ms), 3),
+    }
+
+    try:
+        prompt = "A serene wooden cabin beside an alpine lake at golden hour, realistic photography."
+        lm_model = pipeline.bagel.language_model.model
+        num_layers = len(lm_model.layers)
+        main_ctx = bagel_prepare_text_ctx(pipeline, prompt)
+        cfg_img_ctx = bagel_prepare_text_ctx(pipeline, prompt)
+        cfg_txt_ctx = bagel_prepare_text_ctx(pipeline, "")
+
+        def _make_prep(steps_n: int) -> dict[str, Any]:
+            sampling = OmniDiffusionSamplingParams(
+                height=int(resolution),
+                width=int(resolution),
+                num_inference_steps=max(2, int(steps_n)),
+                seed=int(seed),
+                extra_args={
+                    "cfg_text_scale": 4.0,
+                    "cfg_img_scale": 1.5,
+                    # Force full 3-way CFG on every step so worst-case quantum is measured cleanly.
+                    "cfg_interval": [0.0, 1.0],
+                    "cfg_renorm_type": "global",
+                    "cfg_renorm_min": 0.0,
+                    "timestep_shift": 3.0,
+                },
+            )
+            sampling.past_key_values = main_ctx["past_key_values"]
+            sampling.kv_metadata = {"ropes": main_ctx["ropes"], "image_shape": [int(resolution), int(resolution)]}
+            sampling.cfg_text_past_key_values = cfg_txt_ctx["past_key_values"]
+            sampling.cfg_text_kv_metadata = {"ropes": cfg_txt_ctx["ropes"], "image_shape": [int(resolution), int(resolution)]}
+            sampling.cfg_img_past_key_values = cfg_img_ctx["past_key_values"]
+            sampling.cfg_img_kv_metadata = {"ropes": cfg_img_ctx["ropes"], "image_shape": [int(resolution), int(resolution)]}
+            with torch.inference_mode():
+                return pipeline._forward_single({"prompt": prompt, "modalities": ["image"]}, sampling, prepare_only=True)
+
+        # Warmup BOTH 3-way batched and 1-way per-branch shapes so cuBLAS/FA2 kernels are cached
+        prep_warm = _make_prep(2)
+        _ = _run_dit_denoise_steps(pipeline, prep_warm, device)
+        with hook_bagel_cfg_branch_preemption(lm_model, None, granularity="cfg_branch"):
+            _ = _run_dit_denoise_steps(pipeline, prep_warm, device)
+        del prep_warm
+        gc.collect()
+        torch.cuda.empty_cache()
+
+        prep_canon = _make_prep(eff_steps)
+        init_noise_ref = prep_canon["generation_input"]["packed_init_noises"].detach().clone()
+        image_shape = prep_canon["image_shape"]
+
+        # ---------- D1. Isolated Quantum Profiling (Stock 3-Way vs Per-CFG-Branch vs Sub-Layer) ----------
+        stock_events: list[tuple[Any, Any]] = []
+
+        def _on_stock_q(info: QuantumBoundaryInfo) -> None:
+            if info.cuda_events is not None:
+                stock_events.append(info.cuda_events)
+
+        with hook_bagel_cfg_branch_preemption(
+            lm_model, _on_stock_q, granularity="grouped_layer", record_quantum_events=True
+        ):
+            stock_solo_wall_ms, lat_stock_cpu = _run_dit_denoise_steps_with_latent(
+                pipeline, prep_canon, device, init_noise_override=init_noise_ref
+            )
+        stock_layer_ms = [float(e0.elapsed_time(e1)) for e0, e1 in stock_events]
+        stock_events.clear()
+        stock_layer_stats = summarize_samples_ms(stock_layer_ms)
+
+        branch_events: list[tuple[str, Any, Any]] = []
+
+        def _on_branch_q(info: QuantumBoundaryInfo) -> None:
+            if info.cuda_events is not None:
+                branch_events.append((info.branch_name, info.cuda_events[0], info.cuda_events[1]))
+
+        with hook_bagel_cfg_branch_preemption(
+            lm_model, _on_branch_q, granularity="cfg_branch", record_quantum_events=True
+        ):
+            branch_solo_wall_ms, lat_branch_solo_cpu = _run_dit_denoise_steps_with_latent(
+                pipeline, prep_canon, device, init_noise_override=init_noise_ref
+            )
+        branch_all_ms: list[float] = []
+        branch_by_name: dict[str, list[float]] = {}
+        for bname, e0, e1 in branch_events:
+            dt = float(e0.elapsed_time(e1))
+            branch_all_ms.append(dt)
+            branch_by_name.setdefault(bname, []).append(dt)
+        branch_events.clear()
+        branch_stats = summarize_samples_ms(branch_all_ms)
+
+        sublayer_events: list[tuple[str, Any, Any]] = []
+
+        def _on_sublayer_q(info: QuantumBoundaryInfo) -> None:
+            if info.cuda_events is not None:
+                sublayer_events.append((info.sub_block, info.cuda_events[0], info.cuda_events[1]))
+
+        with hook_bagel_cfg_branch_preemption(
+            lm_model, _on_sublayer_q, granularity="cfg_branch_sublayer", record_quantum_events=True
+        ):
+            sublayer_solo_wall_ms, lat_sublayer_solo_cpu = _run_dit_denoise_steps_with_latent(
+                pipeline, prep_canon, device, init_noise_override=init_noise_ref
+            )
+        attn_ms_list = [float(e0.elapsed_time(e1)) for sb, e0, e1 in sublayer_events if sb == "attn"]
+        mlp_ms_list = [float(e0.elapsed_time(e1)) for sb, e0, e1 in sublayer_events if sb == "mlp"]
+        sublayer_events.clear()
+        attn_stats = summarize_samples_ms(attn_ms_list)
+        mlp_stats = summarize_samples_ms(mlp_ms_list)
+        max_sublayer_p50 = max(float(attn_stats["p50_ms"]), float(mlp_stats["p50_ms"]))
+        max_sublayer_p95 = max(float(attn_stats["p95_ms"]), float(mlp_stats["p95_ms"]))
+
+        unbatch_oh_ms = branch_solo_wall_ms - stock_solo_wall_ms
+        unbatch_oh_pct = 100.0 * unbatch_oh_ms / max(1e-6, stock_solo_wall_ms)
+        sublayer_oh_ms = sublayer_solo_wall_ms - stock_solo_wall_ms
+        sublayer_oh_pct = 100.0 * sublayer_oh_ms / max(1e-6, stock_solo_wall_ms)
+
+        res_out["isolated_quantum_profile"] = {
+            "stock_3way_grouped_layer": {
+                **stock_layer_stats,
+                "solo_wall_ms": round(stock_solo_wall_ms, 2),
+                "step_mean_ms": round(stock_solo_wall_ms / float(num_denoise_steps), 2),
+            },
+            "cfg_branch_layer": {
+                **branch_stats,
+                "solo_wall_ms": round(branch_solo_wall_ms, 2),
+                "step_mean_ms": round(branch_solo_wall_ms / float(num_denoise_steps), 2),
+                "unbatching_overhead_ms": round(unbatch_oh_ms, 2),
+                "unbatching_overhead_pct": round(unbatch_oh_pct, 2),
+                "quantum_reduction_vs_grouped_x": round(
+                    float(stock_layer_stats["p50_ms"]) / max(1e-6, float(branch_stats["p50_ms"])), 3
+                ),
+                "by_branch": {k: summarize_samples_ms(v) for k, v in branch_by_name.items()},
+            },
+            "cfg_branch_sublayer": {
+                "attn": attn_stats,
+                "mlp": mlp_stats,
+                "max_sublayer_p50_ms": round(max_sublayer_p50, 3),
+                "max_sublayer_p95_ms": round(max_sublayer_p95, 3),
+                "solo_wall_ms": round(sublayer_solo_wall_ms, 2),
+                "step_mean_ms": round(sublayer_solo_wall_ms / float(num_denoise_steps), 2),
+                "overhead_vs_stock_ms": round(sublayer_oh_ms, 2),
+                "overhead_vs_stock_pct": round(sublayer_oh_pct, 2),
+                "quantum_reduction_vs_grouped_x": round(
+                    float(stock_layer_stats["p50_ms"]) / max(1e-6, max_sublayer_p50), 3
+                ),
+            },
+        }
+
+        # ---------- D2. Analytical Eq. (1)/(3)/(4) Feasibility Matrix ----------
+        res_out["analytical_eq1_feasibility"] = evaluate_cfg_branch_feasibility_matrix(
+            t0_cg_b1_ms=t0_cg_b1_ms,
+            t0_cg_b2_ms=t0_cg_b2_ms,
+            t_grouped_layer_ms=float(stock_layer_stats["p50_ms"]),
+            t_cfg_branch_ms=float(branch_stats["p50_ms"]),
+            t_sublayer_max_ms=max_sublayer_p50,
+            interactive_sla_ms=interactive_sla_ms,
+            guard_ms=guard_ms,
+            num_layers=num_layers,
+            num_branches=3,
+        )
+
+        # ---------- D3. Live 1-AR and 2-AR (Anti-Phase) Mid-DiT Preemption Under CUDA Graph AR ----------
+        policy_specs: list[tuple[str, str, str, float, dict[str, float], float]] = [
+            (
+                "step_level_1tok",
+                "step",
+                "step_1tok",
+                d_2x_cg_ms,
+                {"grouped_layer": float(stock_layer_stats["p50_ms"])},
+                stock_solo_wall_ms,
+            ),
+            (
+                "step_level_wt",
+                "step",
+                "step_wt",
+                d_2x_cg_ms,
+                {"grouped_layer": float(stock_layer_stats["p50_ms"])},
+                stock_solo_wall_ms,
+            ),
+            (
+                "per_layer_grouped_d50ms",
+                "grouped_layer",
+                "edf",
+                float(interactive_sla_ms),
+                {"grouped_layer": float(stock_layer_stats["p50_ms"])},
+                stock_solo_wall_ms,
+            ),
+            (
+                "per_layer_grouped_2x_cg",
+                "grouped_layer",
+                "edf",
+                d_2x_cg_ms,
+                {"grouped_layer": float(stock_layer_stats["p50_ms"])},
+                stock_solo_wall_ms,
+            ),
+            (
+                "cfg_branch_d50ms",
+                "cfg_branch",
+                "edf",
+                float(interactive_sla_ms),
+                {"branch_layer": float(branch_stats["p50_ms"])},
+                branch_solo_wall_ms,
+            ),
+            (
+                "cfg_branch_2x_cg",
+                "cfg_branch",
+                "edf",
+                d_2x_cg_ms,
+                {"branch_layer": float(branch_stats["p50_ms"])},
+                branch_solo_wall_ms,
+            ),
+            (
+                "cfg_branch_sublayer_2x_cg",
+                "cfg_branch_sublayer",
+                "edf",
+                d_2x_cg_ms,
+                {
+                    "attn": float(attn_stats["p50_ms"]),
+                    "mlp": float(mlp_stats["p50_ms"]),
+                },
+                sublayer_solo_wall_ms,
+            ),
+        ]
+
+        lat_branch_preempt_cpu: Any = None
+        lat_sublayer_preempt_cpu: Any = None
+        lat_grouped_preempt_cpu: Any = None
+
+        for scenario_key, scen_name in (
+            ("live_preemption_1ar", "1ar"),
+            ("live_preemption_2ar_antiphase", "2ar_antiphase"),
+        ):
+            scen_rows: dict[str, Any] = {}
+            for pol_name, gran, s_mode, tgt_slo, q_map, own_solo_ms in policy_specs:
+                driver = CgPreemptionDriver(
+                    policy_name=pol_name,
+                    granularity=gran,
+                    step_mode=s_mode,
+                    ar_b1_runner=ar_b1_runner,
+                    ar_b2_runner=ar_b2_runner,
+                    device=device,
+                    target_slo_ms=tgt_slo,
+                    d_2x_cg_ms=d_2x_cg_ms,
+                    interactive_sla_ms=interactive_sla_ms,
+                    guard_ms=guard_ms,
+                    quantum_est_ms=q_map,
+                    t_ar_b1_ms=t0_cg_b1_ms,
+                    t_ar_b2_ms=t0_cg_b2_ms,
+                    scenario=scen_name,
+                    ar_tokens_per_req=ar_tokens_per_req,
+                    num_denoise_steps=num_denoise_steps,
+                    max_waves=2,
+                    first_arrival_offset_ms=45.0,
+                    antiphase_offset_ms=3.5 * tgt_slo,
+                    wave_gap_ms=40.0,
+                    enable_coalescing=(scen_name == "2ar_antiphase" and ar_b2_runner is not None),
+                )
+                driver.begin_run()
+                with hook_bagel_cfg_branch_preemption(
+                    lm_model,
+                    driver.on_quantum_complete,
+                    granularity=gran,
+                    record_quantum_events=False,
+                    on_step_complete=driver.on_step_complete,
+                ):
+                    _, lat_run_cpu = _run_dit_denoise_steps_with_latent(
+                        pipeline, prep_canon, device, init_noise_override=init_noise_ref
+                    )
+                # For step_level_1tok, do not pollute wall-clock with post-DiT drain; drain only mid-DiT tasks for others
+                driver.end_dit_and_drain(drain_remaining=(s_mode != "step_1tok"))
+                row = driver.summarize(
+                    reference_solo_wall_ms=own_solo_ms,
+                    stock_solo_wall_ms=stock_solo_wall_ms,
+                )
+                # Record latent exactness directly per run
+                ref_lat_for_pol = (
+                    lat_branch_solo_cpu
+                    if gran in ("cfg_branch", "cfg_branch_sublayer")
+                    else lat_stock_cpu
+                )
+                row["dit_latent_bit_exact_vs_own_solo"] = bool(torch.equal(lat_run_cpu, ref_lat_for_pol))
+                scen_rows[pol_name] = row
+
+                if scen_name == "1ar":
+                    if pol_name == "cfg_branch_2x_cg":
+                        lat_branch_preempt_cpu = lat_run_cpu
+                    elif pol_name == "cfg_branch_sublayer_2x_cg":
+                        lat_sublayer_preempt_cpu = lat_run_cpu
+                    elif pol_name == "per_layer_grouped_2x_cg":
+                        lat_grouped_preempt_cpu = lat_run_cpu
+                del lat_run_cpu, driver
+
+            res_out[scenario_key] = scen_rows
+
+        # ---------- D4. B=1 Image Bit-Exactness (SHA256 / max_abs_diff / SSIM) ----------
+        img_stock_pil = None
+        img_branch_solo_pil = None
+        img_sublayer_solo_pil = None
+        img_branch_preempt_pil = None
+        img_sublayer_preempt_pil = None
+        img_grouped_preempt_pil = None
+
+        if decode_vae_exactness:
+            img_stock_pil = _decode_latent_to_pil(pipeline, lat_stock_cpu, image_shape, device)
+            img_branch_solo_pil = _decode_latent_to_pil(pipeline, lat_branch_solo_cpu, image_shape, device)
+            img_sublayer_solo_pil = _decode_latent_to_pil(pipeline, lat_sublayer_solo_cpu, image_shape, device)
+            if lat_branch_preempt_cpu is not None:
+                img_branch_preempt_pil = _decode_latent_to_pil(pipeline, lat_branch_preempt_cpu, image_shape, device)
+            if lat_sublayer_preempt_cpu is not None:
+                img_sublayer_preempt_pil = _decode_latent_to_pil(pipeline, lat_sublayer_preempt_cpu, image_shape, device)
+            if lat_grouped_preempt_cpu is not None:
+                img_grouped_preempt_pil = _decode_latent_to_pil(pipeline, lat_grouped_preempt_cpu, image_shape, device)
+
+        exactness_out: dict[str, Any] = {
+            "vae_decoded": bool(decode_vae_exactness),
+            "cfg_branch_solo_vs_stock_3way_cfg": _compare_latent_and_image_exactness(
+                lat_stock_cpu, lat_branch_solo_cpu, img_stock_pil, img_branch_solo_pil
+            ),
+            "cfg_branch_sublayer_solo_vs_cfg_branch_solo": _compare_latent_and_image_exactness(
+                lat_branch_solo_cpu, lat_sublayer_solo_cpu, img_branch_solo_pil, img_sublayer_solo_pil
+            ),
+        }
+        if lat_branch_preempt_cpu is not None:
+            exactness_out["cfg_branch_preempt_vs_cfg_branch_solo"] = _compare_latent_and_image_exactness(
+                lat_branch_solo_cpu, lat_branch_preempt_cpu, img_branch_solo_pil, img_branch_preempt_pil
+            )
+            exactness_out["cfg_branch_preempt_vs_stock_3way_cfg"] = _compare_latent_and_image_exactness(
+                lat_stock_cpu, lat_branch_preempt_cpu, img_stock_pil, img_branch_preempt_pil
+            )
+        if lat_sublayer_preempt_cpu is not None:
+            exactness_out["cfg_branch_sublayer_preempt_vs_cfg_branch_solo"] = _compare_latent_and_image_exactness(
+                lat_branch_solo_cpu, lat_sublayer_preempt_cpu, img_branch_solo_pil, img_sublayer_preempt_pil
+            )
+            exactness_out["cfg_branch_sublayer_preempt_vs_stock_3way_cfg"] = _compare_latent_and_image_exactness(
+                lat_stock_cpu, lat_sublayer_preempt_cpu, img_stock_pil, img_sublayer_preempt_pil
+            )
+        if lat_grouped_preempt_cpu is not None:
+            exactness_out["grouped_preempt_vs_stock_3way_cfg"] = _compare_latent_and_image_exactness(
+                lat_stock_cpu, lat_grouped_preempt_cpu, img_stock_pil, img_grouped_preempt_pil
+            )
+
+        res_out["b1_image_exactness"] = exactness_out
+        res_out["status"] = "ok"
+    except BaseException as exc:
+        res_out["status"] = "error"
+        res_out["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return res_out
 
 
 def _run_check_b_for_resolution(
@@ -1054,6 +1523,13 @@ def run_live_m4_cudagraph_probe(
     dit_steps_512: int = 3,
     dit_steps_1024: int = 2,
     run_batch_invariant: bool = True,
+    enable_cfg_branch_preempt: bool = False,
+    cfg_branch_only: bool = False,
+    cfg_branch_dit_steps_512: int = 4,
+    cfg_branch_dit_steps_1024: int = 3,
+    cfg_branch_ar_tokens_512: int = 16,
+    cfg_branch_ar_tokens_1024: int = 24,
+    decode_vae_exactness: bool = True,
     seed: int = 2026,
 ) -> dict[str, Any]:
     """Execute the full Branch 3 1xA100 probe on real `BAGEL-7B-MoT` weights (< 3 min)."""
@@ -1075,6 +1551,19 @@ def run_live_m4_cudagraph_probe(
     pipeline = load_bagel_pipeline(model_dir, device_index=int(device_idx))
     load_s = round(time.perf_counter() - t_load0, 2)
 
+    eff_enable_cfg_branch = bool(enable_cfg_branch_preempt or cfg_branch_only)
+    eff_batch_sizes = (
+        [b for b in batch_sizes if int(b) in (1, 2)] or [1, 2]
+        if cfg_branch_only
+        else [int(b) for b in batch_sizes]
+    )
+    if eff_enable_cfg_branch:
+        for req_b in (1, 2):
+            if req_b not in eff_batch_sizes:
+                eff_batch_sizes.append(req_b)
+        eff_batch_sizes = sorted(set(eff_batch_sizes))
+    eff_run_bi = bool(run_batch_invariant and not cfg_branch_only)
+
     report: dict[str, Any] = {
         "schema": "morphserve.branch3.m4_cudagraph_sensitivity.v1",
         "mode": "live_bagel_cuda",
@@ -1084,15 +1573,18 @@ def run_live_m4_cudagraph_probe(
         "model_dir": str(model_dir),
         "load_seconds": load_s,
         "ctx_len": int(ctx_len),
-        "batch_sizes": [int(b) for b in batch_sizes],
+        "batch_sizes": [int(b) for b in eff_batch_sizes],
         "resolutions": [int(r) for r in resolutions],
         "interactive_sla_ms": float(interactive_sla_ms),
         "guard_ms": float(guard_ms),
         "triton_cuda_backend": has_triton_cuda_backend(),
+        "enable_cfg_branch_preempt": eff_enable_cfg_branch,
+        "cfg_branch_only": bool(cfg_branch_only),
     }
 
-    max_b = max(int(b) for b in batch_sizes)
+    max_b = max(int(b) for b in eff_batch_sizes)
     ar_b1_keep_runner: _StaticKvBagelArRunner | None = None
+    ar_b2_keep_runner: _StaticKvBagelArRunner | None = None
 
     try:
         # -------------------- (a) CUDA-Graphed vs Eager AR Decode Across B = 1, 2, 4, 8 --------------------
@@ -1101,7 +1593,7 @@ def run_live_m4_cudagraph_probe(
         stock_logits_by_b_cpu: dict[int, Any] = {}
 
         # Collect deterministic B=1 stock cuBLAS reference logits for rows 0..max_b-1 (only ~60 MB VRAM)
-        if run_batch_invariant:
+        if eff_run_bi:
             for ridx in range(max_b):
                 r1 = _StaticKvBagelArRunner(
                     pipeline,
@@ -1121,9 +1613,10 @@ def run_live_m4_cudagraph_probe(
             torch.cuda.empty_cache()
 
         t0_cg_b1_ms = 0.0
+        t0_cg_b2_ms = 0.0
         t0_eager_b1_ms = 0.0
 
-        for b in batch_sizes:
+        for b in eff_batch_sizes:
             bi = int(b)
             eager_ic = _time_eager_interceptor_ms(
                 pipeline,
@@ -1149,7 +1642,7 @@ def run_live_m4_cudagraph_probe(
             backend = runner.capture(warmup_iters=max(3, min(5, warmup)))
             cg_timing = _time_cuda_fn_ms(runner.replay, device, warmup=warmup, iters=ar_iters)
 
-            if run_batch_invariant:
+            if eff_run_bi:
                 # Re-run once from fresh KV seed for clean exactness comparison
                 runner_ex = _StaticKvBagelArRunner(
                     pipeline,
@@ -1170,6 +1663,8 @@ def run_live_m4_cudagraph_probe(
             if bi == 1:
                 t0_cg_b1_ms = cg_p50
                 t0_eager_b1_ms = eg_p50
+            elif bi == 2:
+                t0_cg_b2_ms = cg_p50
 
             est_bytes = runner.estimate_weight_and_kv_bytes()
             eff_bw_gbps = (float(est_bytes) / max(1e-9, cg_p50 * 1e-3)) / 1e9
@@ -1195,6 +1690,8 @@ def run_live_m4_cudagraph_probe(
 
             if bi == 1:
                 ar_b1_keep_runner = runner
+            elif bi == 2 and eff_enable_cfg_branch:
+                ar_b2_keep_runner = runner
             else:
                 runner.release()
                 gc.collect()
@@ -1202,6 +1699,7 @@ def run_live_m4_cudagraph_probe(
 
         # Backfill microbatching speedup vs B=1 once B=1 is known
         b1_cg = t0_cg_b1_ms if t0_cg_b1_ms > 0.0 else float(next(iter(check_a_rows.values()))["cudagraph_p50_ms"])
+        b2_cg = t0_cg_b2_ms if t0_cg_b2_ms > 0.0 else b1_cg
         b1_eg = t0_eager_b1_ms if t0_eager_b1_ms > 0.0 else float(next(iter(check_a_rows.values()))["eager_interceptor_p50_ms"])
         for row in check_a_rows.values():
             bi = int(row["batch_size"])
@@ -1214,13 +1712,14 @@ def run_live_m4_cudagraph_probe(
 
         report["check_a_ar_decode_cudagraph_vs_eager"] = {
             "t0_cudagraph_b1_ms": round(b1_cg, 3),
+            "t0_cudagraph_b2_ms": round(b2_cg, 3),
             "t0_eager_b1_ms": round(b1_eg, 3),
             "b1_python_dispatch_tax_ms": round(b1_eg - b1_cg, 3),
             "by_batch_size": check_a_rows,
         }
 
         # -------------------- (c) Batch-Invariant Triton GEMM Overhead & Exactness --------------------
-        if run_batch_invariant and has_triton_cuda_backend():
+        if eff_run_bi and has_triton_cuda_backend():
             bi_b1_logits_cpu: list[Any] = []
             for ridx in range(max_b):
                 r1 = _StaticKvBagelArRunner(
@@ -1241,7 +1740,7 @@ def run_live_m4_cudagraph_probe(
             torch.cuda.empty_cache()
 
             check_c_rows: dict[str, Any] = {}
-            for b in batch_sizes:
+            for b in eff_batch_sizes:
                 bi = int(b)
                 runner_bi = _StaticKvBagelArRunner(
                     pipeline,
@@ -1319,7 +1818,7 @@ def run_live_m4_cudagraph_probe(
                 == int(torch.argmax(stock_b1_logits_cpu[0], dim=-1).item())
             )
             layer0_gemm_check = _check_layer0_gemm_invariance(
-                pipeline, batch_sizes=batch_sizes, device=device, seed=seed
+                pipeline, batch_sizes=eff_batch_sizes, device=device, seed=seed
             )
             report["check_c_batch_invariant_triton_overhead"] = {
                 "attempted": True,
@@ -1334,7 +1833,11 @@ def run_live_m4_cudagraph_probe(
         else:
             report["check_c_batch_invariant_triton_overhead"] = {
                 "attempted": False,
-                "reason": "skipped_by_flag" if not run_batch_invariant else "triton_cuda_backend_unavailable",
+                "reason": (
+                    "skipped_by_cfg_branch_only"
+                    if cfg_branch_only
+                    else ("skipped_by_flag" if not run_batch_invariant else "triton_cuda_backend_unavailable")
+                ),
             }
 
         # -------------------- (b) Real M4 Interleaving with BAGEL DiT at 512x512 & 1024x1024 --------------------
@@ -1344,27 +1847,64 @@ def run_live_m4_cudagraph_probe(
             )
             ar_b1_keep_runner.capture(warmup_iters=3)
 
-        check_b_by_res: dict[str, Any] = {}
-        for res in resolutions:
-            ri = int(res)
-            n_steps = dit_steps_512 if ri <= 512 else dit_steps_1024
-            check_b_by_res[f"{ri}x{ri}"] = _run_check_b_for_resolution(
-                pipeline,
-                ar_b1_keep_runner,
-                resolution=ri,
-                dit_steps=n_steps,
-                t0_cudagraph_ms=b1_cg,
-                interactive_sla_ms=interactive_sla_ms,
-                guard_ms=guard_ms,
-                device=device,
-            )
+        if not cfg_branch_only:
+            check_b_by_res: dict[str, Any] = {}
+            for res in resolutions:
+                ri = int(res)
+                n_steps = dit_steps_512 if ri <= 512 else dit_steps_1024
+                check_b_by_res[f"{ri}x{ri}"] = _run_check_b_for_resolution(
+                    pipeline,
+                    ar_b1_keep_runner,
+                    resolution=ri,
+                    dit_steps=n_steps,
+                    t0_cudagraph_ms=b1_cg,
+                    interactive_sla_ms=interactive_sla_ms,
+                    guard_ms=guard_ms,
+                    device=device,
+                )
+            report["check_b_m4_dit_interleaving"] = check_b_by_res
+        else:
+            report["check_b_m4_dit_interleaving"] = {"skipped": True, "reason": "cfg_branch_only"}
 
-        report["check_b_m4_dit_interleaving"] = check_b_by_res
+        # -------------------- (d) Per-CFG-Branch & Sub-Layer Preemption under CUDA Graph AR --------------------
+        if eff_enable_cfg_branch:
+            if ar_b2_keep_runner is None:
+                ar_b2_keep_runner = _StaticKvBagelArRunner(
+                    pipeline, batch_size=2, ctx_len=ctx_len, device=device, use_batch_invariant=False, seed=seed
+                )
+                ar_b2_keep_runner.capture(warmup_iters=3)
+                b2_timing = _time_cuda_fn_ms(ar_b2_keep_runner.replay, device, warmup=warmup, iters=ar_iters)
+                b2_cg = float(b2_timing["p50_ms"])
+
+            check_d_by_res: dict[str, Any] = {}
+            for res in resolutions:
+                ri = int(res)
+                d_steps = cfg_branch_dit_steps_512 if ri <= 512 else cfg_branch_dit_steps_1024
+                d_toks = cfg_branch_ar_tokens_512 if ri <= 512 else cfg_branch_ar_tokens_1024
+                check_d_by_res[f"{ri}x{ri}"] = _run_check_d_cfg_branch_for_resolution(
+                    pipeline,
+                    ar_b1_keep_runner,
+                    ar_b2_keep_runner,
+                    resolution=ri,
+                    dit_steps=d_steps,
+                    ar_tokens_per_req=d_toks,
+                    t0_cg_b1_ms=b1_cg,
+                    t0_cg_b2_ms=b2_cg,
+                    interactive_sla_ms=interactive_sla_ms,
+                    guard_ms=guard_ms,
+                    device=device,
+                    decode_vae_exactness=decode_vae_exactness,
+                    seed=52,
+                )
+            report["check_d_cfg_branch_preemption"] = check_d_by_res
+
         report["peak_vram_allocated_gib"] = round(torch.cuda.max_memory_allocated(device) / (1024**3), 2)
         report["status"] = "ok"
     finally:
         if ar_b1_keep_runner is not None:
             ar_b1_keep_runner.release()
+        if ar_b2_keep_runner is not None:
+            ar_b2_keep_runner.release()
         pipeline = None
         gc.collect()
         if torch.cuda.is_available():
@@ -1383,9 +1923,12 @@ def run_synthetic_m4_cudagraph_probe(
     interactive_sla_ms: float = DEFAULT_INTERACTIVE_SLA_MS,
     guard_ms: float = DEFAULT_CUDAGRAPH_GUARD_MS,
     run_batch_invariant: bool = True,
+    enable_cfg_branch_preempt: bool = False,
+    cfg_branch_only: bool = False,
 ) -> dict[str, Any]:
     """Deterministic pure-Python synthetic Branch 3 probe for CPU unit tests & CI (zero CUDA)."""
     t0_cg_b1 = 13.4
+    t0_cg_b2 = 13.95
     t0_eager_b1 = 50.7
 
     check_a_rows: dict[str, Any] = {}
@@ -1494,7 +2037,7 @@ def run_synthetic_m4_cudagraph_probe(
             "by_batch_size": c_rows,
         }
 
-    return {
+    payload: dict[str, Any] = {
         "schema": "morphserve.branch3.m4_cudagraph_sensitivity.v1",
         "mode": "synthetic_cpu",
         "status": "ok",
@@ -1504,8 +2047,11 @@ def run_synthetic_m4_cudagraph_probe(
         "resolutions": [int(r) for r in resolutions],
         "interactive_sla_ms": float(interactive_sla_ms),
         "guard_ms": float(guard_ms),
+        "enable_cfg_branch_preempt": bool(enable_cfg_branch_preempt or cfg_branch_only),
+        "cfg_branch_only": bool(cfg_branch_only),
         "check_a_ar_decode_cudagraph_vs_eager": {
             "t0_cudagraph_b1_ms": t0_cg_b1,
+            "t0_cudagraph_b2_ms": t0_cg_b2,
             "t0_eager_b1_ms": t0_eager_b1,
             "b1_python_dispatch_tax_ms": round(t0_eager_b1 - t0_cg_b1, 3),
             "by_batch_size": check_a_rows,
@@ -1514,6 +2060,96 @@ def run_synthetic_m4_cudagraph_probe(
         "check_c_batch_invariant_triton_overhead": check_c,
         "elapsed_s": 0.0,
     }
+
+    if enable_cfg_branch_preempt or cfg_branch_only:
+        from morphserve.worker.cg_cfg_branch_preempt import evaluate_cfg_branch_feasibility_matrix
+
+        d_2x = 2.0 * t0_cg_b1
+        check_d: dict[str, Any] = {}
+        for r in resolutions:
+            ri = int(r)
+            t_lay = t_lay_map.get(ri, 10.32 * ((float(ri) / 512.0) ** 2))
+            t_br = round(t_lay / 3.0, 3)
+            t_attn = round(t_br * 0.32, 3)
+            t_mlp = round(t_br * 0.68, 3)
+            feas = evaluate_cfg_branch_feasibility_matrix(
+                t0_cg_b1_ms=t0_cg_b1,
+                t0_cg_b2_ms=t0_cg_b2,
+                t_grouped_layer_ms=t_lay,
+                t_cfg_branch_ms=t_br,
+                t_sublayer_max_ms=max(t_attn, t_mlp),
+                interactive_sla_ms=interactive_sla_ms,
+                guard_ms=guard_ms,
+                num_layers=DEFAULT_NUM_LAYERS,
+                num_branches=3,
+            )
+            step_ms = 28.0 * t_lay
+            k_br_50 = int(feas["by_granularity"]["cfg_branch"]["interactive_sla_50ms_b1"]["k_clamped"])
+            k_br_2x = int(feas["by_granularity"]["cfg_branch"]["strict_2x_cg_b1"]["k_clamped"])
+            k_gr_50 = int(feas["by_granularity"]["grouped_layer"]["interactive_sla_50ms_b1"]["k_clamped"])
+            k_gr_2x = int(feas["by_granularity"]["grouped_layer"]["strict_2x_cg_b1"]["k_clamped"])
+
+            def _syn_row(pol: str, gran: str, s_mode: str, scen: str, tgt: float, tpot: float, ttft: float, coal: float) -> dict[str, Any]:
+                return {
+                    "policy": pol,
+                    "granularity": gran,
+                    "step_mode": s_mode,
+                    "scenario": scen,
+                    "target_slo_ms": round(tgt, 3),
+                    "ttft_p50_ms": round(ttft, 3),
+                    "ttft_p95_ms": round(ttft * 1.05, 3),
+                    "ttft_max_ms": round(ttft * 1.05, 3),
+                    "ttft_meets_250ms_sla": bool(ttft * 1.05 <= 250.0),
+                    "tpot_p50_ms": round(tpot, 3),
+                    "tpot_p95_ms": round(tpot * 1.02, 3),
+                    "tpot_p99_ms": round(tpot * 1.03, 3),
+                    "tpot_max_ms": round(tpot * 1.04, 3),
+                    "slo_attainment_target_pct": 100.0 if (tpot * 1.03 <= tgt) else 0.0,
+                    "slo_attainment_2x_cg_pct": 100.0 if (tpot * 1.03 <= d_2x) else 0.0,
+                    "slo_attainment_50ms_pct": 100.0 if (tpot * 1.03 <= interactive_sla_ms) else 0.0,
+                    "coalesce_rate_pct": round(coal, 1),
+                    "dit_latent_bit_exact_vs_own_solo": True,
+                }
+
+            scens: dict[str, Any] = {}
+            for skey, sname, t_ar, coal_pct in (
+                ("live_preemption_1ar", "1ar", t0_cg_b1, 0.0),
+                ("live_preemption_2ar_antiphase", "2ar_antiphase", t0_cg_b2, 92.0),
+            ):
+                scens[skey] = {
+                    "step_level_1tok": _syn_row("step_level_1tok", "step", "step_1tok", sname, d_2x, step_ms + t_ar, step_ms - 45.0 + t_ar, coal_pct),
+                    "step_level_wt": _syn_row("step_level_wt", "step", "step_wt", sname, d_2x, t_ar, step_ms - 45.0 + t_ar, coal_pct),
+                    "per_layer_grouped_d50ms": _syn_row("per_layer_grouped_d50ms", "grouped_layer", "edf", sname, interactive_sla_ms, k_gr_50 * t_lay + t_ar, t_lay + t_ar, coal_pct),
+                    "per_layer_grouped_2x_cg": _syn_row("per_layer_grouped_2x_cg", "grouped_layer", "edf", sname, d_2x, k_gr_2x * t_lay + t_ar, t_lay + t_ar, coal_pct),
+                    "cfg_branch_d50ms": _syn_row("cfg_branch_d50ms", "cfg_branch", "edf", sname, interactive_sla_ms, k_br_50 * t_br + t_ar, t_br + t_ar, coal_pct),
+                    "cfg_branch_2x_cg": _syn_row("cfg_branch_2x_cg", "cfg_branch", "edf", sname, d_2x, k_br_2x * t_br + t_ar, t_br + t_ar, coal_pct),
+                    "cfg_branch_sublayer_2x_cg": _syn_row("cfg_branch_sublayer_2x_cg", "cfg_branch_sublayer", "edf", sname, d_2x, t_mlp + t_ar, t_mlp + t_ar, coal_pct),
+                }
+
+            check_d[f"{ri}x{ri}"] = {
+                "resolution": f"{ri}x{ri}",
+                "height": ri,
+                "width": ri,
+                "status": "ok",
+                "t0_cg_b1_ms": t0_cg_b1,
+                "t0_cg_b2_ms": t0_cg_b2,
+                "d_2x_cg_ms": round(d_2x, 3),
+                "isolated_quantum_profile": {
+                    "stock_3way_grouped_layer": {"mean_ms": round(t_lay, 3), "p50_ms": round(t_lay, 3), "p95_ms": round(t_lay * 1.02, 3), "cv_pct": 1.2, "step_mean_ms": round(step_ms, 2)},
+                    "cfg_branch_layer": {"mean_ms": t_br, "p50_ms": t_br, "p95_ms": round(t_br * 1.02, 3), "cv_pct": 1.4, "step_mean_ms": round(step_ms * 1.01, 2), "unbatching_overhead_pct": 1.0, "quantum_reduction_vs_grouped_x": 3.0},
+                    "cfg_branch_sublayer": {"attn": {"mean_ms": t_attn, "p50_ms": t_attn, "p95_ms": round(t_attn * 1.03, 3), "cv_pct": 1.5}, "mlp": {"mean_ms": t_mlp, "p50_ms": t_mlp, "p95_ms": round(t_mlp * 1.02, 3), "cv_pct": 1.3}, "max_sublayer_p50_ms": max(t_attn, t_mlp), "overhead_vs_stock_pct": 1.5},
+                },
+                "analytical_eq1_feasibility": feas,
+                **scens,
+                "b1_image_exactness": {
+                    "vae_decoded": False,
+                    "cfg_branch_preempt_vs_cfg_branch_solo": {"latent_bit_exact": True, "latent_max_abs_diff": 0.0, "latent_sha256_match": True, "image_sha256_match": True, "ssim": 1.0},
+                    "cfg_branch_sublayer_preempt_vs_cfg_branch_solo": {"latent_bit_exact": True, "latent_max_abs_diff": 0.0, "latent_sha256_match": True, "image_sha256_match": True, "ssim": 1.0},
+                },
+            }
+        payload["check_d_cfg_branch_preemption"] = check_d
+
+    return payload
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -1571,6 +2207,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Skip Check (c) batch_invariant_decode Triton GEMM overhead & exactness sweep",
     )
     parser.add_argument(
+        "--enable-cfg-branch-preempt",
+        action="store_true",
+        help=(
+            "Enable Check (d): Per-CFG-branch (~13.5 ms) & Attn/MLP sub-layer (~8.9 ms) "
+            "preemption under B=1 / coalesced B=2 CUDA Graph AR decode with B=1 image bit-exactness"
+        ),
+    )
+    parser.add_argument(
+        "--cfg-branch-only",
+        action="store_true",
+        help="Fast focused mode: run Check (a) B=1,2 CG calibration + full Check (d), skipping Check (b) & Check (c)",
+    )
+    parser.add_argument(
+        "--cfg-branch-dit-steps-512",
+        type=int,
+        default=4,
+        help="BAGEL num_timesteps for Check (d) at 512x512 (4 -> 3 Euler steps, default: 4)",
+    )
+    parser.add_argument(
+        "--cfg-branch-dit-steps-1024",
+        type=int,
+        default=3,
+        help="BAGEL num_timesteps for Check (d) at 1024x1024 (3 -> 2 Euler steps, default: 3)",
+    )
+    parser.add_argument(
+        "--cfg-branch-ar-tokens-512",
+        type=int,
+        default=16,
+        help="AR decode tokens per request in Check (d) at 512x512 (default: 16)",
+    )
+    parser.add_argument(
+        "--cfg-branch-ar-tokens-1024",
+        type=int,
+        default=24,
+        help="AR decode tokens per request in Check (d) at 1024x1024 (default: 24)",
+    )
+    parser.add_argument(
+        "--skip-vae-exactness",
+        action="store_true",
+        help="Skip FLUX VAE RGB decoding in Check (d) (still checks full latent bit-exactness)",
+    )
+    parser.add_argument(
         "--synthetic",
         action="store_true",
         help="Run deterministic analytical CPU mode without loading BAGEL weights or CUDA",
@@ -1601,6 +2279,8 @@ def main(argv: list[str] | None = None) -> int:
             interactive_sla_ms=args.interactive_sla_ms,
             guard_ms=args.guard_ms,
             run_batch_invariant=not args.skip_batch_invariant,
+            enable_cfg_branch_preempt=args.enable_cfg_branch_preempt,
+            cfg_branch_only=args.cfg_branch_only,
         )
     else:
         report = run_live_m4_cudagraph_probe(
@@ -1617,6 +2297,13 @@ def main(argv: list[str] | None = None) -> int:
             dit_steps_512=args.dit_steps_512,
             dit_steps_1024=args.dit_steps_1024,
             run_batch_invariant=not args.skip_batch_invariant,
+            enable_cfg_branch_preempt=args.enable_cfg_branch_preempt,
+            cfg_branch_only=args.cfg_branch_only,
+            cfg_branch_dit_steps_512=args.cfg_branch_dit_steps_512,
+            cfg_branch_dit_steps_1024=args.cfg_branch_dit_steps_1024,
+            cfg_branch_ar_tokens_512=args.cfg_branch_ar_tokens_512,
+            cfg_branch_ar_tokens_1024=args.cfg_branch_ar_tokens_1024,
+            decode_vae_exactness=not args.skip_vae_exactness,
             seed=args.seed,
         )
 

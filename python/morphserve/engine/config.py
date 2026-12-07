@@ -37,6 +37,7 @@ VARIANT_POLICIES = (
     "graceful_admission_coloc",
     "prism_tetriserve_whole_turn",
     "prism_tetriserve_wt_guard",
+    "prism_tetriserve_wt_queue",
     "prism_tetriserve_cow",
     "no_dit_slo_guard",
     "no_m2_dual_path",
@@ -44,6 +45,8 @@ VARIANT_POLICIES = (
     "no_m2_pacer_numa",
     "no_pacer_only",
     "no_numa_only",
+    "no_substep_preempt",
+    "no_queue_sched",
 )
 SELECTABLE_POLICIES = (*VALID_POLICIES, *STATIC_SPLIT_POLICIES, *VARIANT_POLICIES)
 

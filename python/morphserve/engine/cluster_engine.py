@@ -391,8 +391,14 @@ class MorphServeClusterEngine:
         *,
         fleet: WorkerFleet | None = None,
         topology: ClusterTopologyProfile | None = None,
+        vae_batch_size: int | None = None,
     ) -> None:
         self.policy, self.model_dir, self.bench_root, self.tmp_root = policy, Path(model_dir), Path(bench_root), Path(tmp_root)
+        raw_vae_bs = vae_batch_size if vae_batch_size is not None else os.environ.get("MORPHSERVE_VAE_BATCH_SIZE", "1")
+        try:
+            self.vae_batch_size = max(1, int(raw_vae_bs or 1))
+        except (TypeError, ValueError):
+            self.vae_batch_size = 1
         self.topo = topology or resolve_runtime_topology(int(policy.num_gpus), gpus_per_node=min(8, max(1, int(policy.num_gpus))))
         self.pacer = HalfNodeH2DPacer(self.topo, max_concurrent_per_half=1) if policy.use_h2d_pacer else None
         self.router = DualPathMorphRouter(self.topo, pacer=self.pacer, cost_model_mode=self.policy.cost_model_mode)
@@ -914,7 +920,22 @@ class MorphServeClusterEngine:
         self.tmp_root.mkdir(parents=True, exist_ok=True)
         with self._fut_lock:
             self._faulted_ranks.clear()
-        init_summary = self.fleet.start(on_ack=self._handle_worker_ack, on_worker_fault=self._handle_worker_fault)
+        # For multi-GPU `vae_batch_size >= 2` with Arena-3 expert paging, prefer shared NUMA host mirrors
+        # (2 x 12.25 GiB across 8 GPUs instead of 8 x 12.25 GiB per-rank lazy mirrors) unless overridden.
+        prev_lazy_env = os.environ.get("MORPHSERVE_LAZY_HOST_MIRROR")
+        override_lazy_env = bool(
+            int(getattr(self, "vae_batch_size", 1) or 1) >= 2
+            and bool(getattr(self.policy, "use_expert_pager", False))
+            and int(self.policy.num_gpus) >= 2
+            and prev_lazy_env is None
+        )
+        if override_lazy_env:
+            os.environ["MORPHSERVE_LAZY_HOST_MIRROR"] = "0"
+        try:
+            init_summary = self.fleet.start(on_ack=self._handle_worker_ack, on_worker_fault=self._handle_worker_fault)
+        finally:
+            if override_lazy_env:
+                os.environ.pop("MORPHSERVE_LAZY_HOST_MIRROR", None)
         self.host_shmem_delta_gib = float(init_summary.get("host_shmem_delta_gib", 0.0))
         self._init_router_workers_from_acks(init_summary.get("workers") or {}, reset_capabilities=True)
         self._reset_rank_runtime_state(self.policy.num_gpus)
@@ -1415,6 +1436,9 @@ class MorphServeClusterEngine:
                 "dit_steps": turn.dit_steps, "seed": 52 + turn_idx, "save_tmp_image_path": save_tmp,
                 "release_after_dit": ephemeral_gen_ctx and (not needs_return_ship),
             }
+            eff_vae_bs = max(1, int(getattr(self, "vae_batch_size", 1) or 1))
+            if eff_vae_bs > 1:
+                dit_cmd["vae_batch_size"] = eff_vae_bs
             if eff_est_dit_ms > 0.0:
                 dit_cmd["est_dit_ms"] = round(eff_est_dit_ms, 2)
             if dit_slo_intact:

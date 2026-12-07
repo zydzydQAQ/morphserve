@@ -198,6 +198,27 @@ def _attach_arrival_cv_telemetry(compact: dict[str, Any], suite: WorkloadSuite) 
         compact["steady_arrival_cv"] = round(compute_arrival_cv(steady_offsets), 4)
 
 
+def _engine_factory_with_vae_bs(
+    base_factory: Callable[..., Any] | None,
+    vae_batch_size: int,
+) -> Callable[..., Any] | None:
+    """Wrap `engine_factory` to configure `vae_batch_size > 1` while leaving default `b=1` 100% untouched."""
+    eff_bs = max(1, int(vae_batch_size))
+    if eff_bs <= 1:
+        return base_factory
+
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        if base_factory is not None:
+            eng = base_factory(*args, **kwargs)
+            setattr(eng, "vae_batch_size", eff_bs)
+            return eng
+        from morphserve.engine import MorphServeClusterEngine
+
+        return MorphServeClusterEngine(*args, vae_batch_size=eff_bs, **kwargs)
+
+    return _wrapped
+
+
 def _attach_quota_verification(
     compact: dict[str, Any], policy: EnginePolicyConfig, quota_mib: float | None, budget: dict[str, float] | None = None
 ) -> None:
@@ -304,12 +325,14 @@ def run_suite_a_qps_and_ablations(
     arrival_seed: int = 2026,
     slo_scale_k: float | None = None,
     dit_slo_scale_k: float | None = None,
+    vae_batch_size: int = 1,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
 ) -> dict[str, Any]:
     """Suite A (1x8 GPUs): Interleaved-Bench v2 240s time-windowed QPS sweep + LOO M1-M4 ablations & refs."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    eff_vae_bs = max(1, int(vae_batch_size))
     raw_main = load_main_mix_suite(bench_root)
     burst_deltas, gentd_deltas = _load_dual_traces(bench_root) if arrival_pattern == "dual_trace" else (None, None)
 
@@ -329,7 +352,7 @@ def run_suite_a_qps_and_ablations(
     )
     runner = BenchmarkRunner(
         model_dir=model_dir, bench_root=bench_root, tmp_root_base=local_tmp_base(),
-        engine_factory=engine_factory, fleet_factory=fleet_factory,
+        engine_factory=_engine_factory_with_vae_bs(engine_factory, eff_vae_bs), fleet_factory=fleet_factory,
     )
     qps_sweep_results: list[dict[str, Any]] = []
     if not ablations_only:
@@ -402,6 +425,7 @@ def run_suite_a_qps_and_ablations(
         "arrival_seed": int(arrival_seed),
         "slo_scale_k": None if slo_scale_k is None else float(slo_scale_k),
         "dit_slo_scale_k": None if dit_slo_scale_k is None else float(dit_slo_scale_k),
+        "vae_batch_size": int(eff_vae_bs),
         "sessions_by_qps": {str(q): len(suites_by_qps[float(q)].sessions) for q in qps_points},
         "ablation_sessions_per_point": len(ablation_suite.sessions),
         "ablation_design": "leave_one_out_vs_full_morphserve",
@@ -440,12 +464,14 @@ def run_suite_a_lowqps_and_cdf(
     arrival_seed: int = 2026,
     slo_scale_k: float | None = None,
     dit_slo_scale_k: float | None = None,
+    vae_batch_size: int = 1,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
 ) -> dict[str, Any]:
     """Suite A Low-to-Knee QPS Sweep (`0.05..0.80` RPS) via time-windowed `build_time_window_suite`."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    eff_vae_bs = max(1, int(vae_batch_size))
     raw_main = load_main_mix_suite(bench_root)
     burst_deltas, gentd_deltas = _load_dual_traces(bench_root) if arrival_pattern == "dual_trace" else (None, None)
     suites_by_qps = {
@@ -461,7 +487,7 @@ def run_suite_a_lowqps_and_cdf(
     }
     runner = BenchmarkRunner(
         model_dir=model_dir, bench_root=bench_root, tmp_root_base=local_tmp_base(),
-        engine_factory=engine_factory, fleet_factory=fleet_factory,
+        engine_factory=_engine_factory_with_vae_bs(engine_factory, eff_vae_bs), fleet_factory=fleet_factory,
     )
     qps_sweep_results = _run_qps_sweep_policies(
         runner, suites_by_qps, qps_points, policies, num_gpus=num_gpus,
@@ -492,6 +518,7 @@ def run_suite_a_lowqps_and_cdf(
         "arrival_seed": int(arrival_seed),
         "slo_scale_k": None if slo_scale_k is None else float(slo_scale_k),
         "dit_slo_scale_k": None if dit_slo_scale_k is None else float(dit_slo_scale_k),
+        "vae_batch_size": int(eff_vae_bs),
         "sessions_by_qps": {str(q): len(suites_by_qps[float(q)].sessions) for q in qps_points},
         "qps_points": [float(q) for q in qps_points],
         "sustainable_qps_summary": compute_sustainable_qps_summary(combined),
@@ -523,12 +550,14 @@ def run_think_time_sweep(
     arrival_seed: int = 2026,
     slo_scale_k: float | None = None,
     dit_slo_scale_k: float | None = None,
+    vae_batch_size: int = 1,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
 ) -> dict[str, Any]:
     """Fixed knee-QPS sweep of constant inter-turn think times verifying KV residency & swap scaling."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    eff_vae_bs = max(1, int(vae_batch_size))
     burst_deltas, gentd_deltas = _load_dual_traces(bench_root) if arrival_pattern == "dual_trace" else (None, None)
     window_suite = build_time_window_suite(
         load_main_mix_suite(bench_root), float(offered_qps), burst_deltas, gentd_deltas,
@@ -539,7 +568,7 @@ def run_think_time_sweep(
     eff_steady_s = effective_steady_window_s(window_suite)
     runner = BenchmarkRunner(
         model_dir=model_dir, bench_root=bench_root, tmp_root_base=local_tmp_base(),
-        engine_factory=engine_factory, fleet_factory=fleet_factory,
+        engine_factory=_engine_factory_with_vae_bs(engine_factory, eff_vae_bs), fleet_factory=fleet_factory,
     )
     sweep_results: list[dict[str, Any]] = []
     summary_by_policy: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -600,7 +629,7 @@ def run_think_time_sweep(
     report = {
         "schema": "morphserve.osdi27.m23_think_time_sweep.v1",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "num_gpus": num_gpus, "offered_qps": float(offered_qps),
+        "num_gpus": num_gpus, "offered_qps": float(offered_qps), "vae_batch_size": int(eff_vae_bs),
         "arrival_duration_s": float(window_suite.arrival_duration_s), "warmup_s": float(window_suite.warmup_s),
         "steady_s": eff_steady_s, "cooldown_s": float(window_suite.cooldown_s),
         "num_sessions": len(window_suite.sessions), "think_times_s": [float(t) for t in think_times_s],
@@ -636,17 +665,19 @@ def run_suite_b_skews_and_parity(
     arrival_seed: int = 2026,
     slo_scale_k: float | None = None,
     dit_slo_scale_k: float | None = None,
+    vae_batch_size: int = 1,
     *,
     engine_factory: Callable[..., Any] | None = None,
     fleet_factory: Callable[[EnginePolicyConfig], Any] | None = None,
 ) -> dict[str, Any]:
     """Suite B (1x8 GPUs): Part 1 Continuous 360s Online Phase-Shift + Part 2 Two-Tier Accuracy & Lossless Suite."""
     output_dir.mkdir(parents=True, exist_ok=True)
+    eff_vae_bs = max(1, int(vae_batch_size))
     burst_deltas, gentd_deltas = _load_dual_traces(bench_root)
     tmp_base = local_tmp_base()
     runner = BenchmarkRunner(
         model_dir=model_dir, bench_root=bench_root, tmp_root_base=tmp_base,
-        engine_factory=engine_factory, fleet_factory=fleet_factory,
+        engine_factory=_engine_factory_with_vae_bs(engine_factory, eff_vae_bs), fleet_factory=fleet_factory,
     )
 
     # Part 1: Continuous 360s Online Modality Phase-Shift
@@ -839,6 +870,7 @@ def run_suite_b_skews_and_parity(
         "schema": "morphserve.osdi27.m23_suite_b.v3",
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "num_gpus": num_gpus,
+        "vae_batch_size": int(eff_vae_bs),
         "phase_shift_360s": {
             "suite_name": phase_suite.name, "offered_qps": float(phase_suite.base_qps),
             "arrival_duration_s": float(phase_suite.arrival_duration_s), "warmup_s": float(phase_suite.warmup_s),
@@ -906,6 +938,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--arrival-seed", type=int, default=2026, help="PRNG seed for --arrival-pattern gamma.")
     parser.add_argument("--slo-scale-k", type=float, default=None, help="AR SLO scale multiplier k_ar (TTFT/TPOT).")
     parser.add_argument("--dit-slo-scale-k", type=float, default=None, help="DiT SLO scale multiplier k_dit (512/1024).")
+    parser.add_argument(
+        "--vae-batch-size",
+        type=int,
+        default=1,
+        help="Candidate latent batch size for FLUX VAE decode per DiT turn (default: 1; e.g., 2 for native 40 GB b=2 multi-candidate decode).",
+    )
     return parser
 
 
@@ -913,6 +951,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     if args.arrival_cv is not None and float(args.arrival_cv) < 0.0:
         raise ValueError(f"--arrival-cv must be >= 0.0, got {args.arrival_cv}")
+    if int(args.vae_batch_size) < 1:
+        raise ValueError(f"--vae-batch-size must be >= 1, got {args.vae_batch_size}")
     parsed_qps = tuple(parse_csv_floats(args.qps_points))
     parsed_policies = tuple(parse_csv_strings(args.policies))
     invalid = [p for p in parsed_policies if not is_valid_policy_name(p)]
@@ -925,6 +965,7 @@ def main(argv: list[str] | None = None) -> int:
         gpu_memory_quota_mib=args.gpu_memory_quota_mib,
         arrival_pattern=args.arrival_pattern, arrival_cv=args.arrival_cv, arrival_seed=args.arrival_seed,
         slo_scale_k=args.slo_scale_k, dit_slo_scale_k=args.dit_slo_scale_k,
+        vae_batch_size=int(args.vae_batch_size),
     )
     if args.mode == "suite_a":
         rep = run_suite_a_qps_and_ablations(

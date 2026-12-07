@@ -367,7 +367,8 @@ PolicyConfig PolicyConfig::from_preset(
     if (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute" ||
         policy_name == "no_dit_slo_guard" || policy_name == "no_m2_dual_path" ||
         policy_name == "no_m2_dualpath" || policy_name == "no_m2_pacer_numa" ||
-        policy_name == "no_pacer_only" || policy_name == "no_numa_only") {
+        policy_name == "no_pacer_only" || policy_name == "no_numa_only" ||
+        policy_name == "no_substep_preempt" || policy_name == "no_queue_sched") {
         for (int g = 0; g < num_gpus; ++g) cfg.initial_alphas[g] = 1.0;
         cfg.routing_mode = (num_gpus >= 2) ? "dual_path" : "sticky_least_loaded";
         cfg.use_tripool_vmm = true;
@@ -406,6 +407,10 @@ PolicyConfig PolicyConfig::from_preset(
             cfg.use_h2d_pacer = false;
         } else if (policy_name == "no_numa_only") {
             cfg.use_shared_numa_mirror = false;
+        } else if (policy_name == "no_substep_preempt") {
+            cfg.preemption_mode = "step_preemptive_whole_turn";
+        } else if (policy_name == "no_queue_sched") {
+            cfg.gpu_queue_mode = "fcfs";
         }
     } else if (policy_name == "monolithic_dp" || policy_name == "monolithic_kv_swap") {
         set_non_morphserve_baseline_defaults(cfg, num_gpus, 1.0);
@@ -432,16 +437,19 @@ PolicyConfig PolicyConfig::from_preset(
                                 policy_name == "static_6u2g_kvswap");
     } else if (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc" ||
                policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_wt_guard" ||
-               policy_name == "prism_tetriserve_cow") {
+               policy_name == "prism_tetriserve_wt_queue" || policy_name == "prism_tetriserve_cow") {
         set_non_morphserve_baseline_defaults(cfg, num_gpus, 1.0);
         cfg.use_tripool_vmm = true;
         cfg.kv_vmm_only = true;
         cfg.use_idle_kv_swap = true;
         const bool is_whole_turn =
             (policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_wt_guard" ||
-             policy_name == "prism_tetriserve_cow");
+             policy_name == "prism_tetriserve_wt_queue" || policy_name == "prism_tetriserve_cow");
         cfg.preemption_mode = is_whole_turn ? "step_preemptive_whole_turn" : "step_preemptive";
         cfg.enable_dit_slo_preempt_guard = (policy_name == "prism_tetriserve_wt_guard");
+        if (policy_name == "prism_tetriserve_wt_queue") {
+            cfg.gpu_queue_mode = "memory_slack";
+        }
         if (policy_name == "prism_tetriserve_cow") {
             cfg.use_module3_cow_loopback = (fam != "internvl_u");
         }
@@ -492,6 +500,7 @@ std::vector<std::pair<std::string, PolicyConfig>> build_ablation_configs(
         make_variant("no_cow_only", [](PolicyConfig& c) { c.use_cow_cfg = false; c.use_gpu_loopback = true; }),
         make_variant("no_loopback_only", [](PolicyConfig& c) { c.use_cow_cfg = true; c.use_gpu_loopback = false; c.enable_speculative_loopback = false; }),
         make_variant("no_ar_coalesce", [](PolicyConfig& c) { c.max_ar_batch_size = 1; }),
+        make_variant("no_substep_preempt", [](PolicyConfig& c) { c.preemption_mode = "step_preemptive_whole_turn"; }),
     };
 }
 

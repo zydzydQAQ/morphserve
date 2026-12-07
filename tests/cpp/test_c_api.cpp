@@ -248,11 +248,11 @@ void test_policy_and_sim_override_forwarding() {
     MS_CHECK(ms_ov.at("enable_speculative_loopback").get<bool>() == true);
     MS_CHECK(ms_ov.at("enable_soft_role_affinity").get<bool>() == true);
 
-    // 2. `policy.ablations` (full + 11 decoupled single-mechanism LOO ablations)
+    // 2. `policy.ablations` (full + 12 decoupled single-mechanism LOO ablations)
     const auto ablations = take_json(ms_control_rpc_json(
         "policy.ablations", R"({"num_gpus":8,"overrides":{"slo_scale_k":2.5}})"));
-    MS_CHECK(ablations.is_array() && ablations.size() == 12);
-    if (ablations.size() == 12) {
+    MS_CHECK(ablations.is_array() && ablations.size() == 13);
+    if (ablations.size() == 13) {
         MS_CHECK(ablations[0].at("label").get<std::string>() == "full_morphserve");
         MS_CHECK(ablations[1].at("label").get<std::string>() == "no_m1_tripool_vmm");
         MS_CHECK(ablations[2].at("label").get<std::string>() == "no_m1_scoped_vae");
@@ -265,11 +265,15 @@ void test_policy_and_sim_override_forwarding() {
         MS_CHECK(ablations[9].at("label").get<std::string>() == "no_cow_only");
         MS_CHECK(ablations[10].at("label").get<std::string>() == "no_loopback_only");
         MS_CHECK(ablations[11].at("label").get<std::string>() == "no_ar_coalesce");
+        MS_CHECK(ablations[12].at("label").get<std::string>() == "no_substep_preempt");
         MS_CHECK(ablations[9].at("config").at("use_cow_cfg").get<bool>() == false);
         MS_CHECK(ablations[9].at("config").at("use_gpu_loopback").get<bool>() == true);
         MS_CHECK(ablations[10].at("config").at("use_cow_cfg").get<bool>() == true);
         MS_CHECK(ablations[10].at("config").at("use_gpu_loopback").get<bool>() == false);
         MS_CHECK(ablations[11].at("config").at("max_ar_batch_size").get<int>() == 1);
+        MS_CHECK(ablations[12].at("config").at("preemption_mode").get<std::string>() == "step_preemptive_whole_turn");
+        MS_CHECK(ablations[12].at("config").at("gpu_queue_mode").get<std::string>() == "memory_slack");
+        MS_CHECK(ablations[12].at("config").at("enable_dit_slo_preempt_guard").get<bool>() == false);
         MS_CHECK(ablations[8].at("config").at("enable_work_stealing").get<bool>() == false);
         MS_CHECK(ablations[8].at("config").at("routing_mode").get<std::string>() == "dual_path");
         MS_CHECK(std::fabs(ablations[0].at("config").at("slo_scale_k").get<double>() - 2.5) < 1e-6);

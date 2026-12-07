@@ -171,7 +171,8 @@ std::pair<nlohmann::json, nlohmann::json> WorkerBudgetPlanner::compute_internvlu
         (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute" ||
          policy_name == "no_dit_slo_guard" || policy_name == "no_m2_dual_path" ||
          policy_name == "no_m2_dualpath" || policy_name == "no_m2_pacer_numa" ||
-         policy_name == "no_pacer_only" || policy_name == "no_numa_only");
+         policy_name == "no_pacer_only" || policy_name == "no_numa_only" ||
+         policy_name == "no_substep_preempt" || policy_name == "no_queue_sched");
     const double reserve_mib = internvlu_quota_cuda_reserve_mib(num_gpus, is_morphserve_vmm);
     const double nvml_usable_mib = round_2(std::max(256.0, quota_mib - reserve_mib));
     const double usable_quota_frac = round_6(std::min(1.0, std::max(0.05, nvml_usable_mib / total_mib)));
@@ -314,11 +315,12 @@ nlohmann::json WorkerBudgetPlanner::compute_bagel_quota_overrides(
         (policy_name == "morphserve" || policy_name == "morphserve_kv_recompute" ||
          policy_name == "no_dit_slo_guard" || policy_name == "no_m2_dual_path" ||
          policy_name == "no_m2_dualpath" || policy_name == "no_m2_pacer_numa" ||
-         policy_name == "no_pacer_only" || policy_name == "no_numa_only");
+         policy_name == "no_pacer_only" || policy_name == "no_numa_only" ||
+         policy_name == "no_substep_preempt" || policy_name == "no_queue_sched");
     const bool is_prism_coloc =
         (policy_name == "prism_tetriserve_coloc" || policy_name == "graceful_admission_coloc" ||
          policy_name == "prism_tetriserve_whole_turn" || policy_name == "prism_tetriserve_wt_guard" ||
-         policy_name == "prism_tetriserve_cow");
+         policy_name == "prism_tetriserve_wt_queue" || policy_name == "prism_tetriserve_cow");
     const bool use_vmm = is_morphserve_vmm || is_prism_coloc;
     double vmm_mib = 0.0;
     if (is_morphserve_vmm) {

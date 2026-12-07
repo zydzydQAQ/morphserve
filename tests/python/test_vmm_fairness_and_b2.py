@@ -107,13 +107,14 @@ def test_40gb_kv_vmm_only_elastic_floor_symmetry(monkeypatch: pytest.MonkeyPatch
     from morphserve.engine.config import EnginePolicyConfig
 
     def _run_plan(preset: str, *, num_gpus: int, has_pager: bool, free_drv_mib: int, unfreed_exp_mib: int) -> dict[str, Any]:
-        pol = EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus)
+        pol = EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus, preemption_mode="non_preemptive")
         ad = ba.BagelCPTGAdapter.__new__(ba.BagelCPTGAdapter)
         ad.rank = 0
         ad.cuda_device_index = 0
         ad.policy = pol
         ad.device = torch.device("cuda:0")
         ad.role = pol.role_of(0)
+        ad._init_gpu_lifecycle_state()
         ad.vmm = None
         ad.naive_offloader = None
         ad.pacer = None
@@ -417,13 +418,14 @@ def test_35gib_should_scope_vae_and_quota_defrag_hardening(monkeypatch: pytest.M
     import morphserve.models.bagel_adapter as ba
     from morphserve.engine.config import EnginePolicyConfig
 
-    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, gpu_memory_quota_mib=35840.0)
+    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, gpu_memory_quota_mib=35840.0, preemption_mode="non_preemptive")
     ad = ba.BagelCPTGAdapter.__new__(ba.BagelCPTGAdapter)
     ad.rank = 0
     ad.cuda_device_index = 0
     ad.policy = pol
     ad.device = torch.device("cuda:0")
     ad.role = pol.role_of(0)
+    ad._init_gpu_lifecycle_state()
     ad.vmm = None
     ad.naive_offloader = None
     ad.pacer = None
@@ -606,12 +608,13 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
     ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
     ad.rank = 0
     ad.cuda_device_index = 0
+    ad.policy = pol1
+    ad.role = "unified"
+    ad._init_gpu_lifecycle_state()
     ad._nvml_poller = None
     ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
-    ad.policy = pol1
     ad.pipeline = pipe
     ad.device = torch.device("cpu")
-    ad.role = "unified"
     ad.naive_offloader = None
     ad.sched = None
     ad.pacer = None

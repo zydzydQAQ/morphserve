@@ -1,0 +1,26 @@
+{
+  "batch": "r2_rate35_and_abl35",
+  "hostname": "ms-ra-r2b-rate35-0bf5c52-8g-master-0",
+  "kairos_build": "0bf5c52",
+  "started_utc": "2026-12-06T19:05:26Z",
+  "completed_cells": [
+    "rate35/q0p20/morphserve",
+    "rate35/q0p20/prism_tetriserve_whole_turn",
+    "rate35/q0p40/morphserve",
+    "rate35/q0p40/prism_tetriserve_whole_turn",
+    "rate35/q0p80/morphserve",
+    "rate35/q0p80/prism_tetriserve_whole_turn",
+    "rate35/q0p80/monolithic_kv_swap",
+    "rate35/q0p80/static_nccl_fission_kvswap",
+    "rate35/q1p10/morphserve",
+    "rate35/q1p10/prism_tetriserve_whole_turn",
+    "abl35_q080/no_m1_tripool_vmm",
+    "abl35_q080/no_m1_scoped_vae",
+    "abl35_q080/no_m2_dual_path",
+    "abl35_q080/no_pacer_only",
+    "abl35_q080/no_numa_only"
+  ],
+  "finished_utc": "2026-12-06T22:24:20Z",
+  "elapsed_seconds": 11934.14,
+  "status": "ok"
+}

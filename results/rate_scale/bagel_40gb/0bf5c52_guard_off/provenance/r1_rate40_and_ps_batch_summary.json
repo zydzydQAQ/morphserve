@@ -1,0 +1,25 @@
+{
+  "batch": "r1_rate40_and_ps",
+  "hostname": "ms-ra-r1-rate40-0bf5c52-8g-master-0",
+  "kairos_build": "0bf5c52",
+  "started_utc": "2026-12-06T18:37:43Z",
+  "completed_cells": [
+    "rate40/q0p15/morphserve",
+    "rate40/q0p15/prism_tetriserve_whole_turn",
+    "rate40/q0p20/morphserve",
+    "rate40/q0p20/prism_tetriserve_whole_turn",
+    "rate40/q0p25/morphserve",
+    "rate40/q0p25/prism_tetriserve_whole_turn",
+    "rate40/q0p40/morphserve",
+    "rate40/q0p40/prism_tetriserve_whole_turn",
+    "rate40/q0p80/morphserve",
+    "rate40/q0p80/prism_tetriserve_whole_turn",
+    "rate40/q1p10/morphserve",
+    "rate40/q1p10/prism_tetriserve_whole_turn",
+    "phase_shift_q080/morphserve",
+    "phase_shift_q080/prism_tetriserve_whole_turn"
+  ],
+  "finished_utc": "2026-12-06T22:20:22Z",
+  "elapsed_seconds": 13358.58,
+  "status": "ok"
+}

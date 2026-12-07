@@ -1,0 +1,29 @@
+{
+  "batch": "r3_slo_and_bursty",
+  "hostname": "ms-ra-r3-sloburst-0bf5c52-8g-master-0",
+  "kairos_build": "0bf5c52",
+  "started_utc": "2026-12-06T22:25:13Z",
+  "completed_cells": [
+    "slo_scale_q040/kar1p8_kdit2p0/morphserve",
+    "slo_scale_q040/kar1p8_kdit2p0/prism_tetriserve_whole_turn",
+    "slo_scale_q040/kar2p0_kdit2p5/morphserve",
+    "slo_scale_q040/kar2p0_kdit2p5/prism_tetriserve_whole_turn",
+    "slo_scale_q040/kar2p0_kdit3p0/morphserve",
+    "slo_scale_q040/kar2p0_kdit3p0/prism_tetriserve_whole_turn",
+    "slo_scale_q040/kar2p5_kdit3p5/morphserve",
+    "slo_scale_q040/kar2p5_kdit3p5/prism_tetriserve_whole_turn",
+    "slo_scale_q040/kar3p0_kdit4p0/morphserve",
+    "slo_scale_q040/kar3p0_kdit4p0/prism_tetriserve_whole_turn",
+    "bursty_cv_q025/cv1p0/morphserve",
+    "bursty_cv_q025/cv1p0/prism_tetriserve_whole_turn",
+    "bursty_cv_q025/cv2p0/morphserve",
+    "bursty_cv_q025/cv2p0/prism_tetriserve_whole_turn",
+    "bursty_cv_q025/cv4p0/morphserve",
+    "bursty_cv_q025/cv4p0/prism_tetriserve_whole_turn",
+    "bursty_cv_q025/cv6p0/morphserve",
+    "bursty_cv_q025/cv6p0/prism_tetriserve_whole_turn"
+  ],
+  "finished_utc": "2026-12-07T01:24:09Z",
+  "elapsed_seconds": 10735.83,
+  "status": "ok"
+}

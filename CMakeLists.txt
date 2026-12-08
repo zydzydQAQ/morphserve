@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(morphserve LANGUAGES CXX)
+project(crossfade LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -7,63 +7,53 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 find_package(Threads REQUIRED)
+add_compile_options(-O2 -Wall -Wextra -Wpedantic -Werror)
 
-add_compile_options(-O2 -Wall -Wextra -Wpedantic)
-
-set(MORPHSERVE_INCLUDE_DIRS
-    "${CMAKE_CURRENT_SOURCE_DIR}/include"
-    "${CMAKE_CURRENT_SOURCE_DIR}/deploy/kairos/deps/nlohmann3.11.3"
+# Plane 1: C++17 Control Plane (zero JSON, zero CUDA/OS deps).
+add_library(crossfade_control SHARED
+    cpp/control/topology_atlas.cc
+    cpp/control/cluster_router.cc
+    cpp/control/gpu_wait_queue.cc
+    cpp/control/edf_scheduler.cc
+    cpp/control/control_c_api.cc
 )
+target_include_directories(crossfade_control PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/cpp/control")
+target_link_libraries(crossfade_control PUBLIC Threads::Threads)
 
-add_library(morphserve_core SHARED
-    src/morphserve/runtime/cuda_driver.cpp
-    src/morphserve/runtime/numa_mirror.cpp
-    src/morphserve/runtime/h2d_pacer.cpp
-    src/morphserve/runtime/peer_transport.cpp
-    src/morphserve/vmm/page_backend.cpp
-    src/morphserve/vmm/tripool_vmm.cpp
-    src/morphserve/control/hash_util.cpp
-    src/morphserve/control/topology.cpp
-    src/morphserve/control/policy.cpp
-    src/morphserve/control/budget_planner.cpp
-    src/morphserve/control/gpu_queue_scheduler.cpp
-    src/morphserve/control/performance_atlas.cpp
-    src/morphserve/control/preempt_edf.cpp
-    src/morphserve/control/router.cpp
-    src/morphserve/control/report_aggregator.cpp
-    src/morphserve/control/morph_controller.cpp
-    src/morphserve/c_api.cpp
+# Plane 2: C++17 Systems Runtime (zero JSON, zero scheduling policy deps).
+add_library(crossfade_runtime SHARED
+    cpp/runtime/cuda_driver.cc
+    cpp/runtime/numa_mirror.cc
+    cpp/runtime/peer_transport.cc
+    cpp/runtime/page_backend.cc
+    cpp/runtime/tripool_vmm.cc
+    cpp/runtime/runtime_c_api.cc
 )
-target_include_directories(morphserve_core PUBLIC ${MORPHSERVE_INCLUDE_DIRS})
-target_link_libraries(morphserve_core PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+target_include_directories(crossfade_runtime PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/cpp/runtime")
+target_link_libraries(crossfade_runtime PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 
-add_custom_command(TARGET morphserve_core POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E create_symlink
-        $<TARGET_FILE_NAME:morphserve_core>
-        "$<TARGET_FILE_DIR:morphserve_core>/libtripool_vmm.so"
-)
+install(TARGETS crossfade_control crossfade_runtime LIBRARY DESTINATION lib)
 
-install(TARGETS morphserve_core
-    LIBRARY DESTINATION lib
-)
-install(CODE "
-    execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink libmorphserve_core.so \"\${CMAKE_INSTALL_PREFIX}/lib/libtripool_vmm.so\")
-")
-
-option(MORPHSERVE_BUILD_TESTS "Build MorphServe native C++17 CTest suites" ON)
-if(MORPHSERVE_BUILD_TESTS)
+option(CROSSFADE_BUILD_TESTS "Build Crossfade C++17 tests" ON)
+if(CROSSFADE_BUILD_TESTS)
     enable_testing()
+    find_package(GTest QUIET)
 
-    foreach(test_name
-        test_tripool_vmm
-        test_runtime_transport
-        test_control_engine
-        test_c_api
-    )
-        add_executable(${test_name} "tests/cpp/${test_name}.cpp")
-        target_include_directories(${test_name} PRIVATE ${MORPHSERVE_INCLUDE_DIRS})
-        target_link_libraries(${test_name} PRIVATE morphserve_core)
-        add_test(NAME ${test_name} COMMAND ${test_name}
-                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
-    endforeach()
+    add_executable(test_control tests/cpp/test_control.cc)
+    target_link_libraries(test_control PRIVATE crossfade_control)
+    target_include_directories(test_control PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp")
+
+    add_executable(test_runtime tests/cpp/test_runtime.cc)
+    target_link_libraries(test_runtime PRIVATE crossfade_runtime)
+    target_include_directories(test_runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp")
+
+    if(GTest_FOUND)
+        target_compile_definitions(test_control PRIVATE CROSSFADE_USE_GTEST=1)
+        target_compile_definitions(test_runtime PRIVATE CROSSFADE_USE_GTEST=1)
+        target_link_libraries(test_control PRIVATE GTest::gtest_main)
+        target_link_libraries(test_runtime PRIVATE GTest::gtest_main)
+    endif()
+
+    add_test(NAME test_control COMMAND test_control)
+    add_test(NAME test_runtime COMMAND test_runtime)
 endif()

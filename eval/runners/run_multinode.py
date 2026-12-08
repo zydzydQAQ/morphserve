@@ -76,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--backend", choices=("mp_gpu", "inproc_tcp"), default="mp_gpu")
     ap.add_argument("--model-dir", type=Path, default=Path("."))
     ap.add_argument("--out-dir", type=Path, default=Path("out_multinode"))
-    ap.add_argument("--policies", type=str, default="crossfade,monolithic_dp,static_nccl_fission")
+    ap.add_argument("--policies", type=str, default="crossfade")
     ap.add_argument("--qps", type=float, default=0.8)
     ap.add_argument("--num-sessions", type=int, default=32)
     args = ap.parse_args(argv)

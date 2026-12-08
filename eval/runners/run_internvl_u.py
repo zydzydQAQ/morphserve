@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model-dir", type=Path, default=Path("."))
     ap.add_argument("--vendor-dir", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--policies", type=str, default="crossfade,monolithic_dp,static_nccl_fission")
+    ap.add_argument("--policies", type=str, default="crossfade")
     ap.add_argument("--qps", type=float, default=1.6)
     ap.add_argument("--num-sessions", type=int, default=48)
     ap.add_argument("--num-gpus", type=int, default=8)

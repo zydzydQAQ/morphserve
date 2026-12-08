@@ -13,9 +13,8 @@ from crossfade.config import ClusterConfig, TopologySpec
 from crossfade.fleet import InMemoryFleet, LocalMpFleet
 from crossfade.orchestrator import CrossfadeOrchestrator
 from eval.baselines import (
-    ABLATION_POLICIES,
-    MAIN_QPS_POLICIES,
-    STATIC_SPLIT_POLICIES,
+    ALL_POLICIES,
+    CORE_ABLATION_POLICIES,
     build_policy,
     compute_bagel_quota_config,
     verify_quota_budget,
@@ -94,7 +93,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--bench-root", type=Path, default=Path("."))
     ap.add_argument("--suite-json", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--mode", choices=("qps_sweep", "static_splits", "ablation"), default="qps_sweep")
+    ap.add_argument("--mode", choices=("qps_sweep", "ablation"), default="qps_sweep")
     ap.add_argument("--policies", type=str, default="")
     ap.add_argument("--qps-list", type=str, default="0.20,0.40,0.80")
     ap.add_argument("--num-gpus", type=int, default=8)
@@ -107,12 +106,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.policies:
         policies = tuple(p.strip() for p in args.policies.split(",") if p.strip())
-    elif args.mode == "static_splits":
-        policies = ("crossfade", *STATIC_SPLIT_POLICIES)
     elif args.mode == "ablation":
-        policies = ("crossfade", *ABLATION_POLICIES)
+        policies = ("crossfade", *CORE_ABLATION_POLICIES)
     else:
-        policies = MAIN_QPS_POLICIES
+        policies = ("crossfade",)
 
     qps_list = [float(x) for x in args.qps_list.split(",") if x.strip()]
     base_suite = (

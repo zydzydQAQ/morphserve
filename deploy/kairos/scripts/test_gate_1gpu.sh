@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Kairos 1x1 GPU build, isolation, C++17 test, and Python pytest verification gate for Crossfade v2.
+# Kairos 1x1 GPU build, isolation, C++17 test, upstream baseline extension, and Python pytest gate.
 set -euo pipefail
 
 export KAIROS_PROJECT="${KAIROS_PROJECT:-MORPHSERVE}"
@@ -76,9 +76,20 @@ echo "== Run C++17 control & runtime unit tests =="
 "${BUILD}/build/bin/test_control"
 "${BUILD}/build/bin/test_runtime"
 
-echo "== Run Python test suite =="
+echo "== Verify vendored upstream kvcached & TetriServe imports =="
 export CROSSFADE_BUILD_DIR="${BUILD}/build"
-export PYTHONPATH="${BUILD}/python:${BUILD}:${PYTHONPATH:-}"
+export PYTHONPATH="${BUILD}/python:${BUILD}:${BUILD}/third_party/kvcached:${BUILD}/third_party/tetriserve:${PYTHONPATH:-}"
+python3 - <<'PY'
+import kvcached
+import kvcached._C as kc
+import kvcached.vmm_ops as kvops
+from tetriserve.scheduler.dyn_step_scheduler import DynStepScheduler
+print("PASS: kvcached._C loaded from", kc.__file__)
+print("PASS: kvcached.vmm_ops ops present:", hasattr(kvops, "map_to_kv_tensors_with_result"))
+print("PASS: TetriServe DynStepScheduler loaded:", DynStepScheduler)
+PY
+
+echo "== Run Python test suite (including baseline AST isolation & offline tests) =="
 # shellcheck disable=SC2086
 python3 -m pytest -v ${KAIROS_PYTEST_ARGS:-} "${BUILD}/tests/python"
 

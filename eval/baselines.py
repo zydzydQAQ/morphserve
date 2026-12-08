@@ -1,7 +1,8 @@
-"""Canonical OSDI '27 baseline & ablation preset constructors (external to core `crossfade`).
+"""Canonical Crossfade v2 & LOO ablation preset constructors (`crossfade` engine ONLY).
 
-Every baseline maps cleanly onto `(ClusterConfig, VmmConfig, PreemptConfig)` without
-polluting the core engine with 28 preset branches.
+All external comparison baselines (`vLLM-Omni`, `Prism`, `TetriServe`, `Mono-DP`,
+`Mono-KVSwap`, `Static-Fission`, `Naive-Offload`, `Graceful-Adm`) have been permanently
+removed from `CrossfadeOrchestrator` and live strictly isolated under `baselines/`.
 """
 
 from __future__ import annotations
@@ -11,24 +12,10 @@ from typing import Any
 
 from crossfade.config import ClusterConfig, PreemptConfig, VmmConfig
 
-PRIMARY_POLICIES = (
-    "crossfade",
-    "monolithic_dp",
-    "monolithic_kv_swap",
-    "static_nccl_fission",
-    "twostage_shm",
-    "prism_tetriserve_coloc",
-    "naive_host_offload",
-)
-MAIN_QPS_POLICIES = (
-    "crossfade",
-    "monolithic_dp",
-    "monolithic_kv_swap",
-    "static_nccl_fission",
-    "prism_tetriserve_coloc",
-)
-STATIC_SPLIT_POLICIES = ("static_2und_6gen", "static_4und_4gen", "static_6und_2gen")
-ABLATION_POLICIES = (
+CROSSFADE_POLICIES: tuple[str, ...] = ("crossfade",)
+
+# Primary 6 leave-one-out (LOO) ablations for Crossfade (M1–M4 + KV swap + work stealing).
+CORE_ABLATION_POLICIES: tuple[str, ...] = (
     "no_dual_path",
     "no_pacer_numa",
     "no_substep_preempt",
@@ -36,15 +23,34 @@ ABLATION_POLICIES = (
     "kv_recompute",
     "no_work_stealing",
 )
-ALL_POLICIES = (*PRIMARY_POLICIES, *STATIC_SPLIT_POLICIES, *ABLATION_POLICIES)
 
+# Extended mechanism LOO ablations for fine-grained factor attribution.
+EXTENDED_ABLATION_POLICIES: tuple[str, ...] = (
+    "no_vmm",
+    "no_scoped_vae",
+    "uniform_2mib",
+    "no_cow",
+    "no_loopback",
+    "no_ar_coalesce",
+    "step_preempt_only",
+    "no_pacer_only",
+    "no_numa_only",
+)
 
-def _split_ranks(num_gpus: int, n_und: int) -> tuple[tuple[int, ...], tuple[int, ...]]:
-    n = max(1, int(num_gpus))
-    u = max(1, min(n - 1, int(n_und))) if n >= 2 else 1
-    und = tuple(range(u))
-    gen = tuple(range(u, n)) if n >= 2 else (0,)
-    return und, gen
+ABLATION_POLICIES: tuple[str, ...] = (*CORE_ABLATION_POLICIES, *EXTENDED_ABLATION_POLICIES)
+ALL_POLICIES: tuple[str, ...] = (*CROSSFADE_POLICIES, *ABLATION_POLICIES)
+
+_REMOVED_CONTAMINATED_BASELINES = frozenset({
+    "monolithic_dp",
+    "monolithic_kv_swap",
+    "static_nccl_fission",
+    "twostage_shm",
+    "prism_tetriserve_coloc",
+    "naive_host_offload",
+    "static_2und_6gen",
+    "static_4und_4gen",
+    "static_6und_2gen",
+})
 
 
 def build_policy(
@@ -57,10 +63,16 @@ def build_policy(
     gpu_memory_quota_mib: float | None = None,
     tpot_slo_ms: float = 101.40,
 ) -> ClusterConfig:
-    """Build a canonical `(ClusterConfig, VmmConfig, PreemptConfig)` for `policy_name`."""
+    """Build a canonical `(ClusterConfig, VmmConfig, PreemptConfig)` for Crossfade or its LOO ablations."""
     name = "crossfade" if policy_name == "morphserve" else str(policy_name)
+    if name in _REMOVED_CONTAMINATED_BASELINES:
+        raise ValueError(
+            f"baseline policy {policy_name!r} is banned from CrossfadeOrchestrator to prevent optimization leakage; "
+            f"use strictly isolated `baselines.common.runner.run_isolated_baseline` instead."
+        )
     if name not in ALL_POLICIES:
-        raise ValueError(f"unknown policy_name={policy_name!r}; expected one of {ALL_POLICIES}")
+        raise ValueError(f"unknown Crossfade policy_name={policy_name!r}; expected one of {ALL_POLICIES}")
+
     n = max(1, int(num_gpus))
     gpn = min(n, max(1, int(gpus_per_node))) if gpus_per_node is not None else min(n, 8)
 
@@ -80,130 +92,45 @@ def build_policy(
 
     if name == "crossfade":
         return base
-
-    if name == "monolithic_dp":
-        return replace(
-            base,
-            routing_mode="local_only",
-            queue_mode="fcfs",
-            use_h2d_pacer=False,
-            enable_work_stealing=False,
-            vmm=replace(
-                vmm,
-                use_vmm=False,
-                use_expert_pager=False,
-                use_scoped_vae=False,
-                use_shared_numa_mirror=False,
-                use_cow_cfg=False,
-                use_gpu_loopback=False,
-                kv_eviction_mode="recompute",
-            ),
-            preempt=replace(preempt, mode="non_preemptive"),
-        )
-
-    if name == "monolithic_kv_swap":
-        return replace(
-            base,
-            routing_mode="local_only",
-            queue_mode="fcfs",
-            use_h2d_pacer=False,
-            enable_work_stealing=False,
-            vmm=replace(
-                vmm,
-                use_vmm=True,
-                use_expert_pager=False,
-                use_scoped_vae=False,
-                use_shared_numa_mirror=False,
-                use_cow_cfg=False,
-                use_gpu_loopback=False,
-                kv_eviction_mode="swap",
-            ),
-            preempt=replace(preempt, mode="non_preemptive"),
-        )
-
-    if name == "prism_tetriserve_coloc":
-        return replace(
-            base,
-            routing_mode="local_only",
-            queue_mode="fcfs",
-            use_h2d_pacer=False,
-            enable_work_stealing=False,
-            vmm=replace(
-                vmm,
-                use_vmm=False,
-                use_expert_pager=False,
-                use_scoped_vae=False,
-                use_shared_numa_mirror=False,
-                use_cow_cfg=False,
-                use_gpu_loopback=False,
-                kv_eviction_mode="recompute",
-            ),
-            preempt=replace(preempt, mode="step_preemptive"),
-        )
-
-    if name == "naive_host_offload":
-        return replace(
-            base,
-            routing_mode="local_only",
-            queue_mode="fcfs",
-            use_h2d_pacer=False,
-            enable_work_stealing=False,
-            vmm=replace(
-                vmm,
-                use_vmm=False,
-                use_expert_pager=False,
-                use_scoped_vae=False,
-                use_shared_numa_mirror=False,
-                use_naive_offload=True,
-                kv_eviction_mode="recompute",
-            ),
-            preempt=replace(preempt, mode="non_preemptive"),
-        )
-
-    if name in ("static_nccl_fission", "twostage_shm", *STATIC_SPLIT_POLICIES):
-        if name == "static_2und_6gen":
-            und, gen = _split_ranks(n, max(1, round(n * 0.25)))
-        elif name == "static_6und_2gen":
-            und, gen = _split_ranks(n, max(1, round(n * 0.75)))
-        else:
-            und, gen = _split_ranks(n, max(1, n // 2))
-        alphas = tuple((r, 0.0 if r in und else 1.0) for r in range(n))
-        rmode = "twostage_shm" if name == "twostage_shm" else "static_fission"
-        return replace(
-            base,
-            routing_mode=rmode,
-            queue_mode="fcfs",
-            use_h2d_pacer=False,
-            enable_work_stealing=False,
-            static_und_ranks=und,
-            static_gen_ranks=gen,
-            initial_alphas=alphas,
-            vmm=replace(
-                vmm,
-                use_vmm=False,
-                use_expert_pager=False,
-                use_scoped_vae=False,
-                use_shared_numa_mirror=False,
-                use_cow_cfg=False,
-                use_gpu_loopback=False,
-                kv_eviction_mode="recompute",
-            ),
-            preempt=replace(preempt, mode="non_preemptive"),
-        )
-
-    # Ablation variants on top of Crossfade.
     if name == "no_dual_path":
         return replace(base, routing_mode="local_only", enable_work_stealing=False)
     if name == "no_pacer_numa":
         return replace(base, use_h2d_pacer=False, vmm=replace(vmm, use_shared_numa_mirror=False))
+    if name == "no_pacer_only":
+        return replace(base, use_h2d_pacer=False)
+    if name == "no_numa_only":
+        return replace(base, vmm=replace(vmm, use_shared_numa_mirror=False))
     if name == "no_substep_preempt":
         return replace(base, preempt=replace(preempt, mode="non_preemptive"))
+    if name == "step_preempt_only":
+        return replace(base, preempt=replace(preempt, mode="step_preemptive"))
     if name == "no_queue_sched":
         return replace(base, queue_mode="fcfs")
     if name == "kv_recompute":
         return replace(base, vmm=replace(vmm, kv_eviction_mode="recompute"))
     if name == "no_work_stealing":
         return replace(base, enable_work_stealing=False)
+    if name == "no_vmm":
+        return replace(
+            base,
+            vmm=replace(
+                vmm,
+                use_vmm=False,
+                use_expert_pager=False,
+                use_scoped_vae=False,
+                use_shared_numa_mirror=False,
+            ),
+        )
+    if name == "no_scoped_vae":
+        return replace(base, vmm=replace(vmm, use_scoped_vae=False))
+    if name == "uniform_2mib":
+        return replace(base, vmm=replace(vmm, super_handle_mib=2))
+    if name == "no_cow":
+        return replace(base, vmm=replace(vmm, use_cow_cfg=False))
+    if name == "no_loopback":
+        return replace(base, vmm=replace(vmm, use_gpu_loopback=False))
+    if name == "no_ar_coalesce":
+        return replace(base, preempt=replace(preempt, max_ar_batch_size=1))
     return base
 
 
@@ -285,8 +212,8 @@ def compute_internvlu_quota_config(
 def build_ablation_suite(
     *, num_gpus: int = 8, model_family: str = "bagel", gpu_memory_quota_mib: float | None = None
 ) -> list[ClusterConfig]:
-    """Return ordered Crossfade + M1–M4 ablation configurations."""
-    names = ("crossfade", "no_dual_path", "no_pacer_numa", "no_substep_preempt", "no_queue_sched", "kv_recompute")
+    """Return ordered Crossfade + core 6 LOO ablation configurations."""
+    names = ("crossfade", *CORE_ABLATION_POLICIES)
     return [
         build_policy(n, num_gpus=num_gpus, model_family=model_family, gpu_memory_quota_mib=gpu_memory_quota_mib)
         for n in names

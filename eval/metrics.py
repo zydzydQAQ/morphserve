@@ -184,6 +184,7 @@ class RunReport:
     e2e_cdf_points: list[dict[str, float]] = field(default_factory=list)
     dit_cdf_points: list[dict[str, float]] = field(default_factory=list)
     per_quadrant: dict[str, dict[str, Any]] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -312,6 +313,7 @@ def aggregate_run_report(
         e2e_cdf_points=_cdf_points(e2e_ms),
         dit_cdf_points=_cdf_points(dit_ms),
         per_quadrant=per_quad,
+        meta={k: v for k, v in meta.items() if isinstance(k, str)},
     )
 
 

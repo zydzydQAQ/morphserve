@@ -50,19 +50,23 @@ def test_bagel_and_internvlu_quota_budgets() -> None:
     ivlu_cfg, i_budget = compute_internvlu_quota_config(build_policy("crossfade", num_gpus=8, model_family="internvl_u"), constrained_gib=12.0)
     assert ivlu_cfg.vmm.super_handle_mib == 16
     assert ivlu_cfg.vmm.super_pool_mib == 6656
-    assert len(build_ablation_suite(num_gpus=8)) == 6
+    assert len(build_ablation_suite(num_gpus=8)) == 7
     assert verify_quota_budget({"peak_pytorch_reserved_mib": 4800.0, "vmm_physical_pool_mib": 6688.0}, i_budget)["within_quota"]
 
-    # Non-VMM baselines must NOT receive VMM super/fine pool reservations when constrained.
-    dp_bagel, dp_b_budget = compute_bagel_quota_config(build_policy("monolithic_dp", num_gpus=8), constrained_gib=35.0)
-    assert not dp_bagel.vmm.use_vmm
-    assert dp_bagel.vmm.super_pool_mib == 0 and dp_bagel.vmm.fine_kv_pool_mib == 0
-    assert dp_b_budget["vmm_total_mib"] == 0.0
-    assert dp_bagel.vmm.gpu_memory_quota_mib == 35840.0 and not dp_bagel.vmm.allow_overflow
+    # Non-VMM ablation (`no_vmm`) must NOT receive VMM super/fine pool reservations when constrained.
+    nv_bagel, nv_b_budget = compute_bagel_quota_config(build_policy("no_vmm", num_gpus=8), constrained_gib=35.0)
+    assert not nv_bagel.vmm.use_vmm
+    assert nv_bagel.vmm.super_pool_mib == 0 and nv_bagel.vmm.fine_kv_pool_mib == 0
+    assert nv_b_budget["vmm_total_mib"] == 0.0
+    assert nv_bagel.vmm.gpu_memory_quota_mib == 35840.0 and not nv_bagel.vmm.allow_overflow
 
-    dp_ivlu, dp_i_budget = compute_internvlu_quota_config(build_policy("monolithic_dp", num_gpus=8, model_family="internvl_u"), constrained_gib=12.0)
-    assert dp_ivlu.vmm.super_pool_mib == 0 and dp_ivlu.vmm.fine_kv_pool_mib == 0
-    assert dp_i_budget["super_pool_mib"] == 0.0 and dp_ivlu.vmm.gpu_memory_quota_mib == 12288.0
+    nv_ivlu, nv_i_budget = compute_internvlu_quota_config(build_policy("no_vmm", num_gpus=8, model_family="internvl_u"), constrained_gib=12.0)
+    assert nv_ivlu.vmm.super_pool_mib == 0 and nv_ivlu.vmm.fine_kv_pool_mib == 0
+    assert nv_i_budget["super_pool_mib"] == 0.0 and nv_ivlu.vmm.gpu_memory_quota_mib == 12288.0
+
+    # Contaminated external baselines must be rejected by Crossfade's `build_policy`.
+    with pytest.raises(ValueError, match="banned from CrossfadeOrchestrator"):
+        build_policy("monolithic_dp", num_gpus=8)
 
     # Verify OSDI '27 Stage-1 A100 calibrated default anchors.
     prof = OperatorSloProfile()

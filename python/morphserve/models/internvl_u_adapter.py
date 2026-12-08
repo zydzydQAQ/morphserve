@@ -430,7 +430,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             return max(0, quota_b - int(torch.cuda.memory_allocated(self.device)) - 256 * MIB)
         raw_quota_mib = getattr(self.policy, "gpu_memory_quota_mib", None)
         if raw_quota_mib is not None and float(raw_quota_mib) > 0.0:
-            from morphserve.engine.config import internvlu_quota_cuda_reserve_mib
+            from morphserve._core import internvlu_quota_cuda_reserve_mib
 
             res_mib = internvlu_quota_cuda_reserve_mib(int(getattr(self.policy, "num_gpus", 1)), use_tripool_vmm=False)
             quota_b = int(max(256.0, float(raw_quota_mib) - res_mib) * MIB)

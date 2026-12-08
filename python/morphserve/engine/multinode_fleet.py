@@ -21,14 +21,6 @@ from .worker_proc import LocalNodeWorkerHost
 from .worker_runtime import WorkerFleet
 
 
-def serialize_policy_config(policy: EnginePolicyConfig) -> dict[str, Any]:
-    return policy.to_dict()
-
-
-def deserialize_policy_config(data: Mapping[str, Any]) -> EnginePolicyConfig:
-    return EnginePolicyConfig.from_dict(data)
-
-
 def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
     buf = bytearray()
     while len(buf) < nbytes:
@@ -371,7 +363,5 @@ __all__ = [
     "TcpByteMesh",
     "TcpMultinodeWorkerFleet",
     "TcpPeerEndpoint",
-    "deserialize_policy_config",
     "run_multinode_worker_daemon",
-    "serialize_policy_config",
 ]

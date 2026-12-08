@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
-from typing import Any
+from typing import Any, Callable
 
 try:
     import triton
@@ -176,6 +177,30 @@ def _verify_fa2_candidate(res: Any, out_ref: Any, lse_ref_ln: Any, m_test: int, 
     return None
 
 
+@dataclass(frozen=True, slots=True)
+class AttnKernelHooks:
+    """Injected attention metadata builder and varlen FA2 module probe order (quarantines external backends)."""
+
+    attn_meta_factory: Callable[..., Any] | None = None
+    fa2_module_names: tuple[str, ...] = ("flash_attn",)
+
+
+_ATTN_KERNEL_HOOKS: AttnKernelHooks = AttnKernelHooks()
+
+
+def register_attn_kernel_hooks(
+    *,
+    attn_meta_factory: Callable[..., Any] | None = None,
+    fa2_module_names: tuple[str, ...] | None = None,
+) -> AttnKernelHooks:
+    """Register external attention metadata factory and FA2 module probe list; returns previous hooks."""
+    global _ATTN_KERNEL_HOOKS
+    prev = _ATTN_KERNEL_HOOKS
+    next_mods = prev.fa2_module_names if fa2_module_names is None else tuple(fa2_module_names)
+    _ATTN_KERNEL_HOOKS = AttnKernelHooks(attn_meta_factory=attn_meta_factory, fa2_module_names=next_mods)
+    return prev
+
+
 def _probe_fa2_backend(device: Any, dtype: Any, h_q: int, h_kv: int, head_dim: int) -> tuple[str, float, Any, bool]:
     key = (str(device), h_q, h_kv, head_dim)
     if key in _FA2_BACKEND_CACHE:
@@ -193,7 +218,7 @@ def _probe_fa2_backend(device: Any, dtype: Any, h_q: int, h_kv: int, head_dim: i
     scores = torch.einsum("qhd,khd->hqk", q.float(), kf) * sm_scale
     lse_ref_ln, out_ref = torch.logsumexp(scores, dim=-1).transpose(0, 1).contiguous(), torch.einsum("hqk,khd->qhd", F.softmax(scores, dim=-1), vf).contiguous()
 
-    for mod_name in ("vllm_omni.diffusion.attention.backends.utils.fa", "flash_attn", "vllm.vllm_flash_attn"):
+    for mod_name in _ATTN_KERNEL_HOOKS.fa2_module_names:
         try:
             fn = getattr(__import__(mod_name, fromlist=["flash_attn_varlen_func"]), "flash_attn_varlen_func", None)
             if fn is None:
@@ -357,12 +382,14 @@ def _get_cached_left_pad_meta(lens: tuple[int, ...], device: Any, cache: dict[tu
     mask = torch.zeros((len(lens), max_len), dtype=torch.bool, device=device)
     for i, ln in enumerate(lens):
         mask[i, max_len - ln :] = True
-    try:
-        from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata as DiffusionAttentionMetadata
-
-        meta = DiffusionAttentionMetadata(attn_mask=mask)
-    except Exception:
+    meta_factory = _ATTN_KERNEL_HOOKS.attn_meta_factory
+    if meta_factory is None:
         meta = None
+    else:
+        try:
+            meta = meta_factory(attn_mask=mask)
+        except Exception:
+            meta = None
     if meta is not None and cache is not None and len(cache) < 256:
         cache[key] = meta
     return meta
@@ -379,16 +406,15 @@ def _run_packed_varlen_noncausal_cfg(
 ) -> list[Any] | None:
     if not _supports_packed_varlen_attn(attn_noncausal):
         return None
-    try:
-        from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata as DiffusionAttentionMetadata
-    except Exception:
+    meta_factory = _ATTN_KERNEL_HOOKS.attn_meta_factory
+    if meta_factory is None:
         return None
     import torch
 
     num_b, q_len = len(q_list), int(q_list[0].shape[0])
     q_all = torch.cat(q_list, dim=0)
     k_all, v_all, k_lens = _pack_branch_kv(num_b, shared_branch_ids, k_prefix, v_prefix, k_suffix_list, v_suffix_list, k_loc_list, v_loc_list)
-    meta = DiffusionAttentionMetadata(extra={
+    meta = meta_factory(extra={
         "cu_seqlens_q": _get_cu_seqlens([q_len] * num_b, q_all.device, cache=cu_seqlens_cache),
         "cu_seqlens_k": _get_cu_seqlens(k_lens, q_all.device, cache=cu_seqlens_cache),
         "max_seqlen_q": q_len,

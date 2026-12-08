@@ -231,31 +231,15 @@ def evaluate_cfg_branch_feasibility_matrix(
 
 
 def _make_navit_out(seq: Any, pkv: Any) -> Any:
-    try:
-        from vllm_omni.diffusion.models.bagel.bagel_transformer import BaseNavitOutputWithPast
+    from morphserve.models.vllm_omni_quarantine import resolve_bagel_types
 
-        return BaseNavitOutputWithPast(packed_query_sequence=seq, past_key_values=pkv)
-    except ImportError:
-        return type("BaseNavitOutputWithPast", (), {"packed_query_sequence": seq, "past_key_values": pkv})()
+    return resolve_bagel_types().navit_output_cls(packed_query_sequence=seq, past_key_values=pkv)
 
 
 def _make_empty_naive_cache(num_layers: int) -> Any:
-    try:
-        from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
+    from morphserve.models.vllm_omni_quarantine import resolve_bagel_types
 
-        return NaiveCache(num_layers)
-    except ImportError:
-        class _FallbackCache:
-            def __init__(self, nl: int) -> None:
-                self.key_cache = {i: None for i in range(nl)}
-                self.value_cache = {i: None for i in range(nl)}
-                self.key_values_lens: list[int] | None = None
-
-            @property
-            def num_layers(self) -> int:
-                return len(self.key_cache)
-
-        return _FallbackCache(num_layers)
+    return resolve_bagel_types().naive_cache_cls(num_layers)
 
 
 def _get_cache_entry(slot_map: Any, layer_idx: int) -> Any:

@@ -207,9 +207,12 @@ def _concat_fallback(old_t: Any, new_t: Any) -> Any:
 
 
 class VmmNaiveCache:
-    """Drop-in `vllm_omni` `NaiveCache` replacement growing K/V tensors in-place on `TriPoolVMM` Arena 1."""
+    """Model-agnostic paged KV cache growing K/V tensors in-place on `TriPoolVMM` Arena 1."""
 
     _bagel_subclasses: dict[type, type] = {}
+    _compat_subclasses: dict[tuple[type, Any, Any], type] = {}
+    _base_cache_cls: type | None = None
+    _kv_compat: Any = None
 
     def __init__(self, num_layers: int, vmm: Any = None, max_seq_len: int = DEFAULT_MAX_KV_TOKENS, max_row_bytes: int = 1024) -> None:
         self._num_layers, self.vmm = int(num_layers), vmm
@@ -482,10 +485,35 @@ class VmmNaiveCache:
             self.flush_fast_ar()
 
     @classmethod
+    def create_with_compat(
+        cls,
+        compat: Any,
+        num_layers: int,
+        vmm: Any = None,
+        max_seq_len: int = DEFAULT_MAX_KV_TOKENS,
+    ) -> "VmmNaiveCache":
+        """Instantiate a `VmmNaiveCache` subclass bound to an injected `KvCacheCompat` adapter."""
+        base_cls = compat.base_cls
+        key = (base_cls, getattr(compat, "merge_fn", None), getattr(compat, "from_object_fn", None))
+        sub_cls = cls._compat_subclasses.get(key)
+        if sub_cls is None:
+            sub_cls = type(
+                "CompatVmmNaiveCache",
+                (cls, base_cls),
+                {"_base_cache_cls": base_cls, "_kv_compat": compat},
+            )
+            cls._compat_subclasses[key] = sub_cls
+        return sub_cls(num_layers, vmm=vmm, max_seq_len=max_seq_len)
+
+    @classmethod
     def create_for_bagel(cls, naive_cache_cls: type, num_layers: int, vmm: Any = None, max_seq_len: int = DEFAULT_MAX_KV_TOKENS) -> "VmmNaiveCache":
         sub_cls = cls._bagel_subclasses.get(naive_cache_cls)
         if sub_cls is None:
-            sub_cls = type("BagelVmmNaiveCache", (cls, naive_cache_cls), {})
+            sub_cls = type(
+                "BagelVmmNaiveCache",
+                (cls, naive_cache_cls),
+                {"_base_cache_cls": naive_cache_cls},
+            )
             cls._bagel_subclasses[naive_cache_cls] = sub_cls
         return sub_cls(num_layers, vmm=vmm, max_seq_len=max_seq_len)
 
@@ -519,11 +547,22 @@ class VmmNaiveCache:
             dup._sync_vmm_pinned(False)
         return dup
 
-    @staticmethod
-    def merge(caches: list[Any]) -> Any:
-        from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
-
-        return NaiveCache.merge(caches)
+    @classmethod
+    def merge(cls, caches: list[Any]) -> Any:
+        compat = getattr(cls, "_kv_compat", None)
+        if compat is not None and callable(getattr(compat, "merge_fn", None)):
+            return compat.merge_fn(caches)
+        base_cls = getattr(cls, "_base_cache_cls", None)
+        if base_cls is not None and callable(getattr(base_cls, "merge", None)):
+            return base_cls.merge(caches)
+        for item in caches:
+            item_compat = getattr(type(item), "_kv_compat", None)
+            if item_compat is not None and callable(getattr(item_compat, "merge_fn", None)):
+                return item_compat.merge_fn(caches)
+            item_base = getattr(type(item), "_base_cache_cls", None)
+            if item_base is not None and callable(getattr(item_base, "merge", None)):
+                return item_base.merge(caches)
+        raise RuntimeError("VmmNaiveCache.merge requires a compat-bound subclass via create_with_compat() or create_for_bagel()")
 
     @staticmethod
     def split_with_zeros(tensor: Any, lengths: list[int]) -> list[Any | None]:
@@ -541,9 +580,13 @@ class VmmNaiveCache:
     def from_object(cls, obj: Any) -> Any:
         if isinstance(obj, cls):
             return obj
-        from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
-
-        return NaiveCache.from_object(obj)
+        compat = getattr(cls, "_kv_compat", None)
+        if compat is not None and callable(getattr(compat, "from_object_fn", None)):
+            return compat.from_object_fn(obj)
+        base_cls = getattr(cls, "_base_cache_cls", None)
+        if base_cls is not None and callable(getattr(base_cls, "from_object", None)):
+            return base_cls.from_object(obj)
+        raise RuntimeError("VmmNaiveCache.from_object requires a compat-bound subclass via create_with_compat() or create_for_bagel()")
 
     def _min_granularity_bytes(self) -> int:
         if self._cached_min_gran_bytes is None:

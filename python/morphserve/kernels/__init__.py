@@ -17,7 +17,9 @@ from .batch_invariant_gemm import (
     select_fixed_block_n,
 )
 from .cfg_prefix_attn import (
+    AttnKernelHooks,
     get_fa2_backend_status,
+    register_attn_kernel_hooks,
     shared_prefix_cfg_attention,
     shared_prefix_cfg_attention_ref,
     should_use_cascade_cfg_split,
@@ -42,6 +44,7 @@ from .lecp_cache import (
 )
 
 __all__ = [
+    "AttnKernelHooks",
     "CoWBranchSpec",
     "FIXED_BLOCK_K",
     "FIXED_BLOCK_M",
@@ -68,6 +71,7 @@ __all__ = [
     "prepare_vit_images_gpu",
     "rebind_cow_prefix",
     "select_fixed_block_n",
+    "register_attn_kernel_hooks",
     "shared_prefix_cfg_attention",
     "shared_prefix_cfg_attention_ref",
     "should_use_cascade_cfg_split",

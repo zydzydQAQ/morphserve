@@ -29,12 +29,9 @@ class _FallbackNavitOutput:
 
 
 def _make_navit_output(seq: Any, pkv: Any) -> Any:
-    try:
-        from vllm_omni.diffusion.models.bagel.bagel_transformer import BaseNavitOutputWithPast
+    from morphserve.models.vllm_omni_quarantine import resolve_bagel_types
 
-        return BaseNavitOutputWithPast(packed_query_sequence=seq, past_key_values=pkv)
-    except ImportError:
-        return _FallbackNavitOutput(packed_query_sequence=seq, past_key_values=pkv)
+    return resolve_bagel_types().navit_output_cls(packed_query_sequence=seq, past_key_values=pkv)
 
 
 def _sync_cuda_if_present(device: Any = None) -> None:
@@ -82,19 +79,17 @@ _ORIG_NAIVE_MERGE: Any = None
 
 def _ensure_contextvar_naive_merge_hook() -> None:
     """Install one idempotent ContextVar-dispatched merge hook on `NaiveCache` (no cross-instance clobber)."""
-    global _ORIG_NAIVE_MERGE
-    if _ORIG_NAIVE_MERGE is not None:
-        return
-    try:
-        from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
-    except ImportError:
-        return
-    _ORIG_NAIVE_MERGE = NaiveCache.merge
+    from morphserve.models.vllm_omni_quarantine import (
+        ensure_cfg_attn_providers_registered,
+        install_naive_cache_merge_hook,
+    )
 
-    def _dispatched_merge(caches: Sequence[Any]) -> Any:
+    ensure_cfg_attn_providers_registered()
+
+    def _dispatch(caches: Sequence[Any], orig_merge: Callable[[Sequence[Any]], Any]) -> Any:
         ic = _ACTIVE_CFG_INTERCEPTOR.get()
         if ic is None or not ic._cfg_active or len(caches) < 2:
-            return _ORIG_NAIVE_MERGE(caches)
+            return orig_merge(caches)
         sp = SharedPrefixCache.from_branch_caches(caches, min_shared_tokens=ic.cfg_min_shared_tokens, verify_all_layers=True)
         ic.merge_calls += 1
         ic.last_shared_prefix_len = sp.shared_prefix_len
@@ -104,7 +99,7 @@ def _ensure_contextvar_naive_merge_hook() -> None:
         ic.last_padded_naive_kv_tokens = sp.padded_naive_kv_tokens
         return sp
 
-    NaiveCache.merge = staticmethod(_dispatched_merge)
+    install_naive_cache_merge_hook(_dispatch)
 
 
 class BagelExecutionInterceptor:

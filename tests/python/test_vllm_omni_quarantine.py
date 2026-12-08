@@ -1,0 +1,201 @@
+"""Seam 1 contract tests: `vllm_omni` quarantine, Layer DAG firewall, and offline fallback seams."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PKG_ROOT = REPO_ROOT / "python" / "morphserve"
+QUARANTINE_REL = "python/morphserve/models/vllm_omni_quarantine.py"
+
+
+def _iter_non_bench_py_files() -> list[Path]:
+    out: list[Path] = []
+    for path in sorted(PKG_ROOT.rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel.startswith("python/morphserve/bench/"):
+            continue
+        out.append(path)
+    return out
+
+
+def test_ast_firewall_quarantines_all_vllm_imports_to_single_module() -> None:
+    """Only `models/vllm_omni_quarantine.py` (outside `bench/`) may import or probe `vllm`/`vllm_omni`."""
+    violations: list[str] = []
+    for path in _iter_non_bench_py_files():
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        if rel == QUARANTINE_REL:
+            continue
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in ("vllm", "vllm_omni") or alias.name.startswith(("vllm.", "vllm_omni.")):
+                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                mod = node.module or ""
+                if mod in ("vllm", "vllm_omni") or mod.startswith(("vllm.", "vllm_omni.")):
+                    violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "__import__":
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    val = node.args[0].value
+                    if val in ("vllm", "vllm_omni") or val.startswith(("vllm.", "vllm_omni.")):
+                        violations.append(f"{rel}:{node.lineno}: __import__({val!r})")
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if node.value.startswith(("vllm_omni.", "vllm.vllm_flash_attn")):
+                    violations.append(f"{rel}:{node.lineno}: dynamic probe string {node.value!r}")
+
+    assert not violations, "vllm/vllm_omni import leaked outside quarantine module:\n" + "\n".join(violations)
+
+
+def test_ast_firewall_forbids_models_to_engine_reverse_imports() -> None:
+    """Layer 3 (`models/`) must never import Layer 1/2 (`engine/`)."""
+    violations: list[str] = []
+    for path in sorted((PKG_ROOT / "models").rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "morphserve.engine" or alias.name.startswith("morphserve.engine."):
+                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "morphserve.engine" or mod.startswith("morphserve.engine."):
+                    violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
+
+    assert not violations, "Layer 3 -> Layer 1/2 reverse import detected:\n" + "\n".join(violations)
+
+
+def test_vllm_omni_quarantine_offline_types_and_idempotent_vit_patch() -> None:
+    from morphserve.models.vllm_omni_quarantine import (
+        build_bagel_compat_hooks,
+        patch_bagel_vit,
+        resolve_bagel_types,
+    )
+
+    types = resolve_bagel_types(fallback_only=True)
+    cache = types.naive_cache_cls(num_layers=2)
+    assert cache.num_layers == 2
+    assert set(cache.key_cache.keys()) == {0, 1}
+
+    out = types.navit_output_cls(packed_query_sequence="seq", past_key_values=cache)
+    assert out.packed_query_sequence == "seq"
+    assert out.past_key_values is cache
+
+    sp = types.sampling_params_cls(height=512, width=512, num_inference_steps=20)
+    assert sp.height == 512 and sp.num_inference_steps == 20
+
+    # Idempotent post_layernorm patch on ViT model
+    calls: list[str] = []
+
+    class _FakePostLn:
+        def __call__(self, x: Any) -> Any:
+            calls.append("post_ln")
+            return f"ln({x})"
+
+    class _FakeVisionModel:
+        post_layernorm = _FakePostLn()
+
+    class _FakeVit:
+        vision_model = _FakeVisionModel()
+
+        def forward(self, x: Any) -> Any:
+            calls.append("vit")
+            return f"vit({x})"
+
+    class _FakePipe:
+        bagel = type("_Bagel", (), {"vit_model": _FakeVit()})()
+
+    pipe = _FakePipe()
+    patch_bagel_vit(pipe)
+    patch_bagel_vit(pipe)  # idempotent: must NOT wrap twice
+    assert pipe.bagel.vit_model.forward("img") == "ln(vit(img))"
+    assert calls == ["vit", "post_ln"]
+
+    hooks = build_bagel_compat_hooks()
+    assert hooks.kv_compat.base_cls is not None
+    assert callable(hooks.make_navit_output)
+    assert callable(hooks.make_sampling_params)
+
+
+def test_vmm_naive_cache_uses_injected_kv_compat_without_vllm_omni() -> None:
+    from morphserve.models.vllm_omni_quarantine import KvCacheCompat
+    from morphserve.vmm.kv_cache import VmmNaiveCache
+
+    merge_calls: list[int] = []
+    from_obj_calls: list[Any] = []
+
+    class _CustomBaseCache:
+        def __init__(self, num_layers: int) -> None:
+            self.num_layers = num_layers
+
+        @staticmethod
+        def merge(caches: list[Any]) -> str:
+            merge_calls.append(len(caches))
+            return f"merged:{len(caches)}"
+
+        @classmethod
+        def from_object(cls, obj: Any) -> str:
+            from_obj_calls.append(obj)
+            return f"from_obj:{obj}"
+
+    compat = KvCacheCompat(
+        base_cls=_CustomBaseCache,
+        merge_fn=_CustomBaseCache.merge,
+        from_object_fn=_CustomBaseCache.from_object,
+    )
+    vmm_cache = VmmNaiveCache.create_with_compat(compat, num_layers=2, vmm=None)
+    assert isinstance(vmm_cache, _CustomBaseCache)
+    assert type(vmm_cache).merge([vmm_cache, vmm_cache]) == "merged:2"
+    assert merge_calls == [2]
+    assert type(vmm_cache).from_object(vmm_cache) is vmm_cache
+    assert type(vmm_cache).from_object("raw") == "from_obj:raw"
+    assert from_obj_calls == ["raw"]
+
+
+def test_cfg_prefix_attn_accepts_injected_metadata_factory() -> None:
+    torch = pytest.importorskip("torch")
+    from morphserve.kernels.cfg_prefix_attn import (
+        _get_cached_left_pad_meta,
+        register_attn_kernel_hooks,
+    )
+
+    built_masks: list[tuple[int, int]] = []
+
+    def _fake_meta_factory(*, attn_mask: Any = None, extra: Any = None) -> dict[str, Any]:
+        if attn_mask is not None:
+            built_masks.append(tuple(int(d) for d in attn_mask.shape))
+        return {"attn_mask": attn_mask, "extra": extra}
+
+    prev = register_attn_kernel_hooks(attn_meta_factory=_fake_meta_factory)
+    try:
+        cache: dict[tuple[str, tuple[int, ...]], Any] = {}
+        meta = _get_cached_left_pad_meta((4, 6), torch.device("cpu"), cache=cache)
+        assert meta is not None
+        assert built_masks == [(2, 6)]
+        assert meta["attn_mask"].shape == (2, 6)
+        # Cached on second call
+        meta2 = _get_cached_left_pad_meta((4, 6), torch.device("cpu"), cache=cache)
+        assert meta2 is meta
+        assert built_masks == [(2, 6)]
+    finally:
+        register_attn_kernel_hooks(
+            attn_meta_factory=prev.attn_meta_factory,
+            fa2_module_names=prev.fa2_module_names,
+        )
+
+
+def test_dead_policy_serialization_pass_throughs_deleted() -> None:
+    import morphserve.engine as eng_pkg
+    import morphserve.engine.multinode_fleet as mn_mod
+
+    assert not hasattr(mn_mod, "serialize_policy_config")
+    assert not hasattr(mn_mod, "deserialize_policy_config")
+    assert not hasattr(eng_pkg, "serialize_policy_config")
+    assert not hasattr(eng_pkg, "deserialize_policy_config")

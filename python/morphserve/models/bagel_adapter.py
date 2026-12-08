@@ -104,15 +104,18 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self.role = policy.role_of(self.rank)
         self._init_gpu_lifecycle_state()
 
+        from .vllm_omni_quarantine import ensure_cfg_attn_providers_registered, resolve_bagel_types
+
+        ensure_cfg_attn_providers_registered()
         if naive_cache_cls is not None:
             self._naive_cache_cls = naive_cache_cls
         else:
-            try:
-                from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache
-
-                self._naive_cache_cls = NaiveCache
-            except ImportError:
-                self._naive_cache_cls = getattr(pipeline, "naive_cache_cls", _FallbackNaiveCache)
+            bagel_types = resolve_bagel_types()
+            self._naive_cache_cls = (
+                bagel_types.naive_cache_cls
+                if bagel_types.has_vllm_omni
+                else getattr(pipeline, "naive_cache_cls", _FallbackNaiveCache)
+            )
 
         self.device = self._resolve_gpu_device(device, pipeline)
 
@@ -2518,13 +2521,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
     ) -> dict[str, Any]:
         import torch
 
-        try:
-            from vllm_omni.inputs.data import OmniDiffusionSamplingParams
-        except ImportError:
-            class OmniDiffusionSamplingParams:  # type: ignore[no-redef]
-                def __init__(self, **kwargs: Any) -> None:
-                    for k, v in kwargs.items():
-                        setattr(self, k, v)
+        from .vllm_omni_quarantine import resolve_bagel_types
+
+        OmniDiffusionSamplingParams = resolve_bagel_types().sampling_params_cls
 
         dev_type, is_cuda = getattr(self.device, "type", "cuda"), self._is_cuda_device()
         height, width = int(cmd.get("height", 512)), int(cmd.get("width", 512))

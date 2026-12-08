@@ -1,11 +1,12 @@
-"""Thin RAII wrappers over `libcrossfade_runtime.so` plus `VmmKvCache` and `ExpertPager`."""
+"""Thin RAII wrappers over `libcrossfade_runtime.so` plus real GPU-VA `VmmKvCache` and `ExpertPager`."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import ctypes
 from dataclasses import dataclass, field
+import gc
 import math
 import threading
 import time
@@ -15,6 +16,7 @@ from .._ffi import (
     CF_OK,
     CfMirrorInfoC,
     CfVmmStatsC,
+    VmmOutOfMemoryError,
     VmmStats,
     check_runtime_rc,
     runtime_lib,
@@ -23,6 +25,32 @@ from .._ffi import (
 from ..config import MIB, TopologySpec, VmmConfig
 
 ALIGN_BYTES = 512
+
+
+class _CudaVAView:
+    """Zero-copy non-owning CUDA Array Interface v3 view over a raw `cuMemMap` device VA."""
+
+    def __init__(self, ptr: int, nbytes: int, owner: Any) -> None:
+        self._owner = owner
+        self.ptr = int(ptr)
+        self.nbytes = int(nbytes)
+        self.__cuda_array_interface__ = {
+            "shape": (self.nbytes,),
+            "typestr": "|u1",
+            "data": (self.ptr, False),
+            "version": 3,
+        }
+
+    def __len__(self) -> int:
+        return self.nbytes
+
+    def __getitem__(self, item: slice) -> "_CudaVAView":
+        if not isinstance(item, slice):
+            raise TypeError("_CudaVAView only supports contiguous byte slicing")
+        start, stop, step = item.indices(self.nbytes)
+        if step != 1:
+            raise ValueError("_CudaVAView requires step=1 slicing")
+        return _CudaVAView(self.ptr + start, max(0, stop - start), self._owner)
 
 
 def _current_stream_ptr(device: Any = 0) -> int:
@@ -50,7 +78,7 @@ def _sync_stream(device: Any = 0) -> None:
 
 
 class TriPoolVmm:
-    """RAII wrapper around C++17 `TriPoolVMM` (`cf_vmm_*` in `libcrossfade_runtime.so`)."""
+    """RAII wrapper around C++17 `TriPoolVMM` (`cf_vmm_*` + `cf_alloc`/`cf_free` in `libcrossfade_runtime.so`)."""
 
     def __init__(
         self,
@@ -64,21 +92,58 @@ class TriPoolVmm:
         self.device = int(device)
         self.is_simulated = bool(simulated)
         self.config = config
-        c_cfg = config.to_c(device=self.device, simulated=self.is_simulated, max_pool_bytes=max_pool_bytes)
+        self._handle = None
+        self._closed = True
+        self._pluggable: Any = None
+        self._has_torch_cuda = False
+        self._allocator_ctrl: Any = None
+        self._scope_depth = 0
+        self._lock = threading.RLock()
+
+        if not self.is_simulated:
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.set_device(self.device)
+                    _ = torch.zeros(1, device=f"cuda:{self.device}")
+                    torch.cuda.synchronize(self.device)
+                    self._has_torch_cuda = True
+            except Exception:
+                self._has_torch_cuda = False
+
+        c_cfg = config.to_c(device=self.device, simulated=self.is_simulated, max_pool_bytes=int(max_pool_bytes))
         handle = self._lib.cf_vmm_create(ctypes.byref(c_cfg))
         if not handle:
             check_runtime_rc(1, "cf_vmm_create", self._lib)
         self._handle = handle
         self._closed = False
 
+        if self._has_torch_cuda:
+            try:
+                import torch
+
+                self._pluggable = torch.cuda.CUDAPluggableAllocator(str(runtime_lib_path()), "cf_alloc", "cf_free")
+            except BaseException:
+                self.close()
+                raise
+
     @property
     def lib_path(self) -> str:
         return str(runtime_lib_path())
+
+    @property
+    def has_pluggable_allocator(self) -> bool:
+        return self._pluggable is not None
+
+    def set_allocator_controller(self, controller: Any | None) -> None:
+        self._allocator_ctrl = controller
 
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._pluggable = None
         h, self._handle = self._handle, None
         if h:
             try:
@@ -91,77 +156,176 @@ class TriPoolVmm:
 
     def stats(self) -> VmmStats:
         st = CfVmmStatsC()
-        self._lib.cf_vmm_get_stats(self._handle, ctypes.byref(st))
+        if not self._closed and self._handle:
+            self._lib.cf_vmm_get_stats(self._handle, ctypes.byref(st))
         return VmmStats.from_c(st)
 
     def reset_suite_stats(self) -> None:
-        self._lib.cf_vmm_reset_suite_stats(self._handle)
+        if not self._closed and self._handle:
+            self._lib.cf_vmm_reset_suite_stats(self._handle)
+
+    def quick_pool_bytes(self) -> tuple[int, int, int]:
+        if self._closed or not self._handle:
+            return 0, 0, 0
+        pt, pf, kf = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
+        rc = int(self._lib.cf_vmm_quick_pool_bytes(self._handle, ctypes.byref(pt), ctypes.byref(pf), ctypes.byref(kf)))
+        check_runtime_rc(rc, "cf_vmm_quick_pool_bytes", self._lib)
+        return int(pt.value), int(pf.value), int(kf.value)
 
     def kv_free_bytes(self, *, for_dit: bool = False, extra_driver_free_bytes: int = 0) -> int:
+        if self._closed or not self._handle:
+            return 0
         return int(self._lib.cf_vmm_kv_free_bytes(self._handle, 1 if for_dit else 0, int(extra_driver_free_bytes)))
 
     def coalesce_fine_to_super(self, max_super: int = 1024) -> int:
+        if self._closed or not self._handle:
+            return 0
         return int(self._lib.cf_vmm_coalesce_fine_to_super(self._handle, int(max_super)))
 
     def release_free_overflow(self, target_bytes: int) -> int:
+        if self._closed or not self._handle:
+            return 0
         return int(self._lib.cf_vmm_release_free_overflow(self._handle, int(target_bytes)))
 
+    def maybe_evict_watermark(
+        self,
+        *,
+        sync: bool = False,
+        exclude_sessions: Sequence[int] = (),
+        extra_needed_bytes: int = 0,
+        for_dit: bool = False,
+        stream_ptr: int = 0,
+    ) -> int:
+        if self._closed or not self._handle:
+            return 0
+        n = len(exclude_sessions)
+        c_ex = (ctypes.c_uint64 * n)(*(int(x) for x in exclude_sessions)) if n else None
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        return int(
+            self._lib.cf_vmm_maybe_evict_watermark(
+                self._handle,
+                1 if sync else 0,
+                c_ex,
+                n,
+                int(max(0, extra_needed_bytes)),
+                1 if for_dit else 0,
+                ctypes.c_void_p(eff_s),
+            )
+        )
+
+    def wrap_va_u8(self, ptr: int, nbytes: int) -> Any:
+        """Create a zero-copy `uint8` view (CUDA Tensor on real GPU, `memoryview` on simulated VMM)."""
+        if self.is_simulated:
+            return memoryview((ctypes.c_uint8 * int(nbytes)).from_address(int(ptr))).cast("B")
+        view = _CudaVAView(int(ptr), int(nbytes), self)
+        if self._has_torch_cuda:
+            import torch
+
+            return torch.as_tensor(view, device=f"cuda:{self.device}")
+        return view
+
     @contextmanager
-    def transient_scope(self, stream_ptr: int = 0) -> Iterator[None]:
-        self._lib.cf_vmm_scope_begin(self._handle)
-        try:
-            yield
-        finally:
-            rc = int(self._lib.cf_vmm_scope_end(self._handle, ctypes.c_void_p(int(stream_ptr))))
-            check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
+    def transient_scope(self, stream_ptr: int = 0) -> Iterator[Any]:
+        """Enter Arena-2 transient scratchpad wired to PyTorch `CUDAPluggableAllocator` + `MemPool`."""
+        explicit_s = int(stream_ptr or 0)
+        eff_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        ctrl = self._allocator_ctrl
+        want_lift = bool(ctrl is not None and getattr(ctrl, "baseline_pt_fraction", None) is not None)
+        alloc_cm = ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift) if ctrl is not None else nullcontext()
+
+        with alloc_cm:
+            self.maybe_evict_watermark(sync=False, stream_ptr=eff_s)
+            pool = None
+            if self._pluggable is not None:
+                import torch
+
+                pool = torch.cuda.MemPool(self._pluggable.allocator())
+            self._lib.cf_vmm_scope_begin(self._handle)
+            with self._lock:
+                self._scope_depth += 1
+            unwinding = False
+            try:
+                if pool is not None:
+                    import torch
+
+                    with torch.cuda.use_mem_pool(pool):
+                        yield pool
+                else:
+                    yield self
+            except BaseException:
+                unwinding = True
+                raise
+            finally:
+                with self._lock:
+                    self._scope_depth = max(0, self._scope_depth - 1)
+                del pool
+                end_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
+                rc = int(self._lib.cf_vmm_scope_end(self._handle, ctypes.c_void_p(end_s)))
+                if rc != CF_OK and not unwinding:
+                    check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
 
     # --- Arena 1: KV sessions & regions ---
     def kv_session_create(self) -> int:
         return int(self._lib.cf_vmm_kv_session_create(self._handle))
 
     def kv_session_destroy(self, session_id: int) -> None:
-        if not self._closed and session_id > 0:
+        if not self._closed and self._handle and session_id > 0:
             self._lib.cf_vmm_kv_session_destroy(self._handle, int(session_id))
 
     def kv_session_set_pinned(self, session_id: int, pinned: bool) -> None:
-        if not self._closed and session_id > 0:
+        if not self._closed and self._handle and session_id > 0:
             self._lib.cf_vmm_kv_session_set_pinned(self._handle, int(session_id), 1 if pinned else 0)
 
     def kv_session_mark_active(self, session_id: int, stream_ptr: int = 0) -> None:
-        rc = int(self._lib.cf_vmm_kv_session_mark_active(self._handle, int(session_id), ctypes.c_void_p(stream_ptr)))
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        rc = int(self._lib.cf_vmm_kv_session_mark_active(self._handle, int(session_id), ctypes.c_void_p(eff_s)))
         check_runtime_rc(rc, "cf_vmm_kv_session_mark_active", self._lib)
 
     def kv_session_mark_thinking(
-        self, session_id: int, region_ids: Sequence[int], valid_bytes: Sequence[int], *, trigger_watermark: bool = True, stream_ptr: int = 0
+        self,
+        session_id: int,
+        region_ids: Sequence[int],
+        valid_bytes: Sequence[int],
+        *,
+        trigger_watermark: bool = True,
+        stream_ptr: int = 0,
     ) -> int:
         n = len(region_ids)
         c_rids = (ctypes.c_int32 * n)(*(int(x) for x in region_ids)) if n else None
         c_vb = (ctypes.c_size_t * n)(*(int(x) for x in valid_bytes)) if n else None
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
         return int(
             self._lib.cf_vmm_kv_session_mark_thinking(
-                self._handle, int(session_id), c_rids, c_vb, n, 1 if trigger_watermark else 0, ctypes.c_void_p(stream_ptr)
+                self._handle, int(session_id), c_rids, c_vb, n, 1 if trigger_watermark else 0, ctypes.c_void_p(eff_s)
             )
         )
+
+    def kv_session_any_swapped(self, session_id: int) -> bool:
+        if self._closed or not self._handle or session_id <= 0:
+            return False
+        return int(self._lib.cf_vmm_kv_session_any_swapped(self._handle, int(session_id))) != 0
 
     def reclaim_thinking_kv(
         self, target_bytes: int, *, sync: bool = True, exclude_sessions: Sequence[int] = (), stream_ptr: int = 0
     ) -> int:
         n = len(exclude_sessions)
         c_ex = (ctypes.c_uint64 * n)(*(int(x) for x in exclude_sessions)) if n else None
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
         return int(
             self._lib.cf_vmm_reclaim_thinking_kv(
-                self._handle, int(target_bytes), 1 if sync else 0, c_ex, n, ctypes.c_void_p(stream_ptr)
+                self._handle, int(target_bytes), 1 if sync else 0, c_ex, n, ctypes.c_void_p(eff_s)
             )
         )
 
     def kv_region_alloc(self, max_va_bytes: int, session_id: int = 0) -> int:
         rid = int(self._lib.cf_vmm_kv_region_alloc(self._handle, int(max_va_bytes), int(session_id)))
         if rid < 0:
-            check_runtime_rc(1, "cf_vmm_kv_region_alloc", self._lib)
+            check_runtime_rc(int(self._lib.cf_last_error_code()) or 1, "cf_vmm_kv_region_alloc", self._lib)
         return rid
 
     def kv_region_ensure(self, region_id: int, needed_bytes: int, stream_ptr: int = 0) -> int:
-        va = int(self._lib.cf_vmm_kv_region_ensure(self._handle, int(region_id), int(needed_bytes), ctypes.c_void_p(stream_ptr)))
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        va = int(self._lib.cf_vmm_kv_region_ensure(self._handle, int(region_id), int(needed_bytes), ctypes.c_void_p(eff_s)))
         if va == 0:
             check_runtime_rc(int(self._lib.cf_last_error_code()) or 1, "cf_vmm_kv_region_ensure", self._lib)
         return va
@@ -172,20 +336,33 @@ class TriPoolVmm:
     def kv_region_mapped_bytes(self, region_id: int) -> int:
         return int(self._lib.cf_vmm_kv_region_mapped_bytes(self._handle, int(region_id)))
 
+    def kv_region_uint8_view(self, region_id: int, nbytes: int | None = None) -> Any:
+        if self.is_simulated and self.kv_region_is_swapped(region_id):
+            raise RuntimeError(f"simulated kv_region {region_id} is currently swapped out to host RAM")
+        ptr = self.kv_region_va(region_id)
+        mapped = self.kv_region_mapped_bytes(region_id)
+        target = mapped if nbytes is None else (min(mapped, int(nbytes)) if self.is_simulated else int(nbytes))
+        if ptr == 0 or target <= 0:
+            raise RuntimeError(f"kv_region {region_id} has no mapped VA (ptr={ptr}, mapped={mapped})")
+        return self.wrap_va_u8(ptr, target)
+
     def kv_regions_free_batch(self, region_ids: Sequence[int], stream_ptr: int = 0) -> None:
-        if not region_ids or self._closed:
+        if not region_ids or self._closed or not self._handle:
             return
         n = len(region_ids)
         arr = (ctypes.c_int32 * n)(*(int(x) for x in region_ids))
-        rc = int(self._lib.cf_vmm_kv_regions_free_batch(self._handle, arr, n, ctypes.c_void_p(stream_ptr)))
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        rc = int(self._lib.cf_vmm_kv_regions_free_batch(self._handle, arr, n, ctypes.c_void_p(eff_s)))
         check_runtime_rc(rc, "cf_vmm_kv_regions_free_batch", self._lib)
 
     def kv_region_swap_out_async(self, region_id: int, valid_bytes: int, stream_ptr: int = 0) -> None:
-        rc = int(self._lib.cf_vmm_kv_region_swap_out_async(self._handle, int(region_id), int(valid_bytes), ctypes.c_void_p(stream_ptr)))
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        rc = int(self._lib.cf_vmm_kv_region_swap_out_async(self._handle, int(region_id), int(valid_bytes), ctypes.c_void_p(eff_s)))
         check_runtime_rc(rc, "cf_vmm_kv_region_swap_out_async", self._lib)
 
     def kv_region_swap_in_async(self, region_id: int, stream_ptr: int = 0) -> None:
-        rc = int(self._lib.cf_vmm_kv_region_swap_in_async(self._handle, int(region_id), ctypes.c_void_p(stream_ptr)))
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        rc = int(self._lib.cf_vmm_kv_region_swap_in_async(self._handle, int(region_id), ctypes.c_void_p(eff_s)))
         check_runtime_rc(rc, "cf_vmm_kv_region_swap_in_async", self._lib)
 
     def kv_region_is_swapped(self, region_id: int) -> bool:
@@ -209,14 +386,28 @@ class TriPoolVmm:
         arr = (ctypes.c_size_t * n)(*(int(x) for x in layer_strides_mib))
         eid = int(self._lib.cf_vmm_expert_register(self._handle, n, arr, ctypes.c_void_p(int(host_ptr)), int(host_bytes)))
         if eid < 0:
-            check_runtime_rc(1, "cf_vmm_expert_register", self._lib)
+            check_runtime_rc(int(self._lib.cf_last_error_code()) or 1, "cf_vmm_expert_register", self._lib)
         return eid
 
     def expert_layer_va(self, expert_id: int, layer_idx: int) -> int:
         return int(self._lib.cf_vmm_expert_layer_va(self._handle, int(expert_id), int(layer_idx)))
 
+    def expert_layer_stride_bytes(self, expert_id: int, layer_idx: int) -> int:
+        return int(self._lib.cf_vmm_expert_layer_stride_bytes(self._handle, int(expert_id), int(layer_idx)))
+
+    def expert_layer_uint8_view(self, expert_id: int, layer_idx: int) -> Any:
+        va = self.expert_layer_va(expert_id, layer_idx)
+        stride_b = self.expert_layer_stride_bytes(expert_id, layer_idx)
+        if va == 0 or stride_b <= 0:
+            raise RuntimeError(f"expert {expert_id} layer {layer_idx} has no valid VA (va={va}, stride={stride_b})")
+        return self.wrap_va_u8(va, stride_b)
+
     def expert_set_pinned(self, expert_id: int, pinned: bool) -> None:
-        check_runtime_rc(int(self._lib.cf_vmm_expert_set_pinned(self._handle, int(expert_id), 1 if pinned else 0)), "cf_vmm_expert_set_pinned", self._lib)
+        check_runtime_rc(
+            int(self._lib.cf_vmm_expert_set_pinned(self._handle, int(expert_id), 1 if pinned else 0)),
+            "cf_vmm_expert_set_pinned",
+            self._lib,
+        )
 
     def expert_set_host_mirror(self, expert_id: int, host_ptr: int, host_bytes: int) -> None:
         check_runtime_rc(
@@ -233,20 +424,34 @@ class TriPoolVmm:
         )
 
     def expert_load_sync(self, expert_id: int, start_layer: int, end_layer: int) -> None:
-        check_runtime_rc(int(self._lib.cf_vmm_expert_load_sync(self._handle, int(expert_id), int(start_layer), int(end_layer))), "cf_vmm_expert_load_sync", self._lib)
+        check_runtime_rc(
+            int(self._lib.cf_vmm_expert_load_sync(self._handle, int(expert_id), int(start_layer), int(end_layer))),
+            "cf_vmm_expert_load_sync",
+            self._lib,
+        )
 
     def expert_prefetch_async(self, expert_id: int, start_layer: int, end_layer: int) -> None:
-        check_runtime_rc(int(self._lib.cf_vmm_expert_prefetch_async(self._handle, int(expert_id), int(start_layer), int(end_layer))), "cf_vmm_expert_prefetch_async", self._lib)
+        check_runtime_rc(
+            int(self._lib.cf_vmm_expert_prefetch_async(self._handle, int(expert_id), int(start_layer), int(end_layer))),
+            "cf_vmm_expert_prefetch_async",
+            self._lib,
+        )
 
     def expert_wait_layer(self, expert_id: int, layer_idx: int, stream_ptr: int = 0) -> None:
-        check_runtime_rc(int(self._lib.cf_vmm_expert_wait_layer(self._handle, int(expert_id), int(layer_idx), ctypes.c_void_p(stream_ptr))), "cf_vmm_expert_wait_layer", self._lib)
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        check_runtime_rc(
+            int(self._lib.cf_vmm_expert_wait_layer(self._handle, int(expert_id), int(layer_idx), ctypes.c_void_p(eff_s))),
+            "cf_vmm_expert_wait_layer",
+            self._lib,
+        )
 
     def expert_sync_h2d(self, expert_id: int) -> None:
         check_runtime_rc(int(self._lib.cf_vmm_expert_sync_h2d(self._handle, int(expert_id))), "cf_vmm_expert_sync_h2d", self._lib)
 
     def expert_evict_range(self, expert_id: int, start_layer: int, end_layer: int, stream_ptr: int = 0) -> None:
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
         check_runtime_rc(
-            int(self._lib.cf_vmm_expert_evict_range(self._handle, int(expert_id), int(start_layer), int(end_layer), ctypes.c_void_p(stream_ptr))),
+            int(self._lib.cf_vmm_expert_evict_range(self._handle, int(expert_id), int(start_layer), int(end_layer), ctypes.c_void_p(eff_s))),
             "cf_vmm_expert_evict_range",
             self._lib,
         )
@@ -256,6 +461,20 @@ class TriPoolVmm:
 
     def expert_resident_count(self, expert_id: int) -> int:
         return int(self._lib.cf_vmm_expert_resident_count(self._handle, int(expert_id)))
+
+    def ensure_expert_headroom(
+        self, expert_id: int, needed_bytes: int, *, exclude_sessions: Sequence[int] = (), stream_ptr: int = 0
+    ) -> int:
+        if self._closed or not self._handle or needed_bytes <= 0:
+            return 0
+        n = len(exclude_sessions)
+        c_ex = (ctypes.c_uint64 * n)(*(int(x) for x in exclude_sessions)) if n else None
+        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        return int(
+            self._lib.cf_vmm_ensure_expert_headroom(
+                self._handle, int(expert_id), int(needed_bytes), c_ex, n, ctypes.c_void_p(eff_s)
+            )
+        )
 
 
 # ==================== NumaMirror, H2dLock, PeerTransport ====================
@@ -307,7 +526,20 @@ class NumaMirror:
         return self.info()["nbytes"]
 
     def pin_cuda(self, *, simulated: bool = False) -> None:
+        if self.info()["is_pinned"]:
+            return
         check_runtime_rc(int(self._lib.cf_mirror_pin_cuda(self._handle, 1 if simulated else 0)), "cf_mirror_pin_cuda", self._lib)
+
+    def unpin_cuda(self) -> None:
+        if self._handle:
+            self._lib.cf_mirror_unpin_cuda(self._handle)
+
+    def as_uint8_tensor(self) -> Any:
+        import torch
+
+        info = self.info()
+        buf = (ctypes.c_uint8 * info["nbytes"]).from_address(info["ptr"])
+        return torch.frombuffer(buf, dtype=torch.uint8)
 
     def write(self, offset: int, data: bytes) -> None:
         buf = (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
@@ -328,22 +560,60 @@ class NumaMirror:
 
 
 class H2dLock:
-    """Per-PCIe-half-node concurrency limiter backed by C++17 `H2dLock`."""
+    """Per-PCIe-half-node concurrency limiter backed by C++17 `H2dLock` (thread + cross-process POSIX `flock`)."""
 
-    def __init__(self, topology: TopologySpec, *, max_concurrent_per_half: int = 1, lock_dir: str = "") -> None:
+    def __init__(
+        self,
+        topology: TopologySpec,
+        *,
+        max_concurrent_per_half: int = 1,
+        lock_dir: str = "",
+        cross_process: bool | None = None,
+    ) -> None:
         self._lib = runtime_lib()
+        self.lock_dir = str(lock_dir or "")
+        self.cross_process = bool(cross_process) if cross_process is not None else bool(self.lock_dir)
         n = int(topology.num_gpus)
         g_ids = (ctypes.c_int * n)(*range(n))
         grp_ids = (ctypes.c_int * n)(*(topology.half_group_id(g) for g in range(n)))
         self._handle = self._lib.cf_h2d_lock_create(
-            g_ids, grp_ids, n, int(max_concurrent_per_half), lock_dir.encode("utf-8") if lock_dir else None
+            g_ids, grp_ids, n, int(max_concurrent_per_half), self.lock_dir.encode("utf-8") if self.lock_dir else None
         )
         if not self._handle:
             check_runtime_rc(1, "cf_h2d_lock_create", self._lib)
 
     @contextmanager
+    def process_slot(self, gpu_id: int) -> Iterator[int]:
+        """Acquire cross-process POSIX `flock` + intra-process slot for `gpu_id`'s PCIe half-node."""
+        check_runtime_rc(
+            int(self._lib.cf_h2d_lock_acquire_thread(self._handle, int(gpu_id))),
+            "cf_h2d_lock_acquire_thread",
+            self._lib,
+        )
+        gid = ctypes.c_int(-1)
+        fd = -1
+        try:
+            fd = int(self._lib.cf_h2d_lock_acquire_flock(self._handle, int(gpu_id), ctypes.byref(gid)))
+            if fd < 0:
+                check_runtime_rc(int(self._lib.cf_last_error_code()) or 1, "cf_h2d_lock_acquire_flock", self._lib)
+            yield int(gid.value)
+        finally:
+            if fd >= 0:
+                self._lib.cf_h2d_lock_release_flock(fd)
+            self._lib.cf_h2d_lock_release_thread(self._handle, int(gpu_id))
+
+    @contextmanager
     def slot(self, gpu_id: int) -> Iterator[None]:
-        check_runtime_rc(int(self._lib.cf_h2d_lock_acquire_thread(self._handle, int(gpu_id))), "cf_h2d_lock_acquire_thread", self._lib)
+        """Acquire half-node H2D pacing slot (uses cross-process POSIX `flock` when `cross_process=True`)."""
+        if self.cross_process:
+            with self.process_slot(gpu_id):
+                yield
+            return
+        check_runtime_rc(
+            int(self._lib.cf_h2d_lock_acquire_thread(self._handle, int(gpu_id))),
+            "cf_h2d_lock_acquire_thread",
+            self._lib,
+        )
         try:
             yield
         finally:
@@ -361,12 +631,27 @@ class H2dLock:
 class PeerTransport:
     """RAII wrapper around C++17 `PeerTransport` (`NCCL` / `TCP` / `InMemory`)."""
 
-    def __init__(self, handle: Any, *, rank: int, world_size: int, mem_bus_handle: Any = None) -> None:
+    def __init__(
+        self,
+        handle: Any,
+        *,
+        rank: int,
+        world_size: int,
+        kind: str = "inmem",
+        device_index: int = 0,
+        mem_bus_handle: Any = None,
+    ) -> None:
         self._lib = runtime_lib()
         self._handle = handle
         self.rank = int(rank)
         self.world_size = int(world_size)
+        self.kind = str(kind)
+        self.device_index = int(device_index)
         self._mem_bus = mem_bus_handle
+
+    @property
+    def is_nccl(self) -> bool:
+        return self.kind == "nccl"
 
     @classmethod
     def create_nccl(cls, rank: int, world_size: int, uid_bytes: bytes, device_index: int) -> "PeerTransport":
@@ -375,7 +660,7 @@ class PeerTransport:
         h = lib.cf_nccl_create(int(rank), int(world_size), uid, int(device_index), None)
         if not h:
             check_runtime_rc(1, "cf_nccl_create", lib)
-        return cls(h, rank=rank, world_size=world_size)
+        return cls(h, rank=rank, world_size=world_size, kind="nccl", device_index=device_index)
 
     @classmethod
     def create_tcp(cls, rank: int, world_size: int, bind_host: str = "127.0.0.1") -> "PeerTransport":
@@ -383,7 +668,7 @@ class PeerTransport:
         h = lib.cf_tcp_create(int(rank), int(world_size), bind_host.encode("utf-8"))
         if not h:
             check_runtime_rc(1, "cf_tcp_create", lib)
-        return cls(h, rank=rank, world_size=world_size)
+        return cls(h, rank=rank, world_size=world_size, kind="tcp")
 
     @property
     def bound_port(self) -> int:
@@ -412,18 +697,23 @@ class PeerTransport:
         check_runtime_rc(rc, "cf_transport_recv", self._lib)
         return bytes(buf[: actual.value]), float(elapsed.value)
 
-    def send_tensor(self, tensor: Any, dst_rank: int, *, stream_ptr: int = 0) -> float:
+    def send_tensor(self, tensor: Any, dst_rank: int, *, stream_ptr: int = 0, sync_stream: bool = True) -> float:
         nbytes = int(tensor.numel()) * int(tensor.element_size())
         ms = float(
             self._lib.cf_transport_send(
-                self._handle, ctypes.c_void_p(int(tensor.data_ptr())), nbytes, int(dst_rank), ctypes.c_void_p(stream_ptr), 1
+                self._handle,
+                ctypes.c_void_p(int(tensor.data_ptr())),
+                nbytes,
+                int(dst_rank),
+                ctypes.c_void_p(int(stream_ptr)),
+                1 if sync_stream else 0,
             )
         )
         if ms < 0.0:
             check_runtime_rc(1, "cf_transport_send", self._lib)
         return ms
 
-    def recv_tensor(self, dst_tensor: Any, src_rank: int, *, stream_ptr: int = 0) -> float:
+    def recv_tensor(self, dst_tensor: Any, src_rank: int, *, stream_ptr: int = 0, sync_stream: bool = True) -> float:
         nbytes = int(dst_tensor.numel()) * int(dst_tensor.element_size())
         actual = ctypes.c_size_t(0)
         elapsed = ctypes.c_double(0.0)
@@ -433,14 +723,26 @@ class PeerTransport:
                 ctypes.c_void_p(int(dst_tensor.data_ptr())),
                 nbytes,
                 int(src_rank),
-                ctypes.c_void_p(stream_ptr),
-                1,
+                ctypes.c_void_p(int(stream_ptr)),
+                1 if sync_stream else 0,
                 ctypes.byref(actual),
                 ctypes.byref(elapsed),
             )
         )
         check_runtime_rc(rc, "cf_transport_recv", self._lib)
         return float(elapsed.value)
+
+    def wait_cuda_event(self, cu_event: int, stream_ptr: int = 0) -> None:
+        rc = int(self._lib.cf_transport_wait_event(self._handle, ctypes.c_void_p(int(cu_event)), ctypes.c_void_p(int(stream_ptr))))
+        check_runtime_rc(rc, "cf_transport_wait_event", self._lib)
+
+    def record_cuda_event(self, cu_event: int, stream_ptr: int = 0) -> None:
+        rc = int(self._lib.cf_transport_record_event(self._handle, ctypes.c_void_p(int(cu_event)), ctypes.c_void_p(int(stream_ptr))))
+        check_runtime_rc(rc, "cf_transport_record_event", self._lib)
+
+    def sync_transfer_stream(self, stream_ptr: int = 0) -> None:
+        rc = int(self._lib.cf_transport_sync_stream(self._handle, ctypes.c_void_p(int(stream_ptr))))
+        check_runtime_rc(rc, "cf_transport_sync_stream", self._lib)
 
     def close(self) -> None:
         h, self._handle = self._handle, None
@@ -455,8 +757,37 @@ class PeerTransport:
 # ==================== VmmKvCache ====================
 
 
+class _AutoResidentLayerMap(dict):
+    """Layer tensor map that auto-swaps in Arena-1 regions on read if currently host-swapped."""
+
+    def __init__(self, owner: "VmmKvCache", kind: str, num_layers: int) -> None:
+        super().__init__({l: None for l in range(num_layers)})
+        self._owner = owner
+        self._kind = kind
+
+    def _prepare_read(self) -> None:
+        if self._owner.is_swapped:
+            self._owner.ensure_resident()
+
+    def __getitem__(self, layer_idx: int) -> Any:
+        self._prepare_read()
+        return super().__getitem__(int(layer_idx))
+
+    def get(self, layer_idx: int, default: Any = None) -> Any:
+        self._prepare_read()
+        return super().get(int(layer_idx), default)
+
+    def values(self) -> Any:
+        self._prepare_read()
+        return super().values()
+
+    def items(self) -> Any:
+        self._prepare_read()
+        return super().items()
+
+
 class VmmKvCache:
-    """Contiguous-VA KV cache backed by `TriPoolVmm` Arena-1 2 MiB pages with demand grow & host swap."""
+    """Contiguous-VA KV cache backed directly by `TriPoolVmm` Arena-1 2 MiB pages with zero-copy views & host swap."""
 
     def __init__(
         self,
@@ -468,12 +799,19 @@ class VmmKvCache:
         self.num_layers = int(num_layers)
         self.vmm = vmm
         self.max_va_bytes = max(2 * MIB, int(max_va_bytes_per_tensor))
-        self.key_cache: dict[int, Any] = {l: None for l in range(self.num_layers)}
-        self.value_cache: dict[int, Any] = {l: None for l in range(self.num_layers)}
+        self.key_cache: dict[int, Any] = _AutoResidentLayerMap(self, "k", self.num_layers)
+        self.value_cache: dict[int, Any] = _AutoResidentLayerMap(self, "v", self.num_layers)
         self.key_values_lens: list[int] | None = None
         self.cow_shared_prefix_len = 0
         self._session_id = vmm.kv_session_create() if vmm is not None else 0
         self._regions: dict[tuple[str, int], int] = {}
+        self._region_caps: dict[tuple[str, int], int] = {}
+        self._mapped_bytes: dict[tuple[str, int], int] = {}
+        self._capacity_views: dict[tuple[str, int], Any] = {}
+        self._lengths: dict[tuple[str, int], int] = {}
+        self._row_bytes: dict[tuple[str, int], int] = {}
+        self._dtypes: dict[tuple[str, int], Any] = {}
+        self._trailing_shapes: dict[tuple[str, int], tuple[int, ...]] = {}
         self._valid_bytes: dict[tuple[str, int], int] = {}
         self._swapped = False
         self._closed = False
@@ -484,76 +822,287 @@ class VmmKvCache:
 
     @property
     def is_swapped(self) -> bool:
-        return self._swapped
+        if self._swapped:
+            return True
+        if self.vmm is not None and not self.vmm._closed and self._session_id > 0:
+            return self.vmm.kv_session_any_swapped(self._session_id)
+        return False
 
     def logical_bytes(self) -> int:
+        if self._valid_bytes:
+            return sum(int(v) for v in self._valid_bytes.values())
         total = 0
         for l in range(self.num_layers):
-            for t in (self.key_cache[l], self.value_cache[l]):
+            for mp in (self.key_cache, self.value_cache):
+                t = dict.get(mp, l)
                 if t is not None and hasattr(t, "numel"):
                     total += int(t.numel()) * int(t.element_size())
         return total
 
     def seq_len(self) -> int:
-        k0 = self.key_cache.get(0)
+        if ("k", 0) in self._lengths:
+            return int(self._lengths[("k", 0)])
+        k0 = dict.get(self.key_cache, 0)
         return int(k0.shape[0]) if k0 is not None else 0
 
+    def _build_capacity_view(
+        self,
+        key: tuple[str, int],
+        rid: int,
+        mapped_b: int,
+        row_b: int,
+        trailing: tuple[int, ...],
+        dtype: Any,
+    ) -> Any:
+        assert self.vmm is not None
+        import torch
+
+        cap_tokens = max(1, int(mapped_b) // max(1, int(row_b)))
+        usable_b = cap_tokens * int(row_b)
+        u8_view = self.vmm.kv_region_uint8_view(rid, int(mapped_b))
+        if self.vmm.is_simulated:
+            cap = torch.frombuffer(u8_view[:usable_b], dtype=torch.uint8, count=usable_b).view(dtype).reshape((cap_tokens, *trailing))
+        else:
+            cap = u8_view[:usable_b].view(dtype).reshape((cap_tokens, *trailing))
+        self._capacity_views[key] = cap
+        return cap
+
+    def _ensure_region_with_reclaim(self, rid: int, needed_bytes: int, stream_ptr: int) -> None:
+        assert self.vmm is not None
+        excl = (self._session_id,) if self._session_id > 0 else ()
+        try:
+            self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
+        except VmmOutOfMemoryError:
+            if self.vmm.reclaim_thinking_kv(max(2 * MIB, needed_bytes), sync=True, exclude_sessions=excl, stream_ptr=stream_ptr) > 0:
+                self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
+            else:
+                raise
+
+    def _ensure_capacity_view(
+        self,
+        kind: str,
+        layer_idx: int,
+        needed_tokens: int,
+        row_b: int,
+        trailing: tuple[int, ...],
+        dtype: Any,
+        stream_ptr: int,
+    ) -> Any:
+        assert self.vmm is not None
+        key = (kind, layer_idx)
+        needed_bytes = max(1, int(needed_tokens) * int(row_b))
+        cv = self._capacity_views.get(key)
+        if (
+            cv is not None
+            and not self.is_swapped
+            and self._mapped_bytes.get(key, 0) >= needed_bytes
+            and int(cv.shape[0]) >= needed_tokens
+            and tuple(int(d) for d in cv.shape[1:]) == trailing
+            and cv.dtype == dtype
+        ):
+            return cv
+
+        rid = self._regions.get(key)
+        cur_cap = self._region_caps.get(key, 0)
+        if rid is not None and needed_bytes > cur_cap:
+            # Grow VA region cleanly by allocating a 2x region, copying live rows, and freeing old region.
+            old_len = int(self._lengths.get(key, 0))
+            old_cv = self._capacity_views.get(key)
+            new_cap = max(self.max_va_bytes, needed_bytes * 2, cur_cap * 2)
+            new_rid = self.vmm.kv_region_alloc(new_cap, self._session_id)
+            try:
+                self._ensure_region_with_reclaim(new_rid, needed_bytes, stream_ptr)
+                new_mapped = self.vmm.kv_region_mapped_bytes(new_rid)
+                new_cv = self._build_capacity_view(key, new_rid, new_mapped, row_b, trailing, dtype)
+                if old_cv is not None and old_len > 0:
+                    new_cv[:old_len].copy_(old_cv[:old_len])
+            except BaseException:
+                self.vmm.kv_regions_free_batch([new_rid], stream_ptr=stream_ptr)
+                raise
+            self._regions[key] = new_rid
+            self._region_caps[key] = new_cap
+            self._mapped_bytes[key] = new_mapped
+            self.vmm.kv_regions_free_batch([rid], stream_ptr=stream_ptr)
+            return new_cv
+
+        allocated_new = False
+        if rid is None:
+            cap = max(self.max_va_bytes, needed_bytes)
+            rid = self.vmm.kv_region_alloc(cap, self._session_id)
+            self._regions[key] = rid
+            self._region_caps[key] = cap
+            allocated_new = True
+        try:
+            self._ensure_region_with_reclaim(rid, needed_bytes, stream_ptr)
+        except BaseException:
+            if allocated_new:
+                self._regions.pop(key, None)
+                self._region_caps.pop(key, None)
+                self.vmm.kv_regions_free_batch([rid], stream_ptr=stream_ptr)
+            raise
+        mapped = self.vmm.kv_region_mapped_bytes(rid)
+        self._mapped_bytes[key] = mapped
+        return self._build_capacity_view(key, rid, mapped, row_b, trailing, dtype)
+
+    def prealloc_layer_tensor(self, kind: str, layer_idx: int, shape: Sequence[int], dtype: Any) -> Any:
+        """Pre-allocate a writable zero-copy Arena-1 VA tensor for streaming NCCL receive."""
+        import torch
+
+        lidx = int(layer_idx)
+        key = (kind, lidx)
+        shp = tuple(int(d) for d in shape)
+        seq_l = shp[0] if shp else 0
+        trailing = shp[1:]
+        elem_sz = int(torch.empty((), dtype=dtype).element_size())
+        row_b = max(1, (math.prod(trailing) if trailing else 1) * elem_sz)
+        target_map = self.key_cache if kind == "k" else self.value_cache
+
+        if self.vmm is None:
+            dev = f"cuda:{torch.cuda.current_device()}" if torch.cuda.is_available() else "cpu"
+            t = torch.empty(shp, dtype=dtype, device=dev)
+            dict.__setitem__(target_map, lidx, t)
+            self._lengths[key] = seq_l
+            self._row_bytes[key] = row_b
+            self._dtypes[key] = dtype
+            self._trailing_shapes[key] = trailing
+            self._valid_bytes[key] = seq_l * row_b
+            return t
+
+        self.ensure_resident()
+        stream_ptr = 0 if self.vmm.is_simulated else _current_stream_ptr(self.vmm.device)
+        cv = self._ensure_capacity_view(kind, lidx, max(1, seq_l), row_b, trailing, dtype, stream_ptr)
+        view = cv[:seq_l]
+        dict.__setitem__(target_map, lidx, view)
+        self._lengths[key] = seq_l
+        self._row_bytes[key] = row_b
+        self._dtypes[key] = dtype
+        self._trailing_shapes[key] = trailing
+        self._valid_bytes[key] = seq_l * row_b
+        return view
+
     def append_layer(self, layer_idx: int, k_new: Any, v_new: Any) -> tuple[Any, Any]:
-        """Append `[T_new, ...]` K/V tensors for `layer_idx`, backing mapped pages in `TriPoolVmm`."""
+        """Append `[T_new, ...]` K/V tensors in-place into `TriPoolVmm` Arena-1 VA (zero duplicate PyTorch HBM)."""
         import torch
 
         self.ensure_resident()
+        lidx = int(layer_idx)
         for kind, store, tensor in (("k", self.key_cache, k_new), ("v", self.value_cache, v_new)):
-            old = store[layer_idx]
-            merged = tensor if old is None else torch.cat([old, tensor], dim=0)
-            nbytes = int(merged.numel()) * int(merged.element_size())
-            if self.vmm is not None:
-                rid = self._regions.get((kind, layer_idx))
-                if rid is None:
-                    rid = self.vmm.kv_region_alloc(max(self.max_va_bytes, nbytes), self._session_id)
-                    self._regions[(kind, layer_idx)] = rid
-                va = self.vmm.kv_region_ensure(rid, nbytes)
-                self._valid_bytes[(kind, layer_idx)] = nbytes
-                if self.vmm.is_simulated and nbytes > 0:
-                    raw = merged.detach().contiguous().cpu().view(torch.uint8).numpy().tobytes()
-                    ctypes.memmove(ctypes.c_void_p(va), raw, nbytes)
-            store[layer_idx] = merged
-        return self.key_cache[layer_idx], self.value_cache[layer_idx]
+            key = (kind, lidx)
+            if self.vmm is None:
+                old = dict.get(store, lidx)
+                merged = tensor if old is None else torch.cat([old, tensor], dim=0)
+                dict.__setitem__(store, lidx, merged)
+                seq_l = int(merged.shape[0])
+                trailing = tuple(int(d) for d in merged.shape[1:])
+                row_b = max(1, (int(merged.numel()) // max(1, seq_l)) * int(merged.element_size()))
+                self._lengths[key] = seq_l
+                self._row_bytes[key] = row_b
+                self._dtypes[key] = merged.dtype
+                self._trailing_shapes[key] = trailing
+                self._valid_bytes[key] = seq_l * row_b
+                continue
+
+            delta = int(tensor.shape[0])
+            trailing = tuple(int(d) for d in tensor.shape[1:])
+            row_b = max(1, (int(tensor.numel()) // max(1, delta)) * int(tensor.element_size()))
+            old_len = int(self._lengths.get(key, 0))
+            new_len = old_len + delta
+            stream_ptr = 0 if self.vmm.is_simulated else _current_stream_ptr(self.vmm.device)
+            cv = self._ensure_capacity_view(kind, lidx, max(1, new_len), row_b, trailing, tensor.dtype, stream_ptr)
+            if delta > 0:
+                src = tensor.detach().cpu() if self.vmm.is_simulated else tensor.detach()
+                cv[old_len:new_len].copy_(src)
+            view = cv[:new_len]
+            if self.vmm.is_simulated and getattr(tensor, "is_cuda", False):
+                view = view.to(tensor.device)
+            dict.__setitem__(store, lidx, view)
+            self._lengths[key] = new_len
+            self._row_bytes[key] = row_b
+            self._dtypes[key] = tensor.dtype
+            self._trailing_shapes[key] = trailing
+            self._valid_bytes[key] = new_len * row_b
+        return dict.get(self.key_cache, lidx), dict.get(self.value_cache, lidx)
 
     def truncate(self, target_seq_len: int) -> None:
         target = max(0, int(target_seq_len))
+        if target == 0 and self.vmm is not None and self._regions:
+            rids = list(self._regions.values())
+            self._regions.clear()
+            self._region_caps.clear()
+            self._mapped_bytes.clear()
+            self._capacity_views.clear()
+            self._lengths.clear()
+            self._row_bytes.clear()
+            self._dtypes.clear()
+            self._trailing_shapes.clear()
+            self._valid_bytes.clear()
+            for l in range(self.num_layers):
+                dict.__setitem__(self.key_cache, l, None)
+                dict.__setitem__(self.value_cache, l, None)
+            self._swapped = False
+            self.vmm.kv_regions_free_batch(rids)
+            return
+
         for l in range(self.num_layers):
-            for store in (self.key_cache, self.value_cache):
-                cur = store[l]
+            for kind, store in (("k", self.key_cache), ("v", self.value_cache)):
+                key = (kind, l)
+                cur = dict.get(store, l)
                 if cur is not None and int(cur.shape[0]) > target:
-                    store[l] = None if target == 0 else cur[:target]
+                    dict.__setitem__(store, l, None if target == 0 else cur[:target])
+                if key in self._lengths and self._lengths[key] > target:
+                    self._lengths[key] = target
+                    self._valid_bytes[key] = target * self._row_bytes.get(key, 0)
 
     def set_pinned(self, pinned: bool) -> None:
         if self.vmm is not None and self._session_id > 0:
             self.vmm.kv_session_set_pinned(self._session_id, pinned)
 
-    def swap_out(self) -> int:
-        """Async-swap all Arena-1 regions to host pinned memory, returning reclaimed bytes."""
+    def pin_without_swap_in(self, pinned: bool) -> None:
+        """Pin/unpin VMM session without forcing H2D swap-in (for direct host-to-NCCL streaming)."""
+        self.set_pinned(pinned)
+
+    def swap_out(self, *, stream_ptr: int = 0) -> int:
+        """Async-swap all Arena-1 regions to host pinned memory, releasing VA tensor refs and returning reclaimed bytes."""
         if self.vmm is None or self._swapped or not self._regions:
             return 0
         reclaimed = 0
         for key, rid in self._regions.items():
             vb = self._valid_bytes.get(key, 0)
             if vb > 0:
-                self.vmm.kv_region_swap_out_async(rid, vb)
+                self.vmm.kv_region_swap_out_async(rid, vb, stream_ptr=stream_ptr)
                 reclaimed += vb
         self.vmm.kv_flush_swaps()
+        # Drop tensor views pointing at now-unmapped VA pages; metadata retains exact shapes/dtypes for restore.
+        self._capacity_views.clear()
+        for l in range(self.num_layers):
+            dict.__setitem__(self.key_cache, l, None)
+            dict.__setitem__(self.value_cache, l, None)
         self._swapped = True
         return reclaimed
 
-    def ensure_resident(self) -> None:
-        if not self._swapped or self.vmm is None:
+    def ensure_resident(self, *, stream_ptr: int = 0) -> None:
+        if self.vmm is None or not self.is_swapped:
             return
-        for rid in self._regions.values():
-            if self.vmm.kv_region_is_swapped(rid):
-                self.vmm.kv_region_swap_in_async(rid)
+        if self._session_id > 0:
+            self.vmm.kv_session_mark_active(self._session_id, stream_ptr=stream_ptr)
+        else:
+            for rid in self._regions.values():
+                if self.vmm.kv_region_is_swapped(rid):
+                    self.vmm.kv_region_swap_in_async(rid, stream_ptr=stream_ptr)
         self.vmm.kv_flush_swaps()
         self._swapped = False
+        # Rebuild zero-copy VA views for all restored layers.
+        for key, rid in self._regions.items():
+            kind, lidx = key
+            seq_l = int(self._lengths.get(key, 0))
+            row_b = int(self._row_bytes.get(key, 0))
+            dtype = self._dtypes.get(key)
+            trailing = self._trailing_shapes.get(key)
+            mapped = self.vmm.kv_region_mapped_bytes(rid)
+            self._mapped_bytes[key] = mapped
+            if seq_l > 0 and row_b > 0 and dtype is not None and trailing is not None and mapped > 0:
+                cv = self._build_capacity_view(key, rid, mapped, row_b, trailing, dtype)
+                dict.__setitem__(self.key_cache if kind == "k" else self.value_cache, lidx, cv[:seq_l])
 
     def collect_direct_stream_views(self) -> list[tuple[int, int]]:
         """Return `(host_ptr, valid_bytes)` views for swapped regions without H2D swap-in."""
@@ -566,18 +1115,77 @@ class VmmKvCache:
                 views.append(hv)
         return views
 
+    def collect_stream_layer_views(self) -> tuple[list[dict[str, Any] | None], list[Any], int]:
+        """Collect flat `uint8` tensor views (CUDA VA or host-swapped pinned RAM) for chunked streaming NCCL."""
+        import torch
+
+        layers_meta: list[dict[str, Any] | None] = []
+        views: list[Any] = []
+        total_bytes = 0
+
+        for lidx in range(self.num_layers):
+            k_key, v_key = ("k", lidx), ("v", lidx)
+            k_len = int(self._lengths.get(k_key, 0))
+            v_len = int(self._lengths.get(v_key, 0))
+            if k_len <= 0 or v_len <= 0:
+                kt, vt = dict.get(self.key_cache, lidx), dict.get(self.value_cache, lidx)
+                if kt is None or vt is None:
+                    layers_meta.append(None)
+                    continue
+                k_u8 = kt.detach().contiguous().view(torch.uint8).reshape(-1)
+                v_u8 = vt.detach().contiguous().view(torch.uint8).reshape(-1)
+                layers_meta.append({
+                    "k_shape": list(kt.shape),
+                    "v_shape": list(vt.shape),
+                    "dtype": str(kt.dtype).removeprefix("torch."),
+                })
+                views.extend((k_u8, v_u8))
+                total_bytes += int(k_u8.numel()) + int(v_u8.numel())
+                continue
+
+            k_shape = [k_len, *self._trailing_shapes[k_key]]
+            v_shape = [v_len, *self._trailing_shapes[v_key]]
+            dtype_str = str(self._dtypes[k_key]).removeprefix("torch.")
+            pair_views: list[Any] = []
+            for kind, key, store in (("k", k_key, self.key_cache), ("v", v_key, self.value_cache)):
+                nb = int(self._valid_bytes.get(key, 0))
+                rid = self._regions.get(key)
+                hv = self.vmm.kv_region_host_swap_view(rid) if (self.vmm is not None and rid is not None) else None
+                if hv is not None:
+                    host_ptr, valid_b = hv
+                    take = min(nb, valid_b)
+                    u8 = torch.frombuffer((ctypes.c_uint8 * take).from_address(int(host_ptr)), dtype=torch.uint8)
+                    pair_views.append(u8)
+                else:
+                    t = dict.get(store, lidx)
+                    if t is None:
+                        self.ensure_resident()
+                        t = dict.get(store, lidx)
+                    assert t is not None
+                    pair_views.append(t.detach().contiguous().view(torch.uint8).reshape(-1))
+            layers_meta.append({"k_shape": k_shape, "v_shape": v_shape, "dtype": dtype_str})
+            views.extend(pair_views)
+            total_bytes += sum(int(u.numel()) for u in pair_views)
+
+        return layers_meta, views, int(total_bytes)
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
+        self._capacity_views.clear()
+        dict.clear(self.key_cache)
+        dict.clear(self.value_cache)
         if self.vmm is not None and not self.vmm._closed:
             if self._regions:
                 self.vmm.kv_regions_free_batch(list(self._regions.values()))
             if self._session_id > 0:
                 self.vmm.kv_session_destroy(self._session_id)
         self._regions.clear()
-        self.key_cache.clear()
-        self.value_cache.clear()
+        self._region_caps.clear()
+        self._mapped_bytes.clear()
+        self._lengths.clear()
+        self._valid_bytes.clear()
 
     def __del__(self) -> None:
         self.close()
@@ -660,7 +1268,7 @@ class ExpertPartitionSpec:
 
 
 class ExpertPager:
-    """Model-agnostic TriPool-VMM super-handle pager with async Step-1 H2D prefetch & NUMA mirror."""
+    """Model-agnostic TriPool-VMM super-handle pager with parameter VA rebinding, async Step-1 H2D & NUMA mirror."""
 
     def __init__(self, spec: ExpertPartitionSpec, *, numa_node: int = 0) -> None:
         self.spec = spec
@@ -670,11 +1278,27 @@ class ExpertPager:
         self.vmm: TriPoolVmm | None = None
         self.mirror: NumaMirror | None = None
         self._owns_mirror = False
+        self._lazy_pinned_no_mirror = False
         self.expert_id = -1
         self._pacer: H2dLock | None = None
+        self._va_views: list[Any] = []
         self._hook_handles: list[Any] = []
         self._lock = threading.RLock()
         self._generation_active = False
+        self._active_pacer_release_cb: Callable[[bool], None] | None = None
+        self._active_pacer_thread: threading.Thread | None = None
+
+    def _flush_torch_cache(self) -> None:
+        if self.vmm is not None and self.vmm._allocator_ctrl is not None:
+            self.vmm._allocator_ctrl.release_torch_cache(allow_inside_pool=False)
+            return
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
     def bind(
         self,
@@ -685,44 +1309,156 @@ class ExpertPager:
         initial_alpha: float = 1.0,
         pacer: H2dLock | None = None,
     ) -> None:
-        """Bind expert layers into `TriPoolVmm` Arena 3 and load `initial_alpha` fraction."""
+        """Bind expert layers into `TriPoolVmm` Arena 3, rebinding CUDA `param.data` onto Arena-3 VAs."""
+        if pacer is not None:
+            self._pacer = pacer
+
+        # Idempotent guard: never register duplicate expert_id or duplicate hooks.
+        if self.expert_id >= 0:
+            if mirror is not None and self.mirror is None:
+                mirror.pin_cuda(simulated=vmm.is_simulated)
+                if populate_mirror:
+                    self._populate_mirror_from_params(mirror, drop_gpu_weights=False)
+                vmm.expert_set_host_mirror(self.expert_id, mirror.ptr, mirror.nbytes)
+                self.mirror = mirror
+                self._owns_mirror = False
+                self._lazy_pinned_no_mirror = False
+                if not self._generation_active:
+                    vmm.expert_set_pinned(self.expert_id, False)
+            return
+
         self.vmm = vmm
-        self._pacer = pacer
         if mirror is not None:
             self.mirror = mirror
             self._owns_mirror = False
+            self.mirror.pin_cuda(simulated=vmm.is_simulated)
         elif populate_mirror and self.total_mirror_bytes > 0:
             self.mirror = NumaMirror.create(self.total_mirror_bytes, numa_node=self.numa_node, name=f"cf_{self.spec.name}")
             self._owns_mirror = True
             self.mirror.pin_cuda(simulated=vmm.is_simulated)
 
-        if populate_mirror and self.mirror is not None:
-            self._populate_mirror_from_params()
+        lazy_d2d = self.mirror is None and (not vmm.is_simulated) and self.num_layers > 0
+        if self.mirror is not None:
+            # Populate mirror (leader) or drop original GPU parameter storage (leader + follower) BEFORE loading VMM.
+            self._populate_mirror_from_params(
+                self.mirror,
+                populate=bool(populate_mirror),
+                drop_gpu_weights=(not vmm.is_simulated),
+            )
 
         host_ptr = self.mirror.ptr if self.mirror is not None else 0
         host_bytes = self.mirror.nbytes if self.mirror is not None else 0
         self.expert_id = vmm.expert_register(self.spec.layer_strides_mib, host_ptr=host_ptr, host_bytes=host_bytes)
-        for plan in self.spec.plans:
-            vmm.expert_set_layer_used_bytes(self.expert_id, plan.layer_idx, max(4096, plan.used_bytes))
+        self._va_views.clear()
 
-        init_n = max(0, min(self.num_layers, int(round(float(initial_alpha) * self.num_layers))))
-        if init_n > 0:
-            vmm.expert_load_sync(self.expert_id, 0, init_n)
+        if lazy_d2d:
+            # Lazy 40 GB host-mirror fast path: migrate live CUDA weights D2D layer-by-layer into Arena-3 VAs.
+            import torch
+
+            for idx, plan in enumerate(self.spec.plans):
+                vmm.expert_set_layer_used_bytes(self.expert_id, plan.layer_idx, max(4096, plan.used_bytes))
+                vmm.expert_load_sync(self.expert_id, plan.layer_idx, plan.layer_idx + 1)
+                layer_u8 = vmm.expert_layer_uint8_view(self.expert_id, plan.layer_idx)
+                self._va_views.append(layer_u8)
+                commits: list[tuple[Any, Any]] = []
+                for ps in plan.params:
+                    p = ps.param_ref
+                    if p is None or not hasattr(p, "data") or not getattr(p, "is_cuda", False):
+                        continue
+                    dst_u8 = layer_u8[ps.offset : ps.offset + ps.nbytes]
+                    if ps.nbytes > 0 and int(p.numel()) > 0:
+                        dst_u8.copy_(p.detach().contiguous().reshape(-1).view(torch.uint8))
+                    commits.append((p, dst_u8.view(p.dtype).view(ps.shape)))
+                for p, new_view in commits:
+                    p.data = new_view
+                del commits
+                if (idx + 1) % 2 == 0 or (idx + 1) == len(self.spec.plans):
+                    _sync_stream(vmm.device)
+                    gc.collect()
+                    self._flush_torch_cache()
+            vmm.expert_set_pinned(self.expert_id, True)
+            self._lazy_pinned_no_mirror = True
+        else:
+            for plan in self.spec.plans:
+                vmm.expert_set_layer_used_bytes(self.expert_id, plan.layer_idx, max(4096, plan.used_bytes))
+                layer_u8 = vmm.expert_layer_uint8_view(self.expert_id, plan.layer_idx)
+                self._va_views.append(layer_u8)
+                if not vmm.is_simulated:
+                    for ps in plan.params:
+                        p = ps.param_ref
+                        if p is not None and hasattr(p, "data") and getattr(p, "is_cuda", False):
+                            p.data = layer_u8[ps.offset : ps.offset + ps.nbytes].view(p.dtype).view(ps.shape)
+            init_n = max(0, min(self.num_layers, int(round(float(initial_alpha) * self.num_layers))))
+            if init_n > 0:
+                vmm.expert_load_sync(self.expert_id, 0, init_n)
+            self._lazy_pinned_no_mirror = False
+
         self._install_pre_hooks()
 
-    def _populate_mirror_from_params(self) -> None:
-        assert self.mirror is not None
+    def materialize_host_mirror_from_vmm(self) -> NumaMirror:
+        """Materialize a host `NumaMirror` from resident Arena-3 VAs before evicting lazy-bound layers."""
+        if self.mirror is not None:
+            return self.mirror
+        if self.vmm is None or self.expert_id < 0:
+            raise RuntimeError("cannot materialize host mirror before bind()")
+        mirror = NumaMirror.create(max(4096, self.total_mirror_bytes), numa_node=self.numa_node, name=f"cf_lazy_{self.spec.name}")
+        try:
+            mirror.pin_cuda(simulated=self.vmm.is_simulated)
+            if not self.vmm.is_simulated:
+                _sync_stream(self.vmm.device)
+                layer_off = 0
+                for plan, stride_b in zip(self.spec.plans, self.spec.layer_strides_bytes):
+                    copy_b = min(int(plan.used_bytes), int(stride_b))
+                    src_va = self.vmm.expert_layer_va(self.expert_id, plan.layer_idx)
+                    if copy_b > 0 and src_va != 0:
+                        rc = int(
+                            self.vmm._lib.cf_cuda_memcpy_dtoh(
+                                int(self.vmm.device), ctypes.c_void_p(mirror.ptr + layer_off), src_va, copy_b
+                            )
+                        )
+                        check_runtime_rc(rc, "cf_cuda_memcpy_dtoh", self.vmm._lib)
+                    layer_off += int(stride_b)
+            self.vmm.expert_set_host_mirror(self.expert_id, mirror.ptr, mirror.nbytes)
+            self.mirror = mirror
+            self._owns_mirror = True
+            self._lazy_pinned_no_mirror = False
+            if not self._generation_active:
+                self.vmm.expert_set_pinned(self.expert_id, False)
+            return mirror
+        except BaseException:
+            mirror.close()
+            raise
+
+    def _populate_mirror_from_params(
+        self, mirror: NumaMirror, *, populate: bool = True, drop_gpu_weights: bool = False
+    ) -> None:
         import torch
 
         layer_off = 0
+        host_u8 = mirror.as_uint8_tensor() if populate else None
+        dropped_any = False
         for plan, stride_b in zip(self.spec.plans, self.spec.layer_strides_bytes):
             for ps in plan.params:
-                if ps.param_ref is not None and ps.nbytes > 0:
-                    raw = ps.param_ref.detach().contiguous().cpu().view(torch.uint8).numpy().tobytes()
-                    self.mirror.write(layer_off + ps.offset, raw)
-            layer_off += stride_b
+                p = ps.param_ref
+                if p is None or not hasattr(p, "detach"):
+                    continue
+                if populate and ps.nbytes > 0 and int(p.numel()) > 0:
+                    assert host_u8 is not None
+                    host_u8[layer_off + ps.offset : layer_off + ps.offset + ps.nbytes].copy_(
+                        p.detach().contiguous().cpu().view(torch.uint8).reshape(-1)
+                    )
+                if drop_gpu_weights and getattr(p, "is_cuda", False):
+                    p.data = torch.empty(0, dtype=p.dtype, device=p.device)
+                    dropped_any = True
+            layer_off += int(stride_b)
+        del host_u8
+        if dropped_any:
+            gc.collect()
+            self._flush_torch_cache()
 
     def _install_pre_hooks(self) -> None:
+        if self._hook_handles:
+            return
         for idx, mod in enumerate(self.spec.hook_modules):
             if hasattr(mod, "register_forward_pre_hook"):
                 h = mod.register_forward_pre_hook(lambda _m, _inp, li=idx: self.wait_layer(li))
@@ -738,44 +1474,127 @@ class ExpertPager:
             return
         self.vmm.expert_wait_layer(self.expert_id, layer_idx, stream_ptr=_current_stream_ptr(self.vmm.device))
 
+    def _ensure_missing_headroom(self, missing_start: int) -> None:
+        if self.vmm is None or self.expert_id < 0 or missing_start >= self.num_layers:
+            return
+        missing_bytes = sum(
+            self.spec.layer_strides_bytes[i]
+            for i in range(missing_start, self.num_layers)
+            if not self.vmm.expert_is_resident(self.expert_id, i)
+        )
+        if missing_bytes > 0:
+            self.vmm.ensure_expert_headroom(self.expert_id, missing_bytes)
+
+    def suspend_generation_for_preemption(self, *, unpin_expert: bool = False) -> None:
+        """Release any held H2D pacer cleanly before yielding to an AR preemption wave."""
+        with self._lock:
+            thr = self._active_pacer_thread
+            self._active_pacer_thread = None
+            cb = self._active_pacer_release_cb
+        if thr is not None and thr is not threading.current_thread():
+            thr.join(timeout=10.0)
+        if callable(cb):
+            cb(True)
+        with self._lock:
+            if self._active_pacer_release_cb is cb:
+                self._active_pacer_release_cb = None
+            self._generation_active = False
+        if unpin_expert and self.vmm is not None and self.expert_id >= 0 and not self._lazy_pinned_no_mirror:
+            self.vmm.expert_set_pinned(self.expert_id, False)
+
     @contextmanager
     def generation_mode(self, *, async_prefetch: bool = True) -> Iterator[float]:
-        """Pin & stream missing expert layers asynchronously during Step 1, yielding H2D stall time in ms."""
+        """Pin & stream missing expert layers asynchronously during Step 1, holding `H2dLock` until H2D completes."""
         if self.vmm is None or self.expert_id < 0:
             yield 0.0
             return
+
+        vmm = self.vmm
         t0 = time.perf_counter()
-        with self._lock:
-            self._generation_active = True
-            self.vmm.expert_set_pinned(self.expert_id, True)
-            missing_start = next(
-                (i for i in range(self.num_layers) if not self.vmm.expert_is_resident(self.expert_id, i)),
-                self.num_layers,
-            )
-            if missing_start < self.num_layers:
-                if self._pacer is not None:
-                    with self._pacer.slot(self.vmm.device):
-                        if async_prefetch:
-                            self.vmm.expert_prefetch_async(self.expert_id, missing_start, self.num_layers)
-                        else:
-                            self.vmm.expert_load_sync(self.expert_id, missing_start, self.num_layers)
-                else:
-                    if async_prefetch:
-                        self.vmm.expert_prefetch_async(self.expert_id, missing_start, self.num_layers)
-                    else:
-                        self.vmm.expert_load_sync(self.expert_id, missing_start, self.num_layers)
-        stall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        missing_start = next(
+            (i for i in range(self.num_layers) if not vmm.expert_is_resident(self.expert_id, i)),
+            self.num_layers,
+        )
+        need_h2d = missing_start < self.num_layers
+        pacer_cm = self._pacer.slot(vmm.device) if (need_h2d and self._pacer is not None) else None
+        pacer_lock = threading.Lock() if pacer_cm is not None else None
+        pacer_held = False
+        h2d_thread: threading.Thread | None = None
+
+        def _release_pacer_once(sync_stream: bool = False) -> None:
+            nonlocal pacer_held
+            if pacer_cm is None or pacer_lock is None:
+                return
+            with pacer_lock:
+                if not pacer_held:
+                    return
+                if sync_stream and not vmm.is_simulated:
+                    _sync_stream(vmm.device)
+                pacer_held = False
+                pacer_cm.__exit__(None, None, None)
+
+        if pacer_cm is not None:
+            pacer_cm.__enter__()
+            pacer_held = True
+            with self._lock:
+                self._active_pacer_release_cb = _release_pacer_once
+
+        pinned = False
         try:
+            with self._lock:
+                self._generation_active = True
+                if need_h2d:
+                    self._ensure_missing_headroom(missing_start)
+                vmm.expert_set_pinned(self.expert_id, True)
+                pinned = True
+                if need_h2d:
+                    if async_prefetch:
+                        vmm.expert_prefetch_async(self.expert_id, missing_start, self.num_layers)
+                        if pacer_cm is not None and not vmm.is_simulated:
+                            eid = int(self.expert_id)
+
+                            def _wait_and_release() -> None:
+                                try:
+                                    vmm.expert_sync_h2d(eid)
+                                except Exception:
+                                    pass
+                                finally:
+                                    _release_pacer_once(False)
+
+                            h2d_thread = threading.Thread(target=_wait_and_release, name=f"cf-h2d-rel-{eid}", daemon=True)
+                            self._active_pacer_thread = h2d_thread
+                            h2d_thread.start()
+                        elif pacer_cm is not None:
+                            # Simulated VMM completes H2D on streamer thread; sync before releasing pacer.
+                            vmm.expert_sync_h2d(self.expert_id)
+                            _release_pacer_once(False)
+                    else:
+                        vmm.expert_load_sync(self.expert_id, missing_start, self.num_layers)
+                        _release_pacer_once(False)
+            stall_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             yield stall_ms
         finally:
+            if h2d_thread is not None:
+                h2d_thread.join(timeout=10.0)
             with self._lock:
-                self.vmm.expert_sync_h2d(self.expert_id)
-                self.vmm.expert_set_pinned(self.expert_id, False)
-                self._generation_active = False
+                if self._active_pacer_thread is h2d_thread:
+                    self._active_pacer_thread = None
+                if self._active_pacer_release_cb is _release_pacer_once:
+                    self._active_pacer_release_cb = None
+            _release_pacer_once(False)
+            with self._lock:
+                try:
+                    vmm.expert_sync_h2d(self.expert_id)
+                finally:
+                    if pinned and not self._lazy_pinned_no_mirror:
+                        vmm.expert_set_pinned(self.expert_id, False)
+                    self._generation_active = False
 
     def evict_all(self) -> None:
         if self.vmm is None or self.expert_id < 0:
             return
+        if self._lazy_pinned_no_mirror and self.mirror is None:
+            self.materialize_host_mirror_from_vmm()
         _sync_stream(self.vmm.device)
         self.vmm.expert_evict_range(self.expert_id, 0, self.num_layers, stream_ptr=_current_stream_ptr(self.vmm.device))
 
@@ -786,6 +1605,7 @@ class ExpertPager:
             except Exception:
                 pass
         self._hook_handles.clear()
+        self._va_views.clear()
         if self._owns_mirror and self.mirror is not None:
             self.mirror.close()
             self.mirror = None

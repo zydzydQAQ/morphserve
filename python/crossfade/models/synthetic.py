@@ -63,8 +63,12 @@ class SyntheticBackend:
     def supports_stream_transfer(self) -> bool:
         return False
 
-    def attach_expert_mirror(self, mirror: NumaMirror | None, *, populate: bool) -> None:
-        del mirror, populate
+    def attach_expert_mirror(
+        self, mirror: NumaMirror | None, *, populate: bool, pacer: H2dLock | None = None
+    ) -> None:
+        if self.pager is not None and self.vmm is not None and self.pager.expert_id < 0:
+            if self.vmm.stats().pool_total_bytes >= self.pager.total_mirror_bytes:
+                self.pager.bind(self.vmm, mirror=mirror, populate_mirror=populate, initial_alpha=self._alpha, pacer=pacer)
 
     def bind_runtime(
         self,
@@ -73,6 +77,7 @@ class SyntheticBackend:
         budget: HbmBudgetManager,
         preempt: PreemptionController,
         pacer: H2dLock | None,
+        defer_expert_bind: bool = False,
     ) -> None:
         self.vmm = vmm
         self.budget = budget
@@ -82,9 +87,9 @@ class SyntheticBackend:
             plans = [LayerPackPlan(l, 4096, [], stride_bytes=stride_b) for l in range(self._num_layers)]
             spec = ExpertPartitionSpec(name=f"syn_r{self.rank}", plans=plans, layer_stride_bytes=stride_b)
             self.pager = ExpertPager(spec, numa_node=self.numa_node)
-            if vmm.stats().pool_total_bytes >= self._num_layers * stride_b:
+            budget.pager = self.pager
+            if (not defer_expert_bind) and vmm.stats().pool_total_bytes >= self._num_layers * stride_b:
                 self.pager.bind(vmm, populate_mirror=False, initial_alpha=self._alpha, pacer=pacer)
-                budget.pager = self.pager
 
     def warmup(self) -> None:
         return None

@@ -149,8 +149,10 @@ class BagelBackend:
         self.vmm: TriPoolVmm | None = None
         self.budget: HbmBudgetManager | None = None
         self.preempt: PreemptionController | None = None
+        self._pacer: H2dLock | None = None
         self._lock = threading.RLock()
         self._sessions: dict[str, _BagelSessionState] = {}
+        self._stream_direct_pins: set[str] = set()
         self._layer_hooks: list[Any] = []
 
         if config.vmm.use_cow_cfg:
@@ -179,10 +181,18 @@ class BagelBackend:
     def supports_stream_transfer(self) -> bool:
         return self.vmm is not None and not self.vmm.is_simulated
 
-    def attach_expert_mirror(self, mirror: NumaMirror | None, *, populate: bool) -> None:
-        if self.vmm is not None:
+    def attach_expert_mirror(
+        self, mirror: NumaMirror | None, *, populate: bool, pacer: H2dLock | None = None
+    ) -> None:
+        if self.vmm is not None and self.config.vmm.use_expert_pager:
             init_alpha = self.config.initial_alphas_map.get(self.rank, 1.0)
-            self.pager.bind(self.vmm, mirror=mirror, populate_mirror=populate, initial_alpha=init_alpha)
+            self.pager.bind(
+                self.vmm,
+                mirror=mirror,
+                populate_mirror=populate,
+                initial_alpha=init_alpha,
+                pacer=pacer if pacer is not None else self._pacer,
+            )
 
     def bind_runtime(
         self,
@@ -191,12 +201,14 @@ class BagelBackend:
         budget: HbmBudgetManager,
         preempt: PreemptionController,
         pacer: H2dLock | None,
+        defer_expert_bind: bool = False,
     ) -> None:
         self.vmm = vmm
         self.budget = budget
         self.preempt = preempt
+        self._pacer = pacer
         budget.pager = self.pager
-        if vmm is not None and self.config.vmm.use_expert_pager and self.pager.expert_id < 0:
+        if (not defer_expert_bind) and vmm is not None and self.config.vmm.use_expert_pager and self.pager.expert_id < 0:
             init_alpha = self.config.initial_alphas_map.get(self.rank, 1.0)
             self.pager.bind(vmm, populate_mirror=False, initial_alpha=init_alpha, pacer=pacer)
 
@@ -371,6 +383,94 @@ class BagelBackend:
     def unpack_context(self, new_ctx_id: str, raw: bytes, meta: dict[str, Any]) -> None:
         sess = self._get_session(new_ctx_id)
         sess.kv_lens, sess.ropes = unpack_bagel_kv_context(raw, meta, sess.cache, device=self._device())
+
+    def prepare_stream_send(self, ctx_id: str, *, include_cfg_dup: bool = False) -> tuple[dict[str, Any], list[Any]]:
+        """Pin `ctx_id` (without forcing H2D swap-in if host-swapped) and export zero-copy chunk views."""
+        del include_cfg_dup
+        sess = self._get_session(ctx_id)
+        was_swapped = bool(sess.cache.is_swapped)
+        if self.budget is not None:
+            self.budget.pin_acquire(ctx_id, direct_swapped=was_swapped)
+            if was_swapped:
+                with self._lock:
+                    self._stream_direct_pins.add(ctx_id)
+        else:
+            sess.cache.pin_without_swap_in(True)
+        layers_meta, views, total_bytes = sess.cache.collect_stream_layer_views()
+        meta = {
+            "total_bytes": int(total_bytes),
+            "logical_bytes": int(total_bytes),
+            "num_layers": sess.cache.num_layers,
+            "kv_lens": list(sess.kv_lens),
+            "ropes": list(sess.ropes),
+            "layers": layers_meta,
+        }
+        return meta, views
+
+    def finish_stream_send(self, ctx_id: str, *, release_ctx: bool = False) -> None:
+        with self._lock:
+            was_direct = ctx_id in self._stream_direct_pins
+            self._stream_direct_pins.discard(ctx_id)
+        if self.budget is not None:
+            self.budget.pin_release(ctx_id, direct_swapped=was_direct)
+        else:
+            with self._lock:
+                sess = self._sessions.get(ctx_id)
+            if sess is not None:
+                sess.cache.set_pinned(False)
+        if release_ctx:
+            self.release_context(ctx_id)
+            if self.budget is not None:
+                self.budget.unregister_cache(ctx_id)
+
+    def prepare_stream_recv(self, new_ctx_id: str, meta: dict[str, Any]) -> tuple[_BagelSessionState, list[Any]]:
+        """Pre-allocate destination Arena-1 VA views for direct chunked NCCL receive."""
+        del new_ctx_id
+        import torch
+
+        num_layers = int(meta.get("num_layers", self.num_dit_layers()))
+        cache = VmmKvCache(num_layers, vmm=self.vmm)
+        views: list[Any] = []
+        try:
+            for lidx, entry in enumerate(meta.get("layers") or ()):
+                if entry is None:
+                    continue
+                dt = getattr(torch, str(entry["dtype"]))
+                k_t = cache.prealloc_layer_tensor("k", lidx, entry["k_shape"], dt)
+                v_t = cache.prealloc_layer_tensor("v", lidx, entry["v_shape"], dt)
+                views.append(k_t.view(torch.uint8).reshape(-1))
+                views.append(v_t.view(torch.uint8).reshape(-1))
+        except BaseException:
+            cache.close()
+            raise
+        partial = _BagelSessionState(
+            cache=cache,
+            kv_lens=list(meta.get("kv_lens") or [0]),
+            ropes=list(meta.get("ropes") or [0]),
+        )
+        return partial, views
+
+    def commit_stream_recv(self, new_ctx_id: str, partial: _BagelSessionState, meta: dict[str, Any]) -> int:
+        with self._lock:
+            old = self._sessions.pop(new_ctx_id, None)
+            self._sessions[new_ctx_id] = partial
+        if old is not None:
+            old.cache.close()
+        if self.budget is not None:
+            self.budget.register_cache(new_ctx_id, partial.cache)
+        return int(meta.get("logical_bytes", partial.cache.logical_bytes()))
+
+    def abort_stream_recv(self, new_ctx_id: str, partial: _BagelSessionState) -> None:
+        del new_ctx_id
+        partial.cache.close()
+
+    def ensure_ctx_resident(self, ctx_id: str) -> int:
+        with self._lock:
+            sess = self._sessions.get(ctx_id)
+        if sess is None:
+            return 0
+        sess.cache.ensure_resident()
+        return int(sess.cache.logical_bytes())
 
     def mark_thinking(self, ctx_id: str) -> None:
         with self._lock:

@@ -29,12 +29,16 @@ class ArDecodeTask:
     ctx_id: str
     max_tokens: int
     tpot_slo_ms: float
-    step_fn: Callable[[], tuple[int, bool]]  # returns (token_id, finished)
+    step_fn: Callable[[], tuple[int, bool]] | None = None  # returns (token_id, finished)
     rollback_fn: Callable[[], None] | None = None
+    prepare_fn: Callable[[], dict[str, Any]] | None = None
+    finalize_fn: Callable[[list[int]], dict[str, Any]] | None = None
     arrival_s: float = field(default_factory=time.perf_counter)
     last_step_s: float = 0.0
     generated_tokens: list[int] = field(default_factory=list)
     token_timestamps_s: list[float] = field(default_factory=list)
+    final_result: dict[str, Any] = field(default_factory=dict)
+    prepared: bool = False
     finished: bool = False
     error: str = ""
     done_event: threading.Event = field(default_factory=threading.Event)
@@ -188,9 +192,18 @@ class PreemptionController:
         steps_done = 0
         completed: list[ArDecodeTask] = []
 
-        # Guard 3: strictly 1 decode step per task per yield slice.
+        # Guard 3: strictly 1 decode step per task per yield slice (all GPU work runs on main thread).
         for task in due_tasks:
             try:
+                if not task.prepared and task.prepare_fn is not None:
+                    it = task.prepare_fn()
+                    task.step_fn = it["step_fn"]
+                    if task.rollback_fn is None:
+                        task.rollback_fn = it.get("rollback_fn")
+                    if task.finalize_fn is None:
+                        task.finalize_fn = it.get("finalize_fn")
+                    task.prepared = True
+                assert task.step_fn is not None
                 tok_id, is_done = task.step_fn()
                 ts = time.perf_counter()
                 task.generated_tokens.append(int(tok_id))
@@ -198,6 +211,8 @@ class PreemptionController:
                 task.last_step_s = ts
                 steps_done += 1
                 if is_done or len(task.generated_tokens) >= task.max_tokens:
+                    if task.finalize_fn is not None:
+                        task.final_result = dict(task.finalize_fn(task.generated_tokens))
                     task.finished = True
                     completed.append(task)
             except Exception as exc:

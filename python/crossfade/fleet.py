@@ -127,6 +127,7 @@ def _default_worker_factory(
     device_index: int = 0,
     numa_node: int = 0,
     pacer: Any = None,
+    defer_expert_bind: bool = False,
 ) -> Any:
     """Instantiate `ModelWorker` wrapping the requested `ModelBackend`."""
     from .models import build_model_backend
@@ -147,6 +148,7 @@ def _default_worker_factory(
         transport=transport,
         ack_sink=ack_sink,
         pacer=pacer,
+        defer_expert_bind=defer_expert_bind,
     )
 
 
@@ -263,6 +265,7 @@ def _run_mp_worker(
     bench_root_str: str,
     cmd_q: Any,
     ack_q: Any,
+    h2d_lock_dir: str = "",
 ) -> None:
     """Persistent GPU worker process managed by `LocalMpFleet` / `LocalNodeHost`."""
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -285,7 +288,8 @@ def _run_mp_worker(
 
     from .runtime.vmm import H2dLock, NumaMirror, PeerTransport
 
-    pacer = H2dLock(topo, max_concurrent_per_half=1) if cfg.use_h2d_pacer else None
+    eff_lock_dir = h2d_lock_dir or str(Path(os.environ.get("KAIROS_TRANSFER_DIR", "/tmp")) / "crossfade_h2d_locks")
+    pacer = H2dLock(topo, max_concurrent_per_half=1, lock_dir=eff_lock_dir, cross_process=True) if cfg.use_h2d_pacer else None
     mirror: NumaMirror | None = None
     transport: PeerTransport | None = None
     worker: Any = None
@@ -293,6 +297,7 @@ def _run_mp_worker(
     inbox_thread: threading.Thread | None = None
 
     try:
+        defer_bind = bool(cfg.vmm.use_vmm and cfg.vmm.use_expert_pager)
         worker = _default_worker_factory(
             rank,
             cfg,
@@ -303,11 +308,14 @@ def _run_mp_worker(
             device_index=local_dev,
             numa_node=numa_node,
             pacer=pacer,
+            defer_expert_bind=defer_bind,
         )
 
         lazy_mirror = should_use_lazy_host_mirror(cfg)
-        if cfg.vmm.use_expert_pager and not lazy_mirror and worker.total_mirror_bytes > 0:
-            if cfg.vmm.use_shared_numa_mirror and len(grp_gpus) >= 2:
+        if defer_bind and worker.total_mirror_bytes > 0:
+            if lazy_mirror:
+                worker.attach_expert_mirror(None, populate=False)
+            elif cfg.vmm.use_shared_numa_mirror and len(grp_gpus) >= 2:
                 is_leader = rank == grp_gpus[0]
                 if is_leader:
                     mirror = NumaMirror.create(
@@ -457,6 +465,10 @@ class LocalNodeHost:
         parent_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "")
         cfg_dict = self.config.to_dict()
         topo_dict = self.topology.to_dict()
+        h2d_lock_dir = str(
+            Path(os.environ.get("KAIROS_TRANSFER_DIR", "/tmp"))
+            / f"cf_h2d_locks_{os.getpid()}_n{self.node_rank}"
+        )
 
         for slot, r in enumerate(self.global_ranks):
             cq = ctx.Queue()
@@ -467,7 +479,7 @@ class LocalNodeHost:
                     os.environ["CUDA_VISIBLE_DEVICES"] = _resolve_cuda_device(parent_vis, slot)
                 proc = ctx.Process(
                     target=_run_mp_worker,
-                    args=(r, cfg_dict, topo_dict, str(self.model_dir), str(self.bench_root), cq, self._ack_q),
+                    args=(r, cfg_dict, topo_dict, str(self.model_dir), str(self.bench_root), cq, self._ack_q, h2d_lock_dir),
                     name=f"cf-gpu-r{r}",
                 )
                 proc.start()

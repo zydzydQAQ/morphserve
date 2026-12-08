@@ -204,6 +204,7 @@ class InternVLUBackend:
         self.vmm: TriPoolVmm | None = None
         self.budget: HbmBudgetManager | None = None
         self.preempt: PreemptionController | None = None
+        self._pacer: H2dLock | None = None
         self._lock = threading.RLock()
         self._sessions: dict[str, _InternVLUSession] = {}
         self._hooks: list[Any] = []
@@ -236,10 +237,18 @@ class InternVLUBackend:
     def supports_stream_transfer(self) -> bool:
         return False  # Compact ~0.44 MiB bridge uses single-shot NCCL.
 
-    def attach_expert_mirror(self, mirror: NumaMirror | None, *, populate: bool) -> None:
-        if self.vmm is not None:
+    def attach_expert_mirror(
+        self, mirror: NumaMirror | None, *, populate: bool, pacer: H2dLock | None = None
+    ) -> None:
+        if self.vmm is not None and self.config.vmm.use_expert_pager:
             init_alpha = self.config.initial_alphas_map.get(self.rank, 1.0)
-            self.pager.bind(self.vmm, mirror=mirror, populate_mirror=populate, initial_alpha=init_alpha)
+            self.pager.bind(
+                self.vmm,
+                mirror=mirror,
+                populate_mirror=populate,
+                initial_alpha=init_alpha,
+                pacer=pacer if pacer is not None else self._pacer,
+            )
 
     def bind_runtime(
         self,
@@ -248,12 +257,14 @@ class InternVLUBackend:
         budget: HbmBudgetManager,
         preempt: PreemptionController,
         pacer: H2dLock | None,
+        defer_expert_bind: bool = False,
     ) -> None:
         self.vmm = vmm
         self.budget = budget
         self.preempt = preempt
+        self._pacer = pacer
         budget.pager = self.pager
-        if vmm is not None and self.config.vmm.use_expert_pager and self.pager.expert_id < 0:
+        if (not defer_expert_bind) and vmm is not None and self.config.vmm.use_expert_pager and self.pager.expert_id < 0:
             init_alpha = self.config.initial_alphas_map.get(self.rank, 1.0)
             self.pager.bind(vmm, populate_mirror=False, initial_alpha=init_alpha, pacer=pacer)
 

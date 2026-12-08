@@ -66,6 +66,22 @@ _Avoid_: model plugin, model wrapper
 A zero-copy lease over flat device or host tensor views unifying packed and chunked-stream cross-GPU state transfer.
 _Avoid_: transfer buffer, wire packet
 
+**PreemptionController**:
+The deep per-GPU worker module owning adaptive $k$-layer and sub-layer EDF preemption scheduling, 3-zone AR burst budgeting, and DiT-SLO slack tracking behind a narrow `ArTurnAdmitter` seam.
+_Avoid_: preemption manager, scheduler wrapper
+
+**ArTurnAdmitter**:
+An adapter sitting at the `PreemptionController` seam that polls, classifies, resource-gates, admits, completes, and aborts preempting AR turns without mutating caller command payloads.
+_Avoid_: admission callback, arrival hook
+
+**HbmBudgetCoordinator**:
+The deep Layer-4 `vmm/` module that arbitrates physical GPU memory across `TriPool-VMM`, PyTorch caching allocators, and external `vLLM-Omni` allocators while enforcing XFER-pin-safe headroom reclamation and Scoped-VAE gating.
+_Avoid_: memory manager, allocator service
+
+**CrossfadeAsyncOmni**:
+The `vLLM-Omni`-compatible asynchronous serving facade translating multi-stage sampling parameters and deploy configs onto `CrossfadeServingEngine`.
+_Avoid_: omni client, serving wrapper
+
 **RunWindowOptions**:
 An immutable evaluation-window configuration specifying warmup, steady, cooldown, think-time, and SLO-scaling parameters for offline benchmark sweeps without mutating runtime policy state.
 _Avoid_: suite flags, sweep config

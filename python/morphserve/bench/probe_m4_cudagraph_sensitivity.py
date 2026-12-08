@@ -896,7 +896,7 @@ def _run_check_d_cfg_branch_for_resolution(
     import torch
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
     from morphserve.bench.harness import bagel_prepare_text_ctx
-    from morphserve.worker.cg_cfg_branch_preempt import (
+    from morphserve.bench.cg_preempt_probe_driver import (
         CgPreemptionDriver,
         QuantumBoundaryInfo,
         evaluate_cfg_branch_feasibility_matrix,
@@ -2062,7 +2062,7 @@ def run_synthetic_m4_cudagraph_probe(
     }
 
     if enable_cfg_branch_preempt or cfg_branch_only:
-        from morphserve.worker.cg_cfg_branch_preempt import evaluate_cfg_branch_feasibility_matrix
+        from morphserve.bench.cg_preempt_probe_driver import evaluate_cfg_branch_feasibility_matrix
 
         d_2x = 2.0 * t0_cg_b1
         check_d: dict[str, Any] = {}

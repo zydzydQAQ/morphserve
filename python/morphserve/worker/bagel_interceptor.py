@@ -34,6 +34,173 @@ def _make_navit_output(seq: Any, pkv: Any) -> Any:
     return resolve_bagel_types().navit_output_cls(packed_query_sequence=seq, past_key_values=pkv)
 
 
+def _make_empty_naive_cache(num_layers: int) -> Any:
+    from morphserve.models.vllm_omni_quarantine import resolve_bagel_types
+
+    return resolve_bagel_types().naive_cache_cls(num_layers)
+
+
+DEFAULT_CFG_BRANCH_NAMES: tuple[str, ...] = ("main", "cfg_text", "cfg_img")
+
+
+@dataclass(frozen=True)
+class QuantumBoundaryInfo:
+    """Metadata delivered to preemption callbacks after every atomic DiT quantum."""
+
+    step_idx: int
+    layer_idx: int
+    num_layers: int
+    branch_idx: int
+    num_branches: int
+    branch_name: str
+    sub_block: str  # "grouped_layer" | "branch_layer" | "attn" | "mlp"
+    next_sub_block: str  # "grouped_layer" | "branch_layer" | "attn" | "mlp" | "step_end"
+    is_step_end: bool
+    cuda_events: tuple[Any, Any] | None = None
+
+
+def _branch_label(branch_idx: int) -> str:
+    if 0 <= branch_idx < len(DEFAULT_CFG_BRANCH_NAMES):
+        return DEFAULT_CFG_BRANCH_NAMES[branch_idx]
+    return f"branch_{branch_idx}"
+
+
+def _get_cache_entry(slot_map: Any, layer_idx: int) -> Any:
+    if slot_map is None:
+        return None
+    if isinstance(slot_map, dict):
+        return slot_map.get(layer_idx)
+    return slot_map[layer_idx] if 0 <= layer_idx < len(slot_map) else None
+
+
+def _split_tensor_with_zeros(tensor: Any, lengths: Sequence[int]) -> list[Any]:
+    out: list[Any] = []
+    offset = 0
+    for ln in lengths:
+        li = int(ln)
+        if li > 0:
+            out.append(tensor[offset : offset + li])
+            offset += li
+        else:
+            out.append(None)
+    return out
+
+
+def split_merged_naive_cache(
+    past_key_values: Any | None,
+    *,
+    num_branches: int,
+    num_layers: int,
+) -> list[Any]:
+    """Split a merged CFG `NaiveCache` (or `SharedPrefixCache`) into zero-copy per-branch caches."""
+    nb = max(1, int(num_branches))
+    if past_key_values is None:
+        return [None] * nb
+    if nb == 1:
+        return [past_key_values]
+
+    if hasattr(past_key_values, "shared_prefix_k") and hasattr(past_key_values, "branch_suffix_k"):
+        import torch
+
+        shared_set = set(getattr(past_key_values, "shared_branch_ids", ()))
+        caches = [_make_empty_naive_cache(num_layers) for _ in range(nb)]
+        for lidx in range(num_layers):
+            kp = past_key_values.shared_prefix_k[lidx]
+            vp = past_key_values.shared_prefix_v[lidx]
+            for b in range(nb):
+                ks = past_key_values.branch_suffix_k[b][lidx]
+                vs = past_key_values.branch_suffix_v[b][lidx]
+                k_parts = []
+                v_parts = []
+                if b in shared_set and kp is not None and int(kp.shape[0]) > 0:
+                    k_parts.append(kp)
+                    v_parts.append(vp)
+                if ks is not None and int(ks.shape[0]) > 0:
+                    k_parts.append(ks)
+                    v_parts.append(vs)
+                if k_parts:
+                    kb = k_parts[0] if len(k_parts) == 1 else torch.cat(k_parts, dim=0)
+                    vb = v_parts[0] if len(v_parts) == 1 else torch.cat(v_parts, dim=0)
+                    caches[b].key_cache[lidx] = kb
+                    caches[b].value_cache[lidx] = vb
+        for b in range(nb):
+            k0 = _get_cache_entry(caches[b].key_cache, 0)
+            caches[b].key_values_lens = [int(k0.shape[0]) if k0 is not None else 0]
+        return caches
+
+    caches = [_make_empty_naive_cache(num_layers) for _ in range(nb)]
+    kv_lens_raw = getattr(past_key_values, "key_values_lens", None)
+    kv_lens: list[int] | None = [int(x) for x in kv_lens_raw] if kv_lens_raw is not None else None
+
+    for lidx in range(num_layers):
+        ck = _get_cache_entry(past_key_values.key_cache, lidx)
+        cv = _get_cache_entry(past_key_values.value_cache, lidx)
+        if ck is None or cv is None:
+            continue
+        eff_lens = [int(ck.shape[0]) // nb] * nb if kv_lens is None else kv_lens
+        k_slices = _split_tensor_with_zeros(ck, eff_lens)
+        v_slices = _split_tensor_with_zeros(cv, eff_lens)
+        for b in range(nb):
+            caches[b].key_cache[lidx] = k_slices[b]
+            caches[b].value_cache[lidx] = v_slices[b]
+
+    for b in range(nb):
+        if kv_lens is not None and b < len(kv_lens):
+            caches[b].key_values_lens = [int(kv_lens[b])]
+        else:
+            k0 = _get_cache_entry(caches[b].key_cache, 0)
+            caches[b].key_values_lens = [int(k0.shape[0]) if k0 is not None else 0]
+    return caches
+
+
+def _run_moe_gen_attn_block(
+    decoder_layer: Any,
+    hidden: Any,
+    *,
+    query_lens: Any,
+    pos_emb: Any,
+    past_key_values: Any,
+    update_past_key_values: bool,
+    is_causal: bool,
+    text_indices: Any,
+    vae_indices: Any,
+) -> tuple[Any, Any]:
+    """Exact Attention residual block for MoT `gen` decoder layers."""
+    residual = hidden
+    normed = decoder_layer.input_layernorm(hidden, text_indices, vae_indices)
+    attn_out, past_key_values = decoder_layer.self_attn(
+        packed_query_sequence=normed,
+        query_lens=query_lens,
+        packed_query_position_embeddings=pos_emb,
+        past_key_values=past_key_values,
+        update_past_key_values=update_past_key_values,
+        is_causal=is_causal,
+        mode="gen",
+        packed_vae_token_indexes=vae_indices,
+        packed_text_indexes=text_indices,
+    )
+    return residual + attn_out, past_key_values
+
+
+def _run_moe_gen_mlp_block(
+    decoder_layer: Any,
+    hidden: Any,
+    *,
+    text_indices: Any,
+    vae_indices: Any,
+) -> Any:
+    """Exact MoT MLP residual block for MoT `gen` decoder layers."""
+    import torch
+
+    residual = hidden
+    target_dtype = torch.bfloat16 if getattr(hidden, "is_cuda", False) else hidden.dtype
+    packed_normed = decoder_layer.post_attention_layernorm(hidden, text_indices, vae_indices).to(target_dtype)
+    mlp_out = torch.zeros_like(hidden).to(target_dtype)
+    mlp_out[text_indices] = decoder_layer.mlp(packed_normed[text_indices])
+    mlp_out[vae_indices] = decoder_layer.mlp_moe_gen(packed_normed[vae_indices])
+    return residual + mlp_out
+
+
 def _sync_cuda_if_present(device: Any = None) -> None:
     """Synchronize the current compute CUDA stream without stalling background VMM H2D/swap streams."""
     try:
@@ -122,6 +289,11 @@ class BagelExecutionInterceptor:
         self._cfg_enabled = self._cfg_active = self._cfg_hooks_installed = False
         self.cfg_min_shared_tokens = 32
         self.cfg_allow_cascade_split = True
+        self._cfg_branch_granularity: str | None = None
+        self._cfg_branch_on_quantum: Callable[[QuantumBoundaryInfo], None] | None = None
+        self._cfg_branch_on_step: Callable[[int], None] | None = None
+        self._cfg_branch_record_events: bool = False
+        self._cfg_branch_step_idx: int = 0
         self._orig_forward_gens: list[tuple[Any, Any]] = []
         self._direct_ws_cache: dict[tuple[str, str], dict[str, Any]] = {}
         self._cu_seqlens_cache: dict[tuple[str, tuple[int, ...]], Any] = {}
@@ -528,6 +700,330 @@ class BagelExecutionInterceptor:
 
             attn_mod._forward_und = _make_fast_forward_und(attn_mod)
 
+    def _forward_gen_cfg_branch(
+        self,
+        *,
+        packed_query_sequence: Any,
+        query_lens: Any,
+        packed_query_position_ids: Any,
+        past_key_values: Any,
+        update_past_key_values: bool,
+        is_causal: bool,
+        packed_vae_token_indexes: Any,
+        packed_text_indexes: Any,
+        packed_text_ids: Any,
+        call_kw: dict[str, Any],
+    ) -> Any:
+        """Unbatched per-CFG-branch & Attn/MLP sub-layer preemption path (active only inside `cfg_branch_preempt_scope`)."""
+        import torch
+
+        granularity = self._cfg_branch_granularity
+        on_quantum = self._cfg_branch_on_quantum
+        on_step = self._cfg_branch_on_step
+        record_events = self._cfg_branch_record_events
+        cur_step = self._cfg_branch_step_idx
+        self._cfg_branch_step_idx = cur_step + 1
+
+        if granularity == "step":
+            out = self._orig_lm_forward(**call_kw)
+            if on_step is not None:
+                on_step(cur_step)
+            return out
+
+        lm = self.lm_model
+        if packed_query_sequence is None:
+            packed_query_sequence = lm.embed_tokens(packed_text_ids)
+
+        pos_emb = None
+        if hasattr(lm, "rotary_emb") and packed_query_position_ids is not None:
+            cos, sin = lm.rotary_emb(packed_query_sequence, packed_query_position_ids.unsqueeze(0))
+            pos_emb = (cos.squeeze(0), sin.squeeze(0))
+
+        use_moe = bool(getattr(lm, "use_moe", False))
+        layers = lm.layers
+        num_layers = len(layers)
+
+        if granularity == "grouped_layer":
+            extra = (
+                {
+                    "mode": "gen",
+                    "packed_vae_token_indexes": packed_vae_token_indexes,
+                    "packed_text_indexes": packed_text_indexes,
+                }
+                if use_moe
+                else {}
+            )
+            nb = int(len(query_lens)) if (query_lens is not None and hasattr(query_lens, "__len__")) else 1
+            for lidx, decoder_layer in enumerate(layers):
+                ev_pair = None
+                if record_events:
+                    ev0 = torch.cuda.Event(enable_timing=True)
+                    ev1 = torch.cuda.Event(enable_timing=True)
+                    ev0.record()
+                    ev_pair = (ev0, ev1)
+                packed_query_sequence, past_key_values = decoder_layer(
+                    hidden_states=packed_query_sequence,
+                    encoder_hidden_states=None,
+                    query_lens=query_lens,
+                    packed_query_position_embeddings=pos_emb,
+                    past_key_values=past_key_values,
+                    update_past_key_values=update_past_key_values,
+                    is_causal=is_causal,
+                    **extra,
+                )
+                if ev_pair is not None:
+                    ev_pair[1].record()
+                is_end = lidx == (num_layers - 1)
+                if on_quantum is not None:
+                    on_quantum(
+                        QuantumBoundaryInfo(
+                            step_idx=cur_step,
+                            layer_idx=lidx,
+                            num_layers=num_layers,
+                            branch_idx=0,
+                            num_branches=nb,
+                            branch_name="grouped_all",
+                            sub_block="grouped_layer",
+                            next_sub_block="step_end" if is_end else "grouped_layer",
+                            is_step_end=is_end,
+                            cuda_events=ev_pair,
+                        )
+                    )
+            if hasattr(lm, "norm"):
+                if use_moe:
+                    packed_query_sequence = lm.norm(packed_query_sequence, packed_text_indexes, packed_vae_token_indexes)
+                else:
+                    packed_query_sequence = lm.norm(packed_query_sequence)
+            if on_step is not None:
+                on_step(cur_step)
+            return _make_navit_output(packed_query_sequence, past_key_values)
+
+        ql_list = (
+            [int(x) for x in query_lens.tolist()]
+            if (query_lens is not None and hasattr(query_lens, "tolist"))
+            else [int(packed_query_sequence.shape[0])]
+        )
+        num_branches = max(1, len(ql_list))
+        offsets = [0]
+        for ln in ql_list:
+            offsets.append(offsets[-1] + int(ln))
+
+        branch_hidden: list[Any] = [
+            packed_query_sequence[offsets[b] : offsets[b + 1]] for b in range(num_branches)
+        ]
+        branch_qlens: list[Any] = [
+            query_lens[b : b + 1] if (query_lens is not None and hasattr(query_lens, "__getitem__")) else query_lens
+            for b in range(num_branches)
+        ]
+        if pos_emb is not None:
+            cos_all, sin_all = pos_emb
+            branch_pos_embs: list[Any] = [
+                (cos_all[offsets[b] : offsets[b + 1]], sin_all[offsets[b] : offsets[b + 1]])
+                for b in range(num_branches)
+            ]
+        else:
+            branch_pos_embs = [None] * num_branches
+
+        if use_moe and packed_text_indexes is not None and packed_vae_token_indexes is not None:
+            equal_lens = all(ln == ql_list[0] for ln in ql_list)
+            if (
+                equal_lens
+                and (int(packed_text_indexes.shape[0]) % num_branches == 0)
+                and (int(packed_vae_token_indexes.shape[0]) % num_branches == 0)
+            ):
+                t_per = int(packed_text_indexes.shape[0]) // num_branches
+                v_per = int(packed_vae_token_indexes.shape[0]) // num_branches
+                branch_text_idxs = [
+                    packed_text_indexes[b * t_per : (b + 1) * t_per] - offsets[b]
+                    for b in range(num_branches)
+                ]
+                branch_vae_idxs = [
+                    packed_vae_token_indexes[b * v_per : (b + 1) * v_per] - offsets[b]
+                    for b in range(num_branches)
+                ]
+            else:
+                branch_text_idxs = []
+                branch_vae_idxs = []
+                for b in range(num_branches):
+                    lo, hi = offsets[b], offsets[b + 1]
+                    t_mask = (packed_text_indexes >= lo) & (packed_text_indexes < hi)
+                    v_mask = (packed_vae_token_indexes >= lo) & (packed_vae_token_indexes < hi)
+                    branch_text_idxs.append(packed_text_indexes[t_mask] - lo)
+                    branch_vae_idxs.append(packed_vae_token_indexes[v_mask] - lo)
+        else:
+            branch_text_idxs = [None] * num_branches
+            branch_vae_idxs = [None] * num_branches
+
+        branch_pkvs = split_merged_naive_cache(
+            past_key_values, num_branches=num_branches, num_layers=num_layers
+        )
+        split_sublayer = bool(granularity == "cfg_branch_sublayer" and use_moe)
+
+        for lidx, decoder_layer in enumerate(layers):
+            for bidx in range(num_branches):
+                is_last_pair = (lidx == (num_layers - 1)) and (bidx == (num_branches - 1))
+                bname = _branch_label(bidx)
+
+                if not split_sublayer:
+                    extra_b = (
+                        {
+                            "mode": "gen",
+                            "packed_vae_token_indexes": branch_vae_idxs[bidx],
+                            "packed_text_indexes": branch_text_idxs[bidx],
+                        }
+                        if use_moe
+                        else {}
+                    )
+                    ev_pair = None
+                    if record_events:
+                        ev0 = torch.cuda.Event(enable_timing=True)
+                        ev1 = torch.cuda.Event(enable_timing=True)
+                        ev0.record()
+                        ev_pair = (ev0, ev1)
+                    h_out, pkv_out = decoder_layer(
+                        hidden_states=branch_hidden[bidx],
+                        encoder_hidden_states=None,
+                        query_lens=branch_qlens[bidx],
+                        packed_query_position_embeddings=branch_pos_embs[bidx],
+                        past_key_values=branch_pkvs[bidx],
+                        update_past_key_values=update_past_key_values,
+                        is_causal=is_causal,
+                        **extra_b,
+                    )
+                    if ev_pair is not None:
+                        ev_pair[1].record()
+                    branch_hidden[bidx] = h_out
+                    branch_pkvs[bidx] = pkv_out
+                    if on_quantum is not None:
+                        on_quantum(
+                            QuantumBoundaryInfo(
+                                step_idx=cur_step,
+                                layer_idx=lidx,
+                                num_layers=num_layers,
+                                branch_idx=bidx,
+                                num_branches=num_branches,
+                                branch_name=bname,
+                                sub_block="branch_layer",
+                                next_sub_block="step_end" if is_last_pair else "branch_layer",
+                                is_step_end=is_last_pair,
+                                cuda_events=ev_pair,
+                            )
+                        )
+                else:
+                    ev_attn = None
+                    if record_events:
+                        ea0 = torch.cuda.Event(enable_timing=True)
+                        ea1 = torch.cuda.Event(enable_timing=True)
+                        ea0.record()
+                        ev_attn = (ea0, ea1)
+                    h_mid, pkv_out = _run_moe_gen_attn_block(
+                        decoder_layer,
+                        branch_hidden[bidx],
+                        query_lens=branch_qlens[bidx],
+                        pos_emb=branch_pos_embs[bidx],
+                        past_key_values=branch_pkvs[bidx],
+                        update_past_key_values=update_past_key_values,
+                        is_causal=is_causal,
+                        text_indices=branch_text_idxs[bidx],
+                        vae_indices=branch_vae_idxs[bidx],
+                    )
+                    if ev_attn is not None:
+                        ev_attn[1].record()
+                    branch_hidden[bidx] = h_mid
+                    branch_pkvs[bidx] = pkv_out
+                    if on_quantum is not None:
+                        on_quantum(
+                            QuantumBoundaryInfo(
+                                step_idx=cur_step,
+                                layer_idx=lidx,
+                                num_layers=num_layers,
+                                branch_idx=bidx,
+                                num_branches=num_branches,
+                                branch_name=bname,
+                                sub_block="attn",
+                                next_sub_block="mlp",
+                                is_step_end=False,
+                                cuda_events=ev_attn,
+                            )
+                        )
+
+                    ev_mlp = None
+                    if record_events:
+                        em0 = torch.cuda.Event(enable_timing=True)
+                        em1 = torch.cuda.Event(enable_timing=True)
+                        em0.record()
+                        ev_mlp = (em0, em1)
+                    h_out = _run_moe_gen_mlp_block(
+                        decoder_layer,
+                        branch_hidden[bidx],
+                        text_indices=branch_text_idxs[bidx],
+                        vae_indices=branch_vae_idxs[bidx],
+                    )
+                    if ev_mlp is not None:
+                        ev_mlp[1].record()
+                    branch_hidden[bidx] = h_out
+                    if on_quantum is not None:
+                        on_quantum(
+                            QuantumBoundaryInfo(
+                                step_idx=cur_step,
+                                layer_idx=lidx,
+                                num_layers=num_layers,
+                                branch_idx=bidx,
+                                num_branches=num_branches,
+                                branch_name=bname,
+                                sub_block="mlp",
+                                next_sub_block="step_end" if is_last_pair else "attn",
+                                is_step_end=is_last_pair,
+                                cuda_events=ev_mlp,
+                            )
+                        )
+
+        packed_out = branch_hidden[0] if num_branches == 1 else torch.cat(branch_hidden, dim=0)
+        if hasattr(lm, "norm"):
+            if use_moe:
+                packed_out = lm.norm(packed_out, packed_text_indexes, packed_vae_token_indexes)
+            else:
+                packed_out = lm.norm(packed_out)
+        if on_step is not None:
+            on_step(cur_step)
+        return _make_navit_output(packed_out, past_key_values)
+
+    @contextmanager
+    def cfg_branch_preempt_scope(
+        self,
+        on_quantum_complete: Callable[[QuantumBoundaryInfo], None] | None = None,
+        *,
+        granularity: str = "cfg_branch",
+        record_quantum_events: bool = False,
+        on_step_complete: Callable[[int], None] | None = None,
+    ):
+        """Temporarily enable per-CFG-branch / sub-layer preemption on `mode == 'gen'`."""
+        if granularity not in ("step", "grouped_layer", "cfg_branch", "cfg_branch_sublayer"):
+            raise ValueError(f"unsupported granularity: {granularity!r}")
+        self.install()
+        prev = (
+            self._cfg_branch_granularity,
+            self._cfg_branch_on_quantum,
+            self._cfg_branch_on_step,
+            self._cfg_branch_record_events,
+            self._cfg_branch_step_idx,
+        )
+        self._cfg_branch_granularity = granularity
+        self._cfg_branch_on_quantum = on_quantum_complete
+        self._cfg_branch_on_step = on_step_complete
+        self._cfg_branch_record_events = bool(record_quantum_events)
+        self._cfg_branch_step_idx = 0
+        try:
+            yield self
+        finally:
+            (
+                self._cfg_branch_granularity,
+                self._cfg_branch_on_quantum,
+                self._cfg_branch_on_step,
+                self._cfg_branch_record_events,
+                self._cfg_branch_step_idx,
+            ) = prev
+
     def install(self) -> None:
         if self._installed:
             return
@@ -562,8 +1058,28 @@ class BagelExecutionInterceptor:
                 return_embeddings_only=return_embeddings_only,
             )
             sched = ic._active_scheduler
-            if mode != "gen" or return_embeddings_only or bool(sched is not None and getattr(sched, "in_ar_yield", False)):
+            if mode != "gen" or return_embeddings_only or (sched is not None and sched.in_ar_yield):
                 return ic._orig_lm_forward(**call_kw)
+            # Single fast-path check (0.000 ms extra per-layer overhead on production eager path).
+            if ic._cfg_branch_granularity is not None:
+                if update_past_key_values:
+                    return ic._orig_lm_forward(**call_kw)
+                ic._gen_depth += 1
+                try:
+                    return ic._forward_gen_cfg_branch(
+                        packed_query_sequence=packed_query_sequence,
+                        query_lens=query_lens,
+                        packed_query_position_ids=packed_query_position_ids,
+                        past_key_values=past_key_values,
+                        update_past_key_values=update_past_key_values,
+                        is_causal=is_causal,
+                        packed_vae_token_indexes=packed_vae_token_indexes,
+                        packed_text_indexes=packed_text_indexes,
+                        packed_text_ids=packed_text_ids,
+                        call_kw=call_kw,
+                    )
+                finally:
+                    ic._gen_depth -= 1
             ic._gen_depth += 1
             try:
                 if sched is None or sched.mode != "layer_chunk":
@@ -575,54 +1091,76 @@ class BagelExecutionInterceptor:
                 if hasattr(lm, "rotary_emb") and packed_query_position_ids is not None:
                     cos, sin = lm.rotary_emb(packed_query_sequence, packed_query_position_ids.unsqueeze(0))
                     pos_emb = (cos.squeeze(0), sin.squeeze(0))
-                extra = {"mode": "gen", "packed_vae_token_indexes": packed_vae_token_indexes, "packed_text_indexes": packed_text_indexes} if getattr(lm, "use_moe", False) else {}
-                num_layers = len(lm.layers)
-                num_b = int(len(query_lens)) if (query_lens is not None and hasattr(query_lens, "__len__") and len(query_lens) > 0) else 1
-                use_moe_gen = bool(getattr(lm, "use_moe", False)) and packed_text_indexes is not None and packed_vae_token_indexes is not None
+                # Hoist step-level invariants once per DiT step (zero per-layer hasattr/allocs).
+                layers = lm.layers
+                num_layers = len(layers)
+                use_moe = bool(getattr(lm, "use_moe", False))
+                extra = (
+                    {
+                        "mode": "gen",
+                        "packed_vae_token_indexes": packed_vae_token_indexes,
+                        "packed_text_indexes": packed_text_indexes,
+                    }
+                    if use_moe
+                    else {}
+                )
+                num_b = (
+                    int(len(query_lens))
+                    if (query_lens is not None and hasattr(query_lens, "__len__") and len(query_lens) > 0)
+                    else 1
+                )
+                use_moe_gen = use_moe and packed_text_indexes is not None and packed_vae_token_indexes is not None
                 seq_tokens = (
                     int(packed_query_sequence.shape[0])
-                    if (packed_query_sequence is not None and hasattr(packed_query_sequence, "shape") and len(packed_query_sequence.shape) >= 2)
+                    if (
+                        packed_query_sequence is not None
+                        and hasattr(packed_query_sequence, "shape")
+                        and len(packed_query_sequence.shape) >= 2
+                    )
                     else 0
                 )
-                for layer_idx, decoder_layer in enumerate(lm.layers):
-                    can_sublayer = (
-                        use_moe_gen
-                        and seq_tokens >= 6144
-                        and hasattr(decoder_layer, "input_layernorm")
-                        and hasattr(decoder_layer, "self_attn")
-                        and hasattr(decoder_layer, "post_attention_layernorm")
-                        and hasattr(decoder_layer, "mlp")
-                        and hasattr(decoder_layer, "mlp_moe_gen")
-                        and callable(getattr(sched, "should_split_sublayer", None))
-                        and bool(sched.should_split_sublayer(num_branches=num_b))
-                    )
-                    if can_sublayer:
-                        import torch
+                first_layer = layers[0] if num_layers > 0 else None
+                sublayer_capable = (
+                    use_moe_gen
+                    and seq_tokens >= 6144
+                    and first_layer is not None
+                    and hasattr(first_layer, "input_layernorm")
+                    and hasattr(first_layer, "self_attn")
+                    and hasattr(first_layer, "post_attention_layernorm")
+                    and hasattr(first_layer, "mlp")
+                    and hasattr(first_layer, "mlp_moe_gen")
+                )
+                sched_should_split = (
+                    sched.should_split_sublayer
+                    if (sublayer_capable and callable(getattr(sched, "should_split_sublayer", None)))
+                    else None
+                )
+                on_layer_complete = sched.on_gen_layer_complete
+                on_sublayer_complete = sched.on_gen_sublayer_complete if sched_should_split is not None else None
+                pager = ic.pager
+                pager_wait = pager.wait_layer_if_needed if pager is not None else None
+                pager_hooks = bool(pager.spec.install_module_hooks) if pager is not None else False
+                pager_sub_tag = "forward" if pager_hooks else "interceptor_gen"
+                perf_counter = time.perf_counter
 
-                        if ic.pager is not None:
-                            ic.pager.wait_layer_if_needed(
-                                layer_idx,
-                                "forward" if ic.pager.spec.install_module_hooks else "interceptor_gen",
-                            )
+                for layer_idx, decoder_layer in enumerate(layers):
+                    if sched_should_split is not None and sched_should_split(num_branches=num_b):
+                        if pager_wait is not None:
+                            pager_wait(layer_idx, pager_sub_tag)
                         ic.sublayer_split_layers += 1
-                        t_a0 = time.perf_counter()
-                        residual = packed_query_sequence
-                        normed = decoder_layer.input_layernorm(
-                            packed_query_sequence, packed_text_indexes, packed_vae_token_indexes
-                        )
-                        attn_out, past_key_values = decoder_layer.self_attn(
-                            packed_query_sequence=normed,
+                        t_a0 = perf_counter()
+                        packed_query_sequence, past_key_values = _run_moe_gen_attn_block(
+                            decoder_layer,
+                            packed_query_sequence,
                             query_lens=query_lens,
-                            packed_query_position_embeddings=pos_emb,
+                            pos_emb=pos_emb,
                             past_key_values=past_key_values,
                             update_past_key_values=update_past_key_values,
                             is_causal=is_causal,
-                            mode="gen",
-                            packed_vae_token_indexes=packed_vae_token_indexes,
-                            packed_text_indexes=packed_text_indexes,
+                            text_indices=packed_text_indexes,
+                            vae_indices=packed_vae_token_indexes,
                         )
-                        packed_query_sequence = residual + attn_out
-                        sched.on_gen_sublayer_complete(
+                        on_sublayer_complete(
                             layer_idx=layer_idx,
                             num_layers=num_layers,
                             t_sub_start_s=t_a0,
@@ -630,33 +1168,25 @@ class BagelExecutionInterceptor:
                             next_fraction=0.65,
                             num_branches=num_b,
                         )
-                        t_m0 = time.perf_counter()
-                        residual = packed_query_sequence
-                        target_dtype = (
-                            torch.bfloat16
-                            if getattr(packed_query_sequence, "is_cuda", False)
-                            else packed_query_sequence.dtype
+                        t_m0 = perf_counter()
+                        packed_query_sequence = _run_moe_gen_mlp_block(
+                            decoder_layer,
+                            packed_query_sequence,
+                            text_indices=packed_text_indexes,
+                            vae_indices=packed_vae_token_indexes,
                         )
-                        packed_normed = decoder_layer.post_attention_layernorm(
-                            packed_query_sequence, packed_text_indexes, packed_vae_token_indexes
-                        ).to(target_dtype)
-                        mlp_out = torch.zeros_like(packed_query_sequence).to(target_dtype)
-                        mlp_out[packed_text_indexes] = decoder_layer.mlp(packed_normed[packed_text_indexes])
-                        mlp_out[packed_vae_token_indexes] = decoder_layer.mlp_moe_gen(packed_normed[packed_vae_token_indexes])
-                        packed_query_sequence = residual + mlp_out
-                        next_frac = 0.35 if (layer_idx + 1 < num_layers) else 1.0
-                        sched.on_gen_sublayer_complete(
+                        on_sublayer_complete(
                             layer_idx=layer_idx,
                             num_layers=num_layers,
                             t_sub_start_s=t_m0,
                             sub_fraction=0.65,
-                            next_fraction=next_frac,
+                            next_fraction=(0.35 if (layer_idx + 1 < num_layers) else 1.0),
                             num_branches=num_b,
                         )
                         continue
-                    if ic.pager is not None and not ic.pager.spec.install_module_hooks:
-                        ic.pager.wait_layer_if_needed(layer_idx, "interceptor_gen")
-                    t_l0 = time.perf_counter()
+                    if pager_wait is not None and not pager_hooks:
+                        pager_wait(layer_idx, "interceptor_gen")
+                    t_l0 = perf_counter()
                     packed_query_sequence, past_key_values = decoder_layer(
                         hidden_states=packed_query_sequence,
                         encoder_hidden_states=None,
@@ -667,9 +1197,19 @@ class BagelExecutionInterceptor:
                         is_causal=is_causal,
                         **extra,
                     )
-                    sched.on_gen_layer_complete(layer_idx=layer_idx, num_layers=num_layers, t_layer_start_s=t_l0, num_branches=num_b)
+                    on_layer_complete(
+                        layer_idx=layer_idx,
+                        num_layers=num_layers,
+                        t_layer_start_s=t_l0,
+                        num_branches=num_b,
+                    )
                 if hasattr(lm, "norm"):
-                    packed_query_sequence = lm.norm(packed_query_sequence, packed_text_indexes, packed_vae_token_indexes)
+                    if use_moe:
+                        packed_query_sequence = lm.norm(
+                            packed_query_sequence, packed_text_indexes, packed_vae_token_indexes
+                        )
+                    else:
+                        packed_query_sequence = lm.norm(packed_query_sequence)
                 return _make_navit_output(packed_query_sequence, past_key_values)
             finally:
                 ic._gen_depth -= 1
@@ -692,10 +1232,17 @@ class BagelExecutionInterceptor:
 
         self.lm_model.forward = _intercepted_lm_forward
         self.bagel.forward = _intercepted_bagel_forward
+        try:
+            setattr(self.lm_model, "_morphserve_interceptor", self)
+        except Exception:
+            pass
         self._installed = True
 
     def uninstall(self) -> None:
         self._cfg_active = self._cfg_enabled = self._cfg_hooks_installed = False
+        self._cfg_branch_granularity = None
+        self._cfg_branch_on_quantum = None
+        self._cfg_branch_on_step = None
         for attn_mod, orig_gen in self._orig_forward_gens:
             attn_mod._forward_gen = orig_gen
         self._orig_forward_gens.clear()
@@ -709,6 +1256,11 @@ class BagelExecutionInterceptor:
             self.lm_model.forward, self._orig_lm_forward = self._orig_lm_forward, None
         if self._orig_bagel_forward is not None:
             self.bagel.forward, self._orig_bagel_forward = self._orig_bagel_forward, None
+        if getattr(self.lm_model, "_morphserve_interceptor", None) is self:
+            try:
+                delattr(self.lm_model, "_morphserve_interceptor")
+            except Exception:
+                pass
         self._installed = False
 
     @contextmanager

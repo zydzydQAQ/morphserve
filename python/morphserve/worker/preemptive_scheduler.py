@@ -792,6 +792,7 @@ class SessionPolicy:
     idle_light_burst_cap: int = 4
     idle_light_burst_window_s: float = 0.120
     light_prefill_margin_ms: float = 12.0
+    release_cache_fn: Callable[[], Any] | None = None
 
 
 @runtime_checkable
@@ -866,6 +867,10 @@ class BaseArTurnAdmitter:
 
     def on_dit_step_done(self) -> None:
         return None
+
+    def release_cache_on_oom(self) -> bool:
+        """Optional OOM cache-release hook routed via Layer-4 `HbmBudgetCoordinator`; return True if handled."""
+        return False
 
 
 @dataclass(slots=True)
@@ -2116,6 +2121,7 @@ class PreemptionSession:
         init_ar_step_ms: float | None = None,
         rem_dit_slack_fn: Callable[[], float | None] | None = None,
         has_pending_cmds: Callable[[], bool] | None = None,
+        release_cache_fn: Callable[[], Any] | None = None,
     ) -> None:
         self.controller = controller
         self.scheduler = controller  # backward-compat alias
@@ -2131,7 +2137,11 @@ class PreemptionSession:
                 init_layer_ms=init_layer_ms,
                 preserve_layer_calibration=bool(preserve_layer_calibration),
                 init_ar_step_ms=init_ar_step_ms,
+                release_cache_fn=release_cache_fn,
             )
+        )
+        self._release_cache_fn: Callable[[], Any] | None = (
+            release_cache_fn if release_cache_fn is not None else self._policy.release_cache_fn
         )
         self._legacy_rem_dit_slack_fn = rem_dit_slack_fn
 
@@ -2620,10 +2630,19 @@ class PreemptionSession:
                     except Exception:
                         pass
                     try:
-                        import torch
+                        handled_cache = False
+                        if callable(self._release_cache_fn):
+                            self._release_cache_fn()
+                            handled_cache = True
+                        else:
+                            admitter_rel = getattr(self._admitter, "release_cache_on_oom", None)
+                            if callable(admitter_rel):
+                                handled_cache = bool(admitter_rel())
+                        if not handled_cache:
+                            import torch
 
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
+                            if torch.cuda.is_available():
+                                torch.cuda.empty_cache()
                     except Exception:
                         pass
                 try:

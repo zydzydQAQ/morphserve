@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 import gc
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from morphserve._core import bagel_quota_cuda_reserve_mib
 from morphserve.kernels import (
     decode_latent_to_u8_gpu,
     prepare_vae_images_gpu,
@@ -66,6 +68,21 @@ from .device_probe import GpuDeviceProbe
 
 MIB = 1024**2
 GIB = 1024**3
+
+
+def _bagel_budget_plan_spec(policy: Any | None) -> BudgetPlanSpec:
+    if policy is None:
+        return BudgetPlanSpec(
+            cuda_reserve_fn=bagel_quota_cuda_reserve_mib,
+            default_ar_demand_bytes=112 * MIB,
+            default_ar_pt_headroom_bytes=384 * MIB,
+        )
+    return BudgetPlanSpec.from_policy(
+        policy,
+        cuda_reserve_fn=bagel_quota_cuda_reserve_mib,
+        default_ar_demand_bytes=112 * MIB,
+        default_ar_pt_headroom_bytes=384 * MIB,
+    )
 
 
 class _BagelAdapterDeviceProbe:
@@ -330,6 +347,10 @@ class _BagelEvictableStoreAdapter:
         n_imgs = n_explicit + (1 if ar_msg.get("use_prev_image") else 0) + n_pending
         return restore_b + (max(672 * MIB, n_imgs * 336 * MIB) if n_imgs > 0 else 0) + 112 * MIB
 
+    def estimate_preempt_ar_pt_headroom_bytes(self, ar_msg: dict[str, Any]) -> int:
+        has_img = bool(ar_msg.get("image_paths") or ar_msg.get("use_prev_image"))
+        return (768 if has_img else 384) * MIB
+
 
 class _BagelBudgetCoordinator(HbmBudgetCoordinator):
     """`HbmBudgetCoordinator` subclass bound to `BagelCPTGAdapter` honoring instance method stubs in unit tests."""
@@ -452,6 +473,22 @@ class _BagelBudgetCoordinator(HbmBudgetCoordinator):
         return super().should_scope_vae(shape)
 
 
+@dataclass(slots=True)
+class _BagelCtxSnapshot:
+    """Pre-admission snapshot of a `BagelSessionContext` for atomic rollback on mid-DiT OOM."""
+
+    had_entry: bool
+    was_dropped: bool
+    pre_seq: int
+    pre_kv: list[int] | None
+    pre_ropes: list[int] | None
+    pre_rep_len: int
+    pre_vae_only: list[str]
+    pre_split: int
+    pre_prompt: str | None
+    pre_had_cfg: bool
+
+
 class BagelArTurnAdmitter(BaseArTurnAdmitter):
     """Flat `ArTurnAdmitter` for mid-DiT BAGEL AR preemption (zero nested closures, explicit `has_live_ar`)."""
 
@@ -469,6 +506,15 @@ class BagelArTurnAdmitter(BaseArTurnAdmitter):
         self._poll_cmds = poll_cmds
         self._emit_preempt_ack = emit_preempt_ack
         self._strict_vmm_quota = bool(strict_vmm_quota)
+        self._oom_defer_counts: dict[str, int] = {}
+
+    @staticmethod
+    def _cmd_key(cmd: dict[str, Any]) -> str:
+        raw_id = cmd.get("cmd_id")
+        return str(raw_id) if raw_id is not None and str(raw_id) != "" else str(id(cmd))
+
+    def oom_defer_count(self, cmd: dict[str, Any]) -> int:
+        return self._oom_defer_counts.get(self._cmd_key(cmd), int(cmd.get("_preempt_oom_defer_count", 0)))
 
     def poll_commands(self) -> list[dict[str, Any]]:
         return list(self._poll_cmds()) if self._poll_cmds is not None else []
@@ -518,7 +564,7 @@ class BagelArTurnAdmitter(BaseArTurnAdmitter):
             return False
         return True
 
-    def _snapshot_ctx_state(self, ar_cid: str) -> tuple[bool, bool, int, list[int] | None, list[int] | None, int, list[str], int, str | None, bool]:
+    def _snapshot_ctx_state(self, ar_cid: str) -> _BagelCtxSnapshot:
         ad = self._adapter
         with ad._ctx_lock:
             ex = ad._ctx_store.get(ar_cid)
@@ -537,17 +583,27 @@ class BagelArTurnAdmitter(BaseArTurnAdmitter):
             pre_vae_only = list(ex.pending_vae_only_paths) if ex is not None else []
             pre_split, pre_prompt = (int(ex._last_dit_cfg_split_idx), ex._last_dit_prompt) if ex is not None else (-1, None)
             pre_had_cfg = bool(ex is not None and (ex.cfg_text_ctx is not None or ex.cfg_img_ctx is not None))
-        return had_entry, was_dropped, pre_seq, pre_kv, pre_ropes, pre_rep_len, pre_vae_only, pre_split, pre_prompt, pre_had_cfg
+        return _BagelCtxSnapshot(
+            had_entry=had_entry,
+            was_dropped=was_dropped,
+            pre_seq=pre_seq,
+            pre_kv=pre_kv,
+            pre_ropes=pre_ropes,
+            pre_rep_len=pre_rep_len,
+            pre_vae_only=pre_vae_only,
+            pre_split=pre_split,
+            pre_prompt=pre_prompt,
+            pre_had_cfg=pre_had_cfg,
+        )
 
     def _rollback_partial_prepare(
         self,
         ar_cid: str,
         ar_msg: dict[str, Any],
-        snap: tuple[bool, bool, int, list[int] | None, list[int] | None, int, list[str], int, str | None, bool],
+        snap: _BagelCtxSnapshot,
     ) -> None:
         ad = self._adapter
-        had_entry, was_dropped, pre_seq, pre_kv, pre_ropes, pre_rep_len, pre_vae_only, pre_split, pre_prompt, pre_had_cfg = snap
-        if not had_entry:
+        if not snap.had_entry:
             with ad._ctx_lock:
                 part = ad._ctx_store.pop(ar_cid, None)
             if part is not None:
@@ -561,14 +617,18 @@ class BagelArTurnAdmitter(BaseArTurnAdmitter):
                 cur.main_pkv.invalidate_fast_ar()
             except Exception:
                 pass
-        if bool(ar_msg.get("prepare_for_dit", False)) and not pre_had_cfg:
+        if bool(ar_msg.get("prepare_for_dit", False)) and not snap.pre_had_cfg:
             cur.drop_cfg_branches()
-        del cur.replay_events[pre_rep_len:]
-        cur.pending_vae_only_paths, cur._last_dit_cfg_split_idx, cur._last_dit_prompt = pre_vae_only, pre_split, pre_prompt
-        if pre_kv is not None and pre_ropes is not None and cur.main_ctx is not None:
-            cur.rollback_main_kv(pre_seq)
-            cur.main_ctx["kv_lens"], cur.main_ctx["ropes"] = pre_kv, pre_ropes
-        elif was_dropped and cur.main_ctx is not None:
+        del cur.replay_events[snap.pre_rep_len :]
+        cur.pending_vae_only_paths, cur._last_dit_cfg_split_idx, cur._last_dit_prompt = (
+            snap.pre_vae_only,
+            snap.pre_split,
+            snap.pre_prompt,
+        )
+        if snap.pre_kv is not None and snap.pre_ropes is not None and cur.main_ctx is not None:
+            cur.rollback_main_kv(snap.pre_seq)
+            cur.main_ctx["kv_lens"], cur.main_ctx["ropes"] = snap.pre_kv, snap.pre_ropes
+        elif snap.was_dropped and cur.main_ctx is not None:
             cur.drop_for_recompute(device=ad.device)
 
     def admit(self, cmd: dict[str, Any], now_s: float, *, has_live_ar: bool) -> tuple[ArDecodeTask, tuple[str, str, BagelSessionContext]]:
@@ -703,11 +763,13 @@ class BagelArTurnAdmitter(BaseArTurnAdmitter):
 
     def should_defer_admit_oom(self, cmd: dict[str, Any], exc: BaseException) -> bool:
         ad = self._adapter
-        if bool(cmd.get("_oom_failed_outside_dit", False)) or int(cmd.get("_preempt_oom_defer_count", 0)) >= 2:
+        key = self._cmd_key(cmd)
+        prior_count = self._oom_defer_counts.get(key, int(cmd.get("_preempt_oom_defer_count", 0)))
+        if bool(cmd.get("_oom_failed_outside_dit", False)) or prior_count >= 2:
             return False
         if (not isinstance(exc, VmmOutOfMemoryError)) and (not self._strict_vmm_quota):
             return False
-        cmd["_preempt_oom_defer_count"] = int(cmd.get("_preempt_oom_defer_count", 0)) + 1
+        self._oom_defer_counts[key] = prior_count + 1
         ar_cid = str(cmd.get("ctx_id", ""))
         if self._strict_vmm_quota and ad._auto_idle_kv_swap_enabled() and ar_cid and ar_cid != self._enclosing_ctx_id:
             with ad._ctx_lock:
@@ -726,6 +788,12 @@ class BagelArTurnAdmitter(BaseArTurnAdmitter):
             pass
         if ad._is_cuda_device():
             ad._sync_budget().release_torch_cache("preempt_admit_oom_defer", allow_inside_pool=True)
+        return True
+
+    def release_cache_on_oom(self) -> bool:
+        ad = self._adapter
+        if ad._is_cuda_device():
+            ad._sync_budget().release_torch_cache("preempt_session_oom", allow_inside_pool=True)
         return True
 
     def on_dit_step_done(self) -> None:
@@ -796,15 +864,15 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self.budget: HbmBudgetCoordinator = _BagelBudgetCoordinator(
             self,
             probe=_BagelAdapterDeviceProbe(self),
-            plan_spec=BudgetPlanSpec.from_policy(policy, quota_reserve_kind="bagel"),
+            plan_spec=_bagel_budget_plan_spec(policy),
             vae_scope_policy=BAGEL_VAE_SCOPE_POLICY,
             update_hwm_cb=lambda: self._update_hwm(),
             store=_BagelEvictableStoreAdapter(self),
             vmm_factory=lambda **kw: TriPoolVMM(**kw),
         )
-        self._ctx_lock = self.budget._pin_lock
-        self._active_ctx_pins = self.budget._active_pins
-        self._direct_swapped_stream_pins = self.budget._direct_swapped_pins
+        self._ctx_lock = self.budget.pin_lock
+        self._active_ctx_pins = self.budget.active_pins
+        self._direct_swapped_stream_pins = self.budget.direct_swapped_pins
 
         if pipeline is not None:
             self.pipeline = pipeline
@@ -868,11 +936,10 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         budget = getattr(self, "budget", None)
         if budget is None:
             pol = getattr(self, "policy", None)
-            spec = BudgetPlanSpec.from_policy(pol, quota_reserve_kind="bagel") if pol is not None else BudgetPlanSpec()
             budget = _BagelBudgetCoordinator(
                 self,
                 probe=_BagelAdapterDeviceProbe(self),
-                plan_spec=spec,
+                plan_spec=_bagel_budget_plan_spec(pol),
                 vae_scope_policy=BAGEL_VAE_SCOPE_POLICY,
                 update_hwm_cb=lambda: self._update_hwm(),
                 store=_BagelEvictableStoreAdapter(self),
@@ -880,13 +947,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 vmm_factory=lambda **kw: TriPoolVMM(**kw),
             )
             lock = getattr(self, "_ctx_lock", None)
-            if lock is not None:
-                budget._pin_lock = lock
-                budget._pin_cv = threading.Condition(lock)
-            if isinstance(getattr(self, "_active_ctx_pins", None), dict):
-                budget._active_pins = self._active_ctx_pins
-            if isinstance(getattr(self, "_direct_swapped_stream_pins", None), dict):
-                budget._direct_swapped_pins = self._direct_swapped_stream_pins
+            active = getattr(self, "_active_ctx_pins", None)
+            direct = getattr(self, "_direct_swapped_stream_pins", None)
+            budget.bind_external_pin_registry(
+                lock=lock if lock is not None else None,
+                active_pins=active if isinstance(active, dict) else None,
+                direct_swapped_pins=direct if isinstance(direct, dict) else None,
+            )
             self.budget = budget
         return budget
 
@@ -894,26 +961,26 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         budget = self._ensure_budget()
         if bool(getattr(self, "_budget_is_external", False)):
             return budget
-        budget.vmm = getattr(self, "vmm", None)
-        budget.pager = getattr(self, "pager", None)
-        budget._quota_constrained = bool(getattr(self, "_quota_constrained", False))
         mem_plan = getattr(self, "_memory_plan", None)
-        if isinstance(mem_plan, dict):
-            budget._memory_plan_dict = mem_plan
-            budget._arena2_40gb_scoped_vae = bool(mem_plan.get("arena2_40gb_scoped_vae", False))
-        budget._vmm_initial_pool_mib = float(getattr(self, "_vmm_initial_pool_mib", 0.0) or 0.0)
+        budget.sync_runtime_state(
+            vmm=getattr(self, "vmm", None),
+            pager=getattr(self, "pager", None),
+            quota_constrained=bool(getattr(self, "_quota_constrained", False)),
+            memory_plan=mem_plan if isinstance(mem_plan, dict) else None,
+            vmm_initial_pool_mib=float(getattr(self, "_vmm_initial_pool_mib", 0.0) or 0.0),
+        )
         pol = getattr(self, "policy", None)
         if pol is not None:
-            budget.plan_spec = BudgetPlanSpec.from_policy(pol, quota_reserve_kind="bagel")
+            budget.plan_spec = _bagel_budget_plan_spec(pol)
         budget.set_release_drain_cb(getattr(self, "_release_drain_cb", None))
         lock = getattr(self, "_ctx_lock", None)
-        if lock is not None and budget._pin_lock is not lock:
-            budget._pin_lock = lock
-            budget._pin_cv = threading.Condition(lock)
-        if isinstance(getattr(self, "_active_ctx_pins", None), dict) and budget._active_pins is not self._active_ctx_pins:
-            budget._active_pins = self._active_ctx_pins
-        if isinstance(getattr(self, "_direct_swapped_stream_pins", None), dict) and budget._direct_swapped_pins is not self._direct_swapped_stream_pins:
-            budget._direct_swapped_pins = self._direct_swapped_stream_pins
+        active = getattr(self, "_active_ctx_pins", None)
+        direct = getattr(self, "_direct_swapped_stream_pins", None)
+        budget.bind_external_pin_registry(
+            lock=lock if lock is not None else None,
+            active_pins=active if isinstance(active, dict) else None,
+            direct_swapped_pins=direct if isinstance(direct, dict) else None,
+        )
         return budget
 
     def _make_scope_vae_callable(self, budget: HbmBudgetCoordinator) -> Callable[..., bool]:
@@ -944,35 +1011,34 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
     @property
     def _active_vae_resolution(self) -> int:
         b = getattr(self, "budget", None)
-        return int(b._active_vae_resolution) if b is not None else 512
+        return int(b.active_vae_resolution) if b is not None else 512
 
     @_active_vae_resolution.setter
     def _active_vae_resolution(self, value: int) -> None:
-        self._ensure_budget()._active_vae_resolution = int(value)
+        self._ensure_budget().active_vae_resolution = int(value)
 
     @property
     def _active_vae_batch_size(self) -> int:
         b = getattr(self, "budget", None)
-        return int(b._active_vae_batch_size) if b is not None else 1
+        return int(b.active_vae_batch_size) if b is not None else 1
 
     @_active_vae_batch_size.setter
     def _active_vae_batch_size(self, value: int) -> None:
-        self._ensure_budget()._active_vae_batch_size = max(1, int(value))
+        self._ensure_budget().active_vae_batch_size = max(1, int(value))
 
     @property
     def _scoped_vae_growth_cap_bytes(self) -> int | None:
         b = getattr(self, "budget", None)
-        return b._scoped_vae_growth_cap_bytes if b is not None else None
+        return b.scoped_vae_growth_cap_bytes if b is not None else None
 
     @_scoped_vae_growth_cap_bytes.setter
     def _scoped_vae_growth_cap_bytes(self, value: int | None) -> None:
-        self._ensure_budget()._scoped_vae_growth_cap_bytes = None if value is None else int(value)
+        self._ensure_budget().scoped_vae_growth_cap_bytes = None if value is None else int(value)
 
     def _notify_pin_released_locked(self) -> None:
         budget = getattr(self, "budget", None)
         if budget is not None:
-            budget._pin_release_epoch += 1
-            budget._pin_cv.notify_all()
+            budget.notify_pin_released_locked()
 
     def is_context_pinned(self, ctx_id: str) -> bool:
         lock = getattr(self, "_ctx_lock", None)
@@ -1014,7 +1080,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 p.data = torch.empty((0,), dtype=p.dtype, device=p.device)
         if dropped_bytes > 0 and self._is_cuda_device():
             gc.collect()
-            torch.cuda.empty_cache()
+            self._sync_budget().release_torch_cache("bagel_drop_unused_gen_rank_modules", record_hwm=False)
         return dropped_bytes
 
     def attach_expert_mirror(self, shared_mirror: NumaMemfdMirror | None, populate: bool = True) -> None:
@@ -1523,8 +1589,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 else:
                     raise
             if from_bundle:
-                self._kv_host_pinned_bytes = max(0, self._kv_host_pinned_bytes - restored_b)
-                self._kv_host_swap_ins += 1
+                if bool(getattr(self, "_budget_is_external", False)) and getattr(self, "budget", None) is not None:
+                    self.budget.record_host_swap_in(int(restored_b))
+                else:
+                    self._kv_host_pinned_bytes = max(0, self._kv_host_pinned_bytes - restored_b)
+                    self._kv_host_swap_ins += 1
             if self._active_ctx_pins.get(ctx_id, 0) > 0:
                 self._sync_ctx_vmm_activity(ctx_id, active=True)
             return session
@@ -1545,7 +1614,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             self._ensure_nvml_poller()
 
         budget = self._sync_budget()
-        spec = BudgetPlanSpec.from_policy(self.policy, quota_reserve_kind="bagel")
+        spec = _bagel_budget_plan_spec(self.policy)
         _, vmm = budget.plan_and_bind_vmm(
             spec,
             pager=self.pager,
@@ -1913,13 +1982,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         if bool(getattr(self, "_quota_constrained", False)) and (has_images or prep_dit):
             self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
         elif has_images and can_run_vae_here and self.vmm is not None and self._is_cuda_device():
-            import torch
-
-            free_d_p = int(torch.cuda.mem_get_info(self.device)[0])
-            unused_p = self._cuda_unused_reserved_bytes()
+            budget = self._sync_budget()
+            free_d_p = int(budget.probe.mem_get_info()[0])
+            unused_p = budget.unused_reserved_bytes()
             if ((free_d_p + unused_p) < 3072 * MIB or free_d_p < 256 * MIB) and unused_p >= 512 * MIB:
-                self._update_hwm()
-                torch.cuda.empty_cache()
+                budget.release_torch_cache("bagel_prepare_turn_vae_defrag", min_unused_bytes=512 * MIB)
         timing_out: dict[str, float] = {"h2d_weight_ms": 0.0, "vae_ms": 0.0}
         try:
             with session.atomic_kv_update():
@@ -2405,11 +2472,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     if bool(getattr(self, "_quota_constrained", False)):
                         self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
                     elif self.vmm is not None:
-                        free_d_def = int(torch.cuda.mem_get_info(self.device)[0])
-                        unused_def = self._cuda_unused_reserved_bytes()
+                        budget_def = self._sync_budget()
+                        free_d_def = int(budget_def.probe.mem_get_info()[0])
+                        unused_def = budget_def.unused_reserved_bytes()
                         if ((free_d_def + unused_def) < 3072 * MIB or free_d_def < 256 * MIB) and unused_def >= 512 * MIB:
-                            self._update_hwm()
-                            torch.cuda.empty_cache()
+                            budget_def.release_torch_cache("bagel_dit_pending_deferral_defrag", min_unused_bytes=512 * MIB)
                 prev_force_scoped_def = bool(getattr(self, "_force_scoped_vae_once", False))
                 try:
                     for defer_attempt in range(3):
@@ -2481,11 +2548,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                     if bool(getattr(self, "_quota_constrained", False)):
                                         self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
                                     elif int(img_shape[0]) >= 1024 or int(img_shape[1]) >= 1024:
-                                        free_d_g = int(torch.cuda.mem_get_info(self.device)[0])
-                                        unused_g = self._cuda_unused_reserved_bytes()
+                                        budget_g = self._sync_budget()
+                                        free_d_g = int(budget_g.probe.mem_get_info()[0])
+                                        unused_g = budget_g.unused_reserved_bytes()
                                         if ((free_d_g + unused_g) < 2560 * MIB or free_d_g < 256 * MIB) and unused_g >= 512 * MIB:
-                                            self._update_hwm()
-                                            torch.cuda.empty_cache()
+                                            budget_g.release_torch_cache("bagel_dit_1024_defrag", min_unused_bytes=512 * MIB)
                                 if self._is_strict_vmm_quota_mode():
                                     self._ensure_expert_reload_vmm_headroom(exclude_ctx_ids=(ctx_id,), wait_for_pins_s=0.5)
                                 with self.interceptor.generation_session(
@@ -2806,13 +2873,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                     self._kv_host_pinned_bytes = max(0, self._kv_host_pinned_bytes - freed_host_b)
         if defrag and self._is_cuda_device():
             if self.vmm is None:
-                self._update_hwm()
-                torch.cuda.empty_cache()
+                self._sync_budget().release_torch_cache("bagel_release_context_non_vmm")
             elif bool(getattr(self, "_quota_constrained", False)):
                 self._quota_defrag_pytorch(unused_thresh_bytes=384 * MIB)
-            elif self._cuda_unused_reserved_bytes() >= 1024 * MIB and int(torch.cuda.mem_get_info(self.device)[0]) < 512 * MIB:
-                self._update_hwm()
-                torch.cuda.empty_cache()
+            else:
+                budget_rel = self._sync_budget()
+                if budget_rel.unused_reserved_bytes() >= 1024 * MIB and int(budget_rel.probe.mem_get_info()[0]) < 512 * MIB:
+                    budget_rel.release_torch_cache("bagel_release_context_low_drv", min_unused_bytes=1024 * MIB)
 
     def reset_peak_memory_stats(self) -> None:
         self._kv_host_swap_outs = self._kv_host_swap_ins = self._kv_recompute_evictions = self._kv_recompute_restores = 0
@@ -2915,6 +2982,7 @@ class VllmOmniBagelAdapter:
             quota_reserve_kind="bagel",
         )
         self._hooks: RuntimeMemoryHooks | None = None
+        self._store_adapter = _BagelEvictableStoreAdapter(self._inner)
 
     @property
     def manifest(self) -> BackendManifest:
@@ -2986,9 +3054,9 @@ class VllmOmniBagelAdapter:
             coord = hooks.budget_coordinator
             inner.budget = coord
             inner._budget_is_external = True
-            inner._ctx_lock = coord._pin_lock
-            inner._active_ctx_pins = coord._active_pins
-            inner._direct_swapped_stream_pins = coord._direct_swapped_pins
+            inner._ctx_lock = coord.pin_lock
+            inner._active_ctx_pins = coord.active_pins
+            inner._direct_swapped_stream_pins = coord.direct_swapped_pins
             if hooks.pager is not None and hooks.vmm is not None and bool(getattr(policy, "use_scoped_vae", False)):
                 inner._should_scope_vae_fn = inner._make_scope_vae_callable(coord)
                 if hasattr(hooks.pager, "set_scope_vae_gate"):
@@ -3174,6 +3242,18 @@ class VllmOmniBagelAdapter:
     def context_is_swapped(self, ctx_id: str) -> bool:
         session = self._inner._ctx_store.get(ctx_id)
         return bool(session.is_swapped) if session is not None else False
+
+    def build_budget_plan_spec(self, policy: Any) -> BudgetPlanSpec:
+        return _bagel_budget_plan_spec(policy)
+
+    def context_reclaimable_vmm_bytes(self, ctx_id: str, *, auto_swap: bool) -> int:
+        return self._store_adapter.context_reclaimable_vmm_bytes(ctx_id, auto_swap=auto_swap)
+
+    def estimate_preempt_ar_demand_bytes(self, ar_msg: dict[str, Any]) -> int:
+        return self._store_adapter.estimate_preempt_ar_demand_bytes(ar_msg)
+
+    def estimate_preempt_ar_pt_headroom_bytes(self, ar_msg: dict[str, Any]) -> int:
+        return self._store_adapter.estimate_preempt_ar_pt_headroom_bytes(ar_msg)
 
     def clear_all_speculative_loopback_caches(self, exclude_ctx_ids: Iterable[str] = ()) -> int:
         return int(self._inner.clear_all_speculative_loopback_caches(exclude_ctx_ids=exclude_ctx_ids))

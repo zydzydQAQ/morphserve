@@ -18,19 +18,15 @@ import os
 import threading
 import time
 import traceback
-from typing import Any, Callable, Iterator, Literal, Protocol, runtime_checkable
+from typing import Any, Callable, Iterator, Protocol, runtime_checkable
 
-from morphserve._core import (
-    VmmOutOfMemoryError,
-    bagel_quota_cuda_reserve_mib,
-    control_rpc,
-    internvlu_quota_cuda_reserve_mib,
-)
+from morphserve._core import VmmOutOfMemoryError
 
 from .device_probe import CudaGpuDeviceProbe, GpuDeviceProbe
 
 MIB = 1024**2
 GIB = 1024**3
+_UNSET: Any = object()
 
 
 class AllocatorScopeCollisionError(RuntimeError):
@@ -158,9 +154,13 @@ class EvictableStoreAdapter(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class BudgetPlanSpec:
-    """Declarative HBM budget configuration decoupled from Layer-1/2 `EnginePolicyConfig`."""
+    """Declarative, model-agnostic HBM budget configuration decoupled from Layer-1/2/3 policies."""
 
-    quota_reserve_kind: Literal["bagel", "internvl_u", "none"] = "bagel"
+    cuda_reserve_mib: float | None = None
+    cuda_reserve_fn: Callable[..., float] | None = None
+    precomputed_plan_fn: Callable[..., dict[str, Any]] | None = None
+    default_ar_demand_bytes: int = 0
+    default_ar_pt_headroom_bytes: int = 0
     num_gpus: int = 1
     routing_mode: str = "dual_path"
     use_tripool_vmm: bool = True
@@ -184,13 +184,21 @@ class BudgetPlanSpec:
         cls,
         policy: Any,
         *,
-        quota_reserve_kind: Literal["bagel", "internvl_u", "none"] = "bagel",
+        cuda_reserve_mib: float | None = None,
+        cuda_reserve_fn: Callable[..., float] | None = None,
+        precomputed_plan_fn: Callable[..., dict[str, Any]] | None = None,
+        default_ar_demand_bytes: int = 0,
+        default_ar_pt_headroom_bytes: int = 0,
     ) -> "BudgetPlanSpec":
         raw_q = getattr(policy, "gpu_memory_quota_mib", None)
         raw_f = getattr(policy, "gpu_memory_fraction", None)
         raw_swap = getattr(policy, "use_idle_kv_swap", None)
         return cls(
-            quota_reserve_kind=quota_reserve_kind,
+            cuda_reserve_mib=None if cuda_reserve_mib is None else float(cuda_reserve_mib),
+            cuda_reserve_fn=cuda_reserve_fn,
+            precomputed_plan_fn=precomputed_plan_fn,
+            default_ar_demand_bytes=max(0, int(default_ar_demand_bytes)),
+            default_ar_pt_headroom_bytes=max(0, int(default_ar_pt_headroom_bytes)),
             num_gpus=int(getattr(policy, "num_gpus", 1)),
             routing_mode=str(getattr(policy, "routing_mode", "dual_path")),
             use_tripool_vmm=bool(getattr(policy, "use_tripool_vmm", False)),
@@ -492,9 +500,96 @@ class HbmBudgetCoordinator:
         self._force_scoped_vae_once = bool(value)
 
     @property
+    def pin_lock(self) -> threading.RLock:
+        return self._pin_lock
+
+    @property
+    def pin_cv(self) -> threading.Condition:
+        return self._pin_cv
+
+    @property
+    def active_pins(self) -> dict[str, int]:
+        return self._active_pins
+
+    @property
+    def direct_swapped_pins(self) -> dict[str, int]:
+        return self._direct_swapped_pins
+
+    @property
     def pin_release_epoch(self) -> int:
         with self._pin_lock:
             return self._pin_release_epoch
+
+    @property
+    def active_vae_resolution(self) -> int:
+        return self._active_vae_resolution
+
+    @active_vae_resolution.setter
+    def active_vae_resolution(self, value: int) -> None:
+        self._active_vae_resolution = int(value)
+
+    @property
+    def active_vae_batch_size(self) -> int:
+        return self._active_vae_batch_size
+
+    @active_vae_batch_size.setter
+    def active_vae_batch_size(self, value: int) -> None:
+        self._active_vae_batch_size = max(1, int(value))
+
+    @property
+    def scoped_vae_growth_cap_bytes(self) -> int | None:
+        return self._scoped_vae_growth_cap_bytes
+
+    @scoped_vae_growth_cap_bytes.setter
+    def scoped_vae_growth_cap_bytes(self, value: int | None) -> None:
+        self._scoped_vae_growth_cap_bytes = None if value is None else int(value)
+
+    def notify_pin_released_locked(self) -> int:
+        """Increment `pin_release_epoch` and notify waiters (caller must hold `pin_lock`)."""
+        self._pin_release_epoch += 1
+        self._pin_cv.notify_all()
+        return self._pin_release_epoch
+
+    def bind_external_pin_registry(
+        self,
+        *,
+        lock: threading.RLock | None = None,
+        active_pins: dict[str, int] | None = None,
+        direct_swapped_pins: dict[str, int] | None = None,
+    ) -> None:
+        """Share an existing adapter lock/pin dicts (for legacy adapter stubs without private field mutation)."""
+        if lock is not None and self._pin_lock is not lock:
+            self._pin_lock = lock
+            self._pin_cv = threading.Condition(lock)
+        if active_pins is not None and self._active_pins is not active_pins:
+            self._active_pins = active_pins
+        if direct_swapped_pins is not None and self._direct_swapped_pins is not direct_swapped_pins:
+            self._direct_swapped_pins = direct_swapped_pins
+
+    def sync_runtime_state(
+        self,
+        *,
+        vmm: Any = _UNSET,
+        pager: Any = _UNSET,
+        secondary_pager: Any = _UNSET,
+        quota_constrained: bool | None = None,
+        memory_plan: dict[str, Any] | None = None,
+        vmm_initial_pool_mib: float | None = None,
+    ) -> None:
+        """Synchronize runtime handles/plan state (including clearing handles to `None`)."""
+        if vmm is not _UNSET:
+            self.vmm = vmm
+        if pager is not _UNSET:
+            self.pager = pager
+        if secondary_pager is not _UNSET:
+            self.secondary_pager = secondary_pager
+        if quota_constrained is not None:
+            self._quota_constrained = bool(quota_constrained)
+        if memory_plan is not None:
+            self._memory_plan_dict = memory_plan
+            self._arena2_40gb_scoped_vae = bool(memory_plan.get("arena2_40gb_scoped_vae", False))
+        if vmm_initial_pool_mib is not None:
+            self._vmm_initial_pool_mib = float(vmm_initial_pool_mib)
 
     def set_store(self, store: EvictableStoreAdapter | None) -> None:
         self._store = store
@@ -558,6 +653,12 @@ class HbmBudgetCoordinator:
         if freed_bytes > 0:
             with self._pin_lock:
                 self.kv_host_pinned_bytes = max(0, self.kv_host_pinned_bytes - int(freed_bytes))
+
+    def record_host_swap_in(self, restored_bytes: int) -> None:
+        with self._pin_lock:
+            self.kv_host_swap_ins += 1
+            if restored_bytes > 0:
+                self.kv_host_pinned_bytes = max(0, self.kv_host_pinned_bytes - int(restored_bytes))
 
     # ------------------------------------------------------------------
     # Allocator Scope & Cache Forwarding
@@ -686,11 +787,14 @@ class HbmBudgetCoordinator:
     # ------------------------------------------------------------------
     @staticmethod
     def _compute_quota_reserve_mib(spec: BudgetPlanSpec, *, use_tripool_vmm: bool) -> float:
-        num_gpus = int(spec.num_gpus)
-        if spec.quota_reserve_kind == "bagel":
-            return float(bagel_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=use_tripool_vmm))
-        if spec.quota_reserve_kind == "internvl_u":
-            return float(internvlu_quota_cuda_reserve_mib(num_gpus, use_tripool_vmm=use_tripool_vmm))
+        if spec.cuda_reserve_mib is not None:
+            return float(spec.cuda_reserve_mib)
+        if callable(spec.cuda_reserve_fn):
+            num_gpus = int(spec.num_gpus)
+            try:
+                return float(spec.cuda_reserve_fn(num_gpus, use_tripool_vmm=bool(use_tripool_vmm)))
+            except TypeError:
+                return float(spec.cuda_reserve_fn(num_gpus, bool(use_tripool_vmm)))
         return 0.0
 
     @staticmethod
@@ -737,7 +841,7 @@ class HbmBudgetCoordinator:
         if hasattr(vmm, "set_scoped_torch_hooks"):
             vmm.set_scoped_torch_hooks(pt_quota_fraction=pt_frac, pre_scope_hwm_cb=self._update_hwm_cb)
 
-    def _plan_and_bind_internvlu_vmm(
+    def _plan_and_bind_precomputed_vmm(
         self,
         spec: BudgetPlanSpec,
         *,
@@ -751,24 +855,22 @@ class HbmBudgetCoordinator:
         initial_alphas: dict[int, float] | None,
         vmm_factory: Callable[..., Any],
     ) -> tuple[HbmMemoryPlan, Any]:
+        assert spec.precomputed_plan_fn is not None
         max_stage_mirror_b = max(
             int(getattr(pager, "total_mirror_bytes", 0)) if pager is not None else 0,
             int(getattr(secondary_pager, "total_mirror_bytes", 0)) if secondary_pager is not None else 0,
         )
-        raw_plan = control_rpc(
-            "budget.internvlu_plan",
-            {
-                "total_dev_mib": float(total_dev_mib),
-                "free_dev_mib": float(free_dev_mib),
-                "base_pytorch_alloc_mib": float(base_pt_mib),
-                "mirror_bytes": int(max_stage_mirror_b),
-                "policy_super_pool_mib": int(spec.super_pool_mib),
-                "policy_fine_kv_pool_mib": int(spec.fine_kv_pool_mib),
-                "super_handle_mib": int(spec.super_handle_mib),
-                "allow_vmm_overflow": bool(spec.allow_vmm_overflow),
-                "gpu_memory_fraction": None if spec.gpu_memory_fraction is None else float(spec.gpu_memory_fraction),
-                "gpu_memory_quota_mib": None if spec.gpu_memory_quota_mib is None else float(spec.gpu_memory_quota_mib),
-            },
+        raw_plan = spec.precomputed_plan_fn(
+            total_dev_mib=float(total_dev_mib),
+            free_dev_mib=float(free_dev_mib),
+            base_pytorch_alloc_mib=float(base_pt_mib),
+            mirror_bytes=int(max_stage_mirror_b),
+            policy_super_pool_mib=int(spec.super_pool_mib),
+            policy_fine_kv_pool_mib=int(spec.fine_kv_pool_mib),
+            super_handle_mib=int(spec.super_handle_mib),
+            allow_vmm_overflow=bool(spec.allow_vmm_overflow),
+            gpu_memory_fraction=None if spec.gpu_memory_fraction is None else float(spec.gpu_memory_fraction),
+            gpu_memory_quota_mib=None if spec.gpu_memory_quota_mib is None else float(spec.gpu_memory_quota_mib),
         )
         plan_dict = dict(raw_plan)
         self._memory_plan_dict = plan_dict
@@ -847,7 +949,7 @@ class HbmBudgetCoordinator:
         self.memory_plan = plan_obj
         return plan_obj, vmm
 
-    def _plan_and_bind_bagel_or_generic_vmm(
+    def _plan_and_bind_elastic_vmm(
         self,
         spec: BudgetPlanSpec,
         *,
@@ -1099,9 +1201,9 @@ class HbmBudgetCoordinator:
             quota_mib = total_dev_mib * float(raw_frac)
         self._quota_constrained = quota_mib is not None
 
-        if eff_spec.quota_reserve_kind == "internvl_u":
+        if eff_spec.precomputed_plan_fn is not None:
             if eff_spec.use_tripool_vmm and not eff_spec.kv_vmm_only:
-                return self._plan_and_bind_internvlu_vmm(
+                return self._plan_and_bind_precomputed_vmm(
                     eff_spec,
                     is_cuda=is_cuda,
                     total_dev_mib=total_dev_mib,
@@ -1118,7 +1220,7 @@ class HbmBudgetCoordinator:
             return self.memory_plan, None
 
         if eff_spec.use_tripool_vmm:
-            return self._plan_and_bind_bagel_or_generic_vmm(
+            return self._plan_and_bind_elastic_vmm(
                 eff_spec,
                 is_cuda=is_cuda,
                 free_drv=free_drv,
@@ -1319,17 +1421,15 @@ class HbmBudgetCoordinator:
         if self._store is not None:
             est_fn = getattr(self._store, "estimate_preempt_ar_demand_bytes", None)
             if callable(est_fn):
-                return int(est_fn(ar_msg))
-        ar_cid = str(ar_msg.get("ctx_id", ""))
-        restore_b = 0
-        if self._store is not None and self._store.has_context(ar_cid) and self._store.context_is_swapped(ar_cid):
-            raw_b = max(0, int(self._store.context_logical_bytes(ar_cid)))
-            if raw_b > 0:
-                restore_b = 56 * MIB if raw_b <= 56 * MIB else ((raw_b + 112 * MIB - 1) // (112 * MIB)) * (112 * MIB)
-        raw_imgs = ar_msg.get("image_paths")
-        n_explicit = (1 if raw_imgs else 0) if isinstance(raw_imgs, str) else len(raw_imgs or ())
-        n_imgs = n_explicit + (1 if ar_msg.get("use_prev_image") else 0)
-        return restore_b + (max(672 * MIB, n_imgs * 336 * MIB) if n_imgs > 0 else 0) + 112 * MIB
+                return max(0, int(est_fn(ar_msg)))
+        return max(0, int(self.plan_spec.default_ar_demand_bytes))
+
+    def estimate_preempt_ar_pt_headroom_bytes(self, ar_msg: dict[str, Any]) -> int:
+        if self._store is not None:
+            pt_fn = getattr(self._store, "estimate_preempt_ar_pt_headroom_bytes", None)
+            if callable(pt_fn):
+                return max(0, int(pt_fn(ar_msg)))
+        return max(0, int(self.plan_spec.default_ar_pt_headroom_bytes))
 
     def has_mid_dit_headroom_for_ar(
         self,
@@ -1337,6 +1437,7 @@ class HbmBudgetCoordinator:
         *,
         enclosing_ctx_id: str,
         demand_bytes: int | None = None,
+        required_pt_bytes: int | None = None,
     ) -> bool:
         if not self.is_strict_vmm_quota_mode():
             return True
@@ -1347,9 +1448,12 @@ class HbmBudgetCoordinator:
         if self._quota_constrained and self.probe.is_cuda:
             pt_free_b = self.reported_pt_free_bytes()
             if pt_free_b is not None:
-                has_img = bool(ar_msg.get("image_paths") or ar_msg.get("use_prev_image"))
-                req_pt_b = (768 if has_img else 384) * MIB
-                if pt_free_b < req_pt_b:
+                req_pt_b = (
+                    max(0, int(required_pt_bytes))
+                    if required_pt_bytes is not None
+                    else self.estimate_preempt_ar_pt_headroom_bytes(ar_msg)
+                )
+                if req_pt_b > 0 and pt_free_b < req_pt_b:
                     return False
         return True
 
@@ -1903,6 +2007,23 @@ class HbmBudgetCoordinator:
         self._flush_vmm_kv_swaps()
         return reclaimed
 
+    def _compute_vmm_overflow_cap_bytes(
+        self,
+        vmm_stats: dict[str, Any],
+        driver_free_bytes: int,
+    ) -> int:
+        """Compute current VMM free bytes plus bounded driver-backed overflow growth headroom."""
+        vmm_free_b = int(vmm_stats.get("pool_free_bytes", 0))
+        allow_ovf = bool(getattr(self.vmm, "allow_overflow", self.plan_spec.allow_vmm_overflow))
+        if not allow_ovf:
+            return vmm_free_b
+        max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
+        drv_free_b = max(0, int(driver_free_bytes))
+        if max_p_b > 0:
+            grow_b = max(0, max_p_b - int(vmm_stats.get("pool_total_bytes", 0)))
+            return vmm_free_b + min(grow_b, drv_free_b)
+        return vmm_free_b + drv_free_b
+
     @contextmanager
     def vae_decode_scope(
         self,
@@ -1956,18 +2077,8 @@ class HbmBudgetCoordinator:
                             int(pol.b2_arena2_need_1024_mib) if is_1024_img else int(pol.b2_arena2_need_small_mib)
                         ) * MIB
                         st_b2 = self.vmm.stats_dict()
-                        vmm_free_b2 = int(st_b2.get("pool_free_bytes", 0))
                         drv_free_b2 = int(self.probe.mem_get_info()[0])
-                        max_p_b2 = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-                        allow_ovf_b2 = bool(getattr(self.vmm, "allow_overflow", self.plan_spec.allow_vmm_overflow))
-                        if not allow_ovf_b2:
-                            avail_b2 = vmm_free_b2
-                        elif max_p_b2 > 0:
-                            avail_b2 = vmm_free_b2 + min(
-                                max(0, max_p_b2 - int(st_b2.get("pool_total_bytes", 0))), drv_free_b2
-                            )
-                        else:
-                            avail_b2 = vmm_free_b2 + drv_free_b2
+                        avail_b2 = self._compute_vmm_overflow_cap_bytes(st_b2, drv_free_b2)
                         if (
                             getattr(self.pager, "mirror", None) is None
                             and avail_b2 < arena2_need_b
@@ -2036,17 +2147,8 @@ class HbmBudgetCoordinator:
                     ):
                         lazy_1024_need_b = int(pol.lazy_1024_need_mib) * MIB
                         st_lazy = self.vmm.stats_dict()
-                        vmm_free_b = int(st_lazy.get("pool_free_bytes", 0))
                         drv_free_b = int(self.probe.mem_get_info()[0])
-                        allow_ovf_lazy = bool(getattr(self.vmm, "allow_overflow", self.plan_spec.allow_vmm_overflow))
-                        max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-                        if not allow_ovf_lazy:
-                            avail_vmm_drv_b = vmm_free_b
-                        elif max_p_b > 0:
-                            grow_b = max(0, max_p_b - int(st_lazy.get("pool_total_bytes", 0)))
-                            avail_vmm_drv_b = vmm_free_b + min(grow_b, drv_free_b)
-                        else:
-                            avail_vmm_drv_b = vmm_free_b + drv_free_b
+                        avail_vmm_drv_b = self._compute_vmm_overflow_cap_bytes(st_lazy, drv_free_b)
                         if avail_vmm_drv_b < lazy_1024_need_b:
                             self.ensure_scoped_vae_headroom(
                                 lazy_1024_need_b,

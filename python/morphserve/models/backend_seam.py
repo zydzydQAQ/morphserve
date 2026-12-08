@@ -62,6 +62,7 @@ class RuntimeMemoryHooks:
     reported_pt_free_bytes: Callable[[], int | None]
     drain_pending_releases: Callable[[], int]
     budget_coordinator: Any | None = None
+    secondary_naive_offloader: Any | None = None
 
 
 @dataclass
@@ -171,6 +172,7 @@ class _SyntheticSessionPayload:
     last_image_tag: str | None = None
     kv_region_id: int | None = None
     swapped_bytes: int = 0
+    used_host_bundle: bool = False
 
 
 def _bytes_to_view(raw: bytes, *, prefer_torch: bool = True) -> Any:
@@ -579,6 +581,7 @@ class SyntheticModelAdapter:
             reclaimed = valid_b
         slot.is_swapped = True
         payload.swapped_bytes = reclaimed
+        payload.used_host_bundle = bool(used_host_bundle)
         return reclaimed, used_host_bundle
 
     def restore_context(self, ctx_id: str) -> bool:
@@ -588,10 +591,19 @@ class SyntheticModelAdapter:
         if not slot.is_swapped and not slot.is_dropped_for_recompute:
             return False
         t0 = time.perf_counter()
+        payload: _SyntheticSessionPayload = slot.payload
         was_recompute = slot.is_dropped_for_recompute
+        was_bundle = bool(slot.is_swapped and payload.used_host_bundle)
+        swapped_b = int(payload.swapped_bytes)
         slot.is_dropped_for_recompute = False
         self._ensure_vmm_region(slot)
         slot.is_swapped = False
+        payload.swapped_bytes = 0
+        payload.used_host_bundle = False
+        if was_bundle and self._hooks is not None and self._hooks.budget_coordinator is not None:
+            rec_fn = getattr(self._hooks.budget_coordinator, "record_host_swap_in", None)
+            if callable(rec_fn):
+                rec_fn(swapped_b)
         if was_recompute:
             self._recompute_restores += 1
             self._recompute_total_ms += (time.perf_counter() - t0) * 1000.0

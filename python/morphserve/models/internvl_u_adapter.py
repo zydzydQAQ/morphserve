@@ -10,7 +10,10 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
+from morphserve._core import internvlu_quota_cuda_reserve_mib
 from morphserve.vmm import (
+    BudgetPlanSpec,
+    HbmBudgetCoordinator,
     LayerExpertPager,
     NaiveHostOffloader,
     NumaMemfdMirror,
@@ -22,6 +25,7 @@ from .backend_seam import BackendManifest, RuntimeMemoryHooks, TransferViewLease
 from .base import GpuCPTGAdapterMixin, PackedTransferState, compute_vmm_available_kv_bytes, is_oom_exception
 from .device_probe import GpuDeviceProbe
 from .internvl_u_loader import (
+    INTERNVLU_VAE_SCOPE_POLICY,
     build_internvlu_decoder_partition,
     build_internvlu_vlm_partition,
     load_internvlu_pipeline,
@@ -294,6 +298,161 @@ def _trim_internvlu_generated_tokens(seq: Any, tokenizer: Any) -> list[int]:
     return trimmed
 
 
+def _internvlu_budget_plan_spec(policy: Any | None) -> BudgetPlanSpec:
+    if policy is None:
+        return BudgetPlanSpec(
+            cuda_reserve_fn=internvlu_quota_cuda_reserve_mib,
+            precomputed_plan_fn=compute_internvlu_memory_plan,
+        )
+    return BudgetPlanSpec.from_policy(
+        policy,
+        cuda_reserve_fn=internvlu_quota_cuda_reserve_mib,
+        precomputed_plan_fn=compute_internvlu_memory_plan,
+    )
+
+
+class _InternVLUAdapterDeviceProbe:
+    """Dynamic `GpuDeviceProbe` for `InternVLUCPTGAdapter` honoring injected probes and test overrides."""
+
+    __slots__ = ("_ad",)
+
+    def __init__(self, adapter: "InternVLUCPTGAdapter") -> None:
+        self._ad = adapter
+
+    @property
+    def is_cuda(self) -> bool:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return bool(ext.is_cuda)
+        return bool(self._ad._is_cuda_device())
+
+    @property
+    def device(self) -> Any:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        return ext.device if ext is not None else getattr(self._ad, "device", None)
+
+    @property
+    def device_index(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.device_index)
+        return int(getattr(self._ad, "cuda_device_index", getattr(self._ad, "rank", 0)))
+
+    def mem_get_info(self) -> tuple[int, int]:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return ext.mem_get_info()
+        if not self.is_cuda:
+            return 0, 0
+        import torch
+
+        free_b, total_b = torch.cuda.mem_get_info(self._ad.device)
+        return int(free_b), int(total_b)
+
+    def memory_allocated(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.memory_allocated())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.memory_allocated(self._ad.device))
+
+    def memory_reserved(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.memory_reserved())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.memory_reserved(self._ad.device))
+
+    def max_memory_reserved(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.max_memory_reserved())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.max_memory_reserved(self._ad.device))
+
+    def unused_reserved_bytes(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return max(0, int(ext.memory_reserved()) - int(ext.memory_allocated()))
+        if not self.is_cuda:
+            return 0
+        return max(0, int(self._ad._cuda_unused_reserved_bytes()))
+
+    def set_memory_fraction(self, fraction: float) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.set_memory_fraction(float(fraction))
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.set_per_process_memory_fraction(float(fraction), self._ad.device)
+
+    def empty_cache(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.empty_cache()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.empty_cache()
+
+    def reset_peak_memory_stats(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.reset_peak_memory_stats()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.reset_peak_memory_stats(self._ad.device)
+
+    def synchronize_device(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.synchronize_device()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.synchronize(self._ad.device)
+
+    def synchronize_current_stream(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.synchronize_current_stream()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.current_stream(self._ad.device).synchronize()
+
+    def current_stream_ptr(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.current_stream_ptr())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.current_stream(self._ad.device).cuda_stream)
+
+
 class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
     """Production `InternVL-U` (`bridge_mllm_dit`) adapter running inside `MorphServeClusterEngine`."""
 
@@ -331,6 +490,14 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         self._transient_expert_reload_layers = 0
         eff_device = cuda_probe.device if (device is None and cuda_probe is not None) else device
         self.device = self._resolve_gpu_device(eff_device, pipeline)
+        self._budget_is_external = False
+        self.budget: HbmBudgetCoordinator = HbmBudgetCoordinator(
+            probe=_InternVLUAdapterDeviceProbe(self),
+            plan_spec=_internvlu_budget_plan_spec(policy),
+            vae_scope_policy=INTERNVLU_VAE_SCOPE_POLICY,
+            update_hwm_cb=lambda: self._update_hwm(),
+            vmm_factory=lambda **kw: TriPoolVMM(**kw),
+        )
 
         is_static_fission = policy.routing_mode in ("static_nccl_fission", "twostage_shm")
         raw_frac = getattr(policy, "gpu_memory_fraction", None)
@@ -344,10 +511,11 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         if pipeline is not None:
             self.pipe = pipeline
         else:
-            import torch
-
-            if raw_frac is not None and torch.cuda.is_available():
-                torch.cuda.set_per_process_memory_fraction(float(raw_frac), self.device)
+            if self._is_cuda_device():
+                if raw_frac is not None and (raw_quota is None or float(raw_quota) <= 0.0):
+                    self.budget.set_baseline_memory_fraction(float(raw_frac), apply_now=True)
+                elif raw_frac is not None or (raw_quota is not None and float(raw_quota) > 0.0):
+                    self.budget.apply_load_quota_fraction()
             vendor_p = Path(policy.vendor_dir) if getattr(policy, "vendor_dir", None) else None
             self.pipe = load_internvlu_pipeline(
                 self.model_dir,
@@ -387,7 +555,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     install_module_hooks=False,
                     topological_variable_stride=use_topo_vlm,
                 )
-                self.vlm_pager = LayerExpertPager(vlm_spec, numa_node=self.numa_node)
+                self.vlm_pager = LayerExpertPager(vlm_spec, numa_node=self.numa_node, budget_coordinator=self.budget)
             elif naive_offload_vlm and self.naive_offloader is not None and getattr(self.pipe, "vlm", None) is not None:
                 vlm_spec = build_internvlu_vlm_partition(
                     self.pipe,
@@ -395,11 +563,43 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                     install_module_hooks=False,
                     topological_variable_stride=False,
                 )
-                self.vlm_naive_offloader = NaiveHostOffloader(vlm_spec, device=self.device)
+                self.vlm_naive_offloader = NaiveHostOffloader(vlm_spec, device=self.device, budget_coordinator=self.budget)
                 self._update_hwm()
                 self.vlm_naive_offloader.offload_to_cpu()
         else:
             self.num_expert_layers = 20
+
+    def _ensure_budget(self) -> HbmBudgetCoordinator:
+        budget = getattr(self, "budget", None)
+        if budget is None:
+            pol = getattr(self, "policy", None)
+            budget = HbmBudgetCoordinator(
+                probe=_InternVLUAdapterDeviceProbe(self),
+                plan_spec=_internvlu_budget_plan_spec(pol),
+                vae_scope_policy=INTERNVLU_VAE_SCOPE_POLICY,
+                update_hwm_cb=lambda: self._update_hwm(),
+                vmm_factory=lambda **kw: TriPoolVMM(**kw),
+            )
+            self.budget = budget
+        return budget
+
+    def _sync_budget(self) -> HbmBudgetCoordinator:
+        budget = self._ensure_budget()
+        if bool(getattr(self, "_budget_is_external", False)):
+            return budget
+        mem_plan = getattr(self, "_memory_plan", None)
+        budget.sync_runtime_state(
+            vmm=getattr(self, "vmm", None),
+            pager=getattr(self, "pager", None),
+            secondary_pager=getattr(self, "vlm_pager", None),
+            quota_constrained=bool(getattr(self, "_quota_constrained", False)),
+            memory_plan=mem_plan if isinstance(mem_plan, dict) else None,
+            vmm_initial_pool_mib=float(getattr(self, "_vmm_initial_pool_mib", 0.0) or 0.0),
+        )
+        pol = getattr(self, "policy", None)
+        if pol is not None:
+            budget.plan_spec = _internvlu_budget_plan_spec(pol)
+        return budget
 
     @property
     def total_mirror_bytes(self) -> int:
@@ -461,18 +661,18 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         return None
 
     def bind_runtime_resources(self, pacer: Any | None = None) -> dict[str, Any]:
-        import torch
-
         self.pacer = pacer
         gc.collect()
+        budget = self._sync_budget()
+        probe = budget.probe
         is_cuda = self._is_cuda_device()
         if is_cuda:
-            self._ensure_nvml_poller()
-            self._update_hwm()
-            torch.cuda.empty_cache()
-            free_b, total_b = torch.cuda.mem_get_info(self.device)
+            if getattr(self, "_cuda_probe", None) is None:
+                self._ensure_nvml_poller()
+            budget.release_torch_cache("internvlu_bind_runtime_resources")
+            free_b, total_b = probe.mem_get_info()
             total_dev_mib, free_dev_mib = float(total_b / MIB), float(free_b / MIB)
-            base_pt_mib = float(torch.cuda.memory_allocated(self.device) / MIB)
+            base_pt_mib = float(probe.memory_allocated() / MIB)
         else:
             total_dev_mib, free_dev_mib, base_pt_mib = 40_960.0, 32_768.0, 0.0
 
@@ -491,8 +691,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             )
             self._memory_plan = plan
             self._quota_constrained = bool(plan["quota_constrained"])
-            if is_cuda and plan["pytorch_memory_fraction"] is not None:
-                torch.cuda.set_per_process_memory_fraction(float(plan["pytorch_memory_fraction"]), self.device)
+            if plan["pytorch_memory_fraction"] is not None:
+                budget.set_baseline_memory_fraction(float(plan["pytorch_memory_fraction"]), apply_now=is_cuda)
             lazy_d2d = bool(
                 self.pager is not None
                 and self.vlm_pager is None
@@ -509,6 +709,14 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 transient_va_gib=int(self.policy.transient_va_gib),
                 kv_va_gib=int(self.policy.kv_va_gib),
                 allow_overflow=bool(plan["allow_overflow"]),
+            )
+            budget.attach_runtime_handles(
+                vmm=self.vmm,
+                pager=self.pager,
+                secondary_pager=self.vlm_pager,
+                quota_constrained=self._quota_constrained,
+                memory_plan=self._memory_plan,
+                vmm_initial_pool_mib=self._vmm_initial_pool_mib,
             )
             if hasattr(self.vmm, "set_scoped_torch_hooks"):
                 pt_frac = float(plan["pytorch_memory_fraction"]) if plan.get("pytorch_memory_fraction") is not None else None
@@ -547,10 +755,9 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 self.vlm_naive_offloader.swap_in_sync()
 
         if is_cuda:
-            self._update_hwm()
-            torch.cuda.empty_cache()
-            torch.cuda.reset_peak_memory_stats(self.device)
-            pt_mib = float(torch.cuda.memory_reserved(self.device) / MIB)
+            budget.release_torch_cache("internvlu_bind_runtime_resources_post")
+            probe.reset_peak_memory_stats()
+            pt_mib = float(probe.memory_reserved() / MIB)
             self._max_pytorch_reserved_mib = pt_mib
             self._max_reserved_mib = pt_mib + self._vmm_physical_pool_mib()
         self._update_hwm()
@@ -580,10 +787,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 dit_off.drop_from_gpu(force=True)
             if not vlm_off.is_resident:
                 if self._is_cuda_device():
-                    import torch
-
                     gc.collect()
-                    torch.cuda.empty_cache()
+                    self._sync_budget().release_torch_cache("internvlu_vlm_naive_swap_in", record_hwm=False)
                 vlm_off.swap_in_sync()
                 self._update_hwm()
             yield
@@ -1160,7 +1365,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 self.vlm_naive_offloader.drop_from_gpu(force=True)
                 if is_cuda:
                     gc.collect()
-                    torch.cuda.empty_cache()
+                    self._sync_budget().release_torch_cache("internvlu_dit_vlm_offload", record_hwm=False)
                 h2d_weight_ms += (time.perf_counter() - t_vlm_off0) * 1000.0
                 vlm_offloaded_for_dit = True
             if self.naive_offloader is not None:
@@ -1207,7 +1412,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                         self.naive_offloader.drop_from_gpu(force=True)
                         if is_cuda:
                             gc.collect()
-                            torch.cuda.empty_cache()
+                            self._sync_budget().release_torch_cache("internvlu_dit_naive_pre_vae", record_hwm=False)
                         t_vae0 = time.perf_counter()
                         imgs_t = self.pipe.image_pipeline.latents_to_pixels(lat_bf16)
                         if is_cuda:
@@ -1230,7 +1435,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             if vlm_offloaded_for_dit and self.vlm_naive_offloader is not None:
                 if is_cuda:
                     gc.collect()
-                    torch.cuda.empty_cache()
+                    self._sync_budget().release_torch_cache("internvlu_dit_vlm_reload", record_hwm=False)
                 t_vlm_rel0 = time.perf_counter()
                 try:
                     if self.vlm_naive_offloader.swap_in_sync():
@@ -1316,22 +1521,17 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             self.naive_offloader.drop_from_gpu(force=True)
         if self.vlm_naive_offloader is not None and not self.vlm_naive_offloader.is_resident:
             if self._is_cuda_device():
-                import torch
-
                 gc.collect()
-                torch.cuda.empty_cache()
+                self._sync_budget().release_torch_cache("internvlu_reset_suite_vlm_reload", record_hwm=False)
             self.vlm_naive_offloader.swap_in_sync()
         alpha_now = super().reset_for_new_suite()
         self._finish_suite_reset_coalesce()
         return alpha_now
 
     def release_context(self, ctx_id: str) -> None:
-        import torch
-
         self._ctx_store.pop(ctx_id, None)
-        if self.vmm is None and torch.cuda.is_available():
-            self._update_hwm()
-            torch.cuda.empty_cache()
+        if self.vmm is None and self._is_cuda_device():
+            self._sync_budget().release_torch_cache("internvlu_release_context_non_vmm")
         elif self._quota_constrained:
             self._maybe_empty_cache(min_unused_mib=256)
 
@@ -1471,10 +1671,21 @@ class InternVLUAdapter:
         inner.pager = hooks.pager
         inner.vlm_pager = hooks.secondary_pager
         inner.naive_offloader = hooks.naive_offloader
+        inner.vlm_naive_offloader = hooks.secondary_naive_offloader
         inner.pacer = hooks.pacer
         inner._quota_constrained = bool(hooks.quota_constrained)
         inner._memory_plan = dict(hooks.memory_plan)
         inner._vmm_initial_pool_mib = float(hooks.memory_plan.get("vmm_physical_pool_mib", 0.0) or 0.0)
+        if hooks.budget_coordinator is not None:
+            inner.budget = hooks.budget_coordinator
+            inner._budget_is_external = True
+
+    def build_budget_plan_spec(self, policy: Any) -> BudgetPlanSpec:
+        return _internvlu_budget_plan_spec(policy)
+
+    def context_reclaimable_vmm_bytes(self, ctx_id: str, *, auto_swap: bool) -> int:
+        del ctx_id, auto_swap
+        return 0
 
     def warmup(self) -> None:
         self._inner.warmup()

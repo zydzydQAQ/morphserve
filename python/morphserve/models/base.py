@@ -374,18 +374,43 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
 
         return max(0, int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)))
 
+    def _release_torch_cache(
+        self,
+        reason: str,
+        *,
+        min_unused_bytes: int = 0,
+        record_hwm: bool = True,
+        allow_inside_pool: bool = False,
+    ) -> int:
+        if not self._is_cuda_device():
+            return 0
+        budget = getattr(self, "budget", None)
+        if budget is not None and callable(getattr(budget, "release_torch_cache", None)):
+            return int(
+                budget.release_torch_cache(
+                    reason,
+                    min_unused_bytes=min_unused_bytes,
+                    record_hwm=record_hwm,
+                    allow_inside_pool=allow_inside_pool,
+                )
+            )
+        if int(min_unused_bytes) > 0 and self._cuda_unused_reserved_bytes() < int(min_unused_bytes):
+            return 0
+        if record_hwm:
+            self._update_hwm()
+        probe = getattr(self, "_cuda_probe", None)
+        if probe is not None:
+            probe.empty_cache()
+        else:
+            import torch
+
+            torch.cuda.empty_cache()
+        return 0
+
     def _maybe_empty_cache(self, *, min_unused_mib: int = 256, require_quota: bool = True) -> None:
         if (require_quota and not self._quota_constrained) or not self._is_cuda_device():
             return
-        if self._cuda_unused_reserved_bytes() >= int(min_unused_mib) * MIB:
-            self._update_hwm()
-            probe = getattr(self, "_cuda_probe", None)
-            if probe is not None:
-                probe.empty_cache()
-            else:
-                import torch
-
-                torch.cuda.empty_cache()
+        self._release_torch_cache("adapter_maybe_empty_cache", min_unused_bytes=int(min_unused_mib) * MIB)
 
     def _load_pil_from_disk(self, rel_or_abs: str, *, allow_missing: bool = False) -> Any:
         from PIL import Image
@@ -471,7 +496,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         vmm_free_after = int(self.vmm.stats_dict().get("pool_free_bytes", 0)) if self.vmm is not None else 0
         if is_cuda:
             gc.collect()
-            torch.cuda.empty_cache()
+            self._release_torch_cache("adapter_oom_reclaim", record_hwm=False, allow_inside_pool=True)
         free_after = int(torch.cuda.mem_get_info(self.device)[0]) if is_cuda else 0
         pt_res_after = int(torch.cuda.memory_reserved(self.device)) if is_cuda else 0
         pt_alloc_after = int(torch.cuda.memory_allocated(self.device)) if is_cuda else 0
@@ -508,10 +533,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
             })
         elif exc is not None and is_oom_exception(exc):
             if self._is_cuda_device():
-                import torch
-
-                self._update_hwm()
-                torch.cuda.empty_cache()
+                self._release_torch_cache("preempt_error_oom_ack", record_hwm=True, allow_inside_pool=True)
             payload: dict[str, Any] = {"cmd_id": cmd_id, "rank": self.rank, "status": "oom", "error": str(exc)[:200]}
             if include_telemetry_on_oom:
                 payload["resident_alpha"] = self.resident_alpha()
@@ -560,19 +582,22 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         vae_output_cloner: Callable[[Any], Any] | None = None,
     ) -> LayerExpertPager | None:
         """Bind a secondary expert via 3-way policy dispatch (`StaticFissionDropper` / `NaiveHostOffloader` / `LayerExpertPager`)."""
+        budget = getattr(self, "budget", None)
         if self.policy.routing_mode in ("static_nccl_fission", "twostage_shm"):
             if drop_for_fission:
-                self.fission_dropper = StaticFissionDropper(spec, device=self.device)
+                self.fission_dropper = StaticFissionDropper(spec, device=self.device, budget_coordinator=budget)
                 self._update_hwm()
                 self.fission_dropper.drop()
             return None
         if self.policy.use_naive_offload:
-            self.naive_offloader = NaiveHostOffloader(spec, device=self.device)
+            self.naive_offloader = NaiveHostOffloader(spec, device=self.device, budget_coordinator=budget)
             self._update_hwm()
             self.naive_offloader.offload_to_cpu()
             return None
         if self.policy.use_expert_pager:
-            self.pager = LayerExpertPager(spec, numa_node=self.numa_node, vae_output_cloner=vae_output_cloner)
+            self.pager = LayerExpertPager(
+                spec, numa_node=self.numa_node, vae_output_cloner=vae_output_cloner, budget_coordinator=budget
+            )
             return self.pager
         return None
 
@@ -614,9 +639,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
                     pgr.set_residency_alpha(0.0)
         try:
             if self._is_cuda_device():
-                import torch
-
-                torch.cuda.empty_cache()
+                self._release_torch_cache("prepare_vmm_suite_reset", record_hwm=False)
         except Exception:
             pass
         if bool(getattr(self.vmm, "allow_overflow", False)):
@@ -650,7 +673,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         probe = getattr(self, "_cuda_probe", None)
         if probe is not None:
             probe.synchronize_device()
-            probe.empty_cache()
+            self._release_torch_cache("reset_peak_memory_stats", record_hwm=False)
             probe.reset_peak_memory_stats()
             pt_mib = float(probe.memory_reserved() / MIB)
             free_drv, total_drv = probe.mem_get_info()
@@ -659,7 +682,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
             import torch
 
             torch.cuda.synchronize(self.device)
-            torch.cuda.empty_cache()
+            self._release_torch_cache("reset_peak_memory_stats", record_hwm=False)
             torch.cuda.reset_peak_memory_stats(self.device)
             poller = self._ensure_nvml_poller()
             poller_base = poller.reset() if poller is not None else 0.0
@@ -741,7 +764,9 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
             self.vmm.shutdown()
             self.vmm = None
         gc.collect()
-        if torch.cuda.is_available():
+        if self._is_cuda_device():
+            self._release_torch_cache("close_gpu_resources", record_hwm=False)
+        elif getattr(self, "budget", None) is None and torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def memory_and_vmm_stats(self) -> dict[str, Any]:

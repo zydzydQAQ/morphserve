@@ -4036,9 +4036,12 @@ def test_bagel_mid_dit_preemption_strict_vmm_headroom_gate_and_oom_deferral() ->
         "cmd_prep_oom",
         "cmd_fast_ar_oom",
     ]
-    assert cmd_oom_defer["_preempt_oom_defer_count"] == 1
-    assert cmd_prep_oom["_preempt_oom_defer_count"] == 1
-    assert cmd_fast_ar_oom["_preempt_oom_defer_count"] == 1
+    assert "_preempt_oom_defer_count" not in cmd_oom_defer
+    assert "_preempt_oom_defer_count" not in cmd_prep_oom
+    assert "_preempt_oom_defer_count" not in cmd_fast_ar_oom
+    assert captured_sessions[0].admitter.oom_defer_count(cmd_oom_defer) == 1
+    assert captured_sessions[0].admitter.oom_defer_count(cmd_prep_oom) == 1
+    assert captured_sessions[0].admitter.oom_defer_count(cmd_fast_ar_oom) == 1
     # Verify `cmd_late_not_polled` was NOT polled during `drain()` under strict VMM quota!
     assert len(polled_batches) == 1 and polled_batches[0][0]["cmd_id"] == "cmd_late_not_polled"
     # Verify `atomic_kv_update` rolled back `ar_prep_oom` cleanly to its original 8 tokens!
@@ -6031,4 +6034,100 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
         assert all("ar_compute_ms" in a and float(a["ar_compute_ms"]) > 0.0 for a in iv_acks)
     finally:
         ad_iv.close()
+
+
+def test_bagel_ar_turn_admitter_never_mutates_caller_cmd_and_caps_defers(tmp_path: Path) -> None:
+    """`BagelArTurnAdmitter.should_defer_admit_oom` must track deferrals privately without
+    mutating the caller's `cmd` dict, and cap retries at 2 per command."""
+    from copy import deepcopy
+    from morphserve.models.bagel_adapter import BagelArTurnAdmitter, _BagelCtxSnapshot
+    from morphserve.vmm import VmmOutOfMemoryError
+
+    torch = pytest.importorskip("torch")
+    pipe, cache_cls = _build_bagel_stub(torch)
+    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=1, use_tripool_vmm=False, use_expert_pager=False)
+    ad = BagelCPTGAdapter(
+        rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, naive_cache_cls=cache_cls, device=torch.device("cpu")
+    )
+    try:
+        admitter = BagelArTurnAdmitter(ad, enclosing_ctx_id="dit0", strict_vmm_quota=True)
+        cmd = {"cmd_id": "ar_immut_1", "ctx_id": "c_immut", "prompt": "hello", "max_ar_tokens": 4}
+        before = deepcopy(cmd)
+
+        assert admitter.should_defer_admit_oom(cmd, VmmOutOfMemoryError("vmm full")) is True
+        assert cmd == before and "_preempt_oom_defer_count" not in cmd
+        assert admitter.oom_defer_count(cmd) == 1
+
+        assert admitter.should_defer_admit_oom(cmd, VmmOutOfMemoryError("vmm full")) is True
+        assert cmd == before and "_preempt_oom_defer_count" not in cmd
+        assert admitter.oom_defer_count(cmd) == 2
+
+        assert admitter.should_defer_admit_oom(cmd, VmmOutOfMemoryError("vmm full")) is False
+        assert cmd == before and "_preempt_oom_defer_count" not in cmd
+
+        # Bonus Fowler Data Clump check: `_snapshot_ctx_state` returns typed `_BagelCtxSnapshot`
+        snap = admitter._snapshot_ctx_state("c_immut")
+        assert isinstance(snap, _BagelCtxSnapshot)
+        assert snap.had_entry is False
+    finally:
+        ad.close()
+
+
+def test_bagel_and_internvlu_respect_vllm_cumem_empty_cache_suppression(tmp_path: Path) -> None:
+    """When `vllm_cumem` allocator scope is active on `HbmBudgetCoordinator`, non-OOM
+    `BagelCPTGAdapter` and `InternVLUCPTGAdapter` paths MUST suppress `empty_cache()`."""
+    from morphserve.vmm import FakeGpuDeviceProbe, HbmBudgetCoordinator
+
+    torch = pytest.importorskip("torch")
+
+    # 1) BagelCPTGAdapter non-OOM paths suppress empty_cache under `vllm_cumem`
+    pipe_b, cache_cls = _build_bagel_stub(torch)
+    pol_b = EnginePolicyConfig.from_preset(
+        "monolithic_dp", num_gpus=1, use_tripool_vmm=False, use_expert_pager=False, gpu_memory_quota_mib=35840.0
+    )
+    probe_b = FakeGpuDeviceProbe(total_mib=40_442.0, free_mib=10_000.0, allocated_mib=10_000.0, reserved_mib=11_500.0, is_cuda=True)
+    ad_b = BagelCPTGAdapter(
+        rank=0, policy=pol_b, bench_root=tmp_path, pipeline=pipe_b, naive_cache_cls=cache_cls, cuda_probe=probe_b
+    )
+    try:
+        ad_b._quota_constrained = True
+        with ad_b.budget.allocator_scope("vllm_cumem"):
+            ad_b._maybe_empty_cache(min_unused_mib=256)
+            ad_b.release_context("nonexistent_ctx", defrag=True)
+            ad_b._drop_unused_gen_rank_modules()
+        assert probe_b.empty_cache_calls == 0
+        assert sum(ad_b.budget.allocator.suppressed_empty_cache_by_reason.values()) >= 2
+    finally:
+        ad_b.close()
+
+    # 2) InternVLUCPTGAdapter owns `self.budget` (`HbmBudgetCoordinator`), suppresses non-OOM empty_cache
+    #    under `vllm_cumem`, and routes `set_per_process_memory_fraction` through `budget`!
+    pipe_iv = _build_internvlu_stub(torch)
+    pol_iv = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=1,
+        model_family="internvl_u",
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        gpu_memory_quota_mib=12288.0,
+    )
+    probe_iv = FakeGpuDeviceProbe(total_mib=40_960.0, free_mib=20_000.0, allocated_mib=3_000.0, reserved_mib=4_000.0, is_cuda=True)
+    ad_iv = InternVLUCPTGAdapter(
+        rank=0, policy=pol_iv, bench_root=tmp_path, pipeline=pipe_iv, cuda_probe=probe_iv
+    )
+    try:
+        assert isinstance(ad_iv.budget, HbmBudgetCoordinator)
+        with ad_iv.budget.allocator_scope("vllm_cumem"):
+            ad_iv._maybe_empty_cache(min_unused_mib=256)
+            ad_iv.release_context("nonexistent_iv")
+            ad_iv.reset_peak_memory_stats()
+        assert probe_iv.empty_cache_calls == 0
+        assert sum(ad_iv.budget.allocator.suppressed_empty_cache_by_reason.values()) >= 3
+
+        # Outside `vllm_cumem`, release_context and _maybe_empty_cache route through budget -> probe
+        ad_iv.release_context("nonexistent_iv")
+        assert probe_iv.empty_cache_calls == 1
+    finally:
+        ad_iv.close()
+
 

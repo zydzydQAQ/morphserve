@@ -24,7 +24,7 @@ VMM_DIR = REPO_ROOT / "python" / "morphserve" / "vmm"
 # ---------------------------------------------------------------------------
 def test_layer4_vmm_ast_firewall_zero_upward_imports_and_zero_bagel_tokens() -> None:
     """Layer 4 (`python/morphserve/vmm/*.py`) must NEVER import models/engine/worker/vllm
-    and must contain ZERO hardcoded BAGEL parameter name tokens or bare empty_cache calls."""
+    and must contain ZERO model-specific identifiers/literals or bare empty_cache calls."""
     forbidden_prefixes = (
         "morphserve.models",
         "morphserve.engine",
@@ -32,7 +32,17 @@ def test_layer4_vmm_ast_firewall_zero_upward_imports_and_zero_bagel_tokens() -> 
         "vllm",
         "vllm_omni",
     )
-    forbidden_tokens = ("moe_gen", ".gen_exp.", ".gen_weight")
+    forbidden_substrings = ("moe_gen", ".gen_exp.", ".gen_weight", "internvl_u", "internvlu", "image_paths", "use_prev_image")
+    forbidden_exact_strings = {"bagel", "internvl_u", "image_paths", "use_prev_image", "budget.internvlu_plan"}
+    forbidden_identifiers = {
+        "bagel",
+        "internvl_u",
+        "image_paths",
+        "use_prev_image",
+        "bagel_quota_cuda_reserve_mib",
+        "internvlu_quota_cuda_reserve_mib",
+        "quota_reserve_kind",
+    }
     import_violations: list[str] = []
     token_violations: list[str] = []
     bare_cuda_violations: list[str] = []
@@ -41,26 +51,59 @@ def test_layer4_vmm_ast_firewall_zero_upward_imports_and_zero_bagel_tokens() -> 
         rel = path.relative_to(REPO_ROOT).as_posix()
         src = path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=rel)
+        strict_no_bagel_substring = path.name != "kv_cache.py"
 
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     if any(alias.name == p or alias.name.startswith(f"{p}.") for p in forbidden_prefixes):
                         import_violations.append(f"{rel}:{node.lineno}: import {alias.name}")
-            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    for ident in (alias.name, alias.asname):
+                        if ident and (ident in forbidden_identifiers or "internvl" in ident.lower() or (strict_no_bagel_substring and "bagel" in ident.lower())):
+                            token_violations.append(f"{rel}:{node.lineno}: forbidden import identifier {ident!r}")
+            elif isinstance(node, ast.ImportFrom):
                 mod = node.module or ""
-                if any(mod == p or mod.startswith(f"{p}.") for p in forbidden_prefixes):
+                if node.level == 0 and any(mod == p or mod.startswith(f"{p}.") for p in forbidden_prefixes):
                     import_violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
+                for alias in node.names:
+                    for ident in (alias.name, alias.asname):
+                        if ident and (ident in forbidden_identifiers or "internvl" in ident.lower() or (strict_no_bagel_substring and "bagel" in ident.lower())):
+                            token_violations.append(f"{rel}:{node.lineno}: forbidden import identifier {ident!r}")
             elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-                for tok in forbidden_tokens:
-                    if tok in node.value:
-                        token_violations.append(f"{rel}:{node.lineno}: hardcoded token {tok!r}")
-            elif isinstance(node, ast.Attribute) and path.name in ("tripool.py", "pager.py", "kv_cache.py"):
-                if node.attr in ("empty_cache", "set_per_process_memory_fraction"):
-                    bare_cuda_violations.append(f"{rel}:{node.lineno}: bare .{node.attr}()")
+                val = node.value
+                low = val.lower()
+                if val in forbidden_exact_strings:
+                    token_violations.append(f"{rel}:{node.lineno}: forbidden string literal {val!r}")
+                else:
+                    for tok in forbidden_substrings:
+                        if tok in low:
+                            token_violations.append(f"{rel}:{node.lineno}: hardcoded token {tok!r}")
+                    if strict_no_bagel_substring and "bagel" in low:
+                        token_violations.append(f"{rel}:{node.lineno}: hardcoded 'bagel' literal in {rel}")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                nm = node.name
+                if nm in forbidden_identifiers or "internvl" in nm.lower() or (strict_no_bagel_substring and "bagel" in nm.lower()):
+                    token_violations.append(f"{rel}:{node.lineno}: forbidden def/class name {nm!r}")
+            elif isinstance(node, ast.Name):
+                nm = node.id
+                if nm in forbidden_identifiers or "internvl" in nm.lower() or (strict_no_bagel_substring and "bagel" in nm.lower()):
+                    token_violations.append(f"{rel}:{node.lineno}: forbidden identifier {nm!r}")
+            elif isinstance(node, ast.arg):
+                nm = node.arg
+                if nm in forbidden_identifiers or "internvl" in nm.lower() or (strict_no_bagel_substring and "bagel" in nm.lower()):
+                    token_violations.append(f"{rel}:{node.lineno}: forbidden arg name {nm!r}")
+            elif isinstance(node, ast.Attribute):
+                nm = node.attr
+                if nm in forbidden_identifiers or "internvl" in nm.lower() or (strict_no_bagel_substring and "bagel" in nm.lower()):
+                    token_violations.append(f"{rel}:{node.lineno}: forbidden attribute {nm!r}")
+                if path.name in ("tripool.py", "pager.py", "kv_cache.py") and nm in (
+                    "empty_cache",
+                    "set_per_process_memory_fraction",
+                ):
+                    bare_cuda_violations.append(f"{rel}:{node.lineno}: bare .{nm}()")
 
     assert not import_violations, "Layer 4 upward import violation:\n" + "\n".join(import_violations)
-    assert not token_violations, "Hardcoded BAGEL param token in Layer 4:\n" + "\n".join(token_violations)
+    assert not token_violations, "Model-specific token/identifier in Layer 4:\n" + "\n".join(token_violations)
     assert not bare_cuda_violations, "Bare CUDA allocator/cache call outside device_probe/budget_coordinator:\n" + "\n".join(
         bare_cuda_violations
     )
@@ -210,13 +253,14 @@ def test_tripool_vmm_binds_budget_coordinator_for_collision_nesting_and_zero_ret
 # 3. OSDI '27 Planning Regimes (35 GiB BAGEL, 12 GiB InternVL-U, 40 GB Elastic)
 # ---------------------------------------------------------------------------
 def test_budget_coordinator_35gib_bagel_1g_and_8g_and_load_fraction() -> None:
+    from morphserve._core import bagel_quota_cuda_reserve_mib
     from morphserve.vmm import BudgetPlanSpec, HbmBudgetCoordinator, SimulatedTriPoolBackend
     from morphserve.vmm.device_probe import FakeGpuDeviceProbe
 
     for num_gpus, exp_res, exp_pt_cap in ((8, 1408.0, 19968.0), (1, 1216.0, 20160.0)):
         probe = FakeGpuDeviceProbe(total_mib=40_442.0, free_mib=24_000.0, allocated_mib=15_500.0, reserved_mib=15_600.0)
         spec = BudgetPlanSpec(
-            quota_reserve_kind="bagel",
+            cuda_reserve_fn=bagel_quota_cuda_reserve_mib,
             num_gpus=num_gpus,
             use_tripool_vmm=True,
             use_scoped_vae=True,
@@ -277,12 +321,15 @@ def test_budget_coordinator_35gib_bagel_1g_and_8g_and_load_fraction() -> None:
 
 
 def test_budget_coordinator_12gib_internvlu_plan_via_cpp_rpc() -> None:
+    from morphserve._core import internvlu_quota_cuda_reserve_mib
+    from morphserve.models.internvl_u_adapter import compute_internvlu_memory_plan
     from morphserve.vmm import BudgetPlanSpec, HbmBudgetCoordinator, SimulatedTriPoolBackend
     from morphserve.vmm.device_probe import FakeGpuDeviceProbe
 
     probe = FakeGpuDeviceProbe(total_mib=40_960.0, free_mib=36_000.0, allocated_mib=3_200.0, reserved_mib=3_200.0)
     spec = BudgetPlanSpec(
-        quota_reserve_kind="internvl_u",
+        cuda_reserve_fn=internvlu_quota_cuda_reserve_mib,
+        precomputed_plan_fn=compute_internvlu_memory_plan,
         num_gpus=8,
         routing_mode="dual_path",
         use_tripool_vmm=True,
@@ -784,3 +831,60 @@ def test_unified_model_runtime_wires_budget_coordinator_and_memory_hooks() -> No
                     pass
     finally:
         rt.close()
+
+
+def test_budget_coordinator_model_agnostic_spec_public_properties_and_overflow_cap() -> None:
+    """Layer-4 `BudgetPlanSpec` uses injected reserve/plan callables & `default_ar_demand_bytes`
+    with zero model names, and `HbmBudgetCoordinator` exposes public pin/plan properties and
+    deduplicated `_compute_vmm_overflow_cap_bytes`."""
+    from dataclasses import fields
+    from morphserve.vmm import BudgetPlanSpec, FakeGpuDeviceProbe, HbmBudgetCoordinator
+
+    field_names = {f.name for f in fields(BudgetPlanSpec)}
+    assert "quota_reserve_kind" not in field_names
+    assert {"cuda_reserve_mib", "cuda_reserve_fn", "precomputed_plan_fn", "default_ar_demand_bytes"} <= field_names
+
+    # Static reserve + default AR demand with no store parses ZERO model-specific keys from ar_msg
+    probe = FakeGpuDeviceProbe(total_mib=40_960.0, free_mib=10_000.0, allocated_mib=10_000.0, reserved_mib=10_000.0)
+    spec = BudgetPlanSpec(
+        cuda_reserve_mib=1024.0,
+        default_ar_demand_bytes=128 * MIB,
+        default_ar_pt_headroom_bytes=256 * MIB,
+        gpu_memory_quota_mib=16_384.0,
+        allow_vmm_overflow=False,
+    )
+    coord = HbmBudgetCoordinator(probe=probe, plan_spec=spec)
+    assert coord.estimate_preempt_ar_demand_bytes({"ctx_id": "x", "image_paths": ["a.png", "b.png"]}) == 128 * MIB
+    assert coord.pin_lock is coord._pin_lock
+    assert coord.pin_cv is coord._pin_cv
+    assert coord.active_pins is coord._active_pins
+    assert coord.direct_swapped_pins is coord._direct_swapped_pins
+    assert coord.memory_plan_dict == {}
+
+    # `notify_pin_released_locked` increments epoch cleanly
+    e0 = coord.pin_release_epoch
+    with coord.pin_lock:
+        e1 = coord.notify_pin_released_locked()
+    assert e1 == e0 + 1
+    assert coord.pin_release_epoch == e0 + 1
+
+    # `record_host_swap_in` decrements `kv_host_pinned_bytes` without underflow
+    coord.kv_host_pinned_bytes = 256 * MIB
+    coord.record_host_swap_in(256 * MIB)
+    assert coord.kv_host_swap_ins == 1
+    assert coord.kv_host_pinned_bytes == 0
+
+    # Deduplicated `_compute_vmm_overflow_cap_bytes` helper
+    coord.attach_runtime_handles(
+        vmm=SimpleNamespace(allow_overflow=True, max_pool_bytes=20_000 * MIB, stats_dict=lambda: {}),
+        quota_constrained=False,
+    )
+    assert coord._compute_vmm_overflow_cap_bytes(
+        {"pool_free_bytes": 1000 * MIB, "pool_total_bytes": 18_000 * MIB},
+        driver_free_bytes=5000 * MIB,
+    ) == 3000 * MIB
+    assert coord._compute_vmm_overflow_cap_bytes(
+        {"pool_free_bytes": 1000 * MIB, "pool_total_bytes": 18_000 * MIB},
+        driver_free_bytes=500 * MIB,
+    ) == 1500 * MIB
+

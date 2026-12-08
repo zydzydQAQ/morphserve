@@ -730,3 +730,85 @@ def test_worker_cg_cfg_branch_preempt_deleted_and_bench_driver_torch_free() -> N
     )
     assert mat["by_granularity"]["grouped_layer"]["strict_2x_cg_b1"]["feasible"] is False
     assert mat["by_granularity"]["cfg_branch_sublayer"]["strict_2x_cg_b1"]["feasible"] is True
+
+
+def test_preemption_session_oom_exit_routes_cache_release_via_coordinator_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`PreemptionSession.__exit__` on OOM must invoke `release_cache_fn` or
+    `admitter.release_cache_on_oom()` strictly after `gc.collect()` and before `drain()`,
+    without calling bare `torch.cuda.empty_cache()` when a coordinator hook is provided."""
+    import gc
+    from morphserve.vmm import FakeGpuDeviceProbe, HbmBudgetCoordinator
+
+    clock = _FakeClock()
+    events: list[str] = []
+
+    class _OomHookAdmitter(_RecordingAdmitter):
+        def release_cache_on_oom(self) -> bool:
+            events.append("admitter_release_cache")
+            return True
+
+    def _step_exec(task: ArDecodeTask) -> None:
+        events.append("drain_step")
+        task.generated_token_ids.append(7)
+        task.finished = True
+
+    orig_gc_collect = gc.collect
+
+    def _tracked_gc_collect(*args: Any, **kwargs: Any) -> int:
+        events.append("gc_collect")
+        return orig_gc_collect(*args, **kwargs)
+
+    monkeypatch.setattr(gc, "collect", _tracked_gc_collect)
+
+    # Guard against bare torch.cuda.empty_cache() when hook is provided
+    try:
+        import torch
+
+        bare_calls: list[int] = []
+        monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: bare_calls.append(1))
+    except ImportError:
+        bare_calls = []
+
+    # Case 1: explicit `release_cache_fn` routed to `HbmBudgetCoordinator.release_torch_cache`
+    probe = FakeGpuDeviceProbe(total_mib=40_442.0, free_mib=10_000.0, allocated_mib=10_000.0, reserved_mib=11_000.0, is_cuda=True)
+    coord = HbmBudgetCoordinator(probe=probe)
+    ctrl1 = PreemptionController(num_layers=4, mode="layer_chunk", ar_step_executor=_step_exec, clock=clock)
+    adm1 = _RecordingAdmitter(clock=clock)
+    adm1.inbox.append({"cmd_id": "r1", "ctx_id": "c1", "max_ar_tokens": 1})
+    ps1 = PreemptionSession(
+        ctrl1,
+        admitter=adm1,
+        release_cache_fn=lambda: (
+            events.append("coordinator_release_cache"),
+            coord.release_torch_cache("preempt_session_oom", allow_inside_pool=True),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        with ps1:
+            ctrl1.admit_due_arrivals(clock())
+            assert len(ctrl1.active_ar_tasks) == 1
+            raise RuntimeError("CUDA out of memory")
+
+    assert "gc_collect" in events and "coordinator_release_cache" in events and "drain_step" in events
+    assert events.index("gc_collect") < events.index("coordinator_release_cache") < events.index("drain_step")
+    assert probe.empty_cache_calls == 1
+    assert coord.allocator.empty_cache_calls_by_reason.get("preempt_session_oom") == 1
+    assert bare_calls == []
+
+    # Case 2: `BaseArTurnAdmitter.release_cache_on_oom()` hook
+    events.clear()
+    ctrl2 = PreemptionController(num_layers=4, mode="layer_chunk", ar_step_executor=_step_exec, clock=clock)
+    adm2 = _OomHookAdmitter(clock=clock)
+    adm2.inbox.append({"cmd_id": "r2", "ctx_id": "c2", "max_ar_tokens": 1})
+    ps2 = PreemptionSession(ctrl2, admitter=adm2)
+    with pytest.raises(RuntimeError, match="CUDA out of memory"):
+        with ps2:
+            ctrl2.admit_due_arrivals(clock())
+            raise RuntimeError("CUDA out of memory")
+
+    assert events.index("gc_collect") < events.index("admitter_release_cache") < events.index("drain_step")
+    assert bare_calls == []
+

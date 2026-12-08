@@ -899,3 +899,133 @@ def test_unified_runtime_naive_offload_and_static_fission_partition_dispatch() -
         assert rt_fission.naive_offloader is None
     finally:
         rt_fission.close()
+
+
+def test_unified_runtime_propagates_secondary_naive_offloader_to_internvlu(tmp_path: Path) -> None:
+    """Under quota-constrained `naive_host_offload`, `UnifiedModelRuntime` must propagate
+    `secondary_naive_offloader` via `RuntimeMemoryHooks` to `InternVLUAdapter._inner.vlm_naive_offloader`
+    and share `budget_coordinator`."""
+    torch = pytest.importorskip("torch")
+    from morphserve.models.device_probe import FakeGpuDeviceProbe
+    from morphserve.models.internvl_u_adapter import InternVLUAdapter
+    from morphserve.models.runtime import UnifiedModelRuntime
+    from tests.python.test_models_adapters import _build_internvlu_stub
+
+    pol = _make_policy(
+        "naive_host_offload",
+        num_gpus=1,
+        model_family="internvl_u",
+        gpu_memory_quota_mib=12.0 * 1024.0,
+        preemption_mode="non_preemptive",
+    )
+    pipe = _build_internvlu_stub(torch)
+    probe = FakeGpuDeviceProbe(is_cuda=False, device=torch.device("cpu"))
+    backend = InternVLUAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, cuda_probe=probe)
+    rt = UnifiedModelRuntime(rank=0, policy=pol, backend=backend, cuda_probe=probe)
+    try:
+        assert rt.naive_offloader is not None
+        assert rt.secondary_naive_offloader is not None
+        rt.bind_runtime_resources()
+        assert rt._memory_hooks is not None
+        assert rt._memory_hooks.secondary_naive_offloader is rt.secondary_naive_offloader
+        assert backend._inner.vlm_naive_offloader is rt.secondary_naive_offloader
+        assert backend._inner.budget is rt.budget
+    finally:
+        rt.close()
+
+
+def test_vllm_omni_bagel_restore_context_accounting_and_store_delegation(tmp_path: Path) -> None:
+    """(1) Host-bundle swap-out -> swap-in under `UnifiedModelRuntime(backend=VllmOmniBagelAdapter)`
+    accurately updates `kv_host_swap_ins == 1` and decrements `kv_host_pinned_bytes == 0`;
+    (2) `_RuntimeEvictableStoreAdapter` delegates `context_reclaimable_vmm_bytes`,
+    `estimate_preempt_ar_demand_bytes`, and `estimate_preempt_ar_pt_headroom_bytes` to the backend."""
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_adapter import VllmOmniBagelAdapter
+    from morphserve.models.bagel_context import BagelSessionContext
+    from morphserve.models.device_probe import FakeGpuDeviceProbe
+    from morphserve.models.runtime import UnifiedModelRuntime
+    from tests.python.test_models_adapters import _build_bagel_stub
+
+    pipe, cache_cls = _build_bagel_stub(torch)
+    pol = _make_policy(
+        "monolithic_dp",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=False,
+        use_idle_kv_swap=True,
+        preemption_mode="non_preemptive",
+    )
+    probe = FakeGpuDeviceProbe(is_cuda=False, device=torch.device("cpu"))
+    backend = VllmOmniBagelAdapter(
+        rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, naive_cache_cls=cache_cls, cuda_probe=probe
+    )
+    rt = UnifiedModelRuntime(rank=0, policy=pol, backend=backend, cuda_probe=probe)
+    try:
+        rt.bind_runtime_resources()
+        kv_b = rt.prepare_turn("s_host", {"prompt": "describe a bright star"})
+        assert kv_b > 0
+
+        # 1) Host-bundle swap-out -> swap-in accounting (zero leak!)
+        evicted = rt.evict_idle_kv_to_host(1 << 40, reclaim_delta_bytes=1)
+        assert evicted > 0
+        assert backend.context_is_swapped("s_host") is True
+        st_out = rt.memory_and_vmm_stats()
+        assert st_out["kv_host_swap_outs"] == 1
+        assert st_out["kv_host_swap_ins"] == 0
+        assert st_out["kv_host_pinned_bytes"] == evicted
+
+        restored_b = rt.ensure_ctx_resident("s_host")
+        assert restored_b > 0
+        assert backend.context_is_swapped("s_host") is False
+        st_in = rt.memory_and_vmm_stats()
+        assert st_in["kv_host_swap_outs"] == 1
+        assert st_in["kv_host_swap_ins"] == 1
+        assert st_in["kv_host_pinned_bytes"] == 0
+
+        # 2) `_RuntimeEvictableStoreAdapter` delegation: VMM-reclaimable filtering & BAGEL AR demand!
+        class _FakeVmmPkv:
+            def __init__(self, *, uses_vmm: bool, mapped_b: int, thinking: bool, pinned: bool = False) -> None:
+                self.uses_vmm_backing = uses_vmm
+                self._mapped_b = mapped_b
+                self.is_thinking = thinking
+                self.is_pinned_active = pinned
+                self.key_cache = [torch.zeros((8, 1, 4))]
+
+            def mapped_bytes(self) -> int:
+                return self._mapped_b
+
+            def close(self, **_kw: Any) -> None:
+                pass
+
+        inner = backend._inner
+        inner._ctx_store["vmm_think"] = BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": _FakeVmmPkv(uses_vmm=True, mapped_b=256 * MIB, thinking=True)}
+        )
+        inner._ctx_store["vmm_nonthink"] = BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": _FakeVmmPkv(uses_vmm=True, mapped_b=256 * MIB, thinking=False)}
+        )
+        inner._ctx_store["vmm_pinned"] = BagelSessionContext(
+            {"kv_lens": [8], "ropes": [8], "past_key_values": _FakeVmmPkv(uses_vmm=True, mapped_b=256 * MIB, thinking=True, pinned=True)}
+        )
+
+        store = rt._evictable_store
+        # Non-VMM context (`s_host` uses `_FallbackNaiveCache`) MUST report 0 reclaimable VMM bytes!
+        assert store.context_reclaimable_vmm_bytes("s_host", auto_swap=True) == 0
+        # Pinned VMM context MUST report 0 reclaimable VMM bytes!
+        assert store.context_reclaimable_vmm_bytes("vmm_pinned", auto_swap=True) == 0
+        # Non-thinking VMM context MUST report 0 when `auto_swap=False`, and 256 MiB when `auto_swap=True`!
+        assert store.context_reclaimable_vmm_bytes("vmm_nonthink", auto_swap=False) == 0
+        assert store.context_reclaimable_vmm_bytes("vmm_nonthink", auto_swap=True) == 256 * MIB
+        # Thinking VMM context reports exact mapped_bytes!
+        assert store.context_reclaimable_vmm_bytes("vmm_think", auto_swap=False) == 256 * MIB
+
+        # BAGEL exact AR demand (`112 MiB` text, `784 MiB` 1-img, `1120 MiB` 3-img) & PT headroom (`768`/`384 MiB`)
+        assert rt.budget.estimate_preempt_ar_demand_bytes({"ctx_id": "new_txt", "prompt": "hi"}) == 112 * MIB
+        assert rt.budget.estimate_preempt_ar_demand_bytes({"ctx_id": "new_1img", "image_paths": ["a.png"]}) == 784 * MIB
+        assert rt.budget.estimate_preempt_ar_demand_bytes({"ctx_id": "new_3img", "image_paths": ["a", "b", "c"]}) == 1120 * MIB
+        assert rt.budget.estimate_preempt_ar_pt_headroom_bytes({"ctx_id": "new_txt", "prompt": "hi"}) == 384 * MIB
+        assert rt.budget.estimate_preempt_ar_pt_headroom_bytes({"ctx_id": "new_1img", "image_paths": ["a.png"]}) == 768 * MIB
+    finally:
+        rt.close()
+

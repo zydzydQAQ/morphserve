@@ -102,6 +102,7 @@ def _make_stub_bagel_pipeline(torch: Any, *, res: int = 1024) -> tuple[Any, dict
 def test_40gb_kv_vmm_only_elastic_floor_symmetry(monkeypatch: pytest.MonkeyPatch) -> None:
     """`kv_vmm_only` (`Prism-WT` / `Prism+CoW`) gets the exact same 2,816 MiB elastic non-VAE
     PyTorch floor as Crossfade on native 40 GB while keeping `fine_kv_pool_mib=1024` & `pt_reserve_mib=6656`."""
+    from morphserve._core import bagel_quota_cuda_reserve_mib
     from morphserve.engine.config import EnginePolicyConfig
     from morphserve.vmm import (
         BudgetPlanSpec,
@@ -121,7 +122,7 @@ def test_40gb_kv_vmm_only_elastic_floor_symmetry(monkeypatch: pytest.MonkeyPatch
             reserved_mib=0.0,
             is_cuda=True,
         )
-        spec = BudgetPlanSpec.from_policy(pol, quota_reserve_kind="bagel")
+        spec = BudgetPlanSpec.from_policy(pol, cuda_reserve_fn=bagel_quota_cuda_reserve_mib)
         coord = HbmBudgetCoordinator(probe=probe, plan_spec=spec)
         pager = (
             SimpleNamespace(
@@ -396,6 +397,7 @@ def test_35gib_should_scope_vae_and_quota_defrag_hardening() -> None:
     """Verify tightened 35 GiB `should_scope_vae` (`4480 MiB` 1024px decode, `3072/2304 MiB` encode),
     `defrag_pytorch_for_quota` checking `(pt_cap - res) < cap_headroom`, and `has_mid_dit_headroom_for_ar`
     enforcing PyTorch headroom (`768 / 384 MiB`) via real `HbmBudgetCoordinator` + `FakeGpuDeviceProbe`."""
+    from morphserve._core import bagel_quota_cuda_reserve_mib
     from morphserve.engine.config import EnginePolicyConfig
     from morphserve.models.bagel_loader import BAGEL_VAE_SCOPE_POLICY
     from morphserve.vmm import (
@@ -419,7 +421,7 @@ def test_35gib_should_scope_vae_and_quota_defrag_hardening() -> None:
         reserved_mib=15_600.0,
         is_cuda=True,
     )
-    spec = BudgetPlanSpec.from_policy(pol, quota_reserve_kind="bagel")
+    spec = BudgetPlanSpec.from_policy(pol, cuda_reserve_fn=bagel_quota_cuda_reserve_mib)
     coord = HbmBudgetCoordinator(probe=probe, plan_spec=spec, vae_scope_policy=BAGEL_VAE_SCOPE_POLICY)
 
     bound_gate: dict[str, Any] = {}
@@ -491,6 +493,7 @@ def test_35gib_should_scope_vae_and_quota_defrag_hardening() -> None:
                 {"ctx_id": "ar0", "image_paths": ["a.png"]},
                 enclosing_ctx_id="dit0",
                 demand_bytes=256 * MIB,
+                required_pt_bytes=768 * MIB,
             )
             is False
         )
@@ -499,6 +502,7 @@ def test_35gib_should_scope_vae_and_quota_defrag_hardening() -> None:
                 {"ctx_id": "ar0", "prompt": "hi"},
                 enclosing_ctx_id="dit0",
                 demand_bytes=256 * MIB,
+                required_pt_bytes=384 * MIB,
             )
             is True
         )

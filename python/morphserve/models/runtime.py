@@ -9,6 +9,7 @@ import os
 import time
 from typing import Any, Callable
 
+from morphserve._core import bagel_quota_cuda_reserve_mib, internvlu_quota_cuda_reserve_mib
 from morphserve.telemetry import _GpuNvmlPoller
 from morphserve.vmm import (
     BudgetPlanSpec,
@@ -121,6 +122,26 @@ class _RuntimeEvictableStoreAdapter:
         fn = getattr(self._rt.backend, "clear_all_speculative_loopback_caches", None)
         return int(fn(exclude_ctx_ids=exclude_ctx_ids) or 0) if callable(fn) else 0
 
+    def context_reclaimable_vmm_bytes(self, ctx_id: str, *, auto_swap: bool) -> int:
+        fn = getattr(self._rt.backend, "context_reclaimable_vmm_bytes", None)
+        if callable(fn):
+            return max(0, int(fn(ctx_id, auto_swap=auto_swap)))
+        if not self._rt.manifest.supports_vmm_kv_cache:
+            return 0
+        return max(0, int(self._rt.backend.context_logical_bytes(ctx_id)))
+
+    def estimate_preempt_ar_demand_bytes(self, ar_msg: dict[str, Any]) -> int:
+        fn = getattr(self._rt.backend, "estimate_preempt_ar_demand_bytes", None)
+        if callable(fn):
+            return max(0, int(fn(ar_msg)))
+        return max(0, int(self._rt.budget.plan_spec.default_ar_demand_bytes))
+
+    def estimate_preempt_ar_pt_headroom_bytes(self, ar_msg: dict[str, Any]) -> int:
+        fn = getattr(self._rt.backend, "estimate_preempt_ar_pt_headroom_bytes", None)
+        if callable(fn):
+            return max(0, int(fn(ar_msg)))
+        return max(0, int(self._rt.budget.plan_spec.default_ar_pt_headroom_bytes))
+
 
 class UnifiedModelRuntime(CPTGModelAdapter):
     """Unified Layer 3 model runtime implementing `CPTGModelAdapter` atop `HbmBudgetCoordinator` and any `ModelBackendAdapter`."""
@@ -163,10 +184,7 @@ class UnifiedModelRuntime(CPTGModelAdapter):
         self.fission_dropper: StaticFissionDropper | None = None
         self._memory_hooks: RuntimeMemoryHooks | None = None
 
-        self._plan_spec = BudgetPlanSpec.from_policy(
-            self.policy,
-            quota_reserve_kind=self.manifest.quota_reserve_kind,
-        )
+        self._plan_spec = self._build_plan_spec()
         self._ctx_last_used_s: dict[str, float] = {}
         self._active_send_leases: dict[str, list[TransferViewLease]] = {}
         self._evictable_store = _RuntimeEvictableStoreAdapter(self)
@@ -186,9 +204,9 @@ class UnifiedModelRuntime(CPTGModelAdapter):
             self.budget.set_update_hwm_cb(self._update_hwm)
 
         # Unified pin registry & lock shared directly with Layer-4 `HbmBudgetCoordinator`.
-        self._ctx_lock = self.budget._pin_lock
-        self._active_ctx_pins = self.budget._active_pins
-        self._direct_swapped_stream_pins = self.budget._direct_swapped_pins
+        self._ctx_lock = self.budget.pin_lock
+        self._active_ctx_pins = self.budget.active_pins
+        self._direct_swapped_stream_pins = self.budget.direct_swapped_pins
 
         self._memory_plan: dict[str, Any] = {}
         self._quota_constrained = False
@@ -211,6 +229,28 @@ class UnifiedModelRuntime(CPTGModelAdapter):
         self._fallback_alpha = self._initial_bound_alpha
 
         self._init_partitions()
+
+    def _build_plan_spec(self) -> BudgetPlanSpec:
+        builder = getattr(self.backend, "build_budget_plan_spec", None)
+        if callable(builder):
+            return builder(self.policy)
+        kind = self.manifest.quota_reserve_kind
+        if kind == "bagel":
+            return BudgetPlanSpec.from_policy(
+                self.policy,
+                cuda_reserve_fn=bagel_quota_cuda_reserve_mib,
+                default_ar_demand_bytes=112 * MIB,
+                default_ar_pt_headroom_bytes=384 * MIB,
+            )
+        if kind == "internvl_u":
+            from .internvl_u_adapter import compute_internvlu_memory_plan
+
+            return BudgetPlanSpec.from_policy(
+                self.policy,
+                cuda_reserve_fn=internvlu_quota_cuda_reserve_mib,
+                precomputed_plan_fn=compute_internvlu_memory_plan,
+            )
+        return BudgetPlanSpec.from_policy(self.policy)
 
     def _init_partitions(self) -> None:
         specs = tuple(self.backend.build_partition_specs(self.policy, self.role) or ())
@@ -409,10 +449,7 @@ class UnifiedModelRuntime(CPTGModelAdapter):
         if self.cuda_probe.is_cuda:
             self._ensure_nvml_poller()
 
-        self._plan_spec = BudgetPlanSpec.from_policy(
-            self.policy,
-            quota_reserve_kind=self.manifest.quota_reserve_kind,
-        )
+        self._plan_spec = self._build_plan_spec()
         _, self.vmm = self.budget.plan_and_bind_vmm(
             self._plan_spec,
             pager=self.pager,
@@ -444,6 +481,7 @@ class UnifiedModelRuntime(CPTGModelAdapter):
             pager=self.pager,
             secondary_pager=self.secondary_pager,
             naive_offloader=self.naive_offloader,
+            secondary_naive_offloader=self.secondary_naive_offloader,
             pacer=self.pacer,
             quota_constrained=self._quota_constrained,
             memory_plan=self._memory_plan,

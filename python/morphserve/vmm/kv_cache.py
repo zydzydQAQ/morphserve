@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 import ctypes
 import math
@@ -10,6 +11,10 @@ from typing import Any
 import weakref
 
 from morphserve._core import cuda_memcpy_dtoh, cuda_memcpy_htod
+
+from .allocator_scope import AllocatorScopeController
+from .device_probe import CudaGpuDeviceProbe
+from .oom import is_oom_exception
 
 MIB = 1024**2
 DEFAULT_MAX_KV_TOKENS = 32_768
@@ -35,9 +40,7 @@ def _stream_ptr_for_device(device: Any) -> int:
     return 0
 
 
-def _is_vmm_oom_exc(exc: BaseException) -> bool:
-    low = str(exc).lower()
-    return isinstance(exc, MemoryError) or ("out of memory" in low) or ("cuda_error_out_of_memory" in low)
+_is_vmm_oom_exc = is_oom_exception
 
 
 class _SimArrayKVTensor:
@@ -172,16 +175,22 @@ class _VmmLayerTensorMap(dict):
         if value is None:
             self._owner._release_slot(self._kind, lidx)
             super().__setitem__(lidx, None)
+            self._owner._bump_mutation_gen()
             return
         owner_ref = getattr(value, "_vmm_owner_ref", None)
         if self._owner.vmm is None:
-            if owner_ref is not None and owner_ref() is not self._owner:
+            foreign = owner_ref() if owner_ref is not None else None
+            if foreign is not None and foreign is not self._owner:
                 self._owner._cow_parent_ref = owner_ref
+                if hasattr(foreign, "register_cow_child"):
+                    foreign.register_cow_child(self._owner)
             super().__setitem__(lidx, value)
+            self._owner._bump_mutation_gen()
             return
         if self._owner.is_swapped:
             self._owner.ensure_resident()
         super().__setitem__(lidx, self._owner._store_layer_tensor(self._kind, lidx, value, super().get(lidx)))
+        self._owner._bump_mutation_gen()
 
 
 def _normalize_step_tensor(t: Any) -> Any:
@@ -209,7 +218,6 @@ def _concat_fallback(old_t: Any, new_t: Any) -> Any:
 class VmmNaiveCache:
     """Model-agnostic paged KV cache growing K/V tensors in-place on `TriPoolVMM` Arena 1."""
 
-    _bagel_subclasses: dict[type, type] = {}
     _compat_subclasses: dict[tuple[type, Any, Any], type] = {}
     _base_cache_cls: type | None = None
     _kv_compat: Any = None
@@ -236,9 +244,11 @@ class VmmNaiveCache:
         self._fast_ar_active = self._fast_ar_dirty = self._fast_is_torch = False
 
         self._swapped_flag = self._c_evictable = self._is_thinking = self._is_pinned_active = self._closed = False
+        self._mutation_gen: int = 0
         self._last_access_mono = time.monotonic()
         self._self_ref: weakref.ReferenceType["VmmNaiveCache"] = weakref.ref(self)
         self._cow_parent_ref: weakref.ReferenceType["VmmNaiveCache"] | None = None
+        self._cow_children: list[tuple[weakref.ref[Any], int | None]] = []
         self.key_cache, self.value_cache = _VmmLayerTensorMap(self, "k"), _VmmLayerTensorMap(self, "v")
         self._session_id = int(self.vmm.kv_session_create()) if (self.vmm is not None and hasattr(self.vmm, "kv_session_create")) else 0
 
@@ -348,6 +358,107 @@ class VmmNaiveCache:
         if parent is not None and parent is not self and not parent.is_closed and parent.is_swapped:
             parent.ensure_resident()
 
+    def _bump_mutation_gen(self) -> None:
+        self._mutation_gen += 1
+
+    @property
+    def mutation_gen(self) -> int:
+        return self._mutation_gen
+
+    def register_cow_child(self, child_cache: Any, prefix_len: int | None = None) -> None:
+        """Register a CoW child cache via weakref so parent VA reallocations rebind its slices before freeing old VA."""
+        if child_cache is None or child_cache is self:
+            return
+        eff_pref = None if prefix_len is None else max(0, int(prefix_len))
+        alive: list[tuple[weakref.ref[Any], int | None]] = []
+        found = False
+        for ref, old_pref in self._cow_children:
+            obj = ref()
+            if obj is None or getattr(obj, "_closed", False):
+                continue
+            if obj is child_cache:
+                alive.append((ref, eff_pref if eff_pref is not None else old_pref))
+                found = True
+            else:
+                alive.append((ref, old_pref))
+        if not found:
+            alive.append((weakref.ref(child_cache), eff_pref))
+        self._cow_children = alive
+
+    def _rebind_registered_cow_children(
+        self,
+        layer_idx: int | None = None,
+        *,
+        kinds: Iterable[str] = ("k", "v"),
+        old_ptrs: dict[tuple[str, int], int] | None = None,
+    ) -> None:
+        """Atomically rebind alive CoW children whose views alias old VAs before freeing old VMM regions."""
+        if not self._cow_children:
+            return
+        kind_tuple = tuple(kinds)
+        alive: list[tuple[weakref.ref[Any], int | None]] = []
+        for ref, reg_pref in self._cow_children:
+            child = ref()
+            if child is None or getattr(child, "_closed", False):
+                continue
+            alive.append((ref, reg_pref))
+            if child is self:
+                continue
+            c_num_layers = int(getattr(child, "num_layers", self._num_layers))
+            layers = (int(layer_idx),) if layer_idx is not None else range(min(self._num_layers, c_num_layers))
+            child_mutated = False
+            for lidx in layers:
+                if lidx < 0 or lidx >= c_num_layers:
+                    continue
+                for k in kind_tuple:
+                    p_map = self.key_cache if k == "k" else self.value_cache
+                    p_tensor = dict.get(p_map, lidx)
+                    if p_tensor is None:
+                        continue
+                    c_map = getattr(child, "key_cache" if k == "k" else "value_cache", None)
+                    if c_map is None:
+                        continue
+                    c_tensor = dict.get(c_map, lidx) if isinstance(c_map, dict) else c_map[lidx]
+                    if c_tensor is None:
+                        continue
+                    oref = getattr(c_tensor, "_vmm_owner_ref", None)
+                    owned_by_self = oref is not None and oref() is self
+                    if not owned_by_self:
+                        if old_ptrs is not None and (k, lidx) in old_ptrs and hasattr(c_tensor, "data_ptr"):
+                            if int(c_tensor.data_ptr()) != old_ptrs[(k, lidx)]:
+                                continue
+                        else:
+                            continue
+                    if (
+                        hasattr(c_tensor, "data_ptr")
+                        and hasattr(p_tensor, "data_ptr")
+                        and int(c_tensor.data_ptr()) == int(p_tensor.data_ptr())
+                    ):
+                        continue
+                    c_len = min(int(c_tensor.shape[0]), int(p_tensor.shape[0]))
+                    if reg_pref is not None:
+                        c_len = min(c_len, int(reg_pref))
+                    new_view = self._tag_owner(p_tensor[:c_len])
+                    if getattr(c_tensor, "_vmm_external_ro", False):
+                        try:
+                            new_view._vmm_external_ro = True
+                        except Exception:
+                            pass
+                    if isinstance(c_map, dict):
+                        dict.__setitem__(c_map, lidx, new_view)
+                    else:
+                        c_map[lidx] = new_view
+                    if isinstance(child, VmmNaiveCache):
+                        if (k, lidx) not in child._region_ids:
+                            child._lengths[(k, lidx)] = c_len
+                        fast_arr = child._fast_k_caps if k == "k" else child._fast_v_caps
+                        if 0 <= lidx < len(fast_arr):
+                            fast_arr[lidx] = None
+                    child_mutated = True
+            if child_mutated and isinstance(child, VmmNaiveCache):
+                child._bump_mutation_gen()
+        self._cow_children = alive
+
     def _resolve_stream_ptr(self, stream_ptr: int | None) -> int:
         if stream_ptr is not None:
             return int(stream_ptr)
@@ -382,9 +493,21 @@ class VmmNaiveCache:
     def is_swapped(self) -> bool:
         if self._swapped_flag:
             return True
-        if self._closed or self.vmm is None or not self._region_ids or not hasattr(self.vmm, "kv_region_is_swapped"):
+        if self._closed or self.vmm is None or not self._region_ids:
             return False
-        if any(self.vmm.kv_region_is_swapped(rid) for rid in self._region_ids.values()):
+        # Perf B4: O(1) session-level query avoids 56-region FFI loop
+        if self._session_id > 0:
+            any_swapped_fn = getattr(self.vmm, "kv_session_any_swapped", None)
+            if callable(any_swapped_fn):
+                ans = any_swapped_fn(self._session_id)
+                if ans is not None:
+                    if ans:
+                        self._swapped_flag = True
+                        return True
+                    return False
+        if not hasattr(self.vmm, "kv_region_is_swapped"):
+            return False
+        if any(self.vmm.kv_region_is_swapped(rid) for rid in set(self._region_ids.values())):
             self._swapped_flag = True
             return True
         return False
@@ -428,6 +551,21 @@ class VmmNaiveCache:
         if self._closed or self.vmm is None or not self._region_ids or not hasattr(self.vmm, "kv_region_swapped_bytes"):
             return 0
         return sum(int(self.vmm.kv_region_swapped_bytes(rid)) for rid in set(self._region_ids.values()))
+
+    def swapped_aligned_bytes(self) -> int:
+        """Return exact granularity-aligned HBM bytes required to restore all currently swapped regions."""
+        if self._closed or self.vmm is None or not self._region_ids:
+            return 0
+        is_swapped_fn = getattr(self.vmm, "kv_region_is_swapped", None)
+        swapped_bytes_fn = getattr(self.vmm, "kv_region_swapped_bytes", None)
+        if not (callable(is_swapped_fn) and callable(swapped_bytes_fn)):
+            return 0
+        min_gran = max(1, self._min_granularity_bytes())
+        return sum(
+            max(min_gran, ((max(0, int(swapped_bytes_fn(rid))) + min_gran - 1) // min_gran) * min_gran)
+            for rid in set(self._region_ids.values())
+            if is_swapped_fn(rid)
+        )
 
     @property
     def seq_lens(self) -> int:
@@ -492,30 +630,29 @@ class VmmNaiveCache:
         vmm: Any = None,
         max_seq_len: int = DEFAULT_MAX_KV_TOKENS,
     ) -> "VmmNaiveCache":
-        """Instantiate a `VmmNaiveCache` subclass bound to an injected `KvCacheCompat` adapter."""
-        base_cls = compat.base_cls
-        key = (base_cls, getattr(compat, "merge_fn", None), getattr(compat, "from_object_fn", None))
+        """Instantiate a `VmmNaiveCache` subclass bound to an injected `KvCacheCompat` adapter or base class."""
+        if isinstance(compat, type):
+            base_cls = compat
+            eff_compat: Any = None
+            key: tuple[type, Any, Any] = (base_cls, None, None)
+        else:
+            base_cls = compat.base_cls
+            eff_compat = compat
+            key = (base_cls, getattr(compat, "merge_fn", None), getattr(compat, "from_object_fn", None))
         sub_cls = cls._compat_subclasses.get(key)
         if sub_cls is None:
             sub_cls = type(
                 "CompatVmmNaiveCache",
                 (cls, base_cls),
-                {"_base_cache_cls": base_cls, "_kv_compat": compat},
+                {"_base_cache_cls": base_cls, "_kv_compat": eff_compat},
             )
             cls._compat_subclasses[key] = sub_cls
         return sub_cls(num_layers, vmm=vmm, max_seq_len=max_seq_len)
 
     @classmethod
     def create_for_bagel(cls, naive_cache_cls: type, num_layers: int, vmm: Any = None, max_seq_len: int = DEFAULT_MAX_KV_TOKENS) -> "VmmNaiveCache":
-        sub_cls = cls._bagel_subclasses.get(naive_cache_cls)
-        if sub_cls is None:
-            sub_cls = type(
-                "BagelVmmNaiveCache",
-                (cls, naive_cache_cls),
-                {"_base_cache_cls": naive_cache_cls},
-            )
-            cls._bagel_subclasses[naive_cache_cls] = sub_cls
-        return sub_cls(num_layers, vmm=vmm, max_seq_len=max_seq_len)
+        """Thin compatibility alias over `create_with_compat`."""
+        return cls.create_with_compat(naive_cache_cls, num_layers, vmm=vmm, max_seq_len=max_seq_len)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> "VmmNaiveCache":
         self.flush_fast_ar_if_dirty()
@@ -599,17 +736,23 @@ class VmmNaiveCache:
             self._cached_min_gran_bytes = gran
         return self._cached_min_gran_bytes
 
-    def _valid_bytes_for_rid(self, rid: int) -> int:
-        keys = [k for k, r in self._region_ids.items() if r == rid]
-        if not keys:
+    def _rid_to_keys_map(self) -> dict[int, list[tuple[str, int]]]:
+        mapping: dict[int, list[tuple[str, int]]] = {}
+        for k, r in self._region_ids.items():
+            mapping.setdefault(r, []).append(k)
+        return mapping
+
+    def _valid_bytes_for_rid(self, rid: int, keys: Sequence[tuple[str, int]] | None = None) -> int:
+        eff_keys = keys if keys is not None else [k for k, r in self._region_ids.items() if r == rid]
+        if not eff_keys:
             return 0
-        lidx0 = keys[0][1]
+        lidx0 = eff_keys[0][1]
         half_b = self._shared_layers.get(lidx0)
         if half_b is not None:
             kv_b = int(self._lengths.get(("k", lidx0), 0)) * int(self._row_bytes.get(("k", lidx0), 0))
             vv_b = int(self._lengths.get(("v", lidx0), 0)) * int(self._row_bytes.get(("v", lidx0), 0))
             return (half_b + vv_b) if vv_b > 0 else kv_b
-        return int(self._lengths.get(keys[0], 0)) * int(self._row_bytes.get(keys[0], 0))
+        return int(self._lengths.get(eff_keys[0], 0)) * int(self._row_bytes.get(eff_keys[0], 0))
 
     def _effective_slot_mapped_bytes(self, key: tuple[str, int], region_mapped_b: int) -> int:
         half_b = self._shared_layers.get(key[1])
@@ -620,11 +763,11 @@ class VmmNaiveCache:
         if not self._vmm_live():
             return rids, vbytes
         is_swapped_fn = getattr(self.vmm, "kv_region_is_swapped", None)
-        for rid in dict.fromkeys(self._region_ids.values()):
+        for rid, keys in self._rid_to_keys_map().items():
             if callable(is_swapped_fn) and is_swapped_fn(rid):
                 continue
             rids.append(int(rid))
-            vbytes.append(self._valid_bytes_for_rid(rid))
+            vbytes.append(self._valid_bytes_for_rid(rid, keys))
         return rids, vbytes
 
     def _refresh_mapped_views(self, rids_filter: set[int] | None = None) -> None:
@@ -633,6 +776,7 @@ class VmmNaiveCache:
             self._mapped_bytes[key] = slot_mapped
             if rids_filter is None or rid in rids_filter:
                 self._refresh_layer_view_from_capacity(key, rid, slot_mapped)
+        self._rebind_registered_cow_children()
 
     def _rollback_failed_swap_in_vmm_state(self, *, prev_pinned: bool, prev_thinking: bool, prev_c_evictable: bool) -> None:
         self._is_pinned_active, self._is_thinking, self._c_evictable = prev_pinned, prev_thinking, prev_c_evictable
@@ -668,12 +812,23 @@ class VmmNaiveCache:
                 return
             eff_s = self._resolve_stream_ptr(stream_ptr)
             if self._session_id > 0 and hasattr(self.vmm, "kv_session_mark_active"):
-                was_swapped = self.is_swapped
-                self.vmm.kv_session_mark_active(self._session_id, stream_ptr=eff_s)
+                was_swapped_pre = self.is_swapped
+                swapped_in_rc = self.vmm.kv_session_mark_active(self._session_id, stream_ptr=eff_s)
                 self._c_evictable = False
-                if was_swapped:
+                swapped_in_n = int(swapped_in_rc) if isinstance(swapped_in_rc, int) else 0
+                # Bug A8.3: refresh mapped views if swapped prior OR if C++ swapped in any regions
+                # during the pre-lock race window (`swapped_in_n > 0` or mapped-bytes drift).
+                need_refresh = bool(was_swapped_pre or swapped_in_n > 0 or self._swapped_flag)
+                if not need_refresh and (prev[1] or prev[2]) and self._region_ids:
+                    for key, rid in self._region_ids.items():
+                        cur_m = self._effective_slot_mapped_bytes(key, int(self.vmm.kv_region_mapped_bytes(rid)))
+                        if cur_m != self._mapped_bytes.get(key, 0):
+                            need_refresh = True
+                            break
+                if need_refresh:
                     self._refresh_mapped_views()
                     self._swapped_flag = False
+                    self._bump_mutation_gen()
                 return
             if self.is_swapped:
                 self.ensure_resident(stream_ptr=stream_ptr)
@@ -714,14 +869,13 @@ class VmmNaiveCache:
             return 0
         eff_stream, gran = self._resolve_stream_ptr(stream_ptr), self._min_granularity_bytes()
         reclaimed, any_swapped = 0, False
-        for rid in dict.fromkeys(self._region_ids.values()):
-            keys = [k for k, r in self._region_ids.items() if r == rid]
+        for rid, keys in self._rid_to_keys_map().items():
             if self.vmm.kv_region_is_swapped(rid):
                 any_swapped = True
                 for k in keys:
                     self._mapped_bytes[k] = 0
                 continue
-            pages = int(self.vmm.kv_region_swap_out_async(rid, self._valid_bytes_for_rid(rid), stream_ptr=eff_stream))
+            pages = int(self.vmm.kv_region_swap_out_async(rid, self._valid_bytes_for_rid(rid, keys), stream_ptr=eff_stream))
             if pages > 0 or self.vmm.kv_region_is_swapped(rid):
                 any_swapped = True
                 for k in keys:
@@ -729,6 +883,7 @@ class VmmNaiveCache:
             reclaimed += pages * gran
         if any_swapped:
             self._c_evictable, self._swapped_flag = False, True
+            self._bump_mutation_gen()
         return reclaimed
 
     def swap_in_async(self, stream_ptr: int | None = None) -> int:
@@ -739,7 +894,8 @@ class VmmNaiveCache:
         was = (self._is_pinned_active, self._is_thinking, self._c_evictable)
         eff_stream, failed = self._resolve_stream_ptr(stream_ptr), False
         try:
-            swapped_rids = {rid for rid in self._region_ids.values() if self.vmm.kv_region_is_swapped(rid)}
+            rid_to_keys = self._rid_to_keys_map()
+            swapped_rids = {rid for rid in rid_to_keys if self.vmm.kv_region_is_swapped(rid)}
             restored = 0
             if self._session_id > 0 and hasattr(self.vmm, "kv_session_mark_active"):
                 self.vmm.kv_session_mark_active(self._session_id, stream_ptr=eff_stream)
@@ -747,14 +903,32 @@ class VmmNaiveCache:
                 self._refresh_mapped_views(swapped_rids)
             else:
                 gran, restored_rids = self._min_granularity_bytes(), set()
-                for rid in set(self._region_ids.values()):
-                    pages = int(self.vmm.kv_region_swap_in_async(rid, stream_ptr=eff_stream))
-                    restored += pages * gran
-                    if (rid in swapped_rids) or pages > 0:
-                        restored_rids.add(rid)
+                try:
+                    for rid in rid_to_keys:
+                        pages = int(self.vmm.kv_region_swap_in_async(rid, stream_ptr=eff_stream))
+                        restored += pages * gran
+                        if (rid in swapped_rids) or pages > 0:
+                            restored_rids.add(rid)
+                except BaseException:
+                    # Bug A8.4: roll back partially restored regions in non-session swap-in
+                    for done_rid in restored_rids:
+                        if done_rid in swapped_rids:
+                            try:
+                                self.vmm.kv_region_swap_out_async(
+                                    done_rid,
+                                    self._valid_bytes_for_rid(done_rid, rid_to_keys.get(done_rid)),
+                                    stream_ptr=eff_stream,
+                                )
+                                for k in rid_to_keys.get(done_rid, ()):
+                                    self._mapped_bytes[k] = 0
+                            except Exception:
+                                pass
+                    self._swapped_flag = True
+                    raise
                 self._refresh_mapped_views(restored_rids)
             self._c_evictable = self._swapped_flag = self._is_thinking = False
             self._touch_access()
+            self._bump_mutation_gen()
             return restored
         except BaseException:
             failed = True
@@ -765,6 +939,8 @@ class VmmNaiveCache:
                 self._sync_vmm_pinned(was[0])
 
     def ensure_resident(self, stream_ptr: int | None = None) -> bool:
+        """Ensure this cache (and any CoW parent) is resident in GPU HBM before bulk reads."""
+        self._ensure_cow_parent_resident_if_any()
         if not self.is_swapped:
             return False
         self.swap_in_async(stream_ptr=stream_ptr)
@@ -857,7 +1033,7 @@ class VmmNaiveCache:
             try:
                 prepared = self.prepare_fast_ar_decode(reserve_tokens=max(256, delta + 128))
             except (MemoryError, RuntimeError) as exc:
-                if _is_vmm_oom_exc(exc):
+                if is_oom_exception(exc):
                     self.invalidate_fast_ar()
                     return self.append_inplace(layer_idx, k_new, v_new)
                 raise
@@ -881,6 +1057,8 @@ class VmmNaiveCache:
             elif delta > 0:
                 kc.array[kl:new_kl], vc.array[vl:new_vl] = rk, rv
         self._fast_k_lens[layer_idx], self._fast_v_lens[layer_idx], self._fast_ar_dirty = new_kl, new_vl, True
+        if delta > 0:
+            self._bump_mutation_gen()
         return kc[:new_kl], vc[:new_vl]
 
     def get_layer_kv(self, layer_idx: int) -> tuple[Any | None, Any | None, int]:
@@ -909,6 +1087,7 @@ class VmmNaiveCache:
             fk, fv = _concat_fallback(prev_k, nk), _concat_fallback(prev_v, nv)
             dict.__setitem__(self.key_cache, lidx, fk)
             dict.__setitem__(self.value_cache, lidx, fv)
+            self._bump_mutation_gen()
             return fk, fv
 
         had_k_len, had_k_region = ("k", lidx) in self._lengths, ("k", lidx) in self._region_ids
@@ -940,6 +1119,7 @@ class VmmNaiveCache:
             raise
         dict.__setitem__(self.key_cache, lidx, fk)
         dict.__setitem__(self.value_cache, lidx, fv)
+        self._bump_mutation_gen()
         return fk, fv
 
     append_kv_step = append_inplace
@@ -997,14 +1177,20 @@ class VmmNaiveCache:
             rids = self._clear_layer_metadata()
             if not self._closed:
                 self._free_rids_batch(rids, eff_stream, swallow_errors=False)
+            self._bump_mutation_gen()
             return
+        truncated_any = False
         for lidx in range(self.num_layers):
             for kind, mp in (("k", self.key_cache), ("v", self.value_cache)):
                 cur = dict.get(mp, lidx)
                 if cur is not None and int(cur.shape[0]) > target:
                     dict.__setitem__(mp, lidx, self._tag_owner(cur[:target]))
+                    truncated_any = True
                 if (kind, lidx) in self._lengths and int(self._lengths[(kind, lidx)]) > target:
                     self._lengths[(kind, lidx)] = target
+                    truncated_any = True
+        if truncated_any:
+            self._bump_mutation_gen()
 
     def _alloc_vmm_region(self, cap: int) -> int:
         return int(self.vmm.kv_region_alloc(cap, session_id=self._session_id)) if (self._session_id > 0 and hasattr(self.vmm, "kv_session_create")) else int(self.vmm.kv_region_alloc(cap))
@@ -1013,7 +1199,7 @@ class VmmNaiveCache:
         try:
             self.vmm.kv_region_ensure(rid, req_b, stream_ptr=stream_ptr)
         except (MemoryError, RuntimeError) as exc:
-            if not _is_vmm_oom_exc(exc):
+            if not is_oom_exception(exc):
                 raise
             if bool(getattr(self.vmm, "allow_overflow", False)):
                 try:
@@ -1039,9 +1225,6 @@ class VmmNaiveCache:
                         and _TORCH.cuda.is_available()
                         and _TORCH.cuda.is_initialized()
                     ):
-                        from .budget_coordinator import AllocatorScopeController
-                        from .device_probe import CudaGpuDeviceProbe
-
                         dev_i = int(getattr(self.vmm, "device", 0))
                         ctrl = AllocatorScopeController(probe=CudaGpuDeviceProbe(device_index=dev_i))
                         ctrl.release_torch_cache(
@@ -1056,7 +1239,7 @@ class VmmNaiveCache:
                             self.vmm.kv_region_ensure(rid, req_b, stream_ptr=stream_ptr)
                             return
                         except (MemoryError, RuntimeError) as rexc:
-                            if not _is_vmm_oom_exc(rexc):
+                            if not is_oom_exception(rexc):
                                 raise
                 except Exception:
                     pass
@@ -1072,6 +1255,11 @@ class VmmNaiveCache:
             old_rid = self._region_ids.get(("v", layer_idx))
         kinds = [k for k in ("k", "v") if k == trigger_kind or (k, layer_idx) in self._region_ids]
         old_views = {k: dict.get(self.key_cache if k == "k" else self.value_cache, layer_idx) for k in kinds}
+        old_ptrs: dict[tuple[str, int], int] = {
+            (k, layer_idx): int(ov.data_ptr())
+            for k, ov in old_views.items()
+            if ov is not None and hasattr(ov, "data_ptr")
+        }
         old_lens = {k: int(self._lengths.get((k, layer_idx), 0)) for k in kinds}
         old_row_b = {k: max(1, int(trigger_row_bytes) if k == trigger_kind else int(self._row_bytes.get((k, layer_idx), trigger_row_bytes))) for k in kinds}
         req_by = {k: (int(trigger_req_b) if k == trigger_kind else max(1, old_lens[k] * old_row_b[k])) for k in kinds}
@@ -1109,11 +1297,17 @@ class VmmNaiveCache:
         for k in kinds:
             kk = (k, layer_idx)
             self._region_ids[kk], self._region_caps[kk], self._mapped_bytes[kk], self._row_bytes[kk] = new_rids[k], cap_by[k], new_mapped[k], old_row_b[k]
+            fast_arr = self._fast_k_caps if k == "k" else self._fast_v_caps
             if k in new_cvs:
                 dict.__setitem__(self.key_cache if k == "k" else self.value_cache, layer_idx, self._tag_owner(new_cvs[k][: old_lens[k]]))
-                fast_arr = self._fast_k_caps if k == "k" else self._fast_v_caps
                 if fast_arr[layer_idx] is not None:
                     fast_arr[layer_idx] = new_cvs[k]
+            else:
+                # Bug A2: clear any stale capacity view when `old_lens[k] == 0` so no dangling VA survives
+                fast_arr[layer_idx] = None
+        # Bug A2: atomically rebind every alive CoW child to new VAs BEFORE freeing `old_rid`
+        self._rebind_registered_cow_children(layer_idx=layer_idx, kinds=kinds, old_ptrs=old_ptrs)
+        self._bump_mutation_gen()
         if old_rid is not None:
             self.vmm.kv_region_free(old_rid, stream_ptr=stream_ptr)
         return new_rids[trigger_kind]
@@ -1144,8 +1338,14 @@ class VmmNaiveCache:
         if rid is not None and req_b > cur_cap:
             target_map = self.key_cache if kind == "k" else self.value_cache
             old_view, old_len = dict.get(target_map, layer_idx), int(self._lengths.get(key, 0))
+            old_ptrs: dict[tuple[str, int], int] = (
+                {(kind, layer_idx): int(old_view.data_ptr())}
+                if (old_view is not None and hasattr(old_view, "data_ptr"))
+                else {}
+            )
             new_cap, saved_cv = max(self.default_max_va_bytes, req_b * 2, cur_cap * 2), self._capacity_views.get(key)
             new_rid = self._alloc_vmm_region(new_cap)
+            ncv: Any = None
             try:
                 self._ensure_vmm_region_with_reclaim(new_rid, req_b, req_b, excl, stream_ptr)
                 new_mapped = int(self.vmm.kv_region_mapped_bytes(new_rid))
@@ -1163,8 +1363,17 @@ class VmmNaiveCache:
                     self._capacity_views.pop(key, None)
                 self.vmm.kv_region_free(new_rid, stream_ptr=stream_ptr)
                 raise
-            self.vmm.kv_region_free(rid, stream_ptr=stream_ptr)
+            fast_arr = self._fast_k_caps if kind == "k" else self._fast_v_caps
+            if ncv is not None:
+                if fast_arr[layer_idx] is not None:
+                    fast_arr[layer_idx] = ncv
+            else:
+                fast_arr[layer_idx] = None
             self._region_ids[key], self._region_caps[key], self._mapped_bytes[key], self._row_bytes[key] = new_rid, new_cap, new_mapped, row_b
+            # Bug A2: rebind every alive CoW child to new VA BEFORE freeing old `rid`
+            self._rebind_registered_cow_children(layer_idx=layer_idx, kinds=(kind,), old_ptrs=old_ptrs)
+            self._bump_mutation_gen()
+            self.vmm.kv_region_free(rid, stream_ptr=stream_ptr)
             return new_rid
 
         allocated_new = False
@@ -1208,12 +1417,14 @@ class VmmNaiveCache:
             t = _TORCH.empty(shape, dtype=dtype, device=(f"cuda:{_TORCH.cuda.current_device()}" if _TORCH.cuda.is_available() else "cpu"))
             dict.__setitem__(mp, lidx, t)
             self._lengths[key] = seq_l
+            self._bump_mutation_gen()
             return t
         dev = f"cuda:{getattr(self.vmm, 'device', 0)}" if not getattr(self.vmm, "is_simulated", False) else "cpu"
         cap_view = self._get_or_grow_capacity_view(kind, lidx, max(1, seq_l), row_b, trailing, _TORCH.empty((0,), dtype=dtype, device="cpu"), _stream_ptr_for_device(dev))
         view = self._tag_owner(cap_view[:seq_l])
         dict.__setitem__(mp, lidx, view)
         self._lengths[key] = seq_l
+        self._bump_mutation_gen()
         return view
 
     def _build_capacity_view(self, key: tuple[str, int], rid: int, mapped_b: int, row_bytes: int, trailing_shape: tuple[int, ...], sample_tensor: Any) -> Any:
@@ -1320,6 +1531,8 @@ class VmmNaiveCache:
         if getattr(tensor, "_vmm_external_ro", False) or (foreign is not None and foreign is not self):
             if foreign is not None and foreign is not self:
                 self._cow_parent_ref = owner_ref
+                if hasattr(foreign, "register_cow_child"):
+                    foreign.register_cow_child(self)
             self._lengths[key] = int(tensor.shape[0])
             return tensor
         seq_len = int(tensor.shape[0])
@@ -1366,8 +1579,10 @@ class VmmNaiveCache:
         self._fast_k_caps, self._fast_v_caps = [None] * self._num_layers, [None] * self._num_layers
         eff_stream = self._resolve_free_stream_ptr(stream_ptr)
         self._closed = True
+        self._bump_mutation_gen()
         self._is_pinned_active = self._is_thinking = self._c_evictable = False
         self._cow_parent_ref = None
+        self._cow_children.clear()
         rids = self._clear_layer_metadata()
         self._free_rids_batch(rids, eff_stream, swallow_errors=True)
         if self._session_id > 0 and self.vmm is not None and not getattr(self.vmm, "_closed", False) and hasattr(self.vmm, "kv_session_destroy"):

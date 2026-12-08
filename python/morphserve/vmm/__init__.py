@@ -1,15 +1,12 @@
 """MorphServe Module 1: TriPool-VMM Python bindings, HbmBudgetCoordinator, VmmNaiveCache, and LayerExpertPager."""
 
-from .budget_coordinator import (
+from .allocator_scope import (
     AllocatorScopeCollisionError,
     AllocatorScopeController,
-    BudgetPlanSpec,
+)
+from .budget_coordinator import (
     EvictableStoreAdapter,
     HbmBudgetCoordinator,
-    HbmMemoryPlan,
-    VaeScopeGate,
-    VaeScopePolicy,
-    VaeShapeInfo,
 )
 from .device_probe import (
     CudaGpuDeviceProbe,
@@ -17,6 +14,14 @@ from .device_probe import (
     GpuDeviceProbe,
 )
 from .kv_cache import DEFAULT_MAX_KV_TOKENS, VmmNaiveCache
+from .memory_planner import (
+    BudgetPlanSpec,
+    HbmMemoryPlan,
+    RuntimeBudgetPlanResult,
+    compute_vmm_available_kv_bytes,
+    plan_runtime_memory_budget,
+)
+from .oom import is_oom_exception, is_vmm_oom_exception
 from .pager import (
     ALIGN_BYTES,
     ExpertPartitionSpec,
@@ -30,6 +35,7 @@ from .pager import (
     build_layer_pack_plans,
     drop_partition_weights,
 )
+from .pin_registry import PinRegistry
 from .tripool import (
     NumaMemfdMirror,
     SimulatedTriPoolBackend,
@@ -37,6 +43,12 @@ from .tripool import (
     UnifiedVmmStats,
     VmmOutOfMemoryError,
     resolve_vmm_so,
+)
+from .vae_scope import (
+    VaeScopeCoordinator,
+    VaeScopeGate,
+    VaeScopePolicy,
+    VaeShapeInfo,
 )
 
 __all__ = [
@@ -58,10 +70,13 @@ __all__ = [
     "NumaMemfdMirror",
     "ParamFilterSpec",
     "ParamSlice",
+    "PinRegistry",
+    "RuntimeBudgetPlanResult",
     "SimulatedTriPoolBackend",
     "StaticFissionDropper",
     "TriPoolVMM",
     "UnifiedVmmStats",
+    "VaeScopeCoordinator",
     "VaeScopeGate",
     "VaeScopePolicy",
     "VaeShapeInfo",
@@ -69,6 +84,10 @@ __all__ = [
     "VmmOutOfMemoryError",
     "align_up",
     "build_layer_pack_plans",
+    "compute_vmm_available_kv_bytes",
     "drop_partition_weights",
+    "is_oom_exception",
+    "is_vmm_oom_exception",
+    "plan_runtime_memory_budget",
     "resolve_vmm_so",
 ]

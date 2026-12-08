@@ -85,6 +85,14 @@ def _close_ctx_vmm_if_any(ctx: dict[str, Any] | None, *, stream_ptr: int | None 
     pkv.close()
 
 
+def _register_cow_child_if_supported(parent_pkv: Any, child_pkv: Any, prefix_len: int | None = None) -> None:
+    """Register `child_pkv` on a `VmmNaiveCache` parent so parent VA reallocations atomically rebind the child."""
+    if parent_pkv is not None and child_pkv is not None and parent_pkv is not child_pkv:
+        reg_fn = getattr(parent_pkv, "register_cow_child", None)
+        if callable(reg_fn):
+            reg_fn(child_pkv, prefix_len)
+
+
 def _dedup_pkv_bytes(pkv: Any, seen: dict[int, int]) -> None:
     for lidx in range(int(pkv.num_layers)):
         for t in _peek_layer_kv(pkv, lidx):
@@ -112,12 +120,23 @@ def pack_bagel_kv_context(ctx: dict[str, Any], device: Any = None, *, pin_memory
     import torch
 
     pkv = ctx["past_key_values"]
+    if callable(getattr(pkv, "flush_fast_ar_if_dirty", None)):
+        pkv.flush_fast_ar_if_dirty()
+    if _cache_is_swapped(pkv) and callable(getattr(pkv, "ensure_resident", None)):
+        pkv.ensure_resident()
     num_layers = int(pkv.num_layers)
-    get_k = pkv.key_cache.get if isinstance(pkv.key_cache, dict) else (lambda i: pkv.key_cache[i])
-    get_v = pkv.value_cache.get if isinstance(pkv.value_cache, dict) else (lambda i: pkv.value_cache[i])
+    use_raw_k = isinstance(pkv.key_cache, dict)
+    use_raw_v = isinstance(pkv.value_cache, dict)
+    get_k = (lambda i: dict.get(pkv.key_cache, i)) if use_raw_k else (lambda i: pkv.key_cache[i])
+    get_v = (lambda i: dict.get(pkv.value_cache, i)) if use_raw_v else (lambda i: pkv.value_cache[i])
     if device is None:
         sample_k = next((get_k(i) for i in range(num_layers) if get_k(i) is not None), None)
-        device = sample_k.device if sample_k is not None else torch.device(f"cuda:{torch.cuda.current_device()}")
+        if sample_k is not None:
+            device = sample_k.device
+        elif torch.cuda.is_available():
+            device = torch.device(f"cuda:{torch.cuda.current_device()}")
+        else:
+            device = torch.device("cpu")
 
     to_cpu = str(device) == "cpu" or getattr(device, "type", None) == "cpu"
     layer_specs: list[list[Any] | None] = []
@@ -177,33 +196,54 @@ def unpack_bagel_kv_context(
 
     pkv = cache_factory(int(meta["num_layers"]))
     is_vmm_cache = getattr(pkv, "vmm", None) is not None
-    dst_device = device if device is not None else flat_u8.device
-    need_copy_to_dst = str(dst_device) != str(flat_u8.device)
-    is_cuda_dst = str(dst_device).startswith("cuda") and torch.cuda.is_available()
+    dst_dev = torch.device(device if device is not None else flat_u8.device)
+    need_copy_to_dst = dst_dev != flat_u8.device
+    is_cuda_dst = dst_dev.type == "cuda" and torch.cuda.is_available()
     non_block = bool(need_copy_to_dst and is_cuda_dst and flat_u8.is_pinned())
+    can_vmm_prealloc = bool(
+        is_vmm_cache
+        and callable(getattr(pkv, "prealloc_layer_tensor", None))
+        and (not getattr(pkv.vmm, "is_simulated", False) or dst_dev.type == "cpu")
+    )
 
     off = 0
-    for lidx, spec in enumerate(meta["layers"]):
-        if spec is None:
-            continue
-        k_shape, v_shape, dt_name = spec
-        dtype = getattr(torch, dt_name)
-        elem_sz = int(torch.empty((), dtype=dtype).element_size())
-        for cache_map, shp in ((pkv.key_cache, k_shape), (pkv.value_cache, v_shape)):
-            nb = int(torch.Size(shp).numel() * elem_sz)
-            sl = flat_u8[off : off + nb]
-            off += nb
-            if need_copy_to_dst:
-                dst = torch.empty(shp, dtype=dtype, device=dst_device)
-                dst.view(torch.uint8).reshape(-1).copy_(sl, non_blocking=non_block)
-                cache_map[lidx] = dst
-            elif is_vmm_cache:
-                cache_map[lidx] = sl.view(dtype).reshape(shp)
-            else:
-                cache_map[lidx] = sl.view(dtype).reshape(shp).clone()
+    try:
+        for lidx, spec in enumerate(meta["layers"]):
+            if spec is None:
+                continue
+            k_shape, v_shape, dt_name = spec
+            dtype = getattr(torch, dt_name)
+            elem_sz = int(torch.empty((), dtype=dtype).element_size())
+            for kind, cache_map, shp in (("k", pkv.key_cache, k_shape), ("v", pkv.value_cache, v_shape)):
+                nb = int(torch.Size(shp).numel() * elem_sz)
+                sl = flat_u8[off : off + nb]
+                off += nb
+                if can_vmm_prealloc:
+                    dst_t = pkv.prealloc_layer_tensor(kind, lidx, tuple(int(d) for d in shp), dtype)
+                    if nb > 0:
+                        dst_t.view(torch.uint8).reshape(-1).copy_(
+                            sl,
+                            non_blocking=bool(non_block and dst_t.device.type == "cuda"),
+                        )
+                elif need_copy_to_dst:
+                    dst = torch.empty(shp, dtype=dtype, device=dst_dev)
+                    if nb > 0:
+                        dst.view(torch.uint8).reshape(-1).copy_(sl, non_blocking=non_block)
+                    cache_map[lidx] = dst
+                elif is_vmm_cache:
+                    cache_map[lidx] = sl.view(dtype).reshape(shp)
+                else:
+                    cache_map[lidx] = sl.view(dtype).reshape(shp).clone()
 
-    if need_copy_to_dst and is_cuda_dst:
-        torch.cuda.current_stream(dst_device).synchronize()
+        if need_copy_to_dst and is_cuda_dst:
+            torch.cuda.current_stream(dst_dev).synchronize()
+    except BaseException:
+        if callable(getattr(pkv, "close", None)):
+            try:
+                pkv.close()
+            except Exception:
+                pass
+        raise
     return {"kv_lens": list(meta["kv_lens"]), "ropes": list(meta["ropes"]), "past_key_values": pkv}
 
 
@@ -414,6 +454,7 @@ class BagelSessionContext:
     @contextmanager
     def atomic_kv_update(self, *, preserve_existing_cfg: bool = False):
         """Snapshot main KV lengths, CFG branches, and deferral state; roll back atomically on any exception."""
+        orig_main_pkv = self.main_pkv
         orig_seq_len = self.main_seq_len()
         orig_kv_lens = list(self.main_ctx["kv_lens"]) if self.main_ctx is not None else [0]
         orig_ropes = list(self.main_ctx["ropes"]) if self.main_ctx is not None else [0]
@@ -421,6 +462,7 @@ class BagelSessionContext:
         orig_cfg_img = self.cfg_img_ctx if preserve_existing_cfg else None
         orig_prefix_len = self.cfg_text_prefix_len if preserve_existing_cfg else 0
         orig_ct_pkv = orig_cfg_text.get("past_key_values") if orig_cfg_text is not None else None
+        orig_ci_pkv = orig_cfg_img.get("past_key_values") if orig_cfg_img is not None else None
         orig_ct_len = _cache_seq_len(orig_ct_pkv, 0) if orig_ct_pkv is not None else 0
         orig_ct_cow = bool(orig_ct_pkv is not None and orig_ct_len > 0 and int(getattr(orig_ct_pkv, "_cow_shared_prefix_len", 0) or 0) == orig_ct_len)
         orig_ct_kv_lens = list(orig_cfg_text["kv_lens"]) if orig_cfg_text is not None else []
@@ -433,9 +475,19 @@ class BagelSessionContext:
             yield self
         except BaseException:
             if self.main_ctx is not None:
+                cur_main_pkv = self.main_ctx.get("past_key_values")
+                if orig_main_pkv is not None and cur_main_pkv is not None and cur_main_pkv is not orig_main_pkv:
+                    _close_ctx_vmm_if_any(self.main_ctx)
+                    self.main_ctx["past_key_values"] = orig_main_pkv
                 _truncate_bagel_cache(self.main_ctx.get("past_key_values"), orig_seq_len)
                 self.main_ctx["kv_lens"], self.main_ctx["ropes"] = orig_kv_lens, orig_ropes
             if preserve_existing_cfg:
+                if self.cfg_text_ctx is not None and self.cfg_text_ctx is not orig_cfg_text:
+                    if self.cfg_text_ctx.get("past_key_values") is not orig_ct_pkv:
+                        _close_ctx_vmm_if_any(self.cfg_text_ctx)
+                if self.cfg_img_ctx is not None and self.cfg_img_ctx is not orig_cfg_img:
+                    if self.cfg_img_ctx.get("past_key_values") is not orig_ci_pkv:
+                        _close_ctx_vmm_if_any(self.cfg_img_ctx)
                 self.cfg_text_ctx, self.cfg_img_ctx, self.cfg_text_prefix_len = orig_cfg_text, orig_cfg_img, orig_prefix_len
                 if orig_cfg_text is not None:
                     rebound_cow = False
@@ -444,6 +496,8 @@ class BagelSessionContext:
                         if k_c0 is not None and int(k_c0.shape[0]) > orig_ct_len:
                             orig_ct_pkv.key_cache[0] = k_c0[:orig_ct_len]
                         rebound_cow = rebind_cow_prefix(self.main_pkv, orig_ct_pkv, prefix_len=orig_ct_len) == orig_ct_len
+                        if rebound_cow:
+                            _register_cow_child_if_supported(self.main_pkv, orig_ct_pkv, orig_ct_len)
                     if not rebound_cow:
                         _truncate_bagel_cache(orig_ct_pkv, orig_ct_len)
                     orig_cfg_text["kv_lens"], orig_cfg_text["ropes"] = orig_ct_kv_lens, orig_ct_ropes
@@ -453,6 +507,38 @@ class BagelSessionContext:
             del self.replay_events[orig_replay_len:]
             self._last_dit_cfg_split_idx, self._last_dit_prompt = orig_split_idx, orig_dit_prompt
             raise
+
+    def _pkv_aliases_main(self, child_pkv: Any) -> bool:
+        mpkv = self.main_pkv
+        if mpkv is None or child_pkv is None:
+            return False
+        mk0, mv0 = _peek_layer_kv(mpkv, 0)
+        ck0, cv0 = _peek_layer_kv(child_pkv, 0)
+        if mk0 is None or ck0 is None:
+            return False
+        oref = getattr(ck0, "_vmm_owner_ref", None)
+        if oref is not None and oref() is mpkv:
+            return True
+        if hasattr(mk0, "data_ptr") and hasattr(ck0, "data_ptr") and int(mk0.data_ptr()) == int(ck0.data_ptr()):
+            if mv0 is None or cv0 is None:
+                return True
+            return hasattr(mv0, "data_ptr") and hasattr(cv0, "data_ptr") and int(mv0.data_ptr()) == int(cv0.data_ptr())
+        return False
+
+    def _cfg_text_is_pure_cow_prefix(self) -> bool:
+        if self.cfg_text_ctx is None:
+            return True
+        ct_pkv = self.cfg_text_ctx.get("past_key_values")
+        if ct_pkv is None:
+            return True
+        ct_len = _cache_seq_len(ct_pkv, 0)
+        if ct_len <= 0:
+            return True
+        if self.cfg_text_prefix_len <= 0 or ct_len != self.cfg_text_prefix_len:
+            return False
+        if self.main_pkv is None or ct_len > self.main_seq_len():
+            return False
+        return self._pkv_aliases_main(ct_pkv)
 
     def _fork_from_main(self, aux_cache_factory: Callable[[int], Any], *, use_cow: bool) -> tuple[dict[str, Any] | None, int]:
         assert self.main_ctx is not None
@@ -467,6 +553,8 @@ class BagelSessionContext:
             kv_lens=self.main_ctx["kv_lens"],
             clone_slices=(not use_cow),
         )
+        if use_cow and forked is not None:
+            _register_cow_child_if_supported(self.main_pkv, forked.get("past_key_values"), cur_len)
         return forked, cur_len
 
     def fork_cfg_text(self, aux_cache_factory: Callable[[int], Any], *, use_cow: bool) -> int:
@@ -480,9 +568,22 @@ class BagelSessionContext:
         if not use_cow or self.main_pkv is None:
             return
         if self.cfg_text_ctx is not None and self.cfg_text_ctx.get("past_key_values") is not None:
-            rebind_cow_prefix(self.main_pkv, self.cfg_text_ctx["past_key_values"])
-        if self.cfg_img_ctx is not None and self.cfg_img_ctx.get("past_key_values") is not None and self.cfg_text_prefix_len == 0:
-            rebind_cow_prefix(self.main_pkv, self.cfg_img_ctx["past_key_values"])
+            ct_pkv = self.cfg_text_ctx["past_key_values"]
+            rebound = rebind_cow_prefix(self.main_pkv, ct_pkv)
+            if rebound > 0:
+                _register_cow_child_if_supported(self.main_pkv, ct_pkv, rebound)
+        if self.cfg_img_ctx is not None and self.cfg_img_ctx.get("past_key_values") is not None:
+            ci_pkv = self.cfg_img_ctx["past_key_values"]
+            should_rebind_img = (
+                self.cfg_text_prefix_len == 0
+                or int(getattr(ci_pkv, "_cow_shared_prefix_len", 0) or 0) > 0
+                or getattr(ci_pkv, "_cow_origin_id", None) == id(self.main_pkv)
+                or self._pkv_aliases_main(ci_pkv)
+            )
+            if should_rebind_img:
+                rebound_img = rebind_cow_prefix(self.main_pkv, ci_pkv)
+                if rebound_img > 0:
+                    _register_cow_child_if_supported(self.main_pkv, ci_pkv, rebound_img)
 
     def logical_bytes(self) -> int:
         if self.is_dropped_for_recompute:
@@ -505,7 +606,13 @@ class BagelSessionContext:
             return 0, False
         self.clear_speculative_loopback()
         pkv = self.main_pkv
-        if vmm is not None and isinstance(pkv, VmmNaiveCache) and self.cfg_img_ctx is None and (self.cfg_text_ctx is None or use_cow):
+        can_vmm_only_swap = bool(
+            vmm is not None
+            and isinstance(pkv, VmmNaiveCache)
+            and self.cfg_img_ctx is None
+            and (self.cfg_text_ctx is None or (use_cow and self._cfg_text_is_pure_cow_prefix()))
+        )
+        if can_vmm_only_swap:
             mapped_attr = getattr(pkv, "mapped_bytes", None)
             if mapped_attr is not None:
                 if (int(mapped_attr()) if callable(mapped_attr) else int(mapped_attr)) <= 0:
@@ -606,7 +713,9 @@ class BagelSessionContext:
             if "cfg_text_ctx" in branches:
                 cfg_text_ctx = unpack_bagel_kv_context(*branches["cfg_text_ctx"], aux_cache_factory, device=device)
                 if use_cow_rebind:
-                    rebind_cow_prefix(main_ctx["past_key_values"], cfg_text_ctx["past_key_values"])
+                    rebound = rebind_cow_prefix(main_ctx["past_key_values"], cfg_text_ctx["past_key_values"])
+                    if rebound > 0:
+                        _register_cow_child_if_supported(main_ctx["past_key_values"], cfg_text_ctx["past_key_values"], rebound)
             elif bundle.get("cfg_text_is_prefix_only") and prefix_len > 0:
                 cfg_text_ctx = cow_fork_context(
                     main_ctx,
@@ -616,6 +725,8 @@ class BagelSessionContext:
                     kv_lens=bundle.get("cfg_text_kv_lens"),
                     clone_slices=(not use_cow_rebind),
                 )
+                if use_cow_rebind and cfg_text_ctx is not None:
+                    _register_cow_child_if_supported(main_ctx["past_key_values"], cfg_text_ctx.get("past_key_values"), prefix_len)
             cfg_img_ctx = unpack_bagel_kv_context(*branches["cfg_img_ctx"], aux_cache_factory, device=device) if "cfg_img_ctx" in branches else None
             self.main_ctx, self.cfg_text_ctx, self.cfg_img_ctx = main_ctx, cfg_text_ctx, cfg_img_ctx
             self.cfg_text_prefix_len = prefix_len
@@ -627,6 +738,7 @@ class BagelSessionContext:
             pkv.ensure_resident()
             if vmm is not None and callable(getattr(vmm, "flush_kv_swaps", None)):
                 vmm.flush_kv_swaps()
+            self.rebind_cow_branches(use_cow=use_cow_rebind)
         return 0, False
 
     def close(self, *, stream_ptr: int | None = None) -> int:
@@ -765,6 +877,15 @@ def collect_bagel_stream_views(
         named_items.append(("cfg_text", cfg_text_ctx))
     if cfg_img_ctx is not None and _cache_seq_len(cfg_img_ctx.get("past_key_values"), 0) > 0:
         named_items.append(("cfg_img", cfg_img_ctx))
+
+    # Bug-03 guard: when `main_ctx` is VMM-swapped (`allow_vmm_host_swapped=True`), never emit
+    # unmapped CUDA VA views for CoW `cfg_text` / aliasing `cfg_img` branches pointing into `main_ctx`.
+    if allow_vmm_host_swapped and _cache_is_swapped(session.main_pkv):
+        for branch_name, branch_ctx in named_items[1:]:
+            b_pkv = branch_ctx.get("past_key_values")
+            if b_pkv is not None and not callable(getattr(b_pkv, "collect_direct_stream_views", None)):
+                if branch_name == "cfg_text" or session._pkv_aliases_main(b_pkv):
+                    raise NeedsMainThreadRecomputeError(f"vmm_direct_swapped_{branch_name}_unmapped_va")
 
     sections: dict[str, Any] = {}
     all_views: list[Any] = []
@@ -908,7 +1029,9 @@ def finalize_bagel_stream_recv(
     prefix_len = int(meta.get("cfg_text_prefix_len", 0))
     if cfg_text_ctx is not None:
         if use_cow_rebind:
-            rebind_cow_prefix(main_ctx["past_key_values"], cfg_text_ctx["past_key_values"])
+            rebound = rebind_cow_prefix(main_ctx["past_key_values"], cfg_text_ctx["past_key_values"])
+            if rebound > 0:
+                _register_cow_child_if_supported(main_ctx["past_key_values"], cfg_text_ctx["past_key_values"], rebound)
     elif prefix_len > 0:
         cfg_text_ctx = cow_fork_context(
             main_ctx,
@@ -918,6 +1041,8 @@ def finalize_bagel_stream_recv(
             kv_lens=meta.get("cfg_text_kv_lens"),
             clone_slices=(not use_cow_rebind),
         )
+        if use_cow_rebind and cfg_text_ctx is not None:
+            _register_cow_child_if_supported(main_ctx["past_key_values"], cfg_text_ctx.get("past_key_values"), prefix_len)
 
     last_img_pil = None
     pil_u8 = partial.get("last_img_pil_u8")
@@ -966,14 +1091,23 @@ def unpack_bagel_multi_context(
         isec = img_secs["last_img_pil_u8"]
         last_img_pil_u8 = flat_u8[int(isec["offset"]) : int(isec["offset"]) + int(isec["nbytes"])].reshape(isec["shape"])
 
-    partial = {
-        "main_ctx": _unpack_sec("main", main_cache_factory),
-        "cfg_text_ctx": _unpack_sec("cfg_text", aux_cache_factory),
-        "cfg_img_ctx": _unpack_sec("cfg_img", aux_cache_factory),
-        "last_img_u8": last_img_u8,
-        "last_img_pil_u8": last_img_pil_u8,
-    }
-    return finalize_bagel_stream_recv(partial, meta, aux_cache_factory, use_cow_rebind)
+    main_ctx = cfg_text_ctx = cfg_img_ctx = None
+    try:
+        main_ctx = _unpack_sec("main", main_cache_factory)
+        cfg_text_ctx = _unpack_sec("cfg_text", aux_cache_factory)
+        cfg_img_ctx = _unpack_sec("cfg_img", aux_cache_factory)
+        partial = {
+            "main_ctx": main_ctx,
+            "cfg_text_ctx": cfg_text_ctx,
+            "cfg_img_ctx": cfg_img_ctx,
+            "last_img_u8": last_img_u8,
+            "last_img_pil_u8": last_img_pil_u8,
+        }
+        return finalize_bagel_stream_recv(partial, meta, aux_cache_factory, use_cow_rebind)
+    except BaseException:
+        for c in (main_ctx, cfg_text_ctx, cfg_img_ctx):
+            _close_ctx_vmm_if_any(c)
+        raise
 
 
 __all__ = [

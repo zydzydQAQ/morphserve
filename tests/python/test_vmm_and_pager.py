@@ -770,3 +770,268 @@ def test_lazy_host_mirror_bind_and_on_demand_materialization(monkeypatch: pytest
     finally:
         pager.close()
         vmm.shutdown()
+
+
+def test_vmm_naive_cache_cow_child_rebind_on_promote_mutation_gen_and_o1_swap_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bug A2 & Perf B4 regressions:
+    - Weakref CoW child is automatically rebound to new dedicated VAs BEFORE `_promote_shared_layer`
+      frees the old split-half region (never dangling VA), preserving `_vmm_owner_ref` & bit-exactness;
+    - `mutation_gen` increments on every mutating op;
+    - `swapped_aligned_bytes()` reports exact granularity-aligned bytes;
+    - `is_swapped` uses O(1) `kv_session_any_swapped` instead of scanning all per-layer regions."""
+    import gc
+    import weakref
+
+    vmm = _make_sim_vmm(super_pool_mib=16, fine_kv_pool_mib=64, super_handle_mib=8)
+    parent = VmmNaiveCache(num_layers=2, vmm=vmm, max_seq_len=4096)
+    child: VmmNaiveCache | None = None
+    try:
+        rng = np.random.default_rng(4242)
+        # 256 tokens x [4, 128] float16 = 256 KiB <= 1 MiB split-half page -> shared region per layer
+        k_init = rng.standard_normal((256, 4, 128)).astype(np.float16)
+        v_init = rng.standard_normal((256, 4, 128)).astype(np.float16)
+        gen0 = parent.mutation_gen
+        for lidx in range(2):
+            parent.append_kv(lidx, k_init, v_init)
+        assert parent.mutation_gen > gen0
+        assert parent.allocated_regions == 2  # split-half shared regions
+
+        # CoW fork a prefix of 180 tokens into `child`
+        forked_ctx = cow_fork_context(
+            {"past_key_values": parent, "kv_lens": [256], "ropes": [1]},
+            prefix_len=180,
+            cache_factory=lambda n: VmmNaiveCache(n, vmm=vmm, max_seq_len=4096),
+        )
+        child = forked_ctx["past_key_values"]
+        assert child is not None
+        parent.register_cow_child(child, prefix_len=180)
+        ck_before, cv_before, _ = child.get_layer_kv(0)
+        old_k_ptr, old_v_ptr = int(ck_before.data_ptr()), int(cv_before.data_ptr())
+        assert old_v_ptr - old_k_ptr == 1 * MIB  # inside split-half shared region
+
+        # Grow parent layer 0 past 1 MiB -> `_promote_shared_layer` reallocates K/V & frees old region!
+        gen_before_promote = parent.mutation_gen
+        k_more = rng.standard_normal((900, 4, 128)).astype(np.float16)
+        v_more = rng.standard_normal((900, 4, 128)).astype(np.float16)
+        parent.append_kv(0, k_more, v_more)
+        assert parent.mutation_gen > gen_before_promote
+
+        # Child layer 0 MUST be rebound to parent's NEW live dedicated VAs (bit-exact, owner ref intact!)
+        pk_after, pv_after, _ = parent.get_layer_kv(0)
+        ck_after, cv_after, c_len = child.get_layer_kv(0)
+        assert c_len == 180
+        assert int(ck_after.data_ptr()) == int(pk_after.data_ptr())
+        assert int(cv_after.data_ptr()) == int(pv_after.data_ptr())
+        assert int(ck_after.data_ptr()) != old_k_ptr
+        assert int(cv_after.data_ptr()) != old_v_ptr
+        assert getattr(ck_after, "_vmm_owner_ref")() is parent
+        assert getattr(cv_after, "_vmm_owner_ref")() is parent
+        assert np.array_equal(np.asarray(ck_after), k_init[:180])
+        assert np.array_equal(np.asarray(cv_after), v_init[:180])
+
+        # Child weakref does NOT pin child in memory once closed/dropped
+        child_wref = weakref.ref(child)
+        child.close()
+        del forked_ctx, ck_before, cv_before, ck_after, cv_after, child
+        child = None
+        gc.collect()
+        assert child_wref() is None
+
+        # `swapped_aligned_bytes()` reports exact 2 MiB-aligned HBM bytes for all swapped regions
+        # Layer 0 has 2 dedicated regions (4 MiB), layer 1 has 1 shared region (2 MiB) -> 6 MiB total
+        reclaimed = parent.swap_out_async()
+        assert reclaimed == 6 * MIB
+        assert parent.swapped_aligned_bytes() == 6 * MIB
+        assert parent.ensure_resident() is True
+        assert parent.swapped_aligned_bytes() == 0
+
+        # Perf B4: O(1) `kv_session_any_swapped` avoids per-region FFI scan in `is_swapped`
+        region_calls = {"n": 0}
+        session_calls = {"n": 0}
+        orig_reg_is_swapped = vmm.kv_region_is_swapped
+
+        def _spy_reg(rid: int) -> bool:
+            region_calls["n"] += 1
+            return orig_reg_is_swapped(rid)
+
+        def _spy_sess(sid: int) -> bool:
+            session_calls["n"] += 1
+            assert sid == parent.session_id
+            return False
+
+        monkeypatch.setattr(vmm, "kv_region_is_swapped", _spy_reg)
+        monkeypatch.setattr(vmm, "kv_session_any_swapped", _spy_sess)
+        assert parent.is_swapped is False
+        assert session_calls["n"] == 1
+        assert region_calls["n"] == 0
+    finally:
+        if child is not None:
+            child.close()
+        parent.close()
+        vmm.shutdown()
+
+
+def test_pager_preemption_suspend_pacer_join_order_and_resume_oom_rollback() -> None:
+    """Bug A9.1, A9.2, A9.4 & `suspend_generation_for_preemption()` regressions."""
+    import threading
+    import time
+
+    events: list[str] = []
+    h2d_release = threading.Event()
+    pinned_history: list[bool] = []
+    headroom_calls: list[int] = []
+
+    class _MockVmm:
+        device = 0
+        is_simulated = False
+
+        def __init__(self) -> None:
+            self.resident = 0
+            self.fail_prefetch = False
+
+        def expert_resident_count(self, _eid: int) -> int:
+            return self.resident
+
+        def ensure_expert_headroom(self, _eid: int, needed_bytes: int, **_kw: Any) -> int:
+            headroom_calls.append(int(needed_bytes))
+            return 0
+
+        def set_expert_pinned(self, _eid: int, pinned: bool) -> None:
+            pinned_history.append(bool(pinned))
+
+        def prefetch_expert_async(self, _eid: int, start: int, end: int) -> int:
+            if self.fail_prefetch:
+                raise VmmOutOfMemoryError("injected prefetch OOM")
+            return max(0, end - start)
+
+        def sync_expert_h2d(self, _eid: int) -> None:
+            h2d_release.wait(timeout=2.0)
+            events.append("h2d_done")
+
+        def wait_expert_layer(self, _eid: int, _lid: int, _stream: int = 0) -> None:
+            return None
+
+        def run_in_transient_scope(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            self.resident = 0
+            return fn(*args, **kwargs)
+
+    class _OrderPacer:
+        @contextmanager
+        def acquire_process_slot(self, _rank: int):
+            events.append("pacer_enter")
+            try:
+                yield self
+            finally:
+                events.append("pacer_exit")
+
+    plans = [LayerPackPlan(layer_idx=i, used_bytes=4096, params=[]) for i in range(4)]
+    spec = ExpertPartitionSpec(
+        name="a9_test",
+        plans=plans,
+        layer_stride_bytes=8 * MIB,
+        hook_modules=[],
+        install_module_hooks=False,
+        vae_encode_restore="async",
+    )
+    pager = LayerExpertPager(spec, should_wait_predicate=lambda: True)
+    vmm = _MockVmm()
+    pager.vmm = vmm
+    pager.expert_id = 0
+    pager.mirror = object()  # type: ignore[assignment]
+    pacer = _OrderPacer()
+
+    # 1) Bug A9.1: `generation_mode` finally MUST join `h2d_thread` BEFORE exiting pacer!
+    def _unblock_soon() -> None:
+        time.sleep(0.02)
+        h2d_release.set()
+
+    t = threading.Thread(target=_unblock_soon, daemon=True)
+    t.start()
+    with pager.generation_mode(prefetch_all=True, pacer=pacer, rank=0):
+        assert pager.is_generation_active is True
+    t.join(timeout=2.0)
+    assert events == ["pacer_enter", "h2d_done", "pacer_exit"]
+
+    # 2) `suspend_generation_for_preemption()` releases active pacer with `sync_stream=True` and clears state
+    sync_flags: list[bool] = []
+    pager._generation_active = True
+    pager._all_resident_synced = True
+    pager._waited_layers.add(0)
+    pager._active_pacer_release_cb = lambda sync_stream: sync_flags.append(bool(sync_stream))
+    pager.suspend_generation_for_preemption()
+    assert sync_flags == [True]
+    assert pager.is_generation_active is False
+    assert pager.all_resident_synced is False
+    assert len(pager._waited_layers) == 0
+
+    # 3) Bug A9.2: `resume_generation_prefetch_async` rolls back pin & generation state on prefetch OOM
+    pinned_history.clear()
+    vmm.resident = 0
+    vmm.fail_prefetch = True
+    with pytest.raises(VmmOutOfMemoryError, match="injected prefetch OOM"):
+        pager.resume_generation_prefetch_async(pacer=pacer, rank=0)
+    assert pinned_history == [True, False]
+    assert pager.is_generation_active is False
+
+    # 4) Bug A9.4: `vae_encode_restore="async"` calls `_ensure_expert_headroom` before `prefetch_expert_async`
+    vmm.fail_prefetch = False
+    vmm.resident = 4
+    headroom_calls.clear()
+    wrapped_enc = pager._wrap_vae_callable(lambda x: x, is_decode=False)
+    assert wrapped_enc("img") == "img"
+    assert headroom_calls == [4 * 8 * MIB]
+
+
+def test_bug_a7_numa_mirror_refcount_and_vmm_shutdown_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug A7 regression:
+    - Shared `NumaMemfdMirror` refcounts `pin_cuda()`/`unpin_cuda()` so rank 0 shutting down
+      keeps host memory CUDA-pinned for active rank 1 until rank 1 also shuts down;
+    - `TriPoolVMM._shutdown_impl` ALWAYS invokes `ms_vmm_shutdown` BEFORE `mirror.unpin_cuda()`."""
+    mirror = NumaMemfdMirror.create(nbytes=64 * 1024, numa_node=0, name="ms_test_a7_refcount")
+    vmm0 = _make_sim_vmm(super_pool_mib=16, fine_kv_pool_mib=0, super_handle_mib=8)
+    vmm1 = _make_sim_vmm(super_pool_mib=16, fine_kv_pool_mib=0, super_handle_mib=8)
+    try:
+        vmm0.register_expert(num_layers=1, layer_stride_mib=8, mirror=mirror)
+        vmm1.register_expert(num_layers=1, layer_stride_mib=8, mirror=mirror)
+        assert mirror.pinned is True
+        assert mirror.cuda_pin_refcount == 2
+
+        order: list[str] = []
+        orig_unpin = mirror.unpin_cuda
+
+        def _spy_unpin() -> None:
+            order.append("mirror_unpin_cuda")
+            orig_unpin()
+
+        orig_lib = vmm0.lib
+        orig_c_shutdown = orig_lib.ms_vmm_shutdown
+
+        class _LibProxy:
+            def __getattr__(self, name: str) -> Any:
+                if name == "ms_vmm_shutdown":
+                    def _wrapped(h: Any) -> int:
+                        order.append("ms_vmm_shutdown")
+                        return int(orig_c_shutdown(h))
+                    return _wrapped
+                return getattr(orig_lib, name)
+
+        monkeypatch.setattr(mirror, "unpin_cuda", _spy_unpin)
+        vmm0.lib = _LibProxy()  # type: ignore[assignment]
+
+        # Shutting down rank 0: ms_vmm_shutdown runs FIRST, then unpin_cuda decrements 2 -> 1 (still pinned!)
+        vmm0.shutdown()
+        assert order == ["ms_vmm_shutdown", "mirror_unpin_cuda"]
+        assert mirror.cuda_pin_refcount == 1
+        assert mirror.pinned is True
+
+        # Shutting down rank 1: decrements 1 -> 0 and unpins cleanly!
+        vmm1.shutdown()
+        assert mirror.cuda_pin_refcount == 0
+        assert mirror.pinned is False
+    finally:
+        vmm0.shutdown()
+        vmm1.shutdown()
+        mirror.close()
+

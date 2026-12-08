@@ -30,6 +30,8 @@ from morphserve.vmm import (
     ParamSlice,
     SimulatedTriPoolBackend,
 )
+from morphserve.vmm.memory_planner import compute_vmm_available_kv_bytes
+from morphserve.vmm.oom import is_oom_exception
 from morphserve.vmm.pager import StaticFissionDropper
 from morphserve.vmm.tripool import VmmOutOfMemoryError
 
@@ -41,12 +43,163 @@ class SyntheticOutOfMemoryError(MemoryError):
     """Deterministic CPU test exception treated identically to CUDA/VMM OOM."""
 
 
+class PostDenoiseVaeOomError(MemoryError):
+    """Raised when VAE decode exhausts OOM retries AFTER denoising has already dropped CFG branches.
+
+    Subclassing `MemoryError` preserves `is_oom_exception(...) == True` for telemetry/error reporting,
+    while signaling outer wrappers (`UnifiedModelRuntime.generate_dit`) NOT to retry `execute_dit()`
+    from scratch with missing CFG state.
+    """
+
+
 class NeedsMainThreadRecomputeError(RuntimeError):
     """Raised by streaming send preparation when a dropped/host-bundled context must be restored on the main GPU thread."""
 
 
 class AdmissionRejectedError(RuntimeError):
     """Raised by worker-side graceful admission control before OOM-prone allocations."""
+
+
+class AdapterDeviceProbe:
+    """Shared dynamic `GpuDeviceProbe` delegating to an adapter's injected probe or CUDA device."""
+
+    __slots__ = ("_ad",)
+
+    def __init__(self, adapter: Any) -> None:
+        self._ad = adapter
+
+    @property
+    def is_cuda(self) -> bool:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return bool(ext.is_cuda)
+        return bool(self._ad._is_cuda_device())
+
+    @property
+    def device(self) -> Any:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        return ext.device if ext is not None else getattr(self._ad, "device", None)
+
+    @property
+    def device_index(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.device_index)
+        return int(getattr(self._ad, "cuda_device_index", getattr(self._ad, "rank", 0)))
+
+    def mem_get_info(self) -> tuple[int, int]:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return ext.mem_get_info()
+        if not self.is_cuda:
+            return 0, 0
+        import torch
+
+        free_b, total_b = torch.cuda.mem_get_info(self._ad.device)
+        return int(free_b), int(total_b)
+
+    def memory_allocated(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.memory_allocated())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.memory_allocated(self._ad.device))
+
+    def memory_reserved(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.memory_reserved())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.memory_reserved(self._ad.device))
+
+    def max_memory_reserved(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.max_memory_reserved())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.max_memory_reserved(self._ad.device))
+
+    def unused_reserved_bytes(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return max(0, int(ext.memory_reserved()) - int(ext.memory_allocated()))
+        if not self.is_cuda:
+            return 0
+        return max(0, int(self._ad._cuda_unused_reserved_bytes()))
+
+    def set_memory_fraction(self, fraction: float) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.set_memory_fraction(float(fraction))
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.set_per_process_memory_fraction(float(fraction), self._ad.device)
+
+    def empty_cache(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.empty_cache()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.empty_cache()
+
+    def reset_peak_memory_stats(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.reset_peak_memory_stats()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.reset_peak_memory_stats(self._ad.device)
+
+    def synchronize_device(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.synchronize_device()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.synchronize(self._ad.device)
+
+    def synchronize_current_stream(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.synchronize_current_stream()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.current_stream(self._ad.device).synchronize()
+
+    def current_stream_ptr(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.current_stream_ptr())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.current_stream(self._ad.device).cuda_stream)
 
 
 def _copy_views_chunk(views: Sequence[Any], byte_offset: int, chunk: Any, *, to_chunk: bool) -> int:
@@ -79,61 +232,6 @@ def copy_views_to_chunk(views: Sequence[Any], byte_offset: int, dst_chunk: Any) 
 def copy_chunk_to_views(views: Sequence[Any], byte_offset: int, src_chunk: Any) -> int:
     """Scatter `src_chunk.numel()` bytes from `src_chunk` into ordered flat uint8 `views` starting at `byte_offset`."""
     return _copy_views_chunk(views, byte_offset, src_chunk, to_chunk=False)
-
-
-def is_oom_exception(exc: BaseException) -> bool:
-    """Classify VMM/Python MemoryError, PyTorch CUDA OutOfMemoryError, and allocator OOM messages."""
-    if isinstance(exc, (MemoryError, VmmOutOfMemoryError)) or type(exc).__name__ == "OutOfMemoryError":
-        return True
-    low = str(exc).lower()
-    return (
-        "out of memory" in low
-        or "out of vmm memory" in low
-        or "cudaerrormemoryallocation" in low
-        or "cublas_status_alloc_failed" in low
-        or "cudnn_status_alloc_failed" in low
-        or ("torch_call_dispatcher" in low and "aten::new_empty" in low)
-    )
-
-
-def compute_vmm_available_kv_bytes(
-    vmm: Any | None,
-    *,
-    has_pageable_experts: bool = False,
-    for_dit: bool = False,
-    extra_driver_free_bytes: int = 0,
-) -> int:
-    """Compute real-time free + drop-clean reclaimable KV capacity in bytes for a `TriPoolVMM` backend."""
-    if vmm is None:
-        return 0
-    extra_b = max(0, int(extra_driver_free_bytes))
-    kv_free_fn = getattr(vmm, "kv_free_bytes", None)
-    if callable(kv_free_fn):
-        if extra_b > 0:
-            try:
-                return max(0, int(kv_free_fn(for_dit=bool(for_dit), extra_driver_free_bytes=extra_b)))
-            except TypeError:
-                pass
-        try:
-            return max(0, int(kv_free_fn(for_dit=bool(for_dit))))
-        except TypeError:
-            if not for_dit:
-                return max(0, int(kv_free_fn()))
-    if not for_dit:
-        direct_fn = getattr(vmm, "available_kv_bytes", None)
-        if callable(direct_fn):
-            return max(0, int(direct_fn()))
-    st = vmm.stats_dict()
-    if for_dit and "kv_dit_headroom_bytes" in st:
-        return max(0, int(st["kv_dit_headroom_bytes"]))
-    if not for_dit and "kv_free_bytes" in st:
-        return max(0, int(st["kv_free_bytes"]))
-    min_gran = int(st.get("min_granularity_bytes", 2 * MIB))
-    super_bytes = int(st.get("super_handle_bytes", 64 * MIB))
-    fine_free = int(st.get("fine_pool_free_pages", 0)) * min_gran
-    super_free = int(st.get("super_pool_free_handles", 0)) * super_bytes
-    reclaimable_exp = int(st.get("expert_mapped_handles_current", 0)) * super_bytes if has_pageable_experts else 0
-    return max(0, (super_free if for_dit else (fine_free + super_free)) + reclaimable_exp)
 
 
 @dataclass(frozen=True)
@@ -330,6 +428,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         self._quota_constrained = False
         self._memory_plan = {}
         self._cuda_probe = None
+        self._external_update_hwm_cb: Callable[[], None] | None = None
         self._reset_nvml_util_accumulators()
 
     def _reset_nvml_util_accumulators(self) -> None:
@@ -699,6 +798,10 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         self._max_reserved_mib = base_phys
 
     def _update_hwm(self) -> None:
+        ext_cb = getattr(self, "_external_update_hwm_cb", None)
+        if callable(ext_cb):
+            ext_cb()
+            return
         if not self._is_cuda_device():
             return
         probe = getattr(self, "_cuda_probe", None)
@@ -764,9 +867,12 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
             self.vmm.shutdown()
             self.vmm = None
         gc.collect()
-        if self._is_cuda_device():
+        budget = getattr(self, "budget", None)
+        if budget is not None and callable(getattr(budget, "release_torch_cache", None)):
+            budget.release_torch_cache("close_gpu_resources", record_hwm=False)
+        elif self._is_cuda_device():
             self._release_torch_cache("close_gpu_resources", record_hwm=False)
-        elif getattr(self, "budget", None) is None and torch.cuda.is_available():
+        elif torch.cuda.is_available():
             torch.cuda.empty_cache()
 
     def memory_and_vmm_stats(self) -> dict[str, Any]:

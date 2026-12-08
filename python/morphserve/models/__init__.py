@@ -28,10 +28,12 @@ from .bagel_loader import (
     load_bagel_pipeline,
 )
 from .base import (
+    AdapterDeviceProbe,
     CPTGModelAdapter,
     GpuCPTGAdapterMixin,
     NeedsMainThreadRecomputeError,
     PackedTransferState,
+    PostDenoiseVaeOomError,
     SyntheticCPTGAdapter,
     SyntheticOutOfMemoryError,
     compute_vmm_available_kv_bytes,
@@ -66,6 +68,7 @@ from .registry import (
 from .runtime import UnifiedModelRuntime
 
 __all__ = [
+    "AdapterDeviceProbe",
     "BackendManifest",
     "BagelArTurnAdmitter",
     "BagelCPTGAdapter",
@@ -84,6 +87,7 @@ __all__ = [
     "NeedsMainThreadRecomputeError",
     "PackedTransferState",
     "PendingDitDeferral",
+    "PostDenoiseVaeOomError",
     "RuntimeMemoryHooks",
     "SessionSlot",
     "SpeculativeLoopbackCache",

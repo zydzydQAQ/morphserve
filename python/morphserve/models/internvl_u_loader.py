@@ -10,7 +10,7 @@ import sys
 import types
 from typing import Any, Callable
 
-from morphserve.vmm import VaeScopePolicy
+from morphserve.vmm import AllocatorScopeController, CudaGpuDeviceProbe, VaeScopePolicy
 from morphserve.vmm.pager import (
     ALIGN_BYTES,
     MIB,
@@ -158,7 +158,7 @@ def load_internvlu_pipeline(
         ) -> None:
             self.image_seq_length = image_seq_length
             self.start_image_token, self.end_image_token, self.image_token = IMG_START_TOKEN, IMG_END_TOKEN, IMG_CONTEXT_TOKEN
-            self.image_token_id = tokenizer.convert_tokens_to_ids(IMG_CONTEXT_TOKEN)
+            self.image_token_id = tokenizer.convert_tokens_to_ids(IMG_CONTEXT_TOKEN) if tokenizer is not None else None
             self.blank_messages = blank_messages or {
                 "text_blank_message": "Generate an image based on reference images.",
                 "pure_blank_message": "Here is a random image <img_uncond>:",
@@ -179,8 +179,9 @@ def load_internvlu_pipeline(
         InternVLUProcessor._merge_kwargs = _patched_merge_kwargs
         InternVLUProcessor._ms_proc_patched = True
 
-    torch.cuda.set_device(device_index)
-    dev = torch.device(f"cuda:{device_index}")
+    if torch.cuda.is_available():
+        torch.cuda.set_device(device_index)
+    dev = torch.device(f"cuda:{device_index}") if torch.cuda.is_available() else torch.device("cpu")
 
     def _load_bf16(cls_obj: Any, sub_path: Path) -> Any:
         try:
@@ -253,7 +254,10 @@ def load_internvlu_pipeline(
         root_mod.eval()
 
     gc.collect()
-    torch.cuda.empty_cache()
+    if torch.cuda.is_available():
+        AllocatorScopeController(probe=CudaGpuDeviceProbe(device_index=device_index)).release_torch_cache(
+            "load_internvlu_pipeline", record_hwm=False
+        )
     return pipe
 
 

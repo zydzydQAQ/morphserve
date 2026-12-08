@@ -1029,3 +1029,358 @@ def test_vllm_omni_bagel_restore_context_accounting_and_store_delegation(tmp_pat
     finally:
         rt.close()
 
+
+# ---------------------------------------------------------------------------
+# 9. Workstream 4 Regressions: BUG-01, BUG-02, Q12, Parity A10.1-A10.4
+# ---------------------------------------------------------------------------
+def test_unified_runtime_bagel_pin_registry_single_ownership_bug01(tmp_path: Path) -> None:
+    """BUG-01: `UnifiedModelRuntime` + `VllmOmniBagelAdapter` share read-only `MappingProxyType` views
+    from `PinRegistry`; `0 -> 1` and `1 -> 0` transitions trigger `mark_active()`/`mark_thinking()`
+    symmetrically (even across nested pins and streaming resident sends) with zero pin leak."""
+    from types import MappingProxyType
+
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_adapter import VllmOmniBagelAdapter
+    from morphserve.models.bagel_context import BagelSessionContext
+    from morphserve.models.device_probe import FakeGpuDeviceProbe
+    from morphserve.models.runtime import UnifiedModelRuntime
+    from tests.python.test_models_adapters import _build_bagel_stub
+
+    class _TrackedVmmCache:
+        def __init__(self) -> None:
+            self.key_cache = {0: torch.ones((4, 1, 2), dtype=torch.float32)}
+            self.value_cache = {0: torch.ones((4, 1, 2), dtype=torch.float32)}
+            self.mark_active_calls = 0
+            self.mark_thinking_calls = 0
+            self.is_swapped = False
+            self.uses_vmm_backing = True
+
+        def mark_active(self) -> None:
+            self.mark_active_calls += 1
+
+        def mark_thinking(self, *, trigger_watermark_check: bool = False) -> None:
+            del trigger_watermark_check
+            self.mark_thinking_calls += 1
+
+        def close(self, **_kw: Any) -> None:
+            pass
+
+    pipe, cache_cls = _build_bagel_stub(torch)
+    pol = _make_policy(
+        "monolithic_dp",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=False,
+        use_idle_kv_swap=True,
+        preemption_mode="non_preemptive",
+    )
+    probe = FakeGpuDeviceProbe(is_cuda=False, device=torch.device("cpu"))
+    backend = VllmOmniBagelAdapter(
+        rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, naive_cache_cls=cache_cls, cuda_probe=probe
+    )
+    rt = UnifiedModelRuntime(rank=0, policy=pol, backend=backend, cuda_probe=probe)
+    try:
+        rt.bind_runtime_resources()
+        assert isinstance(rt._active_ctx_pins, MappingProxyType)
+        assert isinstance(backend._inner._active_ctx_pins, MappingProxyType)
+        with pytest.raises(TypeError):
+            rt._active_ctx_pins["illegal"] = 1  # type: ignore[index]
+        with pytest.raises(TypeError):
+            backend._inner._active_ctx_pins["illegal"] = 1  # type: ignore[index]
+
+        pkv = _TrackedVmmCache()
+        backend._inner._ctx_store["s_pin"] = BagelSessionContext(
+            {"past_key_values": pkv, "kv_lens": [4], "ropes": [4]}
+        )
+
+        # Nested pins across runtime + inner MUST invoke mark_active/mark_thinking strictly once (0->1 / 1->0)
+        with rt._pinned_ctx("s_pin"):
+            assert pkv.mark_active_calls == 1
+            assert pkv.mark_thinking_calls == 0
+            with backend._inner._pinned_ctx("s_pin"):
+                assert pkv.mark_active_calls == 1
+                assert rt._active_ctx_pins["s_pin"] == 2
+            assert pkv.mark_thinking_calls == 0
+            assert rt._active_ctx_pins["s_pin"] == 1
+        assert pkv.mark_active_calls == 1
+        assert pkv.mark_thinking_calls == 1
+        assert "s_pin" not in rt._active_ctx_pins
+
+        # Resident streaming send acquires regular pin BEFORE export_transfer_views and releases on finish
+        meta, views = rt.prepare_stream_send("s_pin", include_cfg_dup=False)
+        assert meta["total_bytes"] > 0 and len(views) > 0
+        assert pkv.mark_active_calls == 2
+        assert pkv.mark_thinking_calls == 1
+        assert rt.is_context_pinned("s_pin") is True
+        rt.finish_stream_send("s_pin", release_ctx=False)
+        assert pkv.mark_thinking_calls == 2
+        assert rt.is_context_pinned("s_pin") is False
+    finally:
+        rt.close()
+
+
+def test_unified_runtime_overlapping_direct_swapped_sends_and_release_lease_abort_bug02(tmp_path: Path) -> None:
+    """BUG-02 + A10.2 + A10.3:
+    (1) Overlapping direct-swapped sends refcount `pin_without_swap_in(True/False)` strictly on `0->1`/`1->0`;
+    (2) `release_context` and `finish_stream_send(release_ctx=True)` pop & abort all stacked active leases;
+    (3) `VllmOmniBagelAdapter.context_is_swapped` returns True for `is_dropped_for_recompute`;
+    (4) `SyntheticModelAdapter.release_context` returns `swapped_bytes` only when `used_host_bundle=True`."""
+    torch = pytest.importorskip("torch")
+    from morphserve.models.backend_seam import SyntheticModelAdapter, TransferViewLease
+    from morphserve.models.bagel_adapter import VllmOmniBagelAdapter
+    from morphserve.models.bagel_context import BagelSessionContext
+    from morphserve.models.device_probe import FakeGpuDeviceProbe
+    from morphserve.models.runtime import UnifiedModelRuntime
+    from tests.python.test_models_adapters import _build_bagel_stub
+
+    class _DirectSwappedVmmCache:
+        def __init__(self) -> None:
+            self.key_cache = {0: None}
+            self.value_cache = {0: None}
+            self.is_swapped = True
+            self.pin_calls: list[bool] = []
+            self.closed = False
+            self._buf = torch.ones((64,), dtype=torch.uint8)
+
+        def pin_without_swap_in(self, pinned: bool) -> None:
+            self.pin_calls.append(bool(pinned))
+
+        def collect_direct_stream_views(self, target_dev: Any = None) -> tuple[list[Any], list[Any], int]:
+            del target_dev
+            meta_layers = [([1, 1, 16], "uint8", 64, [1, 1, 16], "uint8", 64)]
+            return meta_layers, [self._buf, self._buf], 128
+
+        def close(self, **_kw: Any) -> None:
+            self.closed = True
+
+    pipe, cache_cls = _build_bagel_stub(torch)
+    pol = _make_policy(
+        "monolithic_dp",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=False,
+        use_idle_kv_swap=True,
+        preemption_mode="non_preemptive",
+    )
+    probe = FakeGpuDeviceProbe(is_cuda=False, device=torch.device("cpu"))
+    backend = VllmOmniBagelAdapter(
+        rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, naive_cache_cls=cache_cls, cuda_probe=probe
+    )
+    rt = UnifiedModelRuntime(rank=0, policy=pol, backend=backend, cuda_probe=probe)
+    try:
+        rt.bind_runtime_resources()
+        # Attach dummy non-None VMM handle on inner so direct-swapped VMM candidate check passes
+        backend._inner.vmm = SimpleNamespace(stats_dict=lambda: {}, flush_kv_swaps=lambda: None)
+
+        pkv1 = _DirectSwappedVmmCache()
+        backend._inner._ctx_store["s_direct"] = BagelSessionContext(
+            {"past_key_values": pkv1, "kv_lens": [1], "ropes": [1]}
+        )
+
+        # Two overlapping direct-swapped sends
+        m1, v1 = rt.prepare_stream_send("s_direct", include_cfg_dup=False)
+        assert m1["total_bytes"] == 128 and len(v1) == 2
+        assert pkv1.pin_calls == [True]
+        assert rt._direct_swapped_stream_pins["s_direct"] == 1
+
+        m2, v2 = rt.prepare_stream_send("s_direct", include_cfg_dup=False)
+        assert m2["total_bytes"] == 128 and len(v2) == 2
+        assert pkv1.pin_calls == [True]  # NOT redundantly re-pinned on 1 -> 2
+        assert rt._direct_swapped_stream_pins["s_direct"] == 2
+
+        # Finishing send 1 MUST NOT unpin send 2's direct-swapped host buffer!
+        rt.finish_stream_send("s_direct", release_ctx=False)
+        assert pkv1.pin_calls == [True]
+        assert rt._direct_swapped_stream_pins["s_direct"] == 1
+
+        # Finishing send 2 drops 1 -> 0 and calls pin_without_swap_in(False) once!
+        rt.finish_stream_send("s_direct", release_ctx=False)
+        assert pkv1.pin_calls == [True, False]
+        assert "s_direct" not in rt._direct_swapped_stream_pins
+
+        # release_context while stacked leases are active MUST abort ALL leases before backend.release_context
+        abort_events: list[str] = []
+        pkv2 = _DirectSwappedVmmCache()
+        backend._inner._ctx_store["s_rel"] = BagelSessionContext(
+            {"past_key_values": pkv2, "kv_lens": [1], "ropes": [1]}
+        )
+        rt.budget.pin_direct_swapped("s_rel")
+        rt.budget.pin_direct_swapped("s_rel")
+        rt._active_send_leases["s_rel"] = [
+            TransferViewLease(meta={}, views=[], is_host_swapped=True, abort=lambda: abort_events.append("l1")),
+            TransferViewLease(meta={}, views=[], is_host_swapped=True, abort=lambda: abort_events.append("l2")),
+        ]
+        rt.release_context("s_rel", defrag=False)
+        assert abort_events == ["l1", "l2"]
+        assert pkv2.pin_calls == [True, False]
+        assert pkv2.closed is True
+        assert "s_rel" not in rt._active_send_leases
+        assert "s_rel" not in rt._direct_swapped_stream_pins
+
+        # Bug A10.2: is_dropped_for_recompute MUST report context_is_swapped() == True
+        dropped_sess = BagelSessionContext(
+            {"past_key_values": cache_cls(2), "kv_lens": [1], "ropes": [1]}
+        )
+        dropped_sess.is_dropped_for_recompute = True
+        backend._inner._ctx_store["s_drop"] = dropped_sess
+        assert backend.context_is_swapped("s_drop") is True
+
+        # Bug A10.3: SyntheticModelAdapter.release_context only returns bytes for host-bundle swaps
+        class _MiniSwapVmm:
+            def __init__(self) -> None:
+                self._next_rid = 1
+
+            def kv_region_alloc(self, _cap: int) -> int:
+                rid = self._next_rid
+                self._next_rid += 1
+                return rid
+
+            def kv_region_ensure(self, _rid: int, _needed: int) -> None:
+                return None
+
+            def kv_region_mapped_bytes(self, _rid: int) -> int:
+                return 4 * MIB
+
+            def kv_region_swap_out(self, _rid: int, _valid: int) -> None:
+                return None
+
+            def kv_region_free(self, _rid: int, **_kw: Any) -> None:
+                return None
+
+        syn = SyntheticModelAdapter(architecture="tight_mot", num_expert_layers=2, kv_turn_bytes=4 * MIB)
+        syn.bind(SimpleNamespace(vmm=_MiniSwapVmm()), pol)  # type: ignore[arg-type]
+        syn.prepare_turn("k_vmm", {"prompt": "a"})
+        reclaimed_vmm, used_b_vmm = syn.evict_context("k_vmm", mode="swap")
+        assert reclaimed_vmm > 0 and used_b_vmm is False
+        assert syn.release_context("k_vmm") == 0
+
+        syn_host = SyntheticModelAdapter(architecture="tight_mot", num_expert_layers=2, kv_turn_bytes=4 * MIB)
+        syn_host.prepare_turn("k_host", {"prompt": "b"})
+        reclaimed_host, used_b_host = syn_host.evict_context("k_host", mode="swap")
+        assert reclaimed_host > 0 and used_b_host is True
+        assert syn_host.release_context("k_host") == reclaimed_host
+    finally:
+        backend._inner.vmm = None
+        rt.close()
+
+
+def test_unified_runtime_generate_dit_does_not_retry_post_denoise_vae_oom_q12(tmp_path: Path) -> None:
+    """Q12: `PostDenoiseVaeOomError` is classified as OOM by `is_oom_exception()`, yet
+    `UnifiedModelRuntime.generate_dit` MUST NOT retry `execute_dit()` after CFG branches were dropped."""
+    from morphserve.models.backend_seam import SyntheticModelAdapter
+    from morphserve.models.base import PostDenoiseVaeOomError, is_oom_exception
+    from morphserve.models.device_probe import FakeGpuDeviceProbe
+    from morphserve.models.runtime import UnifiedModelRuntime
+
+    assert is_oom_exception(PostDenoiseVaeOomError("post-denoise VAE OOM")) is True
+
+    calls = {"dit": 0}
+
+    class _PostVaeOomBackend(SyntheticModelAdapter):
+        def execute_dit(self, ctx_id: str, cmd: dict[str, Any], **kw: Any) -> dict[str, Any]:
+            del ctx_id, cmd, kw
+            calls["dit"] += 1
+            raise PostDenoiseVaeOomError("CUDA out of memory during post-denoise VAE decode")
+
+    pol = _make_policy(
+        "monolithic_dp",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=False,
+        use_idle_kv_swap=True,
+        max_oom_retries=1,
+    )
+    backend = _PostVaeOomBackend(architecture="tight_mot", num_expert_layers=2, kv_turn_bytes=2 * MIB)
+    rt = UnifiedModelRuntime(rank=0, policy=pol, backend=backend, cuda_probe=FakeGpuDeviceProbe(is_cuda=False))
+    try:
+        rt.bind_runtime_resources()
+        rt.prepare_turn("idle_victim", {"prompt": "evictable victim"})
+        rt.prepare_turn("dit_target", {"prompt": "draw", "prepare_for_dit": True})
+        with pytest.raises(PostDenoiseVaeOomError):
+            rt.generate_dit("dit_target", {"height": 512, "width": 512, "dit_steps": 4})
+        assert calls["dit"] == 1
+    finally:
+        rt.close()
+
+
+def test_unified_runtime_parity_a10_manifest_stats_hwm_and_non_vmm_pt_fraction(tmp_path: Path) -> None:
+    """Verify A10.1-A10.4 parity fixes on `UnifiedModelRuntime`:
+    - A10.1: `manifest.num_expert_layers` & `rt.num_expert_layers` reflect actual discovered layers;
+    - A10.2: `memory_and_vmm_stats()` includes `vmm_expert_h2d_bytes` and `max(..., expert_prefetch_layers_completed)`;
+    - A10.3: `inner._update_hwm()` forwards to `UnifiedModelRuntime._update_hwm()`;
+    - A10.4: Non-VMM InternVL-U applies `baseline_pt_fraction` under `gpu_memory_quota_mib`."""
+    torch = pytest.importorskip("torch")
+    from morphserve.models.internvl_u_adapter import InternVLUAdapter
+    from morphserve.models.device_probe import FakeGpuDeviceProbe
+    from morphserve.models.runtime import UnifiedModelRuntime
+    from tests.python.test_models_adapters import _build_internvlu_stub
+
+    pipe = _build_internvlu_stub(torch)
+    # Give generation_decoder 6 explicit transformer_blocks (distinct from default 20!)
+    pipe.generation_decoder.transformer_blocks = torch.nn.ModuleList(
+        [torch.nn.Linear(4, 4) for _ in range(6)]
+    )
+    pol = _make_policy(
+        "monolithic_dp",
+        num_gpus=1,
+        model_family="internvl_u",
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_naive_offload=True,
+        use_scoped_vae=False,
+        gpu_memory_quota_mib=12288.0,
+    )
+    probe = FakeGpuDeviceProbe(
+        total_mib=40_960.0,
+        free_mib=24_000.0,
+        allocated_mib=2_000.0,
+        reserved_mib=2_500.0,
+        is_cuda=True,
+        device=torch.device("cpu"),
+    )
+    backend = InternVLUAdapter(rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, cuda_probe=probe)
+    rt = UnifiedModelRuntime(rank=0, policy=pol, backend=backend, cuda_probe=probe)
+    try:
+        # A10.1: Manifest and runtime layer count refreshed after _init_partitions()
+        assert rt.manifest.num_expert_layers == 6
+        assert rt.num_expert_layers == 6
+
+        hwm_hits = {"n": 0}
+        orig_hwm = rt._update_hwm
+
+        def _spy_hwm() -> None:
+            hwm_hits["n"] += 1
+            orig_hwm()
+
+        rt._update_hwm = _spy_hwm  # type: ignore[method-assign]
+        rt.bind_runtime_resources()
+
+        # A10.4: Non-VMM InternVL-U quota applies baseline_pt_fraction!
+        assert rt.budget.allocator.baseline_pt_fraction is not None
+        assert 0.0 < float(rt.budget.allocator.baseline_pt_fraction) < 1.0
+        assert len(probe.memory_fractions_set) >= 1
+
+        # A10.3: bind() wired hooks.update_hwm so inner._update_hwm() forwards to UnifiedModelRuntime._update_hwm()
+        before_hwm = hwm_hits["n"]
+        backend._inner._update_hwm()
+        assert hwm_hits["n"] == before_hwm + 1
+
+        # A10.2: memory_and_vmm_stats exposes vmm_expert_h2d_bytes & max reload layers
+        rt.vmm = SimpleNamespace(
+            stats_dict=lambda: {
+                "expert_prefetch_layers_completed": 14,
+                "expert_h2d_bytes_total": 14 * 64 * MIB,
+            }
+        )
+        backend._inner._transient_expert_reload_layers = 4
+        st = rt.memory_and_vmm_stats()
+        assert st["vmm_expert_reload_layers"] == 14
+        assert st["vmm_expert_h2d_bytes"] == 14 * 64 * MIB
+    finally:
+        rt.vmm = None
+        rt.close()
+
+

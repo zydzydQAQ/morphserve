@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 import gc
 import inspect
@@ -10,7 +11,6 @@ from pathlib import Path
 import time
 from typing import Any, Callable
 
-from morphserve._core import internvlu_quota_cuda_reserve_mib
 from morphserve.vmm import (
     BudgetPlanSpec,
     HbmBudgetCoordinator,
@@ -22,7 +22,7 @@ from morphserve.vmm import (
 from morphserve.worker import DitSloBudgetTracker
 
 from .backend_seam import BackendManifest, RuntimeMemoryHooks, TransferViewLease
-from .base import GpuCPTGAdapterMixin, PackedTransferState, compute_vmm_available_kv_bytes, is_oom_exception
+from .base import AdapterDeviceProbe, GpuCPTGAdapterMixin, PackedTransferState, is_oom_exception
 from .device_probe import GpuDeviceProbe
 from .internvl_u_loader import (
     INTERNVLU_VAE_SCOPE_POLICY,
@@ -208,7 +208,8 @@ def pack_internvlu_bridge_state(diffusion_inputs: dict[str, Any], device: Any) -
         if val is None:
             return {"kind": "none"}
         if torch.is_tensor(val):
-            dt_name = _DTYPE_NAME_MAP[str(val.dtype)]
+            raw_dt = str(val.dtype)
+            dt_name = _DTYPE_NAME_MAP.get(raw_dt, raw_dt.removeprefix("torch."))
             if val.dtype in inline_dtypes and int(val.numel()) <= 64:
                 return {"kind": "inline_tensor", "dtype": dt_name, "shape": list(val.shape), "values": val.detach().cpu().tolist()}
             pad = (-offset) & 15
@@ -233,8 +234,20 @@ def pack_internvlu_bridge_state(diffusion_inputs: dict[str, Any], device: Any) -
 
 
 def unpack_internvlu_bridge_state(meta: dict[str, Any], flat_u8: Any) -> dict[str, Any]:
-    """Reconstruct `InternVL-U` `diffusion_inputs` dictionary from flat `uint8` CUDA buffer + inline metadata."""
+    """Reconstruct `InternVL-U` `diffusion_inputs` dictionary from flat `uint8` CUDA/CPU buffer + inline metadata."""
     import torch
+
+    if not torch.is_tensor(flat_u8):
+        if isinstance(flat_u8, (bytes, bytearray, memoryview)):
+            if len(flat_u8) == 0:
+                flat_u8 = torch.empty((0,), dtype=torch.uint8)
+            elif callable(getattr(torch, "frombuffer", None)):
+                buf = flat_u8 if isinstance(flat_u8, bytearray) else bytearray(flat_u8)
+                flat_u8 = torch.frombuffer(buf, dtype=torch.uint8).clone()
+            else:
+                flat_u8 = torch.tensor(list(bytes(flat_u8)), dtype=torch.uint8)
+        else:
+            flat_u8 = torch.as_tensor(flat_u8, dtype=torch.uint8)
 
     expected_total = int(meta.get("total_bytes", 0))
     actual_total = int(flat_u8.numel()) if hasattr(flat_u8, "numel") else len(flat_u8)
@@ -298,159 +311,28 @@ def _trim_internvlu_generated_tokens(seq: Any, tokenizer: Any) -> list[int]:
     return trimmed
 
 
+def _resolve_internvlu_cuda_reserve_mib(num_gpus: int, *, use_tripool_vmm: bool) -> float:
+    import morphserve._core as _core_mod
+
+    return float(_core_mod.internvlu_quota_cuda_reserve_mib(int(num_gpus), use_tripool_vmm=bool(use_tripool_vmm)))
+
+
 def _internvlu_budget_plan_spec(policy: Any | None) -> BudgetPlanSpec:
     if policy is None:
         return BudgetPlanSpec(
-            cuda_reserve_fn=internvlu_quota_cuda_reserve_mib,
+            cuda_reserve_fn=_resolve_internvlu_cuda_reserve_mib,
             precomputed_plan_fn=compute_internvlu_memory_plan,
         )
+    use_precomputed = bool(getattr(policy, "use_tripool_vmm", False)) and not bool(getattr(policy, "kv_vmm_only", False))
     return BudgetPlanSpec.from_policy(
         policy,
-        cuda_reserve_fn=internvlu_quota_cuda_reserve_mib,
-        precomputed_plan_fn=compute_internvlu_memory_plan,
+        cuda_reserve_fn=_resolve_internvlu_cuda_reserve_mib,
+        precomputed_plan_fn=(compute_internvlu_memory_plan if use_precomputed else None),
     )
 
 
-class _InternVLUAdapterDeviceProbe:
+class _InternVLUAdapterDeviceProbe(AdapterDeviceProbe):
     """Dynamic `GpuDeviceProbe` for `InternVLUCPTGAdapter` honoring injected probes and test overrides."""
-
-    __slots__ = ("_ad",)
-
-    def __init__(self, adapter: "InternVLUCPTGAdapter") -> None:
-        self._ad = adapter
-
-    @property
-    def is_cuda(self) -> bool:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            return bool(ext.is_cuda)
-        return bool(self._ad._is_cuda_device())
-
-    @property
-    def device(self) -> Any:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        return ext.device if ext is not None else getattr(self._ad, "device", None)
-
-    @property
-    def device_index(self) -> int:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            return int(ext.device_index)
-        return int(getattr(self._ad, "cuda_device_index", getattr(self._ad, "rank", 0)))
-
-    def mem_get_info(self) -> tuple[int, int]:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            return ext.mem_get_info()
-        if not self.is_cuda:
-            return 0, 0
-        import torch
-
-        free_b, total_b = torch.cuda.mem_get_info(self._ad.device)
-        return int(free_b), int(total_b)
-
-    def memory_allocated(self) -> int:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            return int(ext.memory_allocated())
-        if not self.is_cuda:
-            return 0
-        import torch
-
-        return int(torch.cuda.memory_allocated(self._ad.device))
-
-    def memory_reserved(self) -> int:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            return int(ext.memory_reserved())
-        if not self.is_cuda:
-            return 0
-        import torch
-
-        return int(torch.cuda.memory_reserved(self._ad.device))
-
-    def max_memory_reserved(self) -> int:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            return int(ext.max_memory_reserved())
-        if not self.is_cuda:
-            return 0
-        import torch
-
-        return int(torch.cuda.max_memory_reserved(self._ad.device))
-
-    def unused_reserved_bytes(self) -> int:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            return max(0, int(ext.memory_reserved()) - int(ext.memory_allocated()))
-        if not self.is_cuda:
-            return 0
-        return max(0, int(self._ad._cuda_unused_reserved_bytes()))
-
-    def set_memory_fraction(self, fraction: float) -> None:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            ext.set_memory_fraction(float(fraction))
-            return
-        if not self.is_cuda:
-            return
-        import torch
-
-        torch.cuda.set_per_process_memory_fraction(float(fraction), self._ad.device)
-
-    def empty_cache(self) -> None:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            ext.empty_cache()
-            return
-        if not self.is_cuda:
-            return
-        import torch
-
-        torch.cuda.empty_cache()
-
-    def reset_peak_memory_stats(self) -> None:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            ext.reset_peak_memory_stats()
-            return
-        if not self.is_cuda:
-            return
-        import torch
-
-        torch.cuda.reset_peak_memory_stats(self._ad.device)
-
-    def synchronize_device(self) -> None:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            ext.synchronize_device()
-            return
-        if not self.is_cuda:
-            return
-        import torch
-
-        torch.cuda.synchronize(self._ad.device)
-
-    def synchronize_current_stream(self) -> None:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            ext.synchronize_current_stream()
-            return
-        if not self.is_cuda:
-            return
-        import torch
-
-        torch.cuda.current_stream(self._ad.device).synchronize()
-
-    def current_stream_ptr(self) -> int:
-        ext = getattr(self._ad, "_cuda_probe", None)
-        if ext is not None:
-            return int(ext.current_stream_ptr())
-        if not self.is_cuda:
-            return 0
-        import torch
-
-        return int(torch.cuda.current_stream(self._ad.device).cuda_stream)
 
 
 class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
@@ -488,6 +370,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         self.vlm_naive_offloader: NaiveHostOffloader | None = None
         self._transient_expert_reloads = 0
         self._transient_expert_reload_layers = 0
+        self._call_sig_cache: dict[str, tuple[Any, Any]] = {}
         eff_device = cuda_probe.device if (device is None and cuda_probe is not None) else device
         self.device = self._resolve_gpu_device(eff_device, pipeline)
         self._budget_is_external = False
@@ -626,26 +509,26 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             if self.vlm_pager is not None:
                 self.vlm_pager.offload_to_host_mirror()
 
+    def _get_cached_call_params(self, cache_key: str, fn: Any) -> Any:
+        cache = self.__dict__.get("_call_sig_cache")
+        if cache is None:
+            cache = {}
+            self._call_sig_cache = cache
+        hit = cache.get(cache_key)
+        if hit is not None and hit[0] is fn:
+            return hit[1]
+        params = inspect.signature(fn).parameters
+        cache[cache_key] = (fn, params)
+        return params
+
     def available_kv_bytes(self, *, for_dit: bool = False) -> int:
-        import torch
-
-        if self.vmm is not None:
-            return compute_vmm_available_kv_bytes(self.vmm, has_pageable_experts=(self.pager is not None), for_dit=for_dit)
-        if not self._is_cuda_device():
+        if self.vmm is None and not self._is_cuda_device():
             return 0
-        free_drv, total_drv = torch.cuda.mem_get_info(self.device)
-        raw_frac = getattr(self.policy, "gpu_memory_fraction", None)
-        if raw_frac is not None:
-            quota_b = int(total_drv * float(raw_frac))
-            return max(0, quota_b - int(torch.cuda.memory_allocated(self.device)) - 256 * MIB)
+        avail = self._sync_budget().available_kv_bytes(for_dit=for_dit)
         raw_quota_mib = getattr(self.policy, "gpu_memory_quota_mib", None)
-        if raw_quota_mib is not None and float(raw_quota_mib) > 0.0:
-            from morphserve._core import internvlu_quota_cuda_reserve_mib
-
-            res_mib = internvlu_quota_cuda_reserve_mib(int(getattr(self.policy, "num_gpus", 1)), use_tripool_vmm=False)
-            quota_b = int(max(256.0, float(raw_quota_mib) - res_mib) * MIB)
-            return max(0, quota_b - int(torch.cuda.memory_allocated(self.device)) - 256 * MIB)
-        return max(0, int(free_drv) - 1024 * MIB)
+        if self.vmm is None and raw_quota_mib is not None and float(raw_quota_mib) > 0.0:
+            return max(0, avail - 256 * MIB)
+        return avail
 
     def _check_graceful_admission_dit(self, gh: int, gw: int) -> str | None:
         if not bool(getattr(self.policy, "enable_graceful_admission_control", False)):
@@ -718,6 +601,8 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 memory_plan=self._memory_plan,
                 vmm_initial_pool_mib=self._vmm_initial_pool_mib,
             )
+            if callable(getattr(self.vmm, "set_allocator_controller", None)):
+                self.vmm.set_allocator_controller(budget.allocator)
             if hasattr(self.vmm, "set_scoped_torch_hooks"):
                 pt_frac = float(plan["pytorch_memory_fraction"]) if plan.get("pytorch_memory_fraction") is not None else None
                 self.vmm.set_scoped_torch_hooks(pt_quota_fraction=pt_frac, pre_scope_hwm_cb=self._update_hwm)
@@ -749,6 +634,13 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 (getattr(self.policy, "gpu_memory_quota_mib", None) or 0.0) > 0.0
                 or (getattr(self.policy, "gpu_memory_fraction", None) is not None and float(self.policy.gpu_memory_fraction) < 0.999)
             )
+            if is_cuda and self._quota_constrained and budget.allocator.baseline_pt_fraction is None:
+                raw_frac = getattr(self.policy, "gpu_memory_fraction", None)
+                raw_quota = getattr(self.policy, "gpu_memory_quota_mib", None)
+                if raw_frac is not None and (raw_quota is None or float(raw_quota) <= 0.0):
+                    budget.set_baseline_memory_fraction(float(raw_frac), apply_now=True)
+                else:
+                    budget.apply_load_quota_fraction()
             if self.vlm_naive_offloader is not None and not self.vlm_naive_offloader.is_resident:
                 if self.naive_offloader is not None and self.naive_offloader.is_resident:
                     self.naive_offloader.drop_from_gpu(force=True)
@@ -843,7 +735,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             "do_sample": False,
         }
         try:
-            sig = inspect.signature(self.pipe.__call__).parameters
+            sig = self._get_cached_call_params("pipe_call", self.pipe.__call__)
             if "streamer" in sig or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.values()):
                 call_kwargs["streamer"] = streamer
         except Exception:
@@ -974,93 +866,131 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             alpha_now=self.resident_alpha(), free_kv_now=self.available_kv_bytes(),
         )
 
+    def _snapshot_ctx_entry(self, cid: str) -> tuple[bool, dict[str, Any] | None]:
+        ent = self._ctx_store.get(cid)
+        if ent is None:
+            return False, None
+        snap = dict(ent)
+        if "history" in snap and snap["history"] is not None:
+            snap["history"] = list(snap["history"])
+        if "images" in snap and snap["images"] is not None:
+            snap["images"] = list(snap["images"])
+        return True, snap
+
+    def _restore_ctx_snapshots(self, snaps: dict[str, tuple[bool, dict[str, Any] | None]]) -> None:
+        for cid, (existed, snap) in snaps.items():
+            if not existed:
+                self._ctx_store.pop(cid, None)
+            elif snap is not None:
+                self._ctx_store[cid] = snap
+
     def decode_ar_batch(self, batch_cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
         import torch
 
         if not batch_cmds:
             return []
-        if any(bool(c.get("prepare_for_dit")) for c in batch_cmds):
-            results: list[dict[str, Any]] = []
-            for cmd in batch_cmds:
-                cid = str(cmd["ctx_id"])
-                enq_s, t_cmd0 = self.normalized_enqueue_time_s(cmd), time.perf_counter()
-                if not cmd.get("_skip_prepare", False):
-                    self.prepare_turn(cid, dict(cmd, prepare_for_dit=False))
-                ar_out = self.decode_ar(cid, max(1, int(cmd.get("max_ar_tokens", 32))))
-                if bool(cmd.get("prepare_for_dit")):
-                    base_p = str(cmd.get("prompt", self._ctx_store[cid].get("prompt", "")))
-                    cot_p = f"{base_p}\n{ar_out['text']}".strip() if ar_out.get("text") else base_p
-                    ar_out["kv_bytes"] = self.prepare_turn(cid, dict(cmd, prompt=cot_p, prepare_for_dit=True))
-                    ar_out["kv_free_bytes"], ar_out["resident_alpha"] = self.available_kv_bytes(), self.resident_alpha()
-                if enq_s > 0.0:
-                    ar_out["ttft_ms"] = round(float(ar_out["ttft_ms"]) + max(0.0, (t_cmd0 - enq_s) * 1000.0), 2)
-                results.append(ar_out)
-            return results
-
-        if len(batch_cmds) <= 1 or any(self._is_multimodal_ar_cmd(c) for c in batch_cmds):
-            return super().decode_ar_batch(batch_cmds)
-
-        t_start = time.perf_counter()
-        raw_prompts, prompts, max_toks = [], [], []
+        pre_snaps: dict[str, tuple[bool, dict[str, Any] | None]] = {}
         for cmd in batch_cmds:
             cid = str(cmd["ctx_id"])
-            if not cmd.get("_skip_prepare", False):
-                self.prepare_turn(cid, cmd)
-            ent = self._ctx_store[cid]
-            raw_p = str(ent["prompt"])
-            raw_prompts.append(raw_p)
-            prompts.append(_format_prompt_with_history(raw_p, list(ent.get("history") or [])))
-            max_toks.append(max(1, int(cmd.get("max_ar_tokens", 32))))
+            if cid not in pre_snaps:
+                pre_snaps[cid] = self._snapshot_ctx_entry(cid)
+        try:
+            if any(bool(c.get("prepare_for_dit")) for c in batch_cmds):
+                results: list[dict[str, Any]] = []
+                for cmd in batch_cmds:
+                    cid = str(cmd["ctx_id"])
+                    enq_s, t_cmd0 = self.normalized_enqueue_time_s(cmd), time.perf_counter()
+                    if not cmd.get("_skip_prepare", False):
+                        self.prepare_turn(cid, dict(cmd, prepare_for_dit=False))
+                    ar_out = self.decode_ar(cid, max(1, int(cmd.get("max_ar_tokens", 32))))
+                    if bool(cmd.get("prepare_for_dit")):
+                        base_p = str(cmd.get("prompt", self._ctx_store[cid].get("prompt", "")))
+                        cot_p = f"{base_p}\n{ar_out['text']}".strip() if ar_out.get("text") else base_p
+                        ar_out["kv_bytes"] = self.prepare_turn(cid, dict(cmd, prompt=cot_p, prepare_for_dit=True))
+                        ar_out["kv_free_bytes"], ar_out["resident_alpha"] = self.available_kv_bytes(), self.resident_alpha()
+                    if enq_s > 0.0:
+                        ar_out["ttft_ms"] = round(float(ar_out["ttft_ms"]) + max(0.0, (t_cmd0 - enq_s) * 1000.0), 2)
+                    results.append(ar_out)
+                return results
 
-        self._maybe_empty_cache(min_unused_mib=256)
-        with self._vlm_execution_scope(), torch.inference_mode():
-            out, t_gen0, streamer = self._run_vlm_text_generate(prompts, None, max(max_toks))
-        if self._is_cuda_device():
-            torch.cuda.current_stream(self.device).synchronize()
-        dt_ms = (time.perf_counter() - t_gen0) * 1000.0
-        self._update_hwm()
-        self._maybe_empty_cache(min_unused_mib=256)
+            if len(batch_cmds) <= 1 or any(self._is_multimodal_ar_cmd(c) for c in batch_cmds):
+                return super().decode_ar_batch(batch_cmds)
 
-        alpha_now, free_kv_now = self.resident_alpha(), self.available_kv_bytes()
-        trimmed = [_trim_internvlu_generated_tokens(out.generate_output[i][: max_toks[i]], self.pipe.tokenizer) for i in range(len(batch_cmds))]
-        per_step_ms = dt_ms / float(max((max(1, len(s)) for s in trimmed), default=1))
-        results = []
-        for idx, cmd in enumerate(batch_cmds):
-            enq_s = self.normalized_enqueue_time_s(cmd)
-            q_wait_ms = max(0.0, (t_start - enq_s) * 1000.0) if enq_s > 0.0 else 0.0
-            results.append(
-                self._finalize_ar_entry(
-                    self._ctx_store[str(cmd["ctx_id"])], raw_prompts[idx], trimmed[idx],
-                    streamer.step_timestamps_s, t_start, per_step_ms,
-                    q_wait_ms=q_wait_ms, alpha_now=alpha_now, free_kv_now=free_kv_now, batched_width=len(batch_cmds),
+            t_start = time.perf_counter()
+            raw_prompts, prompts, max_toks = [], [], []
+            for cmd in batch_cmds:
+                cid = str(cmd["ctx_id"])
+                if not cmd.get("_skip_prepare", False):
+                    self.prepare_turn(cid, cmd)
+                ent = self._ctx_store[cid]
+                raw_p = str(ent["prompt"])
+                raw_prompts.append(raw_p)
+                prompts.append(_format_prompt_with_history(raw_p, list(ent.get("history") or [])))
+                max_toks.append(max(1, int(cmd.get("max_ar_tokens", 32))))
+
+            self._maybe_empty_cache(min_unused_mib=256)
+            with self._vlm_execution_scope(), torch.inference_mode():
+                out, t_gen0, streamer = self._run_vlm_text_generate(prompts, None, max(max_toks))
+            if self._is_cuda_device():
+                torch.cuda.current_stream(self.device).synchronize()
+            dt_ms = (time.perf_counter() - t_gen0) * 1000.0
+            self._update_hwm()
+            self._maybe_empty_cache(min_unused_mib=256)
+
+            alpha_now, free_kv_now = self.resident_alpha(), self.available_kv_bytes()
+            trimmed = [_trim_internvlu_generated_tokens(out.generate_output[i][: max_toks[i]], self.pipe.tokenizer) for i in range(len(batch_cmds))]
+            per_step_ms = dt_ms / float(max((max(1, len(s)) for s in trimmed), default=1))
+            results = []
+            for idx, cmd in enumerate(batch_cmds):
+                enq_s = self.normalized_enqueue_time_s(cmd)
+                q_wait_ms = max(0.0, (t_start - enq_s) * 1000.0) if enq_s > 0.0 else 0.0
+                results.append(
+                    self._finalize_ar_entry(
+                        self._ctx_store[str(cmd["ctx_id"])], raw_prompts[idx], trimmed[idx],
+                        streamer.step_timestamps_s, t_start, per_step_ms,
+                        q_wait_ms=q_wait_ms, alpha_now=alpha_now, free_kv_now=free_kv_now, batched_width=len(batch_cmds),
+                    )
                 )
-            )
-        return results
+            return results
+        except BaseException:
+            self._restore_ctx_snapshots(pre_snaps)
+            raise
 
     def pack_state(self, ctx_id: str, include_cfg_dup: bool = False) -> PackedTransferState:
+        import torch
+
         entry = self._ctx_store[ctx_id]
         if entry.get("packed_flat") is not None:
-            meta, flat = dict(entry["packed_meta"], gh=entry["gh"], gw=entry["gw"]), entry.pop("packed_flat")
-        else:
+            meta = dict(entry["packed_meta"], gh=int(entry.get("gh", 0)), gw=int(entry.get("gw", 0)), has_diff_inp=bool(entry.get("has_diff_inp", True)))
+            flat = entry.pop("packed_flat")
+        elif "diff_inp" in entry and entry["diff_inp"] is not None:
             raw_meta, flat = pack_internvlu_bridge_state(entry["diff_inp"], device=self.device)
-            meta = dict(raw_meta, gh=entry["gh"], gw=entry["gw"])
+            meta = dict(raw_meta, gh=int(entry.get("gh", 0)), gw=int(entry.get("gw", 0)), has_diff_inp=True)
+        else:
+            flat = torch.empty((0,), dtype=torch.uint8, device=self.device)
+            meta = {"total_bytes": 0, "tree": {}, "gh": int(entry.get("gh", 0)), "gw": int(entry.get("gw", 0)), "has_diff_inp": False}
         total_b = int(meta["total_bytes"])
-        meta.update({"logical_bytes": total_b, "prompt": str(entry.get("prompt", "")), "history": [[str(q), str(a)] for q, a in (entry.get("history") or [])]})
-        return PackedTransferState(meta=meta, payload=flat, logical_bytes=total_b)
+        logical_b = total_b if meta.get("has_diff_inp", True) else max(total_b, int(entry.get("bridge_bytes", 0)))
+        meta.update({"logical_bytes": logical_b, "prompt": str(entry.get("prompt", "")), "history": [[str(q), str(a)] for q, a in (entry.get("history") or [])]})
+        return PackedTransferState(meta=meta, payload=flat, logical_bytes=logical_b)
 
     def unpack_state(self, new_ctx_id: str, meta: dict[str, Any], raw_payload: Any) -> int:
-        total_b = int(meta["total_bytes"])
-        self._ctx_store[new_ctx_id] = {
+        has_diff_inp = bool(meta.get("has_diff_inp", bool(meta.get("tree")) or ("gh" in meta and "gw" in meta)))
+        total_b = int(meta.get("total_bytes", 0))
+        logical_b = total_b if has_diff_inp else int(meta.get("logical_bytes", total_b))
+        entry: dict[str, Any] = {
             "prompt": str(meta.get("prompt", "")),
             "history": [(str(p[0]), str(p[1])) for p in (meta.get("history") or []) if isinstance(p, (list, tuple)) and len(p) >= 2],
             "images": [],
-            "diff_inp": unpack_internvlu_bridge_state(meta, raw_payload),
-            "gh": int(meta["gh"]),
-            "gw": int(meta["gw"]),
-            "bridge_bytes": total_b,
+            "bridge_bytes": logical_b,
         }
+        if has_diff_inp:
+            entry["diff_inp"] = unpack_internvlu_bridge_state(meta, raw_payload)
+            entry["gh"] = int(meta["gh"])
+            entry["gw"] = int(meta["gw"])
+        self._ctx_store[new_ctx_id] = entry
         self._update_hwm()
-        return total_b
+        return logical_b
 
     def _is_multimodal_ar_cmd(self, cmd: dict[str, Any]) -> bool:
         if bool(cmd.get("prepare_for_dit")) or bool(cmd.get("image_paths")) or bool(cmd.get("use_prev_image")):
@@ -1260,13 +1190,9 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 assert self.vmm is not None and self.pager is not None and self.vlm_pager is not None
                 if callable(getattr(self.vmm, "sync_expert_h2d", None)):
                     self.vmm.sync_expert_h2d(self.pager.expert_id)
-                rel_cb = getattr(self.pager, "_active_pacer_release_cb", None)
-                if callable(rel_cb):
-                    rel_cb(False)
+                self.pager.suspend_generation_for_preemption(unpin_expert=False)
                 if is_cuda:
                     torch.cuda.current_stream(self.device).synchronize()
-                self.pager._generation_active = self.pager._all_resident_synced = False
-                self.pager._waited_layers.clear()
                 self.vmm.set_expert_pinned(self.pager.expert_id, False)
                 self._maybe_empty_cache(min_unused_mib=128)
             elif self._quota_constrained:
@@ -1314,7 +1240,6 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         poll_preempt_cmds: Callable[[], list[dict[str, Any]]] | None = None,
         emit_preempt_ack: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
-        import numpy as np
         from PIL import Image
         import torch
 
@@ -1352,19 +1277,19 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             (not self._quota_constrained) and self.pager is not None and self.vmm is not None
             and self.vmm.expert_resident_count(self.pager.expert_id) == self.pager.num_layers
         )
-        img_pipe_params = inspect.signature(self.pipe.image_pipeline.__call__).parameters
+        img_pipe_params = self._get_cached_call_params("image_pipeline_call", self.pipe.image_pipeline.__call__)
         gen = torch.Generator(device=self.device).manual_seed(seed)
         base_kwargs: dict[str, Any] = {
             **diff_inp, "all_cfg_scale": 4.5, "part_cfg_scale": 2.0, "num_inference_steps": steps,
             "num_images_per_prompt": 1, "use_resolution_binning": False, "height": gh, "width": gw, "generator": gen,
         }
+        stream_synced = False
 
         try:
             if self.vlm_naive_offloader is not None and self.vlm_naive_offloader.is_resident:
                 t_vlm_off0 = time.perf_counter()
                 self.vlm_naive_offloader.drop_from_gpu(force=True)
                 if is_cuda:
-                    gc.collect()
                     self._sync_budget().release_torch_cache("internvlu_dit_vlm_offload", record_hwm=False)
                 h2d_weight_ms += (time.perf_counter() - t_vlm_off0) * 1000.0
                 vlm_offloaded_for_dit = True
@@ -1390,6 +1315,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                         imgs_t = self.pipe.image_pipeline.latents_to_pixels(lat_bf16)
                         if is_cuda:
                             torch.cuda.current_stream(self.device).synchronize()
+                            stream_synced = True
                         vae_ms = (time.perf_counter() - t_vae0) * 1000.0
                         del lat_bf16
                     elif (
@@ -1411,12 +1337,12 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                         self._update_hwm()
                         self.naive_offloader.drop_from_gpu(force=True)
                         if is_cuda:
-                            gc.collect()
                             self._sync_budget().release_torch_cache("internvlu_dit_naive_pre_vae", record_hwm=False)
                         t_vae0 = time.perf_counter()
                         imgs_t = self.pipe.image_pipeline.latents_to_pixels(lat_bf16)
                         if is_cuda:
                             torch.cuda.current_stream(self.device).synchronize()
+                            stream_synced = True
                         vae_ms = (time.perf_counter() - t_vae0) * 1000.0
                         del lat_bf16
                     else:
@@ -1424,7 +1350,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                             base_kwargs["generator_device"] = None
                         imgs_t = self.pipe.image_pipeline(**base_kwargs).images
         finally:
-            if is_cuda:
+            if is_cuda and not stream_synced:
                 try:
                     torch.cuda.current_stream(self.device).synchronize()
                 except Exception:
@@ -1434,7 +1360,6 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 self.naive_offloader.drop_from_gpu(force=True)
             if vlm_offloaded_for_dit and self.vlm_naive_offloader is not None:
                 if is_cuda:
-                    gc.collect()
                     self._sync_budget().release_torch_cache("internvlu_dit_vlm_reload", record_hwm=False)
                 t_vlm_rel0 = time.perf_counter()
                 try:
@@ -1460,9 +1385,12 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         release_after_dit, save_tmp_path = bool(cmd.get("release_after_dit", False)), cmd.get("save_tmp_image_path")
         if (not release_after_dit) or save_tmp_path:
             img0 = imgs_t[0]
-            pil_img = img0.convert("RGB") if isinstance(img0, Image.Image) else Image.fromarray(
-                (((127.5 * img0 + 128.0) / 255.0).clamp(0, 1).cpu().float().numpy().transpose(1, 2, 0) * 255).astype(np.uint8)
-            )
+            if isinstance(img0, Image.Image):
+                pil_img = img0.convert("RGB")
+            else:
+                # Cast to uint8 on GPU before `.cpu()` D2H to avoid 4x float32 PCIe transfer overhead.
+                u8_hwc = (127.5 * img0.float() + 128.0).clamp(0.0, 255.0).to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy()
+                pil_img = Image.fromarray(u8_hwc)
             if not release_after_dit:
                 entry["pil_img"] = pil_img
                 entry["images"] = (list(entry.get("images") or []) + [pil_img])[-4:]
@@ -1676,6 +1604,7 @@ class InternVLUAdapter:
         inner._quota_constrained = bool(hooks.quota_constrained)
         inner._memory_plan = dict(hooks.memory_plan)
         inner._vmm_initial_pool_mib = float(hooks.memory_plan.get("vmm_physical_pool_mib", 0.0) or 0.0)
+        inner._external_update_hwm_cb = hooks.update_hwm
         if hooks.budget_coordinator is not None:
             inner.budget = hooks.budget_coordinator
             inner._budget_is_external = True
@@ -1686,6 +1615,39 @@ class InternVLUAdapter:
     def context_reclaimable_vmm_bytes(self, ctx_id: str, *, auto_swap: bool) -> int:
         del ctx_id, auto_swap
         return 0
+
+    def clear_all_speculative_loopback_caches(self, exclude_ctx_ids: Iterable[str] = ()) -> int:
+        del exclude_ctx_ids
+        return 0
+
+    def estimate_preempt_ar_demand_bytes(self, ar_msg: dict[str, Any]) -> int:
+        del ar_msg
+        return 0
+
+    def estimate_preempt_ar_pt_headroom_bytes(self, ar_msg: dict[str, Any]) -> int:
+        del ar_msg
+        return 0
+
+    def speculative_prewarm_loopback(
+        self,
+        ctx_id: str,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        del ctx_id, abort_check
+        return {"status": "unsupported"}
+
+    def on_context_pin_acquired(self, ctx_id: str) -> None:
+        del ctx_id
+
+    def on_context_pin_released(self, ctx_id: str) -> None:
+        del ctx_id
+
+    def on_direct_swap_pin_acquired(self, ctx_id: str) -> None:
+        del ctx_id
+
+    def on_direct_swap_pin_released(self, ctx_id: str) -> None:
+        del ctx_id
 
     def warmup(self) -> None:
         self._inner.warmup()
@@ -1718,16 +1680,24 @@ class InternVLUAdapter:
         include_cfg_dup: bool,
         streaming: bool,
     ) -> TransferViewLease:
+        import torch
+
+        del include_cfg_dup, streaming
         inner = self._inner
         entry = inner._ctx_store[ctx_id]
         if entry.get("packed_flat") is not None:
-            meta, flat = dict(entry["packed_meta"], gh=entry["gh"], gw=entry["gw"]), entry.pop("packed_flat")
-        else:
+            meta = dict(entry["packed_meta"], gh=int(entry.get("gh", 0)), gw=int(entry.get("gw", 0)), has_diff_inp=bool(entry.get("has_diff_inp", True)))
+            flat = entry.pop("packed_flat")
+        elif "diff_inp" in entry and entry["diff_inp"] is not None:
             raw_meta, flat = pack_internvlu_bridge_state(entry["diff_inp"], device=inner.device)
-            meta = dict(raw_meta, gh=entry["gh"], gw=entry["gw"])
+            meta = dict(raw_meta, gh=int(entry.get("gh", 0)), gw=int(entry.get("gw", 0)), has_diff_inp=True)
+        else:
+            flat = torch.empty((0,), dtype=torch.uint8, device=inner.device)
+            meta = {"total_bytes": 0, "tree": {}, "gh": int(entry.get("gh", 0)), "gw": int(entry.get("gw", 0)), "has_diff_inp": False}
         total_b = int(meta["total_bytes"])
+        logical_b = total_b if meta.get("has_diff_inp", True) else max(total_b, int(entry.get("bridge_bytes", 0)))
         meta.update({
-            "logical_bytes": total_b,
+            "logical_bytes": logical_b,
             "prompt": str(entry.get("prompt", "")),
             "history": [[str(q), str(a)] for q, a in (entry.get("history") or [])],
         })
@@ -1743,25 +1713,33 @@ class InternVLUAdapter:
         streaming: bool,
     ) -> TransferViewLease:
         inner = self._inner
+        has_diff_inp = bool(meta.get("has_diff_inp", bool(meta.get("tree")) or ("gh" in meta and "gw" in meta)))
         total_b = int(meta.get("total_bytes", 0))
+        logical_b = total_b if has_diff_inp else int(meta.get("logical_bytes", total_b))
+
+        def _build_entry(diff_inp: dict[str, Any] | None) -> dict[str, Any]:
+            ent: dict[str, Any] = {
+                "prompt": str(meta.get("prompt", "")),
+                "history": [
+                    (str(p[0]), str(p[1]))
+                    for p in (meta.get("history") or [])
+                    if isinstance(p, (list, tuple)) and len(p) >= 2
+                ],
+                "images": [],
+                "bridge_bytes": logical_b,
+            }
+            if has_diff_inp and diff_inp is not None:
+                ent["diff_inp"] = diff_inp
+                ent["gh"] = int(meta["gh"])
+                ent["gw"] = int(meta["gw"])
+            return ent
+
         if raw_payload is not None and not streaming:
-            diff_inp = unpack_internvlu_bridge_state(meta, raw_payload)
+            diff_inp = unpack_internvlu_bridge_state(meta, raw_payload) if has_diff_inp else None
 
             def _commit_packed() -> int:
-                inner._ctx_store[new_ctx_id] = {
-                    "prompt": str(meta.get("prompt", "")),
-                    "history": [
-                        (str(p[0]), str(p[1]))
-                        for p in (meta.get("history") or [])
-                        if isinstance(p, (list, tuple)) and len(p) >= 2
-                    ],
-                    "images": [],
-                    "diff_inp": diff_inp,
-                    "gh": int(meta["gh"]),
-                    "gw": int(meta["gw"]),
-                    "bridge_bytes": total_b,
-                }
-                return total_b
+                inner._ctx_store[new_ctx_id] = _build_entry(diff_inp)
+                return logical_b
 
             return TransferViewLease(meta=dict(meta), views=[], commit=_commit_packed, abort=lambda: None)
 
@@ -1770,21 +1748,9 @@ class InternVLUAdapter:
         buf = torch.empty((total_b,), dtype=torch.uint8, device=inner.device)
 
         def _commit_stream() -> int:
-            diff_inp = unpack_internvlu_bridge_state(meta, buf)
-            inner._ctx_store[new_ctx_id] = {
-                "prompt": str(meta.get("prompt", "")),
-                "history": [
-                    (str(p[0]), str(p[1]))
-                    for p in (meta.get("history") or [])
-                    if isinstance(p, (list, tuple)) and len(p) >= 2
-                ],
-                "images": [],
-                "diff_inp": diff_inp,
-                "gh": int(meta["gh"]),
-                "gw": int(meta["gw"]),
-                "bridge_bytes": total_b,
-            }
-            return total_b
+            diff_inp = unpack_internvlu_bridge_state(meta, buf) if has_diff_inp else None
+            inner._ctx_store[new_ctx_id] = _build_entry(diff_inp)
+            return logical_b
 
         return TransferViewLease(
             meta=dict(meta),

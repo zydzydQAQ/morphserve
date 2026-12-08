@@ -1217,6 +1217,14 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
             def restore_free_super_layers_async(self) -> int:
                 return 0
 
+            def suspend_generation_for_preemption(self, *, unpin_expert: bool = False) -> None:
+                events.append(f"suspend:{self.expert_id}")
+                self._generation_active = False
+                self._all_resident_synced = False
+                self._waited_layers.clear()
+                if unpin_expert:
+                    vmm_c.set_expert_pinned(self.expert_id, False)
+
             def resume_generation_prefetch_async(self, *, pacer: Any = None, rank: int = 0) -> int:
                 missing = max(0, self.num_layers - vmm_c.expert_resident_count(self.expert_id))
                 vmm_c.set_expert_pinned(self.expert_id, True)
@@ -1260,7 +1268,7 @@ def test_internvlu_step_preemption_regime_a_vs_regime_b_guard(tmp_path: Path) ->
         assert step_pipe_c.step_wrapped_seen == [True]
         assert res_c["yield_count"] == 1
         assert len(acks_c) == 1 and acks_c[0]["status"] == "ok" and acks_c[0]["preempted_mid_dit"] is True
-        assert "pin:0:0" in events and "run_ar" in events and "pin:0:1" in events and "prefetch:0:0:4" in events
+        assert "suspend:0" in events and "pin:0:0" in events and "run_ar" in events and "pin:0:1" in events and "prefetch:0:0:4" in events
         assert vmm_c.pinned[0] is True and vmm_c.res[0] == 4
     finally:
         ad_c.vmm = None
@@ -6129,5 +6137,413 @@ def test_bagel_and_internvlu_respect_vllm_cumem_empty_cache_suppression(tmp_path
         assert probe_iv.empty_cache_calls == 1
     finally:
         ad_iv.close()
+
+
+# ==================== Workstream 4 Regressions: Q13, BUG-03, PERF-1, InternVL-U ====================
+
+
+def test_q13_transactional_ar_microbatch_rollback_and_zero_cmd_mutation(tmp_path: Path) -> None:
+    """Q13: AR microbatch OOM (B==1 and B>1) rolls back ALL items to pre-`prepare_turn` snapshots
+    with ZERO mutation of caller `cmd` dicts (no `_skip_prepare` injected), across both BAGEL & InternVL-U."""
+    from copy import deepcopy
+
+    torch = pytest.importorskip("torch")
+    from morphserve.vmm import VmmOutOfMemoryError
+
+    # 1) BAGEL: B==1 and B==2 OOM rollback + zero caller dict mutation
+    pipe_b, cache_cls = _build_bagel_stub(torch)
+    pol_b = EnginePolicyConfig.from_preset(
+        "monolithic_dp",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=False,
+        kv_eviction_mode="recompute",
+    )
+    ad_b = BagelCPTGAdapter(
+        rank=0, policy=pol_b, bench_root=tmp_path, pipeline=pipe_b, naive_cache_cls=cache_cls, device=torch.device("cpu")
+    )
+    try:
+        # Establish baseline turn on s_exist
+        ad_b.prepare_turn("s_exist", {"prompt": "initial context"})
+        s_exist = ad_b._ctx_store["s_exist"]
+        base_seq = s_exist.main_seq_len()
+        base_kv = list(s_exist.main_ctx["kv_lens"])  # type: ignore[index]
+        base_rep = len(s_exist.replay_events)
+        assert base_seq > 0 and base_rep > 0
+
+        # B == 1 OOM during AR step
+        pipe_b.bagel.language_model.model.fail_ar_oom = True
+        cmd1 = {"ctx_id": "s_exist", "prompt": "turn 2 will fail", "max_ar_tokens": 2}
+        cmd1_copy = deepcopy(cmd1)
+        with pytest.raises(VmmOutOfMemoryError):
+            ad_b.decode_ar_batch([cmd1])
+        assert cmd1 == cmd1_copy and "_skip_prepare" not in cmd1
+        assert s_exist.main_seq_len() == base_seq
+        assert list(s_exist.main_ctx["kv_lens"]) == base_kv  # type: ignore[index]
+        assert len(s_exist.replay_events) == base_rep
+
+        # B == 2 (existing + brand new ctx) OOM during decode: existing rolls back AND new ctx is popped!
+        cmd_a = {"ctx_id": "s_exist", "prompt": "batch item 0", "max_ar_tokens": 2}
+        cmd_b = {"ctx_id": "s_brand_new", "prompt": "batch item 1", "max_ar_tokens": 2}
+        cmd_a_copy, cmd_b_copy = deepcopy(cmd_a), deepcopy(cmd_b)
+        with pytest.raises(VmmOutOfMemoryError):
+            ad_b.decode_ar_batch([cmd_a, cmd_b])
+        assert cmd_a == cmd_a_copy and "_skip_prepare" not in cmd_a
+        assert cmd_b == cmd_b_copy and "_skip_prepare" not in cmd_b
+        assert s_exist.main_seq_len() == base_seq
+        assert len(s_exist.replay_events) == base_rep
+        assert "s_brand_new" not in ad_b._ctx_store
+
+        # Retry after clearing OOM succeeds cleanly without duplicate prompt tokens/replay events
+        pipe_b.bagel.language_model.model.fail_ar_oom = False
+        outs = ad_b.decode_ar_batch([cmd_a, cmd_b])
+        assert len(outs) == 2 and all(o["tokens"] >= 1 for o in outs)
+        assert cmd_a == cmd_a_copy and cmd_b == cmd_b_copy
+        assert "s_brand_new" in ad_b._ctx_store
+    finally:
+        ad_b.close()
+
+    # 2) InternVL-U: transactional history/context rollback on mid-batch OOM
+    pipe_iv = _build_internvlu_stub(torch)
+    pol_iv = EnginePolicyConfig.from_preset(
+        "monolithic_dp",
+        num_gpus=1,
+        model_family="internvl_u",
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=False,
+    )
+    ad_iv = InternVLUCPTGAdapter(
+        rank=0, policy=pol_iv, bench_root=tmp_path, pipeline=pipe_iv, device=torch.device("cpu")
+    )
+    try:
+        ad_iv.prepare_turn("iv_exist", {"prompt": "seed turn", "prepare_for_dit": False})
+        ad_iv._ctx_store["iv_exist"]["history"] = [("seed turn", "seed reply")]
+        orig_hist = list(ad_iv._ctx_store["iv_exist"]["history"])
+
+        # Force OOM on the 2nd item of a prepare_for_dit batch AFTER item 0 already appended to history!
+        orig_decode = ad_iv.decode_ar
+        call_n = {"n": 0}
+
+        def _fail_second_decode(ctx_id: str, max_tokens: int) -> dict[str, Any]:
+            call_n["n"] += 1
+            if call_n["n"] == 2:
+                raise RuntimeError("CUDA out of memory during item 1 decode")
+            return orig_decode(ctx_id, max_tokens)
+
+        ad_iv.decode_ar = _fail_second_decode  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError, match="out of memory"):
+            ad_iv.decode_ar_batch(
+                [
+                    {"ctx_id": "iv_exist", "prompt": "turn 2", "max_ar_tokens": 2, "prepare_for_dit": True, "height": 32, "width": 32},
+                    {"ctx_id": "iv_new", "prompt": "new turn", "max_ar_tokens": 2, "prepare_for_dit": True, "height": 32, "width": 32},
+                ]
+            )
+        # Item 0's history MUST be rolled back to orig_hist, and newly created iv_new MUST be popped!
+        assert ad_iv._ctx_store["iv_exist"]["history"] == orig_hist
+        assert "iv_new" not in ad_iv._ctx_store
+    finally:
+        ad_iv.close()
+
+
+def test_bug03_cow_vmm_va_lifecycle_and_direct_swapped_safety(tmp_path: Path) -> None:
+    """BUG-03:
+    (1) `fork_cfg_text` / `fork_cfg_img_from_main` / `rebind_cow_branches` register CoW children on `VmmNaiveCache` parents;
+    (2) `rebind_cow_branches` also rebinds `cfg_img_ctx` aliasing `main_ctx` VAs even when `cfg_text_prefix_len > 0`;
+    (3) `BagelSessionContext.swap_out` refuses VMM-only swap when `cfg_text_ctx` has diverged private tokens;
+    (4) `collect_bagel_stream_views(..., include_cfg_text_dup=True, allow_vmm_host_swapped=True)` refuses unmapped CUDA views."""
+    del tmp_path
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_context import (
+        BagelSessionContext,
+        collect_bagel_stream_views,
+    )
+    from morphserve.models.base import NeedsMainThreadRecomputeError
+    from morphserve.vmm.kv_cache import VmmNaiveCache
+
+    class _MockVmmParentCache(VmmNaiveCache):
+        def __init__(self, seq_len: int = 4) -> None:
+            super().__init__(num_layers=1, vmm=None)
+            self.key_cache[0] = torch.arange(seq_len * 2, dtype=torch.float32).reshape(seq_len, 1, 2)
+            self.value_cache[0] = torch.arange(seq_len * 2, dtype=torch.float32).reshape(seq_len, 1, 2)
+            self.registered_children: list[tuple[Any, int]] = []
+            self.swap_out_async_calls = 0
+            self._mock_swapped = False
+
+        @property
+        def is_swapped(self) -> bool:  # type: ignore[override]
+            return self._mock_swapped
+
+        def mapped_bytes(self) -> int:
+            return 0 if self._mock_swapped else 64
+
+        def register_cow_child(self, child: Any, prefix_len: int) -> None:
+            self.registered_children.append((child, int(prefix_len)))
+
+        def swap_out_async(self, **_kw: Any) -> int:
+            self.swap_out_async_calls += 1
+            self._mock_swapped = True
+            return 64
+
+        def collect_direct_stream_views(self) -> tuple[list[Any], list[Any]]:
+            buf = torch.zeros((32,), dtype=torch.uint8)
+            return [([4, 1, 2], "float32", 32, [4, 1, 2], "float32", 32)], [buf, buf]
+
+    class _SimpleAuxCache:
+        def __init__(self, n_layers: int = 1) -> None:
+            self.num_layers = n_layers
+            self.key_cache: dict[int, Any] = {i: None for i in range(n_layers)}
+            self.value_cache: dict[int, Any] = {i: None for i in range(n_layers)}
+
+    # (1) fork_cfg_text & fork_cfg_img_from_main register CoW children on VmmNaiveCache parent
+    parent_pkv = _MockVmmParentCache(seq_len=4)
+    main_ctx = {"past_key_values": parent_pkv, "kv_lens": [4], "ropes": [4]}
+    sess = BagelSessionContext(main_ctx=main_ctx)
+    assert sess.fork_cfg_text(_SimpleAuxCache, use_cow=True) == 4
+    sess.fork_cfg_img_from_main(_SimpleAuxCache, use_cow=True)
+    assert sess.cfg_text_ctx is not None and sess.cfg_img_ctx is not None
+    assert len(parent_pkv.registered_children) == 2
+    assert parent_pkv.registered_children[0] == (sess.cfg_text_ctx["past_key_values"], 4)
+    assert parent_pkv.registered_children[1] == (sess.cfg_img_ctx["past_key_values"], 4)
+
+    # (2) rebind_cow_branches rebinds BOTH cfg_text_ctx AND aliasing cfg_img_ctx even when cfg_text_prefix_len > 0
+    new_k = torch.full((6, 1, 2), 9.0, dtype=torch.float32)
+    new_v = torch.full((6, 1, 2), 7.0, dtype=torch.float32)
+    old_img_ptr = sess.cfg_img_ctx["past_key_values"].key_cache[0].data_ptr()
+    parent_pkv.key_cache[0] = new_k
+    parent_pkv.value_cache[0] = new_v
+    sess.rebind_cow_branches(use_cow=True)
+    assert sess.cfg_text_ctx["past_key_values"].key_cache[0].data_ptr() == new_k.data_ptr()
+    assert sess.cfg_img_ctx["past_key_values"].key_cache[0].data_ptr() == new_k.data_ptr()
+    assert sess.cfg_img_ctx["past_key_values"].key_cache[0].data_ptr() != old_img_ptr
+
+    # (3) swap_out refuses VMM-only swap when cfg_text_ctx has diverged private tokens (> prefix_len),
+    #     even with cfg_img_ctx=None and an isinstance(VmmNaiveCache) parent!
+    sess.cfg_img_ctx = None
+    sess.cfg_text_ctx["past_key_values"].key_cache[0] = torch.cat(
+        [sess.cfg_text_ctx["past_key_values"].key_cache[0], torch.ones((2, 1, 2), dtype=torch.float32)], dim=0
+    )
+    sess.cfg_text_ctx["past_key_values"].value_cache[0] = torch.cat(
+        [sess.cfg_text_ctx["past_key_values"].value_cache[0], torch.ones((2, 1, 2), dtype=torch.float32)], dim=0
+    )
+    sess.cfg_text_ctx["kv_lens"] = [6]
+    reclaimed, used_bundle = sess.swap_out(vmm=object(), use_cow=True, pin_memory=False)
+    assert reclaimed > 0
+    assert used_bundle is True
+    assert parent_pkv.swap_out_async_calls == 0
+
+    # Pure CoW cfg_text_ctx (no diverged tokens, cfg_img_ctx=None) DOES allow VMM-only swap_out_async!
+    pure_pkv = _MockVmmParentCache(seq_len=4)
+    pure_sess = BagelSessionContext(main_ctx={"past_key_values": pure_pkv, "kv_lens": [4], "ropes": [4]})
+    pure_sess.fork_cfg_text(_SimpleAuxCache, use_cow=True)
+    reclaimed_pure, used_bundle_pure = pure_sess.swap_out(vmm=object(), use_cow=True, pin_memory=False)
+    assert reclaimed_pure == 64
+    assert used_bundle_pure is False
+    assert pure_pkv.swap_out_async_calls == 1
+
+    # (4) collect_bagel_stream_views refuses unmapped cfg_text views when main_ctx is VMM-swapped
+    swapped_pkv = _MockVmmParentCache(seq_len=4)
+    swapped_pkv._mock_swapped = True
+    swapped_main = {"past_key_values": swapped_pkv, "kv_lens": [4], "ropes": [4]}
+    aux_cfg = _SimpleAuxCache(1)
+    aux_cfg.key_cache[0] = torch.ones((4, 1, 2), dtype=torch.float32)
+    aux_cfg.value_cache[0] = torch.ones((4, 1, 2), dtype=torch.float32)
+    swapped_sess = BagelSessionContext(
+        main_ctx=swapped_main,
+        cfg_text_ctx={"past_key_values": aux_cfg, "kv_lens": [4], "ropes": [4]},
+        cfg_text_prefix_len=4,
+    )
+    with pytest.raises(NeedsMainThreadRecomputeError):
+        collect_bagel_stream_views(
+            swapped_sess, include_cfg_text_dup=True, device=torch.device("cpu"), allow_vmm_host_swapped=True
+        )
+
+
+def test_perf1_gpu_loopback_skips_cpu_copy_when_replay_disabled(tmp_path: Path) -> None:
+    """PERF-1: When `kv_eviction_mode != 'recompute'` (`rec_replay=False`), GPU-loopback paths MUST NOT
+    trigger a synchronous `.detach().cpu()` copy of `session.last_img_u8`."""
+    torch = pytest.importorskip("torch")
+    from morphserve.models.bagel_context import BagelSessionContext
+
+    pipe, cache_cls = _build_bagel_stub(torch)
+    pol = EnginePolicyConfig.from_preset(
+        "monolithic_dp",
+        num_gpus=1,
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=False,
+        kv_eviction_mode="swap",
+    )
+    ad = BagelCPTGAdapter(
+        rank=0, policy=pol, bench_root=tmp_path, pipeline=pipe, naive_cache_cls=cache_cls, device=torch.device("cpu")
+    )
+    try:
+        cpu_calls = {"n": 0}
+
+        class _SpyImgTensor:
+            def __init__(self, inner: Any) -> None:
+                self._inner = inner
+
+            def detach(self) -> "_SpyImgTensor":
+                return self
+
+            def cpu(self) -> Any:
+                cpu_calls["n"] += 1
+                return self._inner
+
+        img_t = _SpyImgTensor(torch.zeros((3, 16, 16), dtype=torch.uint8))
+        sess = BagelSessionContext(
+            main_ctx={"past_key_values": cache_cls(2), "kv_lens": [0], "ropes": [0]},
+            last_img_u8=img_t,
+        )
+        ad._ctx_store["s_perf1"] = sess
+        # Stub out image/text updates so we isolate the loopback replay-gating logic
+        ad._update_image_ctx = lambda *a, **kw: None  # type: ignore[method-assign]
+        ad._update_text_ctx = lambda *a, **kw: None  # type: ignore[method-assign]
+
+        ad._kv_recompute_enabled = lambda: False  # type: ignore[method-assign]
+        ad._apply_dit_turn_images_and_prompt(
+            sess,
+            {"prompt": "edit image", "use_prev_image": True, "prepare_for_dit": True},
+            can_run_vae=True,
+            prep_dit=True,
+        )
+        assert cpu_calls["n"] == 0
+
+        # When rec_replay=True, replay snapshot DOES capture `.detach().cpu()`
+        ad._kv_recompute_enabled = lambda: True  # type: ignore[method-assign]
+        ad._apply_dit_turn_images_and_prompt(
+            sess,
+            {"prompt": "edit image", "use_prev_image": True, "prepare_for_dit": True},
+            can_run_vae=True,
+            prep_dit=True,
+        )
+        assert cpu_calls["n"] == 1
+    finally:
+        ad.close()
+
+
+def test_internvlu_allocator_controller_ar_only_pack_and_bridge_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify InternVL-U Workstream 4 fixes:
+    (1) `bind_runtime_resources` wires `vmm.set_allocator_controller(budget.allocator)`;
+    (2) AR-only `pack_state`/`unpack_state` and `InternVLUAdapter` transfer views work without `diff_inp`;
+    (3) `unpack_internvlu_bridge_state` accepts raw `bytes` and unknown dtypes (e.g. `float64`) round-trip."""
+    torch = pytest.importorskip("torch")
+    import morphserve.models.internvl_u_adapter as ivlu_mod
+    from morphserve.models.internvl_u_adapter import (
+        InternVLUAdapter,
+        InternVLUCPTGAdapter,
+        pack_internvlu_bridge_state,
+        unpack_internvlu_bridge_state,
+    )
+
+    # (3) Bridge pack/unpack with float64 + raw bytes input
+    src_bridge = {
+        "f64_tensor": torch.tensor([[1.5, -2.25]], dtype=torch.float64),
+        "small_idx": torch.tensor([1, 2], dtype=torch.int64),
+        "empty_t": torch.empty((0, 4), dtype=torch.float32),
+        "opt_none": None,
+    }
+    b_meta, b_flat = pack_internvlu_bridge_state(src_bridge, device=torch.device("cpu"))
+    raw_bytes = bytes(b_flat.tolist())
+    rebuilt = unpack_internvlu_bridge_state(b_meta, raw_bytes)
+    assert rebuilt["f64_tensor"].dtype == torch.float64
+    assert torch.equal(rebuilt["f64_tensor"], src_bridge["f64_tensor"])
+    assert torch.equal(rebuilt["small_idx"], src_bridge["small_idx"])
+    assert rebuilt["empty_t"].shape == (0, 4)
+    assert rebuilt["opt_none"] is None
+
+    # (2) AR-only pack_state / unpack_state + InternVLUAdapter transfer views (no `diff_inp`)
+    pipe = _build_internvlu_stub(torch)
+    pol_no_vmm = EnginePolicyConfig.from_preset(
+        "monolithic_dp",
+        num_gpus=1,
+        model_family="internvl_u",
+        use_tripool_vmm=False,
+        use_expert_pager=False,
+        use_scoped_vae=False,
+    )
+    ad = InternVLUCPTGAdapter(
+        rank=0, policy=pol_no_vmm, bench_root=tmp_path, pipeline=pipe, device=torch.device("cpu")
+    )
+    try:
+        ad.prepare_turn("ar_only", {"prompt": "hello ar", "prepare_for_dit": False})
+        ad._ctx_store["ar_only"]["history"] = [("q0", "a0")]
+        packed = ad.pack_state("ar_only")
+        assert packed.meta["has_diff_inp"] is False
+        assert packed.logical_bytes > 0
+        restored_b = ad.unpack_state("ar_only_dst", packed.meta, packed.payload)
+        assert restored_b == packed.logical_bytes
+        assert "diff_inp" not in ad._ctx_store["ar_only_dst"]
+        assert ad._ctx_store["ar_only_dst"]["history"] == [("q0", "a0")]
+    finally:
+        ad.close()
+
+    backend = InternVLUAdapter(rank=0, policy=pol_no_vmm, bench_root=tmp_path, pipeline=pipe, device=torch.device("cpu"))
+    try:
+        backend.prepare_turn("ar_seam", {"prompt": "seam ar", "prepare_for_dit": False})
+        exp_lease = backend.export_transfer_views("ar_seam", include_cfg_dup=False, streaming=False)
+        assert exp_lease.meta["has_diff_inp"] is False and exp_lease.views == []
+        imp_lease = backend.import_transfer_views("ar_seam_dst", exp_lease.meta, raw_payload=b"", streaming=False)
+        assert imp_lease.commit is not None
+        assert imp_lease.commit() == exp_lease.meta["logical_bytes"]
+        assert backend.has_context("ar_seam_dst") and "diff_inp" not in backend._inner._ctx_store["ar_seam_dst"]
+    finally:
+        backend.close()
+
+    # (1) InternVLUCPTGAdapter.bind_runtime_resources wires `set_allocator_controller(budget.allocator)`
+    wired_ctrls: list[Any] = []
+
+    class _FakeVmmWithCtrl:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def set_allocator_controller(self, ctrl: Any) -> None:
+            wired_ctrls.append(ctrl)
+
+        def set_scoped_torch_hooks(self, *, pt_quota_fraction: float | None = None, pre_scope_hwm_cb: Any = None) -> None:
+            del pt_quota_fraction, pre_scope_hwm_cb
+
+        def stats_dict(self) -> dict[str, Any]:
+            return {"physical_pool_bytes": 6688 * 1024 * 1024, "kv_free_bytes": 32 * 1024 * 1024}
+
+        def shutdown(self) -> None:
+            pass
+
+    monkeypatch.setattr(ivlu_mod, "TriPoolVMM", _FakeVmmWithCtrl)
+    monkeypatch.setattr(
+        ivlu_mod,
+        "compute_internvlu_memory_plan",
+        lambda **_kw: {
+            "quota_constrained": True,
+            "quota_mib": 12288.0,
+            "usable_quota_mib": 10752.0,
+            "super_pool_mib": 6656,
+            "fine_kv_pool_mib": 32,
+            "vmm_physical_pool_mib": 6688,
+            "pytorch_cap_mib": 4064.0,
+            "pytorch_memory_fraction": 0.10049,
+            "allow_overflow": False,
+        },
+    )
+    ad_vmm = InternVLUCPTGAdapter.__new__(InternVLUCPTGAdapter)
+    ad_vmm.rank = 0
+    ad_vmm.cuda_device_index = 0
+    ad_vmm.policy = EnginePolicyConfig.from_preset(
+        "morphserve", num_gpus=1, model_family="internvl_u", gpu_memory_quota_mib=12288.0
+    )
+    ad_vmm._init_gpu_lifecycle_state()
+    ad_vmm.device = "cpu"
+    ad_vmm.pager = None
+    ad_vmm.vlm_pager = None
+    ad_vmm.vlm_naive_offloader = None
+    ad_vmm._is_cuda_device = lambda: False  # type: ignore[method-assign]
+    ad_vmm.bind_runtime_resources()
+    assert len(wired_ctrls) == 1
+    assert wired_ctrls[0] is ad_vmm.budget.allocator
+
 
 

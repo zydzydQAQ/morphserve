@@ -324,3 +324,41 @@ def test_register_attn_kernel_hooks_invalidates_fa2_cache_only_when_modules_chan
             fa2_module_names=prev.fa2_module_names,
         )
 
+
+def test_build_kv_compat_dynamically_resolves_late_merge_and_from_object_patches() -> None:
+    """`build_kv_compat` must look up `base_cls.merge`/`from_object` dynamically so late monkeypatches
+    (e.g. `install_naive_cache_merge_hook`) take effect on already-constructed `VmmNaiveCache` subclasses."""
+    from morphserve.models.vllm_omni_quarantine import build_kv_compat
+    from morphserve.vmm.kv_cache import VmmNaiveCache
+
+    events: list[str] = []
+
+    class _PatchableBaseCache:
+        def __init__(self, num_layers: int) -> None:
+            self.num_layers = num_layers
+
+        @staticmethod
+        def merge(caches: list[Any]) -> str:
+            events.append(f"orig_merge:{len(caches)}")
+            return "orig"
+
+        @classmethod
+        def from_object(cls, obj: Any) -> str:
+            events.append(f"orig_from:{obj}")
+            return f"orig:{obj}"
+
+    compat = build_kv_compat(_PatchableBaseCache)
+    cache = VmmNaiveCache.create_with_compat(compat, num_layers=2, vmm=None)
+    assert isinstance(cache, _PatchableBaseCache)
+    assert type(cache).merge([cache]) == "orig"
+
+    # Patch `merge` and `from_object` AFTER `create_with_compat` was built & cached
+    _PatchableBaseCache.merge = staticmethod(lambda caches: (events.append(f"patched_merge:{len(caches)}") or "patched"))  # type: ignore[assignment]
+    _PatchableBaseCache.from_object = classmethod(lambda cls, obj: (events.append(f"patched_from:{obj}") or f"patched:{obj}"))  # type: ignore[assignment]
+
+    assert type(cache).merge([cache, cache]) == "patched"
+    assert type(cache).from_object("raw") == "patched:raw"
+    assert type(cache).from_object(cache) is cache
+    assert events == ["orig_merge:1", "patched_merge:2", "patched_from:raw"]
+
+

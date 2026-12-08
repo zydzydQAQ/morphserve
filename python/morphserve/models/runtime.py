@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 import gc
 import os
 import time
 from typing import Any, Callable
 
-from morphserve._core import bagel_quota_cuda_reserve_mib, internvlu_quota_cuda_reserve_mib
 from morphserve.telemetry import _GpuNvmlPoller
 from morphserve.vmm import (
     BudgetPlanSpec,
@@ -33,6 +32,7 @@ from .backend_seam import (
 from .base import (
     CPTGModelAdapter,
     PackedTransferState,
+    PostDenoiseVaeOomError,
     _FallbackHostMirror,
     copy_chunk_to_views,
     copy_views_to_chunk,
@@ -142,6 +142,26 @@ class _RuntimeEvictableStoreAdapter:
             return max(0, int(fn(ar_msg)))
         return max(0, int(self._rt.budget.plan_spec.default_ar_pt_headroom_bytes))
 
+    def on_context_pin_acquired(self, ctx_id: str) -> None:
+        fn = getattr(self._rt.backend, "on_context_pin_acquired", None)
+        if callable(fn):
+            fn(ctx_id)
+
+    def on_context_pin_released(self, ctx_id: str) -> None:
+        fn = getattr(self._rt.backend, "on_context_pin_released", None)
+        if callable(fn):
+            fn(ctx_id)
+
+    def on_direct_swap_pin_acquired(self, ctx_id: str) -> None:
+        fn = getattr(self._rt.backend, "on_direct_swap_pin_acquired", None)
+        if callable(fn):
+            fn(ctx_id)
+
+    def on_direct_swap_pin_released(self, ctx_id: str) -> None:
+        fn = getattr(self._rt.backend, "on_direct_swap_pin_released", None)
+        if callable(fn):
+            fn(ctx_id)
+
 
 class UnifiedModelRuntime(CPTGModelAdapter):
     """Unified Layer 3 model runtime implementing `CPTGModelAdapter` atop `HbmBudgetCoordinator` and any `ModelBackendAdapter`."""
@@ -203,10 +223,8 @@ class UnifiedModelRuntime(CPTGModelAdapter):
             self.budget.set_store(self._evictable_store)
             self.budget.set_update_hwm_cb(self._update_hwm)
 
-        # Unified pin registry & lock shared directly with Layer-4 `HbmBudgetCoordinator`.
+        # Unified pin registry & lock owned exclusively by Layer-4 `HbmBudgetCoordinator`.
         self._ctx_lock = self.budget.pin_lock
-        self._active_ctx_pins = self.budget.active_pins
-        self._direct_swapped_stream_pins = self.budget.direct_swapped_pins
 
         self._memory_plan: dict[str, Any] = {}
         self._quota_constrained = False
@@ -229,27 +247,23 @@ class UnifiedModelRuntime(CPTGModelAdapter):
         self._fallback_alpha = self._initial_bound_alpha
 
         self._init_partitions()
+        # Refresh manifest metadata in case `build_partition_specs` discovered actual layer count.
+        self.manifest = self.backend.manifest
+        self.architecture = str(self.manifest.architecture)
+        self.num_expert_layers = int(self.manifest.num_expert_layers)
+
+    @property
+    def _active_ctx_pins(self) -> Mapping[str, int]:
+        return self.budget.active_pins
+
+    @property
+    def _direct_swapped_stream_pins(self) -> Mapping[str, int]:
+        return self.budget.direct_swapped_pins
 
     def _build_plan_spec(self) -> BudgetPlanSpec:
         builder = getattr(self.backend, "build_budget_plan_spec", None)
         if callable(builder):
             return builder(self.policy)
-        kind = self.manifest.quota_reserve_kind
-        if kind == "bagel":
-            return BudgetPlanSpec.from_policy(
-                self.policy,
-                cuda_reserve_fn=bagel_quota_cuda_reserve_mib,
-                default_ar_demand_bytes=112 * MIB,
-                default_ar_pt_headroom_bytes=384 * MIB,
-            )
-        if kind == "internvl_u":
-            from .internvl_u_adapter import compute_internvlu_memory_plan
-
-            return BudgetPlanSpec.from_policy(
-                self.policy,
-                cuda_reserve_fn=internvlu_quota_cuda_reserve_mib,
-                precomputed_plan_fn=compute_internvlu_memory_plan,
-            )
         return BudgetPlanSpec.from_policy(self.policy)
 
     def _init_partitions(self) -> None:
@@ -459,8 +473,20 @@ class UnifiedModelRuntime(CPTGModelAdapter):
             vmm_factory=self._vmm_factory,
         )
         if (
-            self.manifest.quota_reserve_kind == "internvl_u"
-            and self.vmm is None
+            self.vmm is None
+            and self.cuda_probe.is_cuda
+            and self.budget.quota_constrained
+            and self.budget.allocator.baseline_pt_fraction is None
+        ):
+            raw_frac = getattr(self.policy, "gpu_memory_fraction", None)
+            raw_quota = getattr(self.policy, "gpu_memory_quota_mib", None)
+            if raw_frac is not None and (raw_quota is None or float(raw_quota) <= 0.0):
+                self.budget.set_baseline_memory_fraction(float(raw_frac), apply_now=True)
+            else:
+                self.budget.apply_load_quota_fraction(self._plan_spec)
+
+        if (
+            self.vmm is None
             and self.secondary_naive_offloader is not None
             and not self.secondary_naive_offloader.is_resident
         ):
@@ -801,6 +827,7 @@ class UnifiedModelRuntime(CPTGModelAdapter):
             except BaseException as exc:
                 if (
                     is_oom_exception(exc)
+                    and not isinstance(exc, PostDenoiseVaeOomError)
                     and self._max_oom_retries() >= 1
                     and self.reclaim_for_oom(exclude_ctx_ids=(ctx_id,), exc=exc)
                 ):
@@ -903,14 +930,35 @@ class UnifiedModelRuntime(CPTGModelAdapter):
         if callable(set_dev):
             set_dev()
         with self._ctx_lock:
-            lease = self.backend.export_transfer_views(
-                ctx_id,
-                include_cfg_dup=bool(include_cfg_dup),
-                streaming=True,
+            direct_cand_fn = getattr(self.backend, "is_direct_swapped_stream_candidate", None)
+            want_direct = (
+                bool(direct_cand_fn(ctx_id))
+                if callable(direct_cand_fn)
+                else bool(self.backend.context_is_swapped(ctx_id))
             )
-            self.budget.pin_context(ctx_id, direct_swapped=bool(lease.is_host_swapped))
-            self._active_send_leases.setdefault(ctx_id, []).append(lease)
-            return dict(lease.meta), list(lease.views)
+            self.budget.pin_context(ctx_id, direct_swapped=want_direct)
+            pinned_direct = want_direct
+            try:
+                lease = self.backend.export_transfer_views(
+                    ctx_id,
+                    include_cfg_dup=bool(include_cfg_dup),
+                    streaming=True,
+                )
+                actual_direct = bool(lease.is_host_swapped)
+                if actual_direct != pinned_direct:
+                    try:
+                        self.budget.pin_context(ctx_id, direct_swapped=actual_direct)
+                    except BaseException:
+                        if lease.abort is not None:
+                            lease.abort()
+                        raise
+                    self.budget.unpin_context(ctx_id, direct_swapped=pinned_direct)
+                    pinned_direct = actual_direct
+                self._active_send_leases.setdefault(ctx_id, []).append(lease)
+                return dict(lease.meta), list(lease.views)
+            except BaseException:
+                self.budget.unpin_context(ctx_id, direct_swapped=pinned_direct)
+                raise
 
     def finish_stream_send(
         self,
@@ -919,24 +967,29 @@ class UnifiedModelRuntime(CPTGModelAdapter):
         release_ctx: bool = False,
         stream_ptr: int | None = None,
     ) -> None:
-        lease: TransferViewLease | None = None
+        leases_to_abort: list[TransferViewLease] = []
         with self._ctx_lock:
             stack = self._active_send_leases.get(ctx_id)
+            lease: TransferViewLease | None = None
             if stack:
                 lease = stack.pop()
                 if not stack:
                     self._active_send_leases.pop(ctx_id, None)
+            if lease is not None:
+                leases_to_abort.append(lease)
             was_direct = bool(lease is not None and lease.is_host_swapped)
             self.budget.unpin_context(ctx_id, direct_swapped=was_direct)
             if self.backend.has_context(ctx_id):
                 self._ctx_last_used_s[ctx_id] = time.perf_counter()
             if release_ctx:
-                self.budget.clear_context_pins(ctx_id)
+                remaining = self._active_send_leases.pop(ctx_id, None) or []
+                leases_to_abort.extend(remaining)
+                self.budget.clear_context_pins(ctx_id, invoke_callbacks=True)
                 self._ctx_last_used_s.pop(ctx_id, None)
-                self._active_send_leases.pop(ctx_id, None)
 
-        if lease is not None and lease.abort is not None:
-            lease.abort()
+        for active_lease in leases_to_abort:
+            if active_lease.abort is not None:
+                active_lease.abort()
         if release_ctx:
             freed_host_b = int(self.backend.release_context(ctx_id, stream_ptr=stream_ptr))
             if freed_host_b > 0:
@@ -1035,9 +1088,12 @@ class UnifiedModelRuntime(CPTGModelAdapter):
 
     def release_context(self, ctx_id: str, *, defrag: bool = True) -> None:
         with self._ctx_lock:
-            self.budget.clear_context_pins(ctx_id)
+            remaining_leases = self._active_send_leases.pop(ctx_id, None) or []
+            self.budget.clear_context_pins(ctx_id, invoke_callbacks=True)
             self._ctx_last_used_s.pop(ctx_id, None)
-            self._active_send_leases.pop(ctx_id, None)
+        for active_lease in remaining_leases:
+            if active_lease.abort is not None:
+                active_lease.abort()
         freed_host_b = int(self.backend.release_context(ctx_id))
         if freed_host_b > 0:
             self.budget.release_host_pinned_bytes(freed_host_b)
@@ -1100,7 +1156,7 @@ class UnifiedModelRuntime(CPTGModelAdapter):
         for cid in [c for c in self.backend.context_ids() if not c.startswith("__warm_")]:
             self.release_context(cid, defrag=False)
         if not any(self.backend.context_is_swapped(c) for c in self.backend.context_ids()):
-            self.budget.kv_host_pinned_bytes = 0
+            self.budget.reset_eviction_counters(reset_host_pinned_bytes=True)
 
         if self.vmm is not None:
             self._sync_vmm_async_barriers()
@@ -1156,6 +1212,8 @@ class UnifiedModelRuntime(CPTGModelAdapter):
         extra = dict(self.backend.extra_stats() or {})
         recompute_evictions = max(int(self.budget.kv_recompute_evictions), int(extra.pop("kv_recompute_evictions", 0)))
         recompute_restores = max(int(self.budget.kv_recompute_restores), int(extra.pop("kv_recompute_restores", 0)))
+        extra_reload_layers = int(extra.pop("vmm_expert_reload_layers", 0))
+        extra_h2d_bytes = int(extra.pop("vmm_expert_h2d_bytes", 0))
 
         stats: dict[str, Any] = {
             "peak_reserved_mib": round(self._max_pytorch_reserved_mib, 2),
@@ -1187,6 +1245,14 @@ class UnifiedModelRuntime(CPTGModelAdapter):
             "kv_host_pinned_bytes": int(vmm_st.get("kv_swapped_bytes_current", 0)) + self.budget.kv_host_pinned_bytes,
             "kv_recompute_evictions": recompute_evictions,
             "kv_recompute_restores": recompute_restores,
+            "vmm_expert_reload_layers": max(
+                extra_reload_layers,
+                int(vmm_st.get("expert_prefetch_layers_completed", 0)),
+            ),
+            "vmm_expert_h2d_bytes": max(
+                extra_h2d_bytes,
+                int(vmm_st.get("expert_h2d_bytes_total", 0)),
+            ),
             **comp_apps,
             **extra,
         }

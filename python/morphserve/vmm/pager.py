@@ -11,14 +11,11 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
-from .budget_coordinator import (
-    AllocatorScopeController,
-    VaeScopeGate,
-    VaeScopePolicy,
-    VaeShapeInfo,
-)
+from .allocator_scope import AllocatorScopeController
 from .device_probe import CudaGpuDeviceProbe
+from .oom import is_oom_exception
 from .tripool import NumaMemfdMirror
+from .vae_scope import VaeScopeGate, VaeScopePolicy, VaeShapeInfo
 
 ALIGN_BYTES = 512
 MIB = 1024**2
@@ -262,6 +259,7 @@ class LayerExpertPager:
         self._hook_handles: list[Any] = []
         self._wrapped_layer_methods: list[tuple[Any, str, Any]] = []
         self._orig_vae_methods: list[tuple[Any, str, Any]] = []
+        self._state_lock = threading.RLock()
         self._generation_active = self._all_resident_synced = self._has_pending_async_prefetch = False
         self._waited_layers: set[int] = set()
         self._active_pacer_release_cb: Callable[[bool], None] | None = None
@@ -390,8 +388,29 @@ class LayerExpertPager:
             raise
 
     def release_active_pacer(self, *, sync_stream: bool = False) -> None:
-        if self._active_pacer_release_cb is not None:
-            self._active_pacer_release_cb(bool(sync_stream))
+        with self._state_lock:
+            cb = self._active_pacer_release_cb
+        if callable(cb):
+            cb(bool(sync_stream))
+
+    def suspend_generation_for_preemption(self, *, unpin_expert: bool = False) -> None:
+        """Thread-safely suspend generation state and release active H2D pacer (`sync_stream=True`) for preemption."""
+        with self._state_lock:
+            thr = self._active_pacer_release_thread
+            self._active_pacer_release_thread = None
+            cb = self._active_pacer_release_cb
+        if thr is not None and thr is not threading.current_thread():
+            thr.join(timeout=10.0)
+        if callable(cb):
+            cb(True)
+        with self._state_lock:
+            if self._active_pacer_release_cb is cb:
+                self._active_pacer_release_cb = None
+            self._generation_active = False
+            self._all_resident_synced = False
+            self._waited_layers.clear()
+        if unpin_expert and self.vmm is not None and self.expert_id >= 0 and not self._lazy_pinned_no_mirror:
+            self.vmm.set_expert_pinned(self.expert_id, False)
 
     def layers_fitting_bytes(self, budget_bytes: int) -> int:
         """Count how many leading layers `[0..k)` fit inside `budget_bytes` using exact per-layer strides."""
@@ -478,6 +497,10 @@ class LayerExpertPager:
                 vmm.load_expert_layers_sync(self.expert_id, plan.layer_idx, plan.layer_idx + 1)
                 layer_u8_va = vmm.expert_layer_uint8_view(self.expert_id, plan.layer_idx)
                 self._va_views.append(layer_u8_va)
+                # Bug A9.3: copy all parameters for the layer BEFORE mutating `p.data`, and restore
+                # originals on any failure so partial migration never destroys live weights.
+                layer_torch_commits: list[tuple[Any, Any, Any]] = []
+                layer_sim_commits: list[tuple[Any, Any, Any]] = []
                 for ps in plan.params:
                     p = ps.param_ref
                     if p is None:
@@ -489,16 +512,34 @@ class LayerExpertPager:
                         dst_u8 = layer_u8_va[ps.offset : ps.offset + ps.nbytes]
                         if ps.nbytes > 0 and int(p.numel()) > 0:
                             dst_u8.copy_(p.detach().contiguous().reshape(-1).view(torch.uint8))
-                        p.data = dst_u8.view(p.dtype).view(ps.shape)
+                        new_view = dst_u8.view(p.dtype).view(ps.shape)
+                        layer_torch_commits.append((p, p.data, new_view))
                     elif hasattr(p, "bound_view"):
                         if hasattr(p, "raw_bytes") and len(layer_u8_va) >= ps.offset + ps.nbytes:
                             try:
                                 layer_u8_va[ps.offset : ps.offset + ps.nbytes] = p.raw_bytes[: ps.nbytes]
                             except Exception:
                                 pass
-                        p.bound_view = layer_u8_va[ps.offset : ps.offset + ps.nbytes] if len(layer_u8_va) >= ps.offset + ps.nbytes else layer_u8_va
+                        new_view = layer_u8_va[ps.offset : ps.offset + ps.nbytes] if len(layer_u8_va) >= ps.offset + ps.nbytes else layer_u8_va
+                        layer_sim_commits.append((p, p.bound_view, new_view))
                     packed_params += 1
                     packed_bytes += int(ps.nbytes)
+                committed_torch: list[tuple[Any, Any]] = []
+                committed_sim: list[tuple[Any, Any]] = []
+                try:
+                    for p, old_data, new_view in layer_torch_commits:
+                        p.data = new_view
+                        committed_torch.append((p, old_data))
+                    for p, old_bound, new_view in layer_sim_commits:
+                        p.bound_view = new_view
+                        committed_sim.append((p, old_bound))
+                except BaseException:
+                    for p, old_data in reversed(committed_torch):
+                        p.data = old_data
+                    for p, old_bound in reversed(committed_sim):
+                        p.bound_view = old_bound
+                    raise
+                del layer_torch_commits, layer_sim_commits, committed_torch, committed_sim
                 if has_torch and ((idx + 1) % 2 == 0 or (idx + 1) == len(self.plans)):
                     _sync_cuda_stream(vmm.device)
                     gc.collect()
@@ -597,10 +638,6 @@ class LayerExpertPager:
     def _wrap_vae_callable(self, orig_fn: Callable[..., Any], *, is_decode: bool, output_cloner: Callable[[Any], Any] | None = None) -> Callable[..., Any]:
         eff_cloner = output_cloner if output_cloner is not None else self._vae_output_cloner
 
-        def _is_vae_oom(e: BaseException) -> bool:
-            low = str(e).lower()
-            return isinstance(e, MemoryError) or type(e).__name__ == "OutOfMemoryError" or "out of memory" in low or "cudaerrormemoryallocation" in low
-
         def _call_scope_gate(shape: VaeShapeInfo) -> bool:
             gate = getattr(self, "_vae_scope_gate", None)
             if gate is None:
@@ -628,7 +665,7 @@ class LayerExpertPager:
                 try:
                     return orig_fn(*args, **kwargs)
                 except BaseException as exc:
-                    if not _is_vae_oom(exc):
+                    if not is_oom_exception(exc):
                         raise
                     reclaimed_pt_b = 0
                     try:
@@ -649,7 +686,7 @@ class LayerExpertPager:
                         try:
                             return orig_fn(*args, **kwargs)
                         except BaseException as exc2:
-                            if not _is_vae_oom(exc2):
+                            if not is_oom_exception(exc2):
                                 raise
                             try:
                                 import traceback
@@ -676,7 +713,7 @@ class LayerExpertPager:
                         else vmm.run_in_transient_scope(orig_fn, *args, **kwargs)
                     )
                 except BaseException as exc_lazy:
-                    if not _is_vae_oom(exc_lazy):
+                    if not is_oom_exception(exc_lazy):
                         raise
                     try:
                         import traceback
@@ -725,6 +762,8 @@ class LayerExpertPager:
                             vmm.load_expert_layers_sync(self.expert_id, 0, self.num_layers)
                             self._has_pending_async_prefetch = False
                         elif pol == "async" and cur_res < prev_res:
+                            # Bug A9.4: ensure expert headroom before async post-encode prefetch
+                            self._ensure_expert_headroom(prev_res - cur_res)
                             vmm.prefetch_expert_async(self.expert_id, 0, prev_res)
                             self._has_pending_async_prefetch = True
                 finally:
@@ -827,7 +866,9 @@ class LayerExpertPager:
             pacer_cm = pacer.acquire_process_slot(int(rank)) if hasattr(pacer, "acquire_process_slot") else (pacer if (hasattr(pacer, "__enter__") and hasattr(pacer, "__exit__")) else None)
 
         pacer_lock = threading.Lock() if pacer_cm is not None else None
-        pacer_held, h2d_thread, prev_cb = False, None, self._active_pacer_release_cb
+        with self._state_lock:
+            prev_cb = self._active_pacer_release_cb
+        pacer_held, h2d_thread = False, None
 
         def _release_pacer_once(sync_stream: bool = False) -> None:
             nonlocal pacer_held
@@ -844,20 +885,24 @@ class LayerExpertPager:
         if pacer_cm is not None:
             pacer_cm.__enter__()
             pacer_held = True
-            self._active_pacer_release_cb = _release_pacer_once
+            with self._state_lock:
+                self._active_pacer_release_cb = _release_pacer_once
 
         pinned_entered = False
         try:
             if prefetch_all and cur < self.num_layers:
                 self._ensure_expert_headroom(self.num_layers - cur, exclude_session_ids=exclude_session_ids)
             vmm.set_expert_pinned(self.expert_id, True)
-            pinned_entered = self._generation_active = True
-            self._waited_layers.clear()
+            with self._state_lock:
+                pinned_entered = self._generation_active = True
+                self._waited_layers.clear()
             if vmm.expert_resident_count(self.expert_id) == self.num_layers and not self._has_pending_async_prefetch:
-                self._all_resident_synced = True
+                with self._state_lock:
+                    self._all_resident_synced = True
                 _release_pacer_once(False)
             else:
-                self._all_resident_synced = False
+                with self._state_lock:
+                    self._all_resident_synced = False
                 if prefetch_all and ((self.spec.install_module_hooks and self.spec.hook_modules) or self._should_wait_predicate is not None):
                     if vmm.prefetch_expert_async(self.expert_id, 0, self.num_layers) > 0:
                         self._has_pending_async_prefetch = True
@@ -884,22 +929,26 @@ class LayerExpertPager:
                     _release_pacer_once(False)
             yield self
         finally:
-            cur_cb = self._active_pacer_release_cb
-            self._active_pacer_release_cb = prev_cb
+            # Bug A9.1: ALWAYS join in-flight H2D completion threads BEFORE releasing pacer callbacks
+            # so the `HalfNodeH2DPacer` flock is never released while H2D transfers are still running.
+            with self._state_lock:
+                cur_cb = self._active_pacer_release_cb
+                self._active_pacer_release_cb = prev_cb
+                resumed_thr = self._active_pacer_release_thread
+                self._active_pacer_release_thread = None
+            if resumed_thr is not None:
+                resumed_thr.join(timeout=10.0)
+            if h2d_thread is not None:
+                h2d_thread.join(timeout=10.0)
             if cur_cb is not None and cur_cb is not _release_pacer_once:
                 try:
                     cur_cb(False)
                 except Exception:
                     pass
-            resumed_thr = self._active_pacer_release_thread
-            self._active_pacer_release_thread = None
-            if resumed_thr is not None:
-                resumed_thr.join(timeout=10.0)
-            if h2d_thread is not None:
-                h2d_thread.join(timeout=10.0)
             _release_pacer_once(False)
-            self._generation_active = self._all_resident_synced = False
-            self._waited_layers.clear()
+            with self._state_lock:
+                self._generation_active = self._all_resident_synced = False
+                self._waited_layers.clear()
             if pinned_entered and not self._lazy_pinned_no_mirror:
                 vmm.set_expert_pinned(self.expert_id, False)
 
@@ -913,21 +962,23 @@ class LayerExpertPager:
         """Re-pin and asynchronously prefetch evicted generation layers under `HalfNodeH2DPacer` after preemption (`ADOPT-8`)."""
         assert self.vmm is not None
         vmm = self.vmm
-        prev_cb = self._active_pacer_release_cb
-        if callable(prev_cb):
-            prev_cb(False)
-        prev_thr = self._active_pacer_release_thread
-        self._active_pacer_release_thread = None
+        with self._state_lock:
+            prev_thr = self._active_pacer_release_thread
+            self._active_pacer_release_thread = None
+            prev_cb = self._active_pacer_release_cb
         if prev_thr is not None:
             prev_thr.join(timeout=10.0)
+        if callable(prev_cb):
+            prev_cb(False)
 
         cur_res = int(vmm.expert_resident_count(self.expert_id))
         missing = max(0, self.num_layers - cur_res)
         if missing <= 0:
             vmm.set_expert_pinned(self.expert_id, True)
-            self._generation_active = True
-            self._waited_layers.clear()
-            self._all_resident_synced = not self._has_pending_async_prefetch
+            with self._state_lock:
+                self._generation_active = True
+                self._waited_layers.clear()
+                self._all_resident_synced = not self._has_pending_async_prefetch
             return 0
 
         pacer_cm: Any = None
@@ -951,16 +1002,22 @@ class LayerExpertPager:
         if pacer_cm is not None:
             pacer_cm.__enter__()
             pacer_held = True
-            self._active_pacer_release_cb = _release_resumed_once
+            with self._state_lock:
+                self._active_pacer_release_cb = _release_resumed_once
 
+        pinned_in_resume = False
+        thr: threading.Thread | None = None
         try:
             self._ensure_expert_headroom(missing, exclude_session_ids=exclude_session_ids)
             vmm.set_expert_pinned(self.expert_id, True)
-            self._generation_active = True
-            self._waited_layers.clear()
+            pinned_in_resume = True
+            with self._state_lock:
+                self._generation_active = True
+                self._waited_layers.clear()
             queued = int(vmm.prefetch_expert_async(self.expert_id, 0, self.num_layers))
-            self._has_pending_async_prefetch = bool(queued > 0)
-            self._all_resident_synced = False
+            with self._state_lock:
+                self._has_pending_async_prefetch = bool(queued > 0)
+                self._all_resident_synced = False
             if pacer_cm is not None and queued > 0 and callable(getattr(vmm, "sync_expert_h2d", None)) and not bool(getattr(vmm, "is_simulated", False)):
                 eid = int(self.expert_id)
 
@@ -973,14 +1030,33 @@ class LayerExpertPager:
                         _release_resumed_once(False)
 
                 thr = threading.Thread(target=_wait_and_rel, name=f"ms-h2d-resume-rel-{eid}", daemon=True)
-                self._active_pacer_release_thread = thr
+                with self._state_lock:
+                    self._active_pacer_release_thread = thr
                 thr.start()
             else:
                 _release_resumed_once(False)
             self.wait_layer_if_needed(0, "post_preempt_resume")
             return queued
         except BaseException:
+            # Bug A9.2: roll back expert pin, generation state, and pacer thread on prefetch/wait failure
+            if thr is not None:
+                thr.join(timeout=10.0)
+                with self._state_lock:
+                    if self._active_pacer_release_thread is thr:
+                        self._active_pacer_release_thread = None
             _release_resumed_once(False)
+            with self._state_lock:
+                if self._active_pacer_release_cb is _release_resumed_once:
+                    self._active_pacer_release_cb = None
+                self._generation_active = False
+                self._all_resident_synced = False
+                self._has_pending_async_prefetch = False
+                self._waited_layers.clear()
+            if pinned_in_resume and not self._lazy_pinned_no_mirror:
+                try:
+                    vmm.set_expert_pinned(self.expert_id, False)
+                except Exception:
+                    pass
             raise
 
     def unbind_vmm_keep_mirror(self) -> None:

@@ -6,6 +6,7 @@ from collections.abc import Iterable, Sequence
 from contextlib import contextmanager
 import ctypes
 import gc
+import logging
 from pathlib import Path
 import threading
 import traceback
@@ -27,9 +28,10 @@ from morphserve._core import (
     resolve_core_so,
 )
 
-from .budget_coordinator import AllocatorScopeController
+from .allocator_scope import AllocatorScopeController
 from .device_probe import CudaGpuDeviceProbe, FakeGpuDeviceProbe
 
+_LOG = logging.getLogger(__name__)
 MIB = 1024**2
 UnifiedVmmStats = UnifiedVmmStatsC
 
@@ -88,6 +90,8 @@ class NumaMemfdMirror:
         _is_owner: bool = True,
     ) -> None:
         self._lib = get_core_lib()
+        self._pin_mu = threading.RLock()
+        self._cuda_pin_refcount = 0
         self._handle, self._c_buf, self.mm = 0, None, None
         self.fd, self.inode, self.nbytes, self.numa_node = -1, 0, int(nbytes), int(numa_node)
         self.numa_bound, self.ptr, self.pinned, self.is_owner = False, 0, False, bool(_is_owner)
@@ -121,8 +125,14 @@ class NumaMemfdMirror:
             raise_last_error(self._lib, "ms_mirror_info failed")
         self.ptr, self.nbytes, self.fd, self.numa_node = int(info.ptr), int(info.nbytes), int(info.fd), int(info.numa_node)
         self.inode, self.numa_bound, self.pinned = int(info.inode), bool(info.numa_bound), bool(info.is_pinned)
+        self._cuda_pin_refcount = 1 if self.pinned else 0
         self._c_buf = (ctypes.c_uint8 * self.nbytes).from_address(self.ptr)
         self.mm = memoryview(self._c_buf).cast("B")
+
+    @property
+    def cuda_pin_refcount(self) -> int:
+        with self._pin_mu:
+            return self._cuda_pin_refcount
 
     def __del__(self) -> None:
         try:
@@ -171,19 +181,27 @@ class NumaMemfdMirror:
         return out.raw
 
     def pin_cuda(self, vmm: Any = None) -> None:
-        if not self._handle:
-            raise RuntimeError("NumaMemfdMirror is closed")
-        is_sim = bool(vmm is not None and getattr(vmm, "is_simulated", False))
-        if int(self._lib.ms_mirror_pin_cuda_ex(ctypes.c_void_p(self._handle), 1 if is_sim else 0)) != 0:
-            raise_last_error(self._lib, "ms_mirror_pin_cuda_ex failed")
-        self.pinned = True
+        with self._pin_mu:
+            if not self._handle:
+                raise RuntimeError("NumaMemfdMirror is closed")
+            if self._cuda_pin_refcount == 0:
+                is_sim = bool(vmm is not None and getattr(vmm, "is_simulated", False))
+                if int(self._lib.ms_mirror_pin_cuda_ex(ctypes.c_void_p(self._handle), 1 if is_sim else 0)) != 0:
+                    raise_last_error(self._lib, "ms_mirror_pin_cuda_ex failed")
+                self.pinned = True
+            self._cuda_pin_refcount += 1
         if vmm is not None and hasattr(vmm, "_track_pinned_mirror"):
             vmm._track_pinned_mirror(self)
 
     def unpin_cuda(self) -> None:
-        if self._handle:
-            self._lib.ms_mirror_unpin_cuda(ctypes.c_void_p(self._handle))
-        self.pinned = False
+        with self._pin_mu:
+            if self._cuda_pin_refcount > 1:
+                self._cuda_pin_refcount -= 1
+                return
+            self._cuda_pin_refcount = 0
+            if self._handle and self.pinned:
+                self._lib.ms_mirror_unpin_cuda(ctypes.c_void_p(self._handle))
+            self.pinned = False
 
     def stream_h2d_chunks(self, dst_device_tensor: Any, chunk_bytes: int = 64 * MIB) -> float:
         import torch
@@ -205,17 +223,28 @@ class NumaMemfdMirror:
         return gbps
 
     def close(self) -> None:
-        h = getattr(self, "_handle", 0)
-        if not h:
-            return
-        self.pinned = False
+        pin_mu = getattr(self, "_pin_mu", None)
+        if pin_mu is not None:
+            with pin_mu:
+                h = getattr(self, "_handle", 0)
+                if not h:
+                    return
+                self._cuda_pin_refcount = 0
+                self.pinned = False
+                self._handle, self.fd, self.ptr = 0, -1, 0
+        else:
+            h = getattr(self, "_handle", 0)
+            if not h:
+                return
+            self.pinned = False
+            self._handle, self.fd, self.ptr = 0, -1, 0
         if getattr(self, "mm", None) is not None:
             try:
                 self.mm.release()
             except Exception:
                 pass
             self.mm = None
-        self._c_buf, self._handle, self.fd, self.ptr = None, 0, -1, 0
+        self._c_buf = None
         self._lib.ms_mirror_close(ctypes.c_void_p(h))
         self._lib.ms_mirror_destroy(ctypes.c_void_p(h))
 
@@ -263,7 +292,7 @@ class TriPoolVMM:
         self._suite_stats_baseline: dict[str, int | float] = {}
         self._raw_transient_frames: list[list[tuple[int, int]]] = []
         self._mu = threading.RLock()
-        self._pinned_mirrors: dict[int, weakref.ReferenceType[NumaMemfdMirror]] = {}
+        self._pinned_mirrors: dict[int, tuple[weakref.ReferenceType[NumaMemfdMirror], int]] = {}
 
         hi, lo = float(kv_swap_high_watermark), float(kv_swap_low_watermark)
         if not (0.0 < lo <= hi <= 1.0):
@@ -315,8 +344,15 @@ class TriPoolVMM:
     def _hp(self) -> ctypes.c_void_p:
         return ctypes.c_void_p(self._handle)
 
+    def _lock(self) -> threading.RLock:
+        mu = getattr(self, "_mu", None)
+        if mu is None:
+            mu = threading.RLock()
+            self._mu = mu
+        return mu
+
     def _active(self) -> bool:
-        return (not self._closed) and bool(self._handle)
+        return (not getattr(self, "_closed", False)) and bool(getattr(self, "_handle", 0))
 
     def _check_rc(self, rc: int, label: str) -> None:
         if rc != 0:
@@ -385,6 +421,37 @@ class TriPoolVMM:
         d["fine_to_super_coalesces"] = int(self.fine_to_super_coalesces())
         return d
 
+    def quick_pool_bytes(self) -> tuple[int, int, int]:
+        """Return `(pool_total_bytes, pool_free_bytes, kv_free_bytes)` via fast C ABI or `stats_dict()` fallback."""
+        if not self._active():
+            return 0, 0, 0
+        fn = getattr(self.lib, "ms_vmm_quick_pool_bytes", None)
+        if callable(fn):
+            out_total = ctypes.c_uint64(0)
+            out_free = ctypes.c_uint64(0)
+            out_kv_free = ctypes.c_uint64(0)
+            rc = fn(self._hp, ctypes.byref(out_total), ctypes.byref(out_free), ctypes.byref(out_kv_free))
+            if rc is None or int(rc) == 0:
+                return int(out_total.value), int(out_free.value), int(out_kv_free.value)
+        st = self.stats_dict()
+        return (
+            int(st.get("pool_total_bytes", 0)),
+            int(st.get("pool_free_bytes", 0)),
+            int(st.get("kv_free_bytes", 0)),
+        )
+
+    def kv_session_any_swapped(self, session_id: int) -> bool | None:
+        """O(1) query whether any region in `session_id` is currently swapped out, or `None` if unavailable."""
+        if not self._active() or int(session_id) <= 0:
+            return False
+        fn = getattr(self.lib, "ms_vmm_kv_session_any_swapped", None)
+        if not callable(fn):
+            return None
+        rc = int(fn(self._hp, ctypes.c_uint64(int(session_id))))
+        if rc < 0:
+            return None
+        return bool(rc)
+
     def kv_free_bytes(self, for_dit: bool = False, extra_driver_free_bytes: int = 0) -> int:
         return int(self.lib.ms_vmm_kv_free_bytes(self._hp, int(bool(for_dit)), ctypes.c_uint64(max(0, int(extra_driver_free_bytes))))) if self._active() else 0
 
@@ -407,9 +474,13 @@ class TriPoolVMM:
         if self._active() and int(session_id) > 0:
             self.lib.ms_vmm_kv_session_set_pinned(self._hp, ctypes.c_uint64(int(session_id)), int(bool(pinned)))
 
-    def kv_session_mark_active(self, session_id: int, stream_ptr: int = 0) -> None:
+    def kv_session_mark_active(self, session_id: int, stream_ptr: int = 0) -> int:
         if self._active() and int(session_id) > 0:
-            self._check_rc(int(self.lib.ms_vmm_kv_session_mark_active(self._hp, ctypes.c_uint64(int(session_id)), ctypes.c_void_p(int(stream_ptr)))), f"ms_vmm_kv_session_mark_active({session_id})")
+            return self._check_nonneg(
+                int(self.lib.ms_vmm_kv_session_mark_active(self._hp, ctypes.c_uint64(int(session_id)), ctypes.c_void_p(int(stream_ptr)))),
+                f"ms_vmm_kv_session_mark_active({session_id})",
+            )
+        return 0
 
     def kv_session_mark_thinking(self, session_id: int, region_ids: list[int], valid_bytes: list[int], *, trigger_watermark: bool = True, stream_ptr: int = 0) -> int:
         if not self._active():
@@ -480,7 +551,10 @@ class TriPoolVMM:
 
     def kv_region_set_evictable(self, region_id: int, evictable: bool, valid_bytes: int = 0, stream_ptr: int = 0) -> None:
         if self._active():
-            self.lib.ms_vmm_kv_region_set_evictable(self._hp, ctypes.c_int32(int(region_id)), int(bool(evictable)), ctypes.c_size_t(max(0, int(valid_bytes))), ctypes.c_void_p(int(stream_ptr)))
+            self._check_rc(
+                int(self.lib.ms_vmm_kv_region_set_evictable(self._hp, ctypes.c_int32(int(region_id)), int(bool(evictable)), ctypes.c_size_t(max(0, int(valid_bytes))), ctypes.c_void_p(int(stream_ptr)))),
+                f"ms_vmm_kv_region_set_evictable({region_id})",
+            )
 
     def kv_region_swap_out_async(self, region_id: int, valid_bytes: int, stream_ptr: int = 0) -> int:
         return self._check_nonneg(int(self.lib.ms_vmm_kv_region_swap_out_async(self._hp, ctypes.c_int32(int(region_id)), ctypes.c_size_t(max(0, int(valid_bytes))), ctypes.c_void_p(int(stream_ptr)))), f"ms_vmm_kv_region_swap_out_async({region_id})")
@@ -532,11 +606,37 @@ class TriPoolVMM:
     # --- Arena 2: Scoped Transient Scratchpad (VAE / DiT Spikes) ---
     @property
     def scope_depth(self) -> int:
-        return self._scope_depth
+        with self._lock():
+            return int(getattr(self, "_scope_depth", 0))
+
+    def _end_vmm_scope(self, stream_ptr: int, *, unwinding_exc: bool = False) -> int:
+        if not self._active():
+            return 0
+        rc = int(self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(int(stream_ptr))))
+        if rc < 0:
+            if unwinding_exc:
+                _LOG.warning("ms_vmm_scope_end failed during exception unwind (rc=%d): %s", rc, last_error(self.lib))
+                return rc
+            raise_last_error(self.lib, f"ms_vmm_scope_end failed (rc={rc})")
+        return rc
+
+    def _pop_raw_transient_frame(self, frame: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        with self._lock():
+            self._scope_depth = max(0, int(getattr(self, "_scope_depth", 0)) - 1)
+            frames = getattr(self, "_raw_transient_frames", None)
+            if not frames:
+                return frame
+            if frames[-1] is frame:
+                return frames.pop()
+            for idx in range(len(frames) - 1, -1, -1):
+                if frames[idx] is frame:
+                    return frames.pop(idx)
+            return frames.pop()
 
     def allocate_transient_mib(self, size_mib: int) -> int:
-        if self._scope_depth <= 0:
-            raise RuntimeError("allocate_transient_mib requires an active transient scope")
+        with self._lock():
+            if int(getattr(self, "_scope_depth", 0)) <= 0 or not getattr(self, "_raw_transient_frames", None):
+                raise RuntimeError("allocate_transient_mib requires an active transient scope")
         nbytes, s_ptr = max(4096, int(size_mib) * MIB), self._current_stream_ptr()
         self.maybe_evict_thinking_kv_on_high_watermark(sync=self.is_simulated, extra_needed_bytes=nbytes, stream=s_ptr)
         ptr = int(self.lib.ms_vmm_transient_alloc(self._hp, ctypes.c_ssize_t(nbytes), ctypes.c_void_p(s_ptr)) or 0)
@@ -547,7 +647,12 @@ class TriPoolVMM:
             if last_error_code(self.lib) == MS_ERR_OOM:
                 raise_last_error(self.lib, f"ms_vmm_transient_alloc({nbytes}) failed")
             raise VmmOutOfMemoryError(f"ms_vmm_transient_alloc({nbytes}) exhausted Arena-2 VMM pool: {last_error(self.lib)}")
-        self._raw_transient_frames[-1].append((ptr, nbytes))
+        with self._lock():
+            if self._raw_transient_frames:
+                self._raw_transient_frames[-1].append((ptr, nbytes))
+            else:
+                self.lib.ms_vmm_transient_free(self._hp, ctypes.c_void_p(ptr), ctypes.c_ssize_t(nbytes), ctypes.c_void_p(s_ptr))
+                raise RuntimeError("allocate_transient_mib: transient scope closed concurrently")
         return ptr
 
     def _release_raw_transient_frame(self, frame: list[tuple[int, int]], stream_ptr: int) -> None:
@@ -603,13 +708,18 @@ class TriPoolVMM:
     def transient_scope(self, stream: int = 0):
         explicit_stream = int(stream or 0)
         ctrl = self._get_allocator_controller()
-        with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=False):
+        want_lift = bool(self._pt_quota_fraction is not None or ctrl.baseline_pt_fraction is not None)
+        with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift):
             self.maybe_evict_thinking_kv_on_high_watermark(sync=False, stream=explicit_stream or self._current_stream_ptr())
             frame: list[tuple[int, int]] = []
             pool = _TORCH.cuda.MemPool(self._pluggable.allocator()) if (self._pluggable is not None and _TORCH is not None) else None
             self.lib.ms_vmm_scope_begin(self._hp)
-            self._scope_depth += 1
-            self._raw_transient_frames.append(frame)
+            with self._lock():
+                self._scope_depth = int(getattr(self, "_scope_depth", 0)) + 1
+                if not hasattr(self, "_raw_transient_frames"):
+                    self._raw_transient_frames = []
+                self._raw_transient_frames.append(frame)
+            unwinding_exc = False
             try:
                 if pool is not None:
                     assert _TORCH is not None
@@ -617,13 +727,15 @@ class TriPoolVMM:
                         yield pool
                 else:
                     yield self
+            except BaseException:
+                unwinding_exc = True
+                raise
             finally:
-                self._scope_depth = max(0, self._scope_depth - 1)
-                popped = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
+                popped = self._pop_raw_transient_frame(frame)
                 del pool
                 end_s = explicit_stream or self._current_stream_ptr()
                 self._release_raw_transient_frame(popped, end_s)
-                self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
+                self._end_vmm_scope(end_s, unwinding_exc=unwinding_exc)
 
     def set_scoped_torch_hooks(self, *, pt_quota_fraction: float | None = None, pre_scope_hwm_cb: Callable[[], None] | None = None) -> None:
         self._pt_quota_fraction = None if pt_quota_fraction is None else float(pt_quota_fraction)
@@ -653,21 +765,29 @@ class TriPoolVMM:
         cloner = clone_fn if clone_fn is not None else _clone_outputs
         frame: list[tuple[int, int]] = []
 
+        # Bug A5: keep `allocator_scope("tripool_arena2", ...)` active ALL THE WAY through
+        # `_release_raw_transient_frame` and `ms_vmm_scope_end` so Arena-2 is fully unmapped
+        # before releasing pool-tag isolation or restoring the baseline memory fraction!
         if self._pluggable is None or _TORCH is None:
-            entered_sim = False
-            popped_sim: list[tuple[int, int]] = frame
-            try:
-                with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift):
+            with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift):
+                entered_sim = False
+                had_exc_sim = False
+                popped_sim: list[tuple[int, int]] = frame
+                try:
                     self.maybe_evict_thinking_kv_on_high_watermark(sync=False, stream=explicit_stream or self._current_stream_ptr())
                     self.lib.ms_vmm_scope_begin(self._hp)
                     entered_sim = True
-                    self._scope_depth += 1
-                    self._raw_transient_frames.append(frame)
+                    with self._lock():
+                        self._scope_depth = int(getattr(self, "_scope_depth", 0)) + 1
+                        if not hasattr(self, "_raw_transient_frames"):
+                            self._raw_transient_frames = []
+                        self._raw_transient_frames.append(frame)
                     pooled_out = None
                     try:
                         pooled_out = fn(*args, **kwargs)
                         safe_out = cloner(pooled_out)
                     except BaseException as exc:
+                        had_exc_sim = True
                         pooled_out = None
                         try:
                             if exc.__traceback__ is not None:
@@ -676,36 +796,39 @@ class TriPoolVMM:
                             pass
                         raise
                     finally:
-                        self._scope_depth = max(0, self._scope_depth - 1)
-                        popped_sim = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
+                        popped_sim = self._pop_raw_transient_frame(frame)
                         pooled_out = None
-            finally:
-                if entered_sim:
-                    end_s = explicit_stream or self._current_stream_ptr()
-                    self._release_raw_transient_frame(popped_sim, end_s)
-                    self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
+                finally:
+                    if entered_sim:
+                        end_s = explicit_stream or self._current_stream_ptr()
+                        self._release_raw_transient_frame(popped_sim, end_s)
+                        self._end_vmm_scope(end_s, unwinding_exc=had_exc_sim)
             return safe_out
 
-        if self._pre_scope_hwm_cb is not None and self._scope_depth == 0:
+        if self._pre_scope_hwm_cb is not None and self.scope_depth == 0:
             self._pre_scope_hwm_cb()
-        entered_cuda = False
-        mempool_peak_cleared = cloner_ok = had_exc = False
-        peak_after_clone_b: int | None = None
-        res_before_drop_b: int | None = None
-        popped_cuda: list[tuple[int, int]] = frame
-        try:
-            with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift):
+        with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift):
+            entered_cuda = False
+            mempool_peak_cleared = cloner_ok = had_exc = False
+            peak_after_clone_b: int | None = None
+            res_before_drop_b: int | None = None
+            popped_cuda: list[tuple[int, int]] = frame
+            try:
                 self.maybe_evict_thinking_kv_on_high_watermark(sync=False, stream=explicit_stream or self._current_stream_ptr())
                 pool = _TORCH.cuda.MemPool(self._pluggable.allocator())
                 self.lib.ms_vmm_scope_begin(self._hp)
                 entered_cuda = True
-                self._scope_depth += 1
-                self._raw_transient_frames.append(frame)
+                with self._lock():
+                    self._scope_depth = int(getattr(self, "_scope_depth", 0)) + 1
+                    depth_now = self._scope_depth
+                    if not hasattr(self, "_raw_transient_frames"):
+                        self._raw_transient_frames = []
+                    self._raw_transient_frames.append(frame)
                 pooled_out = None
                 try:
                     with _TORCH.cuda.use_mem_pool(pool):
                         pooled_out = fn(*args, **kwargs)
-                    if self._pre_scope_hwm_cb is not None and self._scope_depth == 1 and self._torch_cuda_ready():
+                    if self._pre_scope_hwm_cb is not None and depth_now == 1 and self._torch_cuda_ready():
                         _TORCH.cuda.reset_peak_memory_stats(self.device)
                         mempool_peak_cleared = True
                     try:
@@ -724,10 +847,10 @@ class TriPoolVMM:
                         pass
                     raise
                 finally:
-                    self._scope_depth = max(0, self._scope_depth - 1)
-                    popped_cuda = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
+                    popped_cuda = self._pop_raw_transient_frame(frame)
+                    depth_after = self.scope_depth
                     has_res_api = (
-                        mempool_peak_cleared and cloner_ok and self._pre_scope_hwm_cb is not None and self._scope_depth == 0
+                        mempool_peak_cleared and cloner_ok and self._pre_scope_hwm_cb is not None and depth_after == 0
                         and self._torch_cuda_ready()
                         and callable(getattr(_TORCH.cuda, "max_memory_reserved", None))
                         and callable(getattr(_TORCH.cuda, "memory_reserved", None))
@@ -752,24 +875,24 @@ class TriPoolVMM:
                                 gc.collect()
                         except Exception:
                             pass
-        finally:
-            if entered_cuda:
-                if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():
-                    if not (mempool_peak_cleared and cloner_ok):
-                        _TORCH.cuda.reset_peak_memory_stats(self.device)
-                    elif peak_after_clone_b is not None and res_before_drop_b is not None:
-                        res_after_drop_b = int(_TORCH.cuda.memory_reserved(self.device))
-                        pool_live_b = max(0, res_before_drop_b - res_after_drop_b)
-                        self._last_scope_default_peak_bytes = max(
-                            self.last_scope_default_peak_bytes,
-                            max(res_after_drop_b, peak_after_clone_b - pool_live_b),
-                        )
-                        if pool_live_b > 0:
+            finally:
+                if entered_cuda:
+                    if self._pre_scope_hwm_cb is not None and self.scope_depth == 0 and self._torch_cuda_ready():
+                        if not (mempool_peak_cleared and cloner_ok):
                             _TORCH.cuda.reset_peak_memory_stats(self.device)
-                    self._pre_scope_hwm_cb()
-                end_s = explicit_stream or self._current_stream_ptr()
-                self._release_raw_transient_frame(popped_cuda, end_s)
-                self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
+                        elif peak_after_clone_b is not None and res_before_drop_b is not None:
+                            res_after_drop_b = int(_TORCH.cuda.memory_reserved(self.device))
+                            pool_live_b = max(0, res_before_drop_b - res_after_drop_b)
+                            self._last_scope_default_peak_bytes = max(
+                                self.last_scope_default_peak_bytes,
+                                max(res_after_drop_b, peak_after_clone_b - pool_live_b),
+                            )
+                            if pool_live_b > 0:
+                                _TORCH.cuda.reset_peak_memory_stats(self.device)
+                        self._pre_scope_hwm_cb()
+                    end_s = explicit_stream or self._current_stream_ptr()
+                    self._release_raw_transient_frame(popped_cuda, end_s)
+                    self._end_vmm_scope(end_s, unwinding_exc=had_exc)
         return safe_out
 
     # --- Arena 3: Opportunistic Expert Cache ---
@@ -895,7 +1018,10 @@ class TriPoolVMM:
 
     def _track_pinned_mirror(self, mirror: NumaMemfdMirror) -> None:
         with self._mu:
-            self._pinned_mirrors[id(mirror)] = weakref.ref(mirror)
+            mid = id(mirror)
+            prev = self._pinned_mirrors.get(mid)
+            prev_cnt = prev[1] if (prev is not None and prev[0]() is mirror) else 0
+            self._pinned_mirrors[mid] = (weakref.ref(mirror), prev_cnt + 1)
 
     def _shutdown_impl(self, *, from_del: bool = False) -> None:
         if getattr(self, "_closed", True):
@@ -907,22 +1033,27 @@ class TriPoolVMM:
             mirrors, frames = list(self._pinned_mirrors.values()), list(self._raw_transient_frames)
             self._pinned_mirrors.clear()
             self._raw_transient_frames.clear()
-        for ref in mirrors:
-            m_obj = ref()
-            if m_obj is not None:
-                try:
-                    m_obj.unpin_cuda()
-                except Exception:
-                    pass
         if not from_del and gc is not None:
             gc.collect()
         rc = 0
-        if h:
-            for frame in frames:
-                for ptr, nbytes in frame:
-                    self.lib.ms_vmm_transient_free(ctypes.c_void_p(h), ctypes.c_void_p(ptr), ctypes.c_ssize_t(nbytes), ctypes.c_void_p(0))
-            rc = int(self.lib.ms_vmm_shutdown(ctypes.c_void_p(h)))
-            self.lib.ms_vmm_destroy(ctypes.c_void_p(h))
+        # Bug A7: ALWAYS shut down C++ TriPoolVMM (joining `streamer_thread_` and draining H2D DMAs)
+        # BEFORE unpinning shared host mirrors!
+        try:
+            if h:
+                for frame in frames:
+                    for ptr, nbytes in frame:
+                        self.lib.ms_vmm_transient_free(ctypes.c_void_p(h), ctypes.c_void_p(ptr), ctypes.c_ssize_t(nbytes), ctypes.c_void_p(0))
+                rc = int(self.lib.ms_vmm_shutdown(ctypes.c_void_p(h)))
+                self.lib.ms_vmm_destroy(ctypes.c_void_p(h))
+        finally:
+            for ref, hold_cnt in mirrors:
+                m_obj = ref()
+                if m_obj is not None:
+                    for _ in range(max(1, int(hold_cnt))):
+                        try:
+                            m_obj.unpin_cuda()
+                        except Exception:
+                            pass
         if rc != 0 and not from_del:
             raise RuntimeError(f"ms_vmm_shutdown failed (rc={rc})")
 

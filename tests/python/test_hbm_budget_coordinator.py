@@ -838,6 +838,7 @@ def test_budget_coordinator_model_agnostic_spec_public_properties_and_overflow_c
     with zero model names, and `HbmBudgetCoordinator` exposes public pin/plan properties and
     deduplicated `_compute_vmm_overflow_cap_bytes`."""
     from dataclasses import fields
+    from types import MappingProxyType
     from morphserve.vmm import BudgetPlanSpec, FakeGpuDeviceProbe, HbmBudgetCoordinator
 
     field_names = {f.name for f in fields(BudgetPlanSpec)}
@@ -857,8 +858,12 @@ def test_budget_coordinator_model_agnostic_spec_public_properties_and_overflow_c
     assert coord.estimate_preempt_ar_demand_bytes({"ctx_id": "x", "image_paths": ["a.png", "b.png"]}) == 128 * MIB
     assert coord.pin_lock is coord._pin_lock
     assert coord.pin_cv is coord._pin_cv
-    assert coord.active_pins is coord._active_pins
-    assert coord.direct_swapped_pins is coord._direct_swapped_pins
+    assert isinstance(coord.active_pins, MappingProxyType)
+    assert isinstance(coord.direct_swapped_pins, MappingProxyType)
+    with pytest.raises(TypeError):
+        coord.active_pins["illegal_direct_write"] = 1  # type: ignore[index]
+    with pytest.raises(TypeError):
+        coord.direct_swapped_pins["illegal_direct_write"] = 1  # type: ignore[index]
     assert coord.memory_plan_dict == {}
 
     # `notify_pin_released_locked` increments epoch cleanly
@@ -887,4 +892,368 @@ def test_budget_coordinator_model_agnostic_spec_public_properties_and_overflow_c
         {"pool_free_bytes": 1000 * MIB, "pool_total_bytes": 18_000 * MIB},
         driver_free_bytes=500 * MIB,
     ) == 1500 * MIB
+
+
+# ---------------------------------------------------------------------------
+# 8. Workstream 2: Decomposed Modules, PinRegistry, OOM, A5, A6, A11.4, B3
+# ---------------------------------------------------------------------------
+def test_canonical_layer4_oom_classifiers_and_decomposed_reexports() -> None:
+    from morphserve.vmm import (
+        AllocatorScopeCollisionError,
+        AllocatorScopeController,
+        BudgetPlanSpec,
+        HbmMemoryPlan,
+        PinRegistry,
+        VaeScopeCoordinator,
+        VaeScopeGate,
+        VaeScopePolicy,
+        VaeShapeInfo,
+        VmmOutOfMemoryError,
+        allocator_scope,
+        budget_coordinator,
+        is_oom_exception,
+        is_vmm_oom_exception,
+        memory_planner,
+        oom,
+        pin_registry,
+        vae_scope,
+    )
+
+    assert budget_coordinator.AllocatorScopeCollisionError is allocator_scope.AllocatorScopeCollisionError is AllocatorScopeCollisionError
+    assert budget_coordinator.AllocatorScopeController is allocator_scope.AllocatorScopeController is AllocatorScopeController
+    assert budget_coordinator.PinRegistry is pin_registry.PinRegistry is PinRegistry
+    assert budget_coordinator.BudgetPlanSpec is memory_planner.BudgetPlanSpec is BudgetPlanSpec
+    assert budget_coordinator.HbmMemoryPlan is memory_planner.HbmMemoryPlan is HbmMemoryPlan
+    assert budget_coordinator.VaeScopeCoordinator is vae_scope.VaeScopeCoordinator is VaeScopeCoordinator
+    assert budget_coordinator.VaeScopeGate is vae_scope.VaeScopeGate is VaeScopeGate
+    assert budget_coordinator.VaeScopePolicy is vae_scope.VaeScopePolicy is VaeScopePolicy
+    assert budget_coordinator.VaeShapeInfo is vae_scope.VaeShapeInfo is VaeShapeInfo
+    assert budget_coordinator.is_oom_exception is oom.is_oom_exception is is_oom_exception
+    assert budget_coordinator.is_vmm_oom_exception is oom.is_vmm_oom_exception is is_vmm_oom_exception
+
+    class OutOfMemoryError(RuntimeError):
+        pass
+
+    assert is_vmm_oom_exception(VmmOutOfMemoryError("pool full")) is True
+    assert is_vmm_oom_exception(RuntimeError("Out of VMM memory on device 0")) is True
+    assert is_vmm_oom_exception(RuntimeError("CUDA out of memory")) is False
+    assert is_vmm_oom_exception(MemoryError("host")) is False
+
+    for exc in (
+        MemoryError("host"),
+        VmmOutOfMemoryError("vmm"),
+        OutOfMemoryError("torch"),
+        RuntimeError("CUDA out of memory"),
+        RuntimeError("out of vmm memory"),
+        RuntimeError("cudaErrorMemoryAllocation"),
+        RuntimeError("CUBLAS_STATUS_ALLOC_FAILED"),
+        RuntimeError("CUDNN_STATUS_ALLOC_FAILED"),
+        RuntimeError("torch_call_dispatcher failed in aten::new_empty"),
+    ):
+        assert is_oom_exception(exc) is True, f"expected OOM for {exc!r}"
+    assert is_oom_exception(ValueError("bad shape")) is False
+
+
+def test_pin_registry_readonly_views_lifecycle_callbacks_and_rollback() -> None:
+    from types import MappingProxyType
+    from morphserve.vmm import FakeGpuDeviceProbe, HbmBudgetCoordinator, PinRegistry
+
+    events: list[tuple[str, str]] = []
+    fail_acquire = {"boom": False}
+
+    def _on_acq(cid: str) -> None:
+        if fail_acquire["boom"]:
+            raise RuntimeError("injected swap-in OOM")
+        events.append(("acq", cid))
+
+    reg = PinRegistry()
+    reg.set_lifecycle_callbacks(
+        on_pin_acquired=_on_acq,
+        on_pin_released=lambda cid: events.append(("rel", cid)),
+        on_direct_swap_pin_acquired=lambda cid: events.append(("ds_acq", cid)),
+        on_direct_swap_pin_released=lambda cid: events.append(("ds_rel", cid)),
+    )
+    assert isinstance(reg.active_pins, MappingProxyType)
+    assert isinstance(reg.direct_swapped_pins, MappingProxyType)
+    with pytest.raises(TypeError):
+        reg.active_pins["c0"] = 1  # type: ignore[index]
+
+    # 0 -> 1 fires acquired; 1 -> 2 does NOT; 2 -> 1 does NOT; 1 -> 0 fires released + bumps epoch!
+    e0 = reg.pin_release_epoch
+    assert reg.pin_context("c0") == 1
+    assert reg.pin_context("c0") == 2
+    assert events == [("acq", "c0")]
+    assert reg.unpin_context("c0") == 1
+    assert events == [("acq", "c0")]
+    assert reg.pin_release_epoch == e0
+    assert reg.unpin_context("c0") == 0
+    assert events == [("acq", "c0"), ("rel", "c0")]
+    assert reg.pin_release_epoch == e0 + 1
+    assert "c0" not in reg.active_pins
+
+    # Rollback on 0 -> 1 failure leaves pin count at 0 with zero leaked entries!
+    fail_acquire["boom"] = True
+    with pytest.raises(RuntimeError, match="injected swap-in OOM"):
+        reg.pin_context("c_fail")
+    assert reg.is_context_pinned("c_fail") is False
+    assert "c_fail" not in reg.active_pins
+    fail_acquire["boom"] = False
+
+    # Direct-swapped pins fire ONLY direct-swap callbacks (0 -> 1 / 1 -> 0)
+    events.clear()
+    with reg.direct_swapped_pinned_context("c_ds"):
+        assert reg.is_context_pinned("c_ds") is True
+        assert reg.is_direct_swapped_pinned("c_ds") is True
+        assert reg.direct_swapped_pins["c_ds"] == 1
+        assert reg.pin_direct_swapped("c_ds") == 2
+        assert reg.unpin_direct_swapped("c_ds") == 1
+        assert events == [("ds_acq", "c_ds")]
+    assert events == [("ds_acq", "c_ds"), ("ds_rel", "c_ds")]
+    assert reg.is_context_pinned("c_ds") is False
+    assert reg.is_direct_swapped_pinned("c_ds") is False
+
+    # HbmBudgetCoordinator dispatches optional EvictableStoreAdapter pin lifecycle hooks!
+    store_events: list[tuple[str, str]] = []
+
+    class _HookStore:
+        def context_ids(self) -> list[str]:
+            return []
+
+        def has_context(self, ctx_id: str) -> bool:
+            return False
+
+        def context_is_swapped(self, ctx_id: str) -> bool:
+            return False
+
+        def context_last_used_s(self, ctx_id: str) -> float:
+            return 0.0
+
+        def context_logical_bytes(self, ctx_id: str) -> int:
+            return 0
+
+        def evict_context(self, ctx_id: str, *, mode: str) -> tuple[int, bool]:
+            return 0, False
+
+        def clear_speculative_caches(self, exclude_ctx_ids: Any = ()) -> int:
+            return 0
+
+        def on_context_pin_acquired(self, cid: str) -> None:
+            store_events.append(("store_acq", cid))
+
+        def on_context_pin_released(self, cid: str) -> None:
+            store_events.append(("store_rel", cid))
+
+        def on_direct_swap_pin_acquired(self, cid: str) -> None:
+            store_events.append(("store_ds_acq", cid))
+
+        def on_direct_swap_pin_released(self, cid: str) -> None:
+            store_events.append(("store_ds_rel", cid))
+
+    coord = HbmBudgetCoordinator(probe=FakeGpuDeviceProbe(is_cuda=True), store=_HookStore())
+    with coord.pinned_context("s1"):
+        with coord.pinned_context("s1"):
+            pass
+    with coord.direct_swapped_pinned_context("s2"):
+        pass
+    assert store_events == [
+        ("store_acq", "s1"),
+        ("store_rel", "s1"),
+        ("store_ds_acq", "s2"),
+        ("store_ds_rel", "s2"),
+    ]
+
+
+def test_bug_a6_spec_freed_does_not_satisfy_vmm_reclaim_delta_bytes() -> None:
+    """Bug A6 regression: PyTorch speculative cache bytes (`clear_speculative_caches`) must NEVER
+    prematurely satisfy a VMM physical-page `reclaim_delta_bytes` request when `self.vmm is not None`."""
+    from morphserve.vmm import BudgetPlanSpec, FakeGpuDeviceProbe, HbmBudgetCoordinator
+
+    evicted: list[str] = []
+
+    class _Vmm:
+        allow_overflow = False
+
+        def quick_pool_bytes(self) -> tuple[int, int, int]:
+            return 1024 * MIB, 0, 0
+
+        def stats_dict(self) -> dict[str, int]:
+            return {"pool_total_bytes": 1024 * MIB, "pool_free_bytes": 0, "kv_free_bytes": 0}
+
+    class _Store:
+        def context_ids(self) -> list[str]:
+            return ["idle_a", "idle_b"]
+
+        def has_context(self, ctx_id: str) -> bool:
+            return ctx_id in ("idle_a", "idle_b")
+
+        def context_is_swapped(self, ctx_id: str) -> bool:
+            return ctx_id in evicted
+
+        def context_last_used_s(self, ctx_id: str) -> float:
+            return 1.0 if ctx_id == "idle_a" else 2.0
+
+        def context_logical_bytes(self, ctx_id: str) -> int:
+            return 64 * MIB
+
+        def clear_speculative_caches(self, exclude_ctx_ids: Any = ()) -> int:
+            # Huge PyTorch speculative cache release (> requested 64 MiB VMM delta!)
+            return 256 * MIB
+
+        def evict_context(self, ctx_id: str, *, mode: str) -> tuple[int, bool]:
+            evicted.append(ctx_id)
+            return 64 * MIB, False
+
+    coord = HbmBudgetCoordinator(
+        probe=FakeGpuDeviceProbe(is_cuda=True),
+        plan_spec=BudgetPlanSpec(allow_vmm_overflow=False, use_idle_kv_swap=True),
+        store=_Store(),
+    )
+    coord.attach_runtime_handles(vmm=_Vmm(), quota_constrained=True)
+
+    reclaimed = coord.evict_idle_kv_to_host(
+        64 * MIB,
+        exclude_ctx_ids=(),
+        for_dit=True,
+        reclaim_delta_bytes=64 * MIB,
+    )
+    assert reclaimed == 64 * MIB
+    assert evicted == ["idle_a"]
+
+
+def test_bug_a5_run_in_transient_scope_keeps_arena2_tag_through_scope_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug A5 regression: `run_in_transient_scope` MUST keep `'tripool_arena2'` on
+    `ctrl.active_pool_stack` all the way through `ms_vmm_scope_end`."""
+    from morphserve.vmm import FakeGpuDeviceProbe, HbmBudgetCoordinator, SimulatedTriPoolBackend
+
+    probe = FakeGpuDeviceProbe(total_mib=40_442.0, free_mib=20_000.0, allocated_mib=10_000.0, reserved_mib=10_000.0)
+    coord = HbmBudgetCoordinator(probe=probe)
+    coord.set_baseline_memory_fraction(0.50, apply_now=True)
+    vmm = SimulatedTriPoolBackend(super_pool_mib=24, fine_kv_pool_mib=0, super_handle_mib=8, allow_overflow=False)
+    try:
+        vmm.set_budget_coordinator(coord)
+        stacks_during_scope_end: list[tuple[str, ...]] = []
+        fracs_during_scope_end: list[float] = []
+        orig_end = vmm._end_vmm_scope
+
+        def _spy_end(stream_ptr: int, *, unwinding_exc: bool = False) -> int:
+            stacks_during_scope_end.append(coord.allocator.active_pool_stack)
+            fracs_during_scope_end.append(probe.memory_fractions_set[-1])
+            return orig_end(stream_ptr, unwinding_exc=unwinding_exc)
+
+        monkeypatch.setattr(vmm, "_end_vmm_scope", _spy_end)
+
+        out = vmm.run_in_transient_scope(lambda: (vmm.allocate_transient_mib(8), "ok")[1])
+        assert out == "ok"
+        assert stacks_during_scope_end == [("tripool_arena2",)]
+        assert fracs_during_scope_end == [pytest.approx(1.0)]
+        assert coord.allocator.active_pool_stack == ()
+        assert probe.memory_fractions_set[-1] == pytest.approx(0.50)
+
+        # `transient_scope()` also lifts memory fraction consistently under strict quota!
+        stacks_during_scope_end.clear()
+        fracs_during_scope_end.clear()
+        with vmm.transient_scope():
+            assert probe.memory_fractions_set[-1] == pytest.approx(1.0)
+            vmm.allocate_transient_mib(8)
+        assert stacks_during_scope_end == [("tripool_arena2",)]
+        assert fracs_during_scope_end == [pytest.approx(1.0)]
+        assert probe.memory_fractions_set[-1] == pytest.approx(0.50)
+    finally:
+        vmm.shutdown()
+
+
+def test_bug_a11_4_b2_vae_decode_scope_does_not_block_oom_mirror_materialization() -> None:
+    """Bug A11.4 regression: when `b2_native_40gb_scope` enters with `mirror is None` and
+    `avail_b2 >= arena2_need_b`, `_force_scoped_vae_once` must stay False so a subsequent
+    Arena-2 OOM in `handle_vae_decode_oom` can still materialize the lazy host mirror."""
+    from morphserve.vmm import BudgetPlanSpec, FakeGpuDeviceProbe, HbmBudgetCoordinator, VaeScopePolicy
+
+    probe = FakeGpuDeviceProbe(total_mib=40_442.0, free_mib=6_000.0, allocated_mib=18_000.0, reserved_mib=18_500.0)
+    coord = HbmBudgetCoordinator(
+        probe=probe,
+        plan_spec=BudgetPlanSpec(use_scoped_vae=True, allow_vmm_overflow=True, use_idle_kv_swap=True),
+        vae_scope_policy=VaeScopePolicy(),
+    )
+    materialized = {"n": 0}
+
+    class _LazyPager:
+        num_layers = 28
+        layer_stride_bytes = 448 * MIB
+        total_mirror_bytes = 12_544 * MIB
+        mirror: Any = None
+
+        def materialize_host_mirror_from_vmm(self) -> Any:
+            materialized["n"] += 1
+            self.mirror = object()
+            return self.mirror
+
+    class _HeadroomVmm:
+        allow_overflow = True
+        max_pool_bytes = 24_000 * MIB
+
+        def quick_pool_bytes(self) -> tuple[int, int, int]:
+            return 14_000 * MIB, 6_000 * MIB, 6_000 * MIB
+
+        def stats_dict(self) -> dict[str, int]:
+            return {
+                "pool_total_bytes": 14_000 * MIB,
+                "pool_free_bytes": 6_000 * MIB,
+                "expert_unpinned_bytes": 12_544 * MIB if pager.mirror is not None else 0,
+            }
+
+        def flush_kv_swaps(self) -> None:
+            pass
+
+    pager = _LazyPager()
+    coord.attach_runtime_handles(vmm=_HeadroomVmm(), pager=pager, quota_constrained=False, memory_plan={"quota_constrained": False})
+
+    # avail_b2 = 6000 + min(10000, 6000) = 12000 MiB >= 9216 MiB -> mirror NOT materialized eagerly!
+    with coord.vae_decode_scope("s0", height=1024, width=1024, vae_batch_size=2):
+        assert pager.mirror is None
+        assert materialized["n"] == 0
+        assert coord.force_scoped_vae_once is False
+        # Subsequent Arena-2 OOM MUST enter mirror materialization fallback!
+        assert coord.handle_vae_decode_oom("s0", RuntimeError("CUDA out of memory"), vae_batch_size=2) is True
+        assert materialized["n"] == 1
+        assert pager.mirror is not None
+        assert coord.force_scoped_vae_once is True
+    assert coord.force_scoped_vae_once is False
+
+
+def test_perf_b3_quick_pool_bytes_avoids_stats_dict_and_probe_protocol() -> None:
+    """Perf B3 & GpuDeviceProbe protocol: `available_kv_bytes` and `vmm_physical_pool_mib`
+    prefer `quick_pool_bytes()` / skip `stats_dict()` when `allow_vmm_overflow=False`."""
+    from morphserve.vmm import BudgetPlanSpec, FakeGpuDeviceProbe, GpuDeviceProbe, HbmBudgetCoordinator
+
+    probe = FakeGpuDeviceProbe(total_mib=40_442.0, free_mib=10_000.0, allocated_mib=12_000.0, reserved_mib=12_512.0)
+    assert isinstance(probe, GpuDeviceProbe)
+    assert probe.unused_reserved_bytes() == 512 * MIB
+
+    stats_calls = {"n": 0}
+    quick_calls = {"n": 0}
+
+    class _FastVmm:
+        allow_overflow = False
+
+        def kv_free_bytes(self, for_dit: bool = False, extra_driver_free_bytes: int = 0) -> int:
+            return 2048 * MIB
+
+        def quick_pool_bytes(self) -> tuple[int, int, int]:
+            quick_calls["n"] += 1
+            return 14_464 * MIB, 2048 * MIB, 2048 * MIB
+
+        def stats_dict(self) -> dict[str, int]:
+            stats_calls["n"] += 1
+            return {"pool_total_bytes": 14_464 * MIB, "pool_free_bytes": 2048 * MIB, "kv_free_bytes": 2048 * MIB}
+
+    coord = HbmBudgetCoordinator(
+        probe=probe,
+        plan_spec=BudgetPlanSpec(allow_vmm_overflow=False),
+    )
+    coord.attach_runtime_handles(vmm=_FastVmm(), quota_constrained=True)
+    assert coord.available_kv_bytes(for_dit=False) == 2048 * MIB
+    assert coord.vmm_physical_pool_mib() == pytest.approx(14_464.0)
+    assert stats_calls["n"] == 0
+    assert quick_calls["n"] == 1
+
 

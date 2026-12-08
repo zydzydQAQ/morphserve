@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import time
 from typing import Any, Callable, Literal, Protocol, runtime_checkable
 
-from morphserve.vmm import ExpertPartitionSpec, LayerPackPlan, ParamSlice
+from morphserve._core import bagel_quota_cuda_reserve_mib, internvlu_quota_cuda_reserve_mib
+from morphserve.vmm import BudgetPlanSpec, ExpertPartitionSpec, LayerPackPlan, ParamSlice
 
 from .base import NeedsMainThreadRecomputeError, SyntheticOutOfMemoryError
 from .device_probe import GpuDeviceProbe
@@ -157,6 +159,31 @@ class ModelBackendAdapter(Protocol):
     def context_logical_bytes(self, ctx_id: str) -> int: ...
 
     def context_is_swapped(self, ctx_id: str) -> bool: ...
+
+    def clear_all_speculative_loopback_caches(self, exclude_ctx_ids: Iterable[str] = ()) -> int: ...
+
+    def context_reclaimable_vmm_bytes(self, ctx_id: str, *, auto_swap: bool) -> int: ...
+
+    def estimate_preempt_ar_demand_bytes(self, cmd: dict[str, Any]) -> int: ...
+
+    def estimate_preempt_ar_pt_headroom_bytes(self, cmd: dict[str, Any]) -> int: ...
+
+    def build_budget_plan_spec(self, policy: Any) -> Any: ...
+
+    def speculative_prewarm_loopback(
+        self,
+        ctx_id: str,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def on_context_pin_acquired(self, ctx_id: str) -> None: ...
+
+    def on_context_pin_released(self, ctx_id: str) -> None: ...
+
+    def on_direct_swap_pin_acquired(self, ctx_id: str) -> None: ...
+
+    def on_direct_swap_pin_released(self, ctx_id: str) -> None: ...
 
     def extra_stats(self) -> dict[str, Any]: ...
 
@@ -614,7 +641,7 @@ class SyntheticModelAdapter:
         if slot is None:
             return 0
         payload: _SyntheticSessionPayload = slot.payload
-        freed_host_b = int(payload.swapped_bytes) if slot.is_swapped else 0
+        freed_host_b = int(payload.swapped_bytes) if (slot.is_swapped and payload.used_host_bundle) else 0
         vmm = self._hooks.vmm if self._hooks is not None else None
         if vmm is not None and payload.kv_region_id is not None:
             if stream_ptr is not None:
@@ -644,6 +671,70 @@ class SyntheticModelAdapter:
     def context_is_dropped_for_recompute(self, ctx_id: str) -> bool:
         slot = self._slots.get(ctx_id)
         return bool(slot.is_dropped_for_recompute) if slot is not None else False
+
+    def clear_all_speculative_loopback_caches(self, exclude_ctx_ids: Iterable[str] = ()) -> int:
+        del exclude_ctx_ids
+        return 0
+
+    def context_reclaimable_vmm_bytes(self, ctx_id: str, *, auto_swap: bool) -> int:
+        del auto_swap
+        if not self._manifest.supports_vmm_kv_cache:
+            return 0
+        slot = self._slots.get(ctx_id)
+        if slot is None or slot.is_swapped or slot.is_dropped_for_recompute:
+            return 0
+        return max(0, int(slot.logical_bytes))
+
+    def estimate_preempt_ar_demand_bytes(self, cmd: dict[str, Any]) -> int:
+        del cmd
+        return 112 * MIB if self._manifest.quota_reserve_kind == "bagel" else 0
+
+    def estimate_preempt_ar_pt_headroom_bytes(self, cmd: dict[str, Any]) -> int:
+        del cmd
+        return 384 * MIB if self._manifest.quota_reserve_kind == "bagel" else 0
+
+    def build_budget_plan_spec(self, policy: Any) -> BudgetPlanSpec:
+        kind = self._manifest.quota_reserve_kind
+        if kind == "bagel":
+            return BudgetPlanSpec.from_policy(
+                policy,
+                cuda_reserve_fn=bagel_quota_cuda_reserve_mib,
+                default_ar_demand_bytes=112 * MIB,
+                default_ar_pt_headroom_bytes=384 * MIB,
+            )
+        if kind == "internvl_u":
+            from .internvl_u_adapter import compute_internvlu_memory_plan
+
+            use_precomputed = bool(getattr(policy, "use_tripool_vmm", False)) and not bool(
+                getattr(policy, "kv_vmm_only", False)
+            )
+            return BudgetPlanSpec.from_policy(
+                policy,
+                cuda_reserve_fn=internvlu_quota_cuda_reserve_mib,
+                precomputed_plan_fn=(compute_internvlu_memory_plan if use_precomputed else None),
+            )
+        return BudgetPlanSpec.from_policy(policy)
+
+    def speculative_prewarm_loopback(
+        self,
+        ctx_id: str,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        del ctx_id, abort_check
+        return {"status": "unsupported"}
+
+    def on_context_pin_acquired(self, ctx_id: str) -> None:
+        del ctx_id
+
+    def on_context_pin_released(self, ctx_id: str) -> None:
+        del ctx_id
+
+    def on_direct_swap_pin_acquired(self, ctx_id: str) -> None:
+        del ctx_id
+
+    def on_direct_swap_pin_released(self, ctx_id: str) -> None:
+        del ctx_id
 
     def extra_stats(self) -> dict[str, Any]:
         return {

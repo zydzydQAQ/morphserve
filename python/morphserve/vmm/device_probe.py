@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Protocol, runtime_checkable
 
 MIB = 1024**2
@@ -20,11 +21,15 @@ class GpuDeviceProbe(Protocol):
     @property
     def device_index(self) -> int: ...
 
+    def set_device(self) -> None: ...
+
     def mem_get_info(self) -> tuple[int, int]: ...
 
     def memory_allocated(self) -> int: ...
 
     def memory_reserved(self) -> int: ...
+
+    def unused_reserved_bytes(self) -> int: ...
 
     def max_memory_reserved(self) -> int: ...
 
@@ -153,6 +158,11 @@ class CudaGpuDeviceProbe:
             return 0
         return int(t.cuda.memory_reserved(self._device))
 
+    def unused_reserved_bytes(self) -> int:
+        if not self.is_cuda:
+            return 0
+        return max(0, self.memory_reserved() - self.memory_allocated())
+
     def max_memory_reserved(self) -> int:
         if not self.is_cuda:
             return 0
@@ -222,6 +232,7 @@ class FakeGpuDeviceProbe:
         stream_ptr: int = 0,
         empty_cache_releases_unused: bool = True,
     ) -> None:
+        self._lock = threading.RLock()
         self._is_cuda = bool(is_cuda)
         self._device_index = int(device_index)
         if device is None:
@@ -249,19 +260,23 @@ class FakeGpuDeviceProbe:
 
     @property
     def is_cuda(self) -> bool:
-        return self._is_cuda
+        with self._lock:
+            return self._is_cuda
 
     @is_cuda.setter
     def is_cuda(self, value: bool) -> None:
-        self._is_cuda = bool(value)
+        with self._lock:
+            self._is_cuda = bool(value)
 
     @property
     def device(self) -> Any:
-        return self._device
+        with self._lock:
+            return self._device
 
     @property
     def device_index(self) -> int:
-        return self._device_index
+        with self._lock:
+            return self._device_index
 
     def set_memory_state(
         self,
@@ -272,61 +287,78 @@ class FakeGpuDeviceProbe:
         reserved_mib: float | None = None,
         max_reserved_mib: float | None = None,
     ) -> None:
-        if total_mib is not None:
-            self._total_bytes = max(0, int(round(float(total_mib) * MIB)))
-        if free_mib is not None:
-            self._free_bytes = max(0, int(round(float(free_mib) * MIB)))
-        if allocated_mib is not None:
-            self._allocated_bytes = max(0, int(round(float(allocated_mib) * MIB)))
-        if reserved_mib is not None:
-            self._reserved_bytes = max(0, int(round(float(reserved_mib) * MIB)))
-        if max_reserved_mib is not None:
-            self._max_reserved_bytes = max(0, int(round(float(max_reserved_mib) * MIB)))
-        else:
-            self._max_reserved_bytes = max(self._max_reserved_bytes, self._reserved_bytes)
+        with self._lock:
+            if total_mib is not None:
+                self._total_bytes = max(0, int(round(float(total_mib) * MIB)))
+            if free_mib is not None:
+                self._free_bytes = max(0, int(round(float(free_mib) * MIB)))
+            if allocated_mib is not None:
+                self._allocated_bytes = max(0, int(round(float(allocated_mib) * MIB)))
+            if reserved_mib is not None:
+                self._reserved_bytes = max(0, int(round(float(reserved_mib) * MIB)))
+            if max_reserved_mib is not None:
+                self._max_reserved_bytes = max(0, int(round(float(max_reserved_mib) * MIB)))
+            else:
+                self._max_reserved_bytes = max(self._max_reserved_bytes, self._reserved_bytes)
 
     def set_device(self) -> None:
         return None
 
     def mem_get_info(self) -> tuple[int, int]:
-        if not self._is_cuda:
-            return 0, 0
-        return self._free_bytes, self._total_bytes
+        with self._lock:
+            if not self._is_cuda:
+                return 0, 0
+            return self._free_bytes, self._total_bytes
 
     def memory_allocated(self) -> int:
-        return self._allocated_bytes if self._is_cuda else 0
+        with self._lock:
+            return self._allocated_bytes if self._is_cuda else 0
 
     def memory_reserved(self) -> int:
-        return self._reserved_bytes if self._is_cuda else 0
+        with self._lock:
+            return self._reserved_bytes if self._is_cuda else 0
+
+    def unused_reserved_bytes(self) -> int:
+        with self._lock:
+            if not self._is_cuda:
+                return 0
+            return max(0, self._reserved_bytes - self._allocated_bytes)
 
     def max_memory_reserved(self) -> int:
-        if not self._is_cuda:
-            return 0
-        return max(self._max_reserved_bytes, self._reserved_bytes)
+        with self._lock:
+            if not self._is_cuda:
+                return 0
+            return max(self._max_reserved_bytes, self._reserved_bytes)
 
     def set_memory_fraction(self, fraction: float) -> None:
-        self.memory_fractions_set.append(float(fraction))
+        with self._lock:
+            self.memory_fractions_set.append(float(fraction))
 
     def empty_cache(self) -> None:
-        self.empty_cache_calls += 1
-        if self._is_cuda and self._empty_cache_releases_unused:
-            unused = max(0, self._reserved_bytes - self._allocated_bytes)
-            if unused > 0:
-                self._reserved_bytes = self._allocated_bytes
-                self._free_bytes = min(self._total_bytes, self._free_bytes + unused)
+        with self._lock:
+            self.empty_cache_calls += 1
+            if self._is_cuda and self._empty_cache_releases_unused:
+                unused = max(0, self._reserved_bytes - self._allocated_bytes)
+                if unused > 0:
+                    self._reserved_bytes = self._allocated_bytes
+                    self._free_bytes = min(self._total_bytes, self._free_bytes + unused)
 
     def reset_peak_memory_stats(self) -> None:
-        self.peak_resets += 1
-        self._max_reserved_bytes = self._reserved_bytes
+        with self._lock:
+            self.peak_resets += 1
+            self._max_reserved_bytes = self._reserved_bytes
 
     def synchronize_device(self) -> None:
-        self.sync_calls += 1
+        with self._lock:
+            self.sync_calls += 1
 
     def synchronize_current_stream(self) -> None:
-        self.sync_calls += 1
+        with self._lock:
+            self.sync_calls += 1
 
     def current_stream_ptr(self) -> int:
-        return self._stream_ptr if self._is_cuda else 0
+        with self._lock:
+            return self._stream_ptr if self._is_cuda else 0
 
 
 __all__ = [

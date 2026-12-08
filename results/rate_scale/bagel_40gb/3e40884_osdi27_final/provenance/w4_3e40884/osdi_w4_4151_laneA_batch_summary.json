@@ -1,0 +1,27 @@
+{
+  "schema": "morphserve.osdi27.slim_wave_summary.v1",
+  "batch": "osdi_w4_4151_laneA",
+  "started_utc": "2026-12-07T19:18:58Z",
+  "num_gpus": 8,
+  "completed_cells": [
+    "rate40/q0p25/morphserve",
+    "rate40/q0p25/prism_tetriserve_whole_turn",
+    "rate40/q0p80/morphserve",
+    "rate40/q0p80/prism_tetriserve_whole_turn",
+    "rate40/q0p80/prism_tetriserve_wt_queue",
+    "slo_scale_q040/kar2p5_kdit3p5/morphserve",
+    "slo_scale_q040/kar2p5_kdit3p5/prism_tetriserve_whole_turn",
+    "slo_scale_q040/kar3p0_kdit4p0/morphserve",
+    "slo_scale_q040/kar3p0_kdit4p0/prism_tetriserve_whole_turn",
+    "bursty_cv_q025/cv6p0/morphserve",
+    "bursty_cv_q025/cv6p0/prism_tetriserve_whole_turn",
+    "bursty_cv_q025/cv6p0/prism_tetriserve_wt_queue",
+    "rate40_seeds/s2027/q0p40/morphserve",
+    "rate40_seeds/s2027/q0p40/prism_tetriserve_whole_turn",
+    "rate40_seeds/s2028/q0p40/morphserve",
+    "rate40_seeds/s2028/q0p40/prism_tetriserve_whole_turn"
+  ],
+  "finished_utc": "2026-12-07T22:15:52Z",
+  "elapsed_seconds": 10614.38,
+  "status": "ok"
+}

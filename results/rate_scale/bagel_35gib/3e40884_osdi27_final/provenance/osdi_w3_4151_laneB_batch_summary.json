@@ -1,0 +1,28 @@
+{
+  "schema": "morphserve.osdi27.slim_wave_summary.v1",
+  "batch": "osdi_w3_4151_laneB",
+  "started_utc": "2026-12-07T18:25:31Z",
+  "num_gpus": 8,
+  "completed_cells": [
+    "rate35/q0p20/morphserve",
+    "rate35/q0p20/prism_tetriserve_whole_turn",
+    "rate35/q0p40/morphserve",
+    "rate35/q0p40/prism_tetriserve_whole_turn",
+    "rate35/q0p80/morphserve",
+    "rate35/q0p80/prism_tetriserve_whole_turn",
+    "rate35/q0p80/monolithic_kv_swap",
+    "rate35/q0p80/static_nccl_fission_kvswap",
+    "rate35/q1p10/morphserve",
+    "rate35/q1p10/prism_tetriserve_whole_turn",
+    "abl35_q080/uniform_2mib",
+    "abl35_q080/no_m1_tripool_vmm",
+    "abl35_q080/no_m1_scoped_vae",
+    "b2_vae_40gb/q0p40/morphserve",
+    "b2_vae_40gb/q0p40/prism_tetriserve_whole_turn",
+    "b2_vae_40gb/q0p40/monolithic_kv_swap",
+    "b2_vae_40gb/q0p40/no_m1_tripool_vmm"
+  ],
+  "finished_utc": "2026-12-07T22:02:54Z",
+  "elapsed_seconds": 13043.0,
+  "status": "ok"
+}

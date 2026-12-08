@@ -1,0 +1,81 @@
+{
+  "cadence_ms": 100,
+  "gpus": {
+    "GPU-01223588-2c22-bd16-60ba-2cb9a47e0951": {
+      "first_timestamp": "2026/12/07 18:04:35.477",
+      "last_timestamp": "2026/12/07 19:15:58.448",
+      "memory_free_min_mib": 110.0,
+      "memory_total_mib": 40960.0,
+      "memory_used_max_mib": 40333.0,
+      "samples": 42609,
+      "utilization_mean_pct": 40.31737426365277
+    },
+    "GPU-35d3f0d9-9f4d-f0dd-7857-fd40af31af44": {
+      "first_timestamp": "2026/12/07 18:04:35.475",
+      "last_timestamp": "2026/12/07 19:15:58.445",
+      "memory_free_min_mib": 128.0,
+      "memory_total_mib": 40960.0,
+      "memory_used_max_mib": 40315.0,
+      "samples": 42609,
+      "utilization_mean_pct": 41.399094088103475
+    },
+    "GPU-56f9344d-f279-ae6b-d287-b9024e4eb7fe": {
+      "first_timestamp": "2026/12/07 18:04:35.476",
+      "last_timestamp": "2026/12/07 19:15:58.447",
+      "memory_free_min_mib": 180.0,
+      "memory_total_mib": 40960.0,
+      "memory_used_max_mib": 40263.0,
+      "samples": 42609,
+      "utilization_mean_pct": 51.28386021732472
+    },
+    "GPU-5a956ef1-5f15-8a3b-7055-02da1d96da75": {
+      "first_timestamp": "2026/12/07 18:04:35.477",
+      "last_timestamp": "2026/12/07 19:15:58.448",
+      "memory_free_min_mib": 22.0,
+      "memory_total_mib": 40960.0,
+      "memory_used_max_mib": 40421.0,
+      "samples": 42609,
+      "utilization_mean_pct": 40.357412753174
+    },
+    "GPU-601e4969-39bd-d7bc-af70-7e99a34cd529": {
+      "first_timestamp": "2026/12/07 18:04:35.479",
+      "last_timestamp": "2026/12/07 19:15:58.448",
+      "memory_free_min_mib": 396.0,
+      "memory_total_mib": 40960.0,
+      "memory_used_max_mib": 40047.0,
+      "samples": 42609,
+      "utilization_mean_pct": 37.50932901499703
+    },
+    "GPU-7bb0920b-6181-9486-380c-042e9fe68433": {
+      "first_timestamp": "2026/12/07 18:04:35.476",
+      "last_timestamp": "2026/12/07 19:15:58.447",
+      "memory_free_min_mib": 530.0,
+      "memory_total_mib": 40960.0,
+      "memory_used_max_mib": 39913.0,
+      "samples": 42609,
+      "utilization_mean_pct": 42.31659977938895
+    },
+    "GPU-837bc934-205d-1796-b72f-0141a8855565": {
+      "first_timestamp": "2026/12/07 18:04:35.478",
+      "last_timestamp": "2026/12/07 19:15:58.448",
+      "memory_free_min_mib": 184.0,
+      "memory_total_mib": 40960.0,
+      "memory_used_max_mib": 40259.0,
+      "samples": 42609,
+      "utilization_mean_pct": 31.734281489825825
+    },
+    "GPU-d3c1776a-33b0-8800-0ed7-431fc605ba83": {
+      "first_timestamp": "2026/12/07 18:04:35.478",
+      "last_timestamp": "2026/12/07 19:15:58.448",
+      "memory_free_min_mib": 110.0,
+      "memory_total_mib": 40960.0,
+      "memory_used_max_mib": 40333.0,
+      "samples": 42609,
+      "utilization_mean_pct": 44.1802905489452
+    }
+  },
+  "invalid_samples": 0,
+  "schema": "kairos.memory-summary.v1",
+  "scope": "sampled NVML extrema; not allocator peaks",
+  "status": "completed"
+}

@@ -39,15 +39,21 @@ class OperatorSloProfile:
         return round(float(k) * base, 2)
 
     def ar_ttft_slo_ms(
-        self, *, has_image: bool = False, image_res: int = 512, k: float = 2.0, model_family: str = "bagel"
+        self,
+        *,
+        has_image: bool = False,
+        num_images: int = 0,
+        image_res: int = 512,
+        k: float = 2.0,
+        model_family: str = "bagel",
     ) -> float:
-        if not has_image:
+        if (not has_image) and int(num_images) <= 0:
             base = self.ar_ttft_text_ms
         else:
             res_scale = 2.0 if int(image_res) >= 1024 else 1.0
             fam_scale = 0.70 if model_family == "internvl_u" else 1.0
             per_img = max(0.0, self.ar_ttft_img_512_ms - self.ar_ttft_text_ms)
-            base = self.ar_ttft_text_ms + per_img * res_scale * fam_scale
+            base = self.ar_ttft_text_ms + float(max(1, int(num_images))) * per_img * res_scale * fam_scale
         return round(float(k) * base, 2)
 
     def dit_turn_slo_ms(
@@ -94,12 +100,19 @@ def evaluate_session_slos(
     tpot_slo = prof.ar_tpot_slo_ms(k=ar_k, model_family=model_family)
     ar_ok = True
     dit_ok = True
+    prev_dit_height = 512
     for tm in session.turns:
         if tm.status != "ok":
             return SessionSloVerdict(False, False, False)
         if tm.ar_ttft_ms is not None:
+            eff_n_imgs = int(tm.num_images) if int(tm.num_images) > 0 else (1 if tm.has_image else 0)
+            eff_res = int(tm.image_res or 0) or prev_dit_height or 512
             ttft_slo = prof.ar_ttft_slo_ms(
-                has_image=tm.has_image, image_res=tm.image_res or 512, k=ar_k, model_family=model_family
+                has_image=tm.has_image,
+                num_images=eff_n_imgs,
+                image_res=eff_res,
+                k=ar_k,
+                model_family=model_family,
             )
             if tm.ar_ttft_ms > ttft_slo:
                 ar_ok = False
@@ -113,11 +126,13 @@ def evaluate_session_slos(
             if val > tpot_slo:
                 ar_ok = False
         if tm.dit_ms is not None:
+            eff_h = tm.height or 512
             d_slo = prof.dit_turn_slo_ms(
-                height=tm.height or 512, steps=tm.dit_steps or 20, k=dit_k, model_family=model_family
+                height=eff_h, steps=tm.dit_steps or 20, k=dit_k, model_family=model_family
             )
             if tm.dit_ms > d_slo:
                 dit_ok = False
+            prev_dit_height = eff_h
     return SessionSloVerdict(ar_ok, dit_ok, ar_ok and dit_ok)
 
 

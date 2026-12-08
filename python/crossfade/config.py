@@ -153,7 +153,7 @@ class PreemptConfig:
 
     mode: str = "layer_chunk"  # "layer_chunk" | "step_preemptive" | "non_preemptive"
     tpot_slo_ms: float = 101.40
-    guard_ms: float = 4.0
+    guard_ms: float = 12.0
     max_ar_batch_size: int = 8
 
     @property

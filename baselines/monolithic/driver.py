@@ -393,7 +393,8 @@ async def _run_monolithic_async(
                 if plan in ("ar_only", "cot_then_dit"):
                     t_q0 = time.perf_counter()
                     async with gpu_locks[gpu]:
-                        tm.queue_ms += max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                        ar_q_ms = max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                        tm.queue_ms += ar_q_ms
                         ar_res = await pool.rpc(
                             gpu,
                             {
@@ -412,7 +413,7 @@ async def _run_monolithic_async(
                         tm.status = res.status
                         res.turns.append(tm)
                         break
-                    tm.ar_ttft_ms = float(ar_res.get("ttft_ms", 0.0))
+                    tm.ar_ttft_ms = round(ar_q_ms + float(ar_res.get("ttft_ms", 0.0)), 2)
                     tm.ar_tpots_ms = [float(x) for x in (ar_res.get("tpots_ms") or ())]
                     tm.kv_bytes = int(ar_res.get("kv_bytes", 0))
                     tm.h2d_weight_ms += float(ar_res.get("h2d_weight_ms", 0.0))
@@ -423,7 +424,8 @@ async def _run_monolithic_async(
                     tm.image_res = max(turn.height, turn.width)
                     t_q0 = time.perf_counter()
                     async with gpu_locks[gpu]:
-                        tm.queue_ms += max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                        dit_q_ms = max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                        tm.queue_ms += dit_q_ms
                         dit_res = await pool.rpc(
                             gpu,
                             {
@@ -445,7 +447,7 @@ async def _run_monolithic_async(
                         tm.status = res.status
                         res.turns.append(tm)
                         break
-                    tm.dit_ms = float(dit_res.get("dit_ms", 0.0))
+                    tm.dit_ms = round(dit_q_ms + float(dit_res.get("dit_ms", 0.0)), 2)
                     tm.vae_ms = float(dit_res.get("vae_ms", 0.0))
                     tm.h2d_weight_ms += float(dit_res.get("h2d_weight_ms", 0.0))
                     tm.kv_bytes = int(dit_res.get("kv_bytes", tm.kv_bytes))

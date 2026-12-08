@@ -545,8 +545,10 @@ async def _run_static_fission_async(
                         cur_gpu if (cur_gpu is not None and cur_gpu in und_ranks)
                         else _pick_from_pool(und_ranks, und_rr, prefer_node_of=cur_gpu)
                     )
+                    ar_ship_ms = 0.0
                     if cur_gpu is not None and cur_gpu != target_und and has_state:
                         new_cid = f"{sess.session_id}_t{idx}_u{target_und}"
+                        t_sh0 = time.perf_counter()
                         ship = await _ship_state(cur_gpu, target_und, ctx_id, new_cid)
                         if ship.get("status") != "ok":
                             res.status = "oom" if ship.get("status") == "oom" else "error"
@@ -554,8 +556,9 @@ async def _run_static_fission_async(
                             tm.status = res.status
                             res.turns.append(tm)
                             break
+                        ar_ship_ms = max(float(ship.get("ship_ms", 0.0)), (time.perf_counter() - t_sh0) * 1000.0)
                         tm.shipped = True
-                        tm.kv_transfer_ms += float(ship.get("ship_ms", 0.0))
+                        tm.kv_transfer_ms += ar_ship_ms
                         res.path_a_ships += 1
                         if (cur_gpu // max(1, cfg.gpus_per_node)) != (target_und // max(1, cfg.gpus_per_node)):
                             res.cross_node_ships += 1
@@ -566,9 +569,11 @@ async def _run_static_fission_async(
 
                     pool_load[cur_gpu] += 1
                     t_q0 = time.perf_counter()
+                    ar_q_ms = 0.0
                     try:
                         async with gpu_locks[cur_gpu]:
-                            tm.queue_ms += max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                            ar_q_ms = max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                            tm.queue_ms += ar_q_ms
                             ar_res = await pool.rpc(
                                 cur_gpu,
                                 {
@@ -590,7 +595,7 @@ async def _run_static_fission_async(
                         tm.status = res.status
                         res.turns.append(tm)
                         break
-                    tm.ar_ttft_ms = float(ar_res.get("ttft_ms", 0.0))
+                    tm.ar_ttft_ms = round(ar_ship_ms + ar_q_ms + float(ar_res.get("ttft_ms", 0.0)), 2)
                     tm.ar_tpots_ms = [float(x) for x in (ar_res.get("tpots_ms") or ())]
                     tm.kv_bytes = int(ar_res.get("kv_bytes", 0))
                     has_state = True
@@ -604,8 +609,10 @@ async def _run_static_fission_async(
                         cur_gpu if (cur_gpu is not None and cur_gpu in gen_ranks)
                         else _pick_from_pool(gen_ranks, gen_rr, prefer_node_of=cur_gpu)
                     )
+                    dit_ship_ms = 0.0
                     if cur_gpu is not None and cur_gpu != target_gen and has_state:
                         new_cid = f"{sess.session_id}_t{idx}_g{target_gen}"
+                        t_sh0 = time.perf_counter()
                         ship = await _ship_state(cur_gpu, target_gen, ctx_id, new_cid)
                         if ship.get("status") != "ok":
                             res.status = "oom" if ship.get("status") == "oom" else "error"
@@ -613,8 +620,9 @@ async def _run_static_fission_async(
                             tm.status = res.status
                             res.turns.append(tm)
                             break
+                        dit_ship_ms = max(float(ship.get("ship_ms", 0.0)), (time.perf_counter() - t_sh0) * 1000.0)
                         tm.shipped = True
-                        tm.kv_transfer_ms += float(ship.get("ship_ms", 0.0))
+                        tm.kv_transfer_ms += dit_ship_ms
                         res.path_a_ships += 1
                         if (cur_gpu // max(1, cfg.gpus_per_node)) != (target_gen // max(1, cfg.gpus_per_node)):
                             res.cross_node_ships += 1
@@ -625,9 +633,11 @@ async def _run_static_fission_async(
 
                     pool_load[cur_gpu] += 1
                     t_q0 = time.perf_counter()
+                    dit_q_ms = 0.0
                     try:
                         async with gpu_locks[cur_gpu]:
-                            tm.queue_ms += max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                            dit_q_ms = max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                            tm.queue_ms += dit_q_ms
                             dit_res = await pool.rpc(
                                 cur_gpu,
                                 {
@@ -652,7 +662,7 @@ async def _run_static_fission_async(
                         tm.status = res.status
                         res.turns.append(tm)
                         break
-                    tm.dit_ms = float(dit_res.get("dit_ms", 0.0))
+                    tm.dit_ms = round(dit_ship_ms + dit_q_ms + float(dit_res.get("dit_ms", 0.0)), 2)
                     tm.vae_ms = float(dit_res.get("vae_ms", 0.0))
                     tm.kv_bytes = int(dit_res.get("kv_bytes", tm.kv_bytes))
                     has_state = not is_last

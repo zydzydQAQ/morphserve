@@ -1242,7 +1242,7 @@ class CrossfadeOrchestrator:
                         break
 
                     tm.queue_ms += q_ms
-                    tm.ar_ttft_ms = float(ar_res.get("ttft_ms", 0.0))
+                    tm.ar_ttft_ms = round(q_ms + float(ar_res.get("ttft_ms", 0.0)), 2)
                     tm.ar_tpots_ms = [float(x) for x in (ar_res.get("tpots_ms") or ())]
                     kv_bytes = int(ar_res.get("kv_bytes", kv_bytes))
                     bridge_bytes = int(ar_res.get("bridge_bytes", bridge_bytes))
@@ -1283,6 +1283,8 @@ class CrossfadeOrchestrator:
                     queue_reserved_gpu = dst_gpu
                     kv_reserved_gpu = dst_gpu
                     locked_gpu: int | None = None
+                    dit_q_ms = 0.0
+                    dit_ship_ms = 0.0
                     try:
                         if dec.path == "state_ship" and dst_gpu != cur_gpu:
                             new_ctx_id = f"{session.session_id}_t{idx}_g{dst_gpu}"
@@ -1291,6 +1293,7 @@ class CrossfadeOrchestrator:
                                 cur_gpu, ctx_id = dst_gpu, new_ctx_id
                             else:
                                 assert self._shipper is not None
+                                t_sh0 = time.perf_counter()
                                 if dec.ship_mode == "shm_static":
                                     ship_res = await self._shipper.ship_shm(
                                         cur_gpu, dst_gpu, ctx_id, new_ctx_id, release_src=True
@@ -1311,8 +1314,13 @@ class CrossfadeOrchestrator:
                                     tm.status = result.status
                                     result.turns.append(tm)
                                     break
+                                sh_wall_ms = max(
+                                    float(ship_res.get("kv_transfer_ms", 0.0)),
+                                    (time.perf_counter() - t_sh0) * 1000.0,
+                                )
                                 tm.shipped = True
-                                tm.kv_transfer_ms += float(ship_res.get("kv_transfer_ms", 0.0))
+                                tm.kv_transfer_ms += sh_wall_ms
+                                dit_ship_ms += sh_wall_ms
                                 result.path_a_ships += 1
                                 if dec.hop_tier == 3:
                                     result.cross_node_ships += 1
@@ -1347,7 +1355,9 @@ class CrossfadeOrchestrator:
                             steal_meta=steal_meta,
                         )
                         locked_gpu = exec_gpu
-                        tm.queue_ms += max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
+                        dq_ms = max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
+                        tm.queue_ms += dq_ms
+                        dit_q_ms += dq_ms
 
                         # If late-binding work-stealing redirected us to `exec_gpu`, update reservation & ship state.
                         if exec_gpu != cur_gpu:
@@ -1360,6 +1370,7 @@ class CrossfadeOrchestrator:
                                 # Transfer ownership of `exec_gpu` lock to `ship_nccl` BEFORE entry so
                                 # any exception before `yield` releases `exec_gpu` (never `cur_gpu`).
                                 locked_gpu = None
+                                t_ws0 = time.perf_counter()
                                 async with self._shipper.ship_nccl(
                                     cur_gpu,
                                     exec_gpu,
@@ -1375,12 +1386,21 @@ class CrossfadeOrchestrator:
                                         tm.status = result.status
                                         result.turns.append(tm)
                                         break
+                                    ws_wall_ms = max(
+                                        float(ship_res.get("kv_transfer_ms", 0.0)),
+                                        (time.perf_counter() - t_ws0) * 1000.0,
+                                    )
                                     tm.shipped = True
-                                    tm.kv_transfer_ms += float(ship_res.get("kv_transfer_ms", 0.0))
+                                    tm.kv_transfer_ms += ws_wall_ms
+                                    dit_ship_ms += ws_wall_ms
                                     result.path_a_ships += 1
                                     cur_gpu, ctx_id = exec_gpu, new_ctx_id
+                                t_dq1 = time.perf_counter()
                                 await self._gpu_locks[cur_gpu].acquire(est_exec_ms=est_dit_ms, op_priority=1)
                                 locked_gpu = cur_gpu
+                                dq_ms2 = max(0.0, (time.perf_counter() - t_dq1) * 1000.0)
+                                tm.queue_ms += dq_ms2
+                                dit_q_ms += dq_ms2
 
                         save_path = f"{save_dir}/{session.session_id}_t{idx}.png" if save_dir else ""
                         is_last_turn = idx == len(session.turns) - 1
@@ -1418,7 +1438,7 @@ class CrossfadeOrchestrator:
                             break
 
                         has_src_ctx = not is_last_turn
-                        tm.dit_ms = float(dit_res.get("dit_ms", 0.0))
+                        tm.dit_ms = round(dit_q_ms + dit_ship_ms + float(dit_res.get("dit_ms", 0.0)), 2)
                         tm.h2d_weight_ms = float(dit_res.get("h2d_weight_ms", 0.0))
                         tm.vae_ms = float(dit_res.get("vae_ms", 0.0))
                         tm.preempt_yield_ms = float(dit_res.get("preempt_yield_ms", 0.0))

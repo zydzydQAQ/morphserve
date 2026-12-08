@@ -595,28 +595,22 @@ class BagelBackend:
         start_inp = self.pipeline.bagel.prepare_start_tokens(
             sess.kv_lens, sess.ropes, self.pipeline.new_token_ids
         )
-        curr_tokens = [start_inp["packed_start_tokens"].to(dev)]
-        curr_tok_id = [int(start_inp["packed_start_tokens"].reshape(-1)[0].item())]
-        pos_ids = [start_inp["packed_query_position_ids"].to(dev)]
         end_id = self.pipeline.new_token_ids.get("eos_token_id")
         emitted_ids: list[int] = []
         assert self.interceptor is not None
 
+        handle: dict[str, Any] = {
+            "sess": sess,
+            "curr_token": start_inp["packed_start_tokens"].to(dev),
+            "curr_tok_id": int(start_inp["packed_start_tokens"].reshape(-1)[0].item()),
+            "pos_ids": start_inp["packed_query_position_ids"].to(dev),
+            "end_id": end_id,
+            "max_tokens": max(1, int(max_tokens)),
+            "emitted_ids": emitted_ids,
+        }
+
         def _real_step() -> tuple[int, bool]:
-            with torch.inference_mode(), torch.autocast(
-                device_type=dev_type, enabled=(dev_type != "cpu"), dtype=torch.bfloat16
-            ):
-                next_tok, updated = self.interceptor.forward_ar_step_batch(
-                    [curr_tokens[0]], [pos_ids[0]], [sess.cache]
-                )
-            sess.cache = updated[0]
-            nxt_id = int(next_tok.reshape(-1)[0].item())
-            emitted_ids.append(curr_tok_id[0])
-            curr_tokens[0] = next_tok.reshape(1)
-            curr_tok_id[0] = nxt_id
-            pos_ids[0] = pos_ids[0] + 1
-            done = len(emitted_ids) >= max(1, int(max_tokens)) or (end_id is not None and nxt_id == int(end_id))
-            return nxt_id, done
+            return self._step_ar_microbatch([handle])[0]
 
         def _real_rollback() -> None:
             sess.cache.truncate(prev_len)
@@ -635,7 +629,41 @@ class BagelBackend:
                 sess.replay_events.append({"kind": "text", "text": clean_txt})
             return {"text": clean_txt, "kv_bytes": max(4096, sess.cache.logical_bytes()), "bridge_bytes": 0}
 
-        return {"step_fn": _real_step, "rollback_fn": _real_rollback, "finalize_fn": _real_finalize}
+        return {
+            "step_fn": _real_step,
+            "rollback_fn": _real_rollback,
+            "finalize_fn": _real_finalize,
+            "batch_key": self.interceptor,
+            "batch_handle": handle,
+            "batch_step_fn": self._step_ar_microbatch,
+        }
+
+    def _step_ar_microbatch(self, handles: list[dict[str, Any]]) -> list[tuple[int, bool]]:
+        """Execute one coalesced `[B, D]` AR decode step across `B >= 1` BAGEL sessions."""
+        import torch
+
+        assert self.interceptor is not None
+        dev_type = getattr(self._device(), "type", "cpu")
+        toks = [h["curr_token"] for h in handles]
+        pos = [h["pos_ids"] for h in handles]
+        caches = [h["sess"].cache for h in handles]
+        with torch.inference_mode(), torch.autocast(
+            device_type=dev_type, enabled=(dev_type != "cpu"), dtype=torch.bfloat16
+        ):
+            next_toks, updated = self.interceptor.forward_ar_step_batch(toks, pos, caches)
+        flat_next = next_toks.reshape(-1)
+        out: list[tuple[int, bool]] = []
+        for idx, h in enumerate(handles):
+            h["sess"].cache = updated[idx]
+            nxt_id = int(flat_next[idx].item())
+            h["emitted_ids"].append(h["curr_tok_id"])
+            h["curr_token"] = flat_next[idx : idx + 1]
+            h["curr_tok_id"] = nxt_id
+            h["pos_ids"] = h["pos_ids"] + 1
+            end_id = h["end_id"]
+            done = len(h["emitted_ids"]) >= h["max_tokens"] or (end_id is not None and nxt_id == int(end_id))
+            out.append((nxt_id, done))
+        return out
 
     def run_ar(
         self,

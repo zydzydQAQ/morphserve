@@ -140,3 +140,30 @@ def test_exactness_and_cross_node_routing_check() -> None:
 
     chk = verify_cross_node_routing(world_size=16, gpus_per_node=8)
     assert chk["routing_pass"]
+
+
+def test_slo_profile_scales_multi_image_and_tracks_prev_dit_height() -> None:
+    prof = OperatorSloProfile()
+    assert prof.ar_ttft_slo_ms(has_image=True, num_images=2, image_res=512, k=2.0) > prof.ar_ttft_slo_ms(
+        has_image=True, num_images=1, image_res=512, k=2.0
+    )
+    sess = SessionResult(
+        session_id="hi_res_inspect",
+        quadrant="multiturn_edit",
+        status="ok",
+        e2e_ms=10000.0,
+        turns=[
+            TurnMetrics(turn_idx=0, modality_plan="dit_t2i", dit_ms=18000.0, height=1024, dit_steps=20),
+            TurnMetrics(
+                turn_idx=1,
+                modality_plan="ar_only",
+                has_image=True,
+                num_images=1,
+                image_res=0,  # inherits 1024 from previous DiT turn
+                ar_ttft_ms=4200.0,  # > 512px SLO (2800ms), <= 1024px SLO (5350ms)
+                ar_tpots_ms=[55.0, 56.0],
+            ),
+        ],
+    )
+    v = evaluate_session_slos(sess, profile=prof, ar_k=2.0, dit_k=3.0)
+    assert v.ar_slo_met and v.dit_slo_met and v.joint_slo_met

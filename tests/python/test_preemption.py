@@ -126,3 +126,57 @@ def test_dit_slo_budget_tracker_guard_and_resolution_buckets() -> None:
         assert len(task.generated_tokens) == 1
     finally:
         ctrl.close()
+
+
+def test_preemption_coalesces_prepared_microbatch_and_isolates_prefill_ema() -> None:
+    ctrl = PreemptionController(
+        PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4, guard_ms=12.0, max_ar_batch_size=4),
+        num_layers=28,
+        init_ar_step_ms=51.0,
+    )
+    try:
+        key = object()
+        batch_calls: list[int] = []
+
+        def _batch_step(handles: list[dict[str, int]]) -> list[tuple[int, bool]]:
+            batch_calls.append(len(handles))
+            out: list[tuple[int, bool]] = []
+            for h in handles:
+                h["n"] += 1
+                out.append((200 + h["n"], h["n"] >= 2))
+            return out
+
+        h1, h2 = {"n": 0}, {"n": 0}
+        t1 = ArDecodeTask(
+            req_id="b1", ctx_id="c1", max_tokens=2, tpot_slo_ms=101.4,
+            step_fn=lambda: _batch_step([h1])[0],
+            batch_key=key, batch_handle=h1, batch_step_fn=_batch_step,
+            prepared=True, arrival_s=time.perf_counter() - 0.1,
+        )
+        t2 = ArDecodeTask(
+            req_id="b2", ctx_id="c2", max_tokens=2, tpot_slo_ms=101.4,
+            step_fn=lambda: _batch_step([h2])[0],
+            batch_key=key, batch_handle=h2, batch_step_fn=_batch_step,
+            prepared=True, arrival_s=time.perf_counter() - 0.1,
+        )
+
+        def _slow_prepare() -> dict[str, object]:
+            time.sleep(0.06)
+            return {"step_fn": lambda: (999, True)}
+
+        t3 = ArDecodeTask(
+            req_id="p3", ctx_id="c3", max_tokens=1, tpot_slo_ms=101.4,
+            prepare_fn=_slow_prepare, arrival_s=time.perf_counter() - 0.1,
+        )
+        ctrl.submit_ar(t1)
+        ctrl.submit_ar(t2)
+        ctrl.submit_ar(t3)
+
+        n_serviced = ctrl.service_ar_slice(force_all=True)
+        assert n_serviced == 3
+        assert batch_calls == [2]
+        assert t3.finished
+        _, ema_ar = ctrl.get_emas()
+        assert ema_ar < 52.0
+    finally:
+        ctrl.close()

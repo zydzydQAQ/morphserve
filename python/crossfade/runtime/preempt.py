@@ -46,6 +46,10 @@ class ArDecodeTask:
     rollback_fn: Callable[[], None] | None = None
     prepare_fn: Callable[[], dict[str, Any]] | None = None
     finalize_fn: Callable[[list[int]], dict[str, Any]] | None = None
+    batch_key: Any = None
+    batch_handle: Any = None
+    batch_step_fn: Callable[[list[Any]], list[tuple[int, bool]]] | None = None
+    max_batch_width: int = 1
     arrival_s: float = field(default_factory=time.perf_counter)
     last_step_s: float = 0.0
     generated_tokens: list[int] = field(default_factory=list)
@@ -154,7 +158,7 @@ class PreemptionController:
         *,
         num_layers: int = 28,
         init_layer_ms: float = 10.5,
-        init_ar_step_ms: float = 40.0,
+        init_ar_step_ms: float = 51.0,
         headroom_ok_fn: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
@@ -353,50 +357,116 @@ class PreemptionController:
             return 0
         # Guard 2: bound AR microbatch width.
         due_tasks = [snapshot[i] for i in due_idxs[: self.config.max_ar_batch_size]]
+        prepared_due = [t for t in due_tasks if t.prepared or t.prepare_fn is None]
+        unprepared_due = [t for t in due_tasks if (not t.prepared and t.prepare_fn is not None)]
         steps_done = 0
+        decode_steps_done = 0
+        decode_dt_ms = 0.0
         completed: list[ArDecodeTask] = []
 
+        def _finish_or_fail(task: ArDecodeTask, tok_id: int, is_done: bool, ts: float, bw: int) -> None:
+            task.generated_tokens.append(int(tok_id))
+            task.token_timestamps_s.append(ts)
+            task.last_step_s = ts
+            task.max_batch_width = max(task.max_batch_width, int(bw))
+            if is_done or len(task.generated_tokens) >= task.max_tokens:
+                if task.finalize_fn is not None:
+                    task.final_result = dict(task.finalize_fn(task.generated_tokens))
+                task.final_result.setdefault("batch_width", task.max_batch_width)
+                task.finished = True
+                completed.append(task)
+
+        def _handle_task_exc(task: ArDecodeTask, exc: Exception) -> None:
+            # Guard 4: clean KV rollback on OOM so session can retry or fail cleanly.
+            if is_oom_exception(exc) and task.rollback_fn is not None:
+                try:
+                    task.rollback_fn()
+                except Exception:
+                    pass
+            task.error = f"{type(exc).__name__}: {exc}"
+            task.finished = True
+            completed.append(task)
+
         # Guard 3: strictly 1 decode step per task per yield slice (all GPU work runs on main thread).
+        # Phase 1: run coalesced decode microbatch for already-prepared tasks FIRST (never stalled by prefill).
         self._in_ar_yield = True
         try:
-            for task in due_tasks:
+            if prepared_due:
+                t_dec0 = time.perf_counter()
+                grouped: dict[int, list[ArDecodeTask]] = {}
+                singles: list[ArDecodeTask] = []
+                for task in prepared_due:
+                    if task.batch_key is not None and task.batch_step_fn is not None and task.batch_handle is not None:
+                        grouped.setdefault(id(task.batch_key), []).append(task)
+                    else:
+                        singles.append(task)
+                for grp in grouped.values():
+                    if len(grp) >= 2:
+                        step_fn = grp[0].batch_step_fn
+                        assert step_fn is not None
+                        try:
+                            results = step_fn([t.batch_handle for t in grp])
+                            ts = time.perf_counter()
+                            bw = len(grp)
+                            for task, (tok_id, is_done) in zip(grp, results):
+                                steps_done += 1
+                                decode_steps_done += 1
+                                try:
+                                    _finish_or_fail(task, tok_id, is_done, ts, bw)
+                                except Exception as exc:
+                                    _handle_task_exc(task, exc)
+                        except Exception as exc:
+                            for task in grp:
+                                _handle_task_exc(task, exc)
+                    else:
+                        singles.extend(grp)
+                for task in singles:
+                    try:
+                        assert task.step_fn is not None
+                        tok_id, is_done = task.step_fn()
+                        ts = time.perf_counter()
+                        steps_done += 1
+                        decode_steps_done += 1
+                        _finish_or_fail(task, tok_id, is_done, ts, 1)
+                    except Exception as exc:
+                        _handle_task_exc(task, exc)
+                decode_dt_ms = (time.perf_counter() - t_dec0) * 1000.0
+
+            # Phase 2: prepare at most 1 newly arrived task per yield slice (or all when draining idle ARs)
+            # so ViT/prefill bursts never stall active decode tasks or poison decode EMA.
+            has_live_prepared = any(not t.finished for t in prepared_due)
+            prep_limit = len(unprepared_due) if (force_all and not has_live_prepared) else min(1, len(unprepared_due))
+            for task in unprepared_due[:prep_limit]:
                 try:
-                    if not task.prepared and task.prepare_fn is not None:
-                        it = task.prepare_fn()
-                        task.step_fn = it["step_fn"]
-                        if task.rollback_fn is None:
-                            task.rollback_fn = it.get("rollback_fn")
-                        if task.finalize_fn is None:
-                            task.finalize_fn = it.get("finalize_fn")
-                        task.prepared = True
+                    assert task.prepare_fn is not None
+                    it = task.prepare_fn()
+                    task.step_fn = it["step_fn"]
+                    if task.rollback_fn is None:
+                        task.rollback_fn = it.get("rollback_fn")
+                    if task.finalize_fn is None:
+                        task.finalize_fn = it.get("finalize_fn")
+                    task.batch_key = it.get("batch_key")
+                    task.batch_handle = it.get("batch_handle")
+                    task.batch_step_fn = it.get("batch_step_fn")
+                    task.prepared = True
                     assert task.step_fn is not None
+                    t_s0 = time.perf_counter()
                     tok_id, is_done = task.step_fn()
                     ts = time.perf_counter()
-                    task.generated_tokens.append(int(tok_id))
-                    task.token_timestamps_s.append(ts)
-                    task.last_step_s = ts
                     steps_done += 1
-                    if is_done or len(task.generated_tokens) >= task.max_tokens:
-                        if task.finalize_fn is not None:
-                            task.final_result = dict(task.finalize_fn(task.generated_tokens))
-                        task.finished = True
-                        completed.append(task)
+                    if decode_steps_done == 0:
+                        decode_steps_done += 1
+                        decode_dt_ms += (ts - t_s0) * 1000.0
+                    _finish_or_fail(task, tok_id, is_done, ts, 1)
                 except Exception as exc:
-                    # Guard 4: clean KV rollback on OOM so session can retry or fail cleanly.
-                    if is_oom_exception(exc) and task.rollback_fn is not None:
-                        try:
-                            task.rollback_fn()
-                        except Exception:
-                            pass
-                    task.error = f"{type(exc).__name__}: {exc}"
-                    task.finished = True
-                    completed.append(task)
+                    _handle_task_exc(task, exc)
         finally:
             self._in_ar_yield = False
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if steps_done > 0:
-            self._lib.cf_edf_record_ar_batch(self._edf, float(dt_ms), steps_done)
+            if decode_steps_done > 0:
+                self._lib.cf_edf_record_ar_batch(self._edf, float(decode_dt_ms), decode_steps_done)
             self.yields_total += 1
             self.yield_time_ms_total += dt_ms
             self._session_ar_ms += dt_ms

@@ -551,7 +551,8 @@ async def _run_tetriserve_async(
                     pending_dit[req_id] = (grant_fut, home_gpu)
                     sched_event.set()
                     assigned_ranks = await grant_fut
-                    tm.queue_ms += max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                    dit_q_ms = max(0.0, (time.perf_counter() - t_q0) * 1000.0)
+                    tm.queue_ms += dit_q_ms
 
                     # Session's KV state resides on `home_gpu` if established, else adopts DynStepScheduler rank.
                     exec_gpu = home_gpu if home_gpu is not None else int(assigned_ranks[0])
@@ -588,7 +589,7 @@ async def _run_tetriserve_async(
                         tm.status = res.status
                         res.turns.append(tm)
                         break
-                    tm.dit_ms = float(dit_res.get("dit_ms", 0.0))
+                    tm.dit_ms = round(dit_q_ms + float(dit_res.get("dit_ms", 0.0)), 2)
                     tm.vae_ms = float(dit_res.get("vae_ms", 0.0))
                     tm.kv_bytes = int(dit_res.get("kv_bytes", tm.kv_bytes))
 

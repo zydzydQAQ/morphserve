@@ -24,15 +24,17 @@ from typing import Any
 
 _UNAVAILABLE_SENTINEL_S = 1_000_000.0
 
-# Empirical A100-40GB PCIe SP=1 baseline timings (updated by Wave 0 SP probe if SP>1 works).
+# Empirical Wave-0 A100-40GB PCIe SP=1 baseline timings (20-step BAGEL-7B-MoT verified on gpu06:
+# 512x512 Turn-0 4.9683s / Turn-1 6.9340s; 1024x1024 Turn-0 19.4241s / Turn-1 25.4692s;
+# Ulysses SP=2,4 are slower on 512x512 and on 1024x1024 multi-turn edit due to PCIe all-to-all).
 DEFAULT_A100_BAGEL_SCALING: tuple[dict[str, Any], ...] = (
-    # 512x512 (20 steps @ ~242 ms/step = 4.84s)
-    {"bs": 1, "height": 512, "width": 512, "ulysses_degree": 1, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.05, "avg_denoising_time": 4.84, "steps": 20},
+    # 512x512 (20 steps @ 248.4 ms/step = 4.9683s)
+    {"bs": 1, "height": 512, "width": 512, "ulysses_degree": 1, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.05, "avg_denoising_time": 4.9683, "steps": 20},
     {"bs": 1, "height": 512, "width": 512, "ulysses_degree": 2, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.05, "avg_denoising_time": _UNAVAILABLE_SENTINEL_S, "steps": 20},
     {"bs": 1, "height": 512, "width": 512, "ulysses_degree": 4, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.05, "avg_denoising_time": _UNAVAILABLE_SENTINEL_S, "steps": 20},
     {"bs": 1, "height": 512, "width": 512, "ulysses_degree": 8, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.05, "avg_denoising_time": _UNAVAILABLE_SENTINEL_S, "steps": 20},
-    # 1024x1024 (20 steps @ ~287 ms/step = 5.74s)
-    {"bs": 1, "height": 1024, "width": 1024, "ulysses_degree": 1, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.08, "avg_denoising_time": 5.74, "steps": 20},
+    # 1024x1024 (20 steps @ 971.2 ms/step = 19.4241s)
+    {"bs": 1, "height": 1024, "width": 1024, "ulysses_degree": 1, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.08, "avg_denoising_time": 19.4241, "steps": 20},
     {"bs": 1, "height": 1024, "width": 1024, "ulysses_degree": 2, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.08, "avg_denoising_time": _UNAVAILABLE_SENTINEL_S, "steps": 20},
     {"bs": 1, "height": 1024, "width": 1024, "ulysses_degree": 4, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.08, "avg_denoising_time": _UNAVAILABLE_SENTINEL_S, "steps": 20},
     {"bs": 1, "height": 1024, "width": 1024, "ulysses_degree": 8, "ring_degree": 1, "mlp_world_size": 1, "avg_text_encoding_time": 0.08, "avg_denoising_time": _UNAVAILABLE_SENTINEL_S, "steps": 20},

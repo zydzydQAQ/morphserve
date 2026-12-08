@@ -291,6 +291,7 @@ def build_baseline_report(
         "wall_seconds": round(max(1e-6, float(wall_s)), 3),
         "worker_stats": list(worker_stats),
         "work_steals_total": 0,
+        "sample_errors": [o.error for o in outcomes if o.error][:5],
         **(extra_meta or {}),
     }
     return aggregate_run_report(

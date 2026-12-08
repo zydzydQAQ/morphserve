@@ -101,10 +101,10 @@ def _run_crossfade_t0(model_dir: Path, out_dir: Path) -> dict[str, Any]:
     prof = OperatorSloProfile()
     ar_p50 = round(float(rep.ar_tpot_p50_ms), 2)
     # Approximate single-step DiT latency from 10-step 512x512 turn median (subtract ~240ms VAE).
-    dit_step_ms = round(max(0.0, float(rep.dit_turn_p50_ms) - 240.0) / 10.0, 2) if rep.dit_turn_p50_ms > 0 else 0.0
+    dit_step_ms = round(max(0.0, float(rep.dit_turn_p50_ms) - 65.0) / 10.0, 2) if rep.dit_turn_p50_ms > 0 else 0.0
     ar_drift_pct = round(100.0 * abs(ar_p50 - prof.ar_tpot_ms) / max(1.0, prof.ar_tpot_ms), 2) if ar_p50 > 0 else None
     dit_drift_pct = (
-        round(100.0 * abs(dit_step_ms - prof.dit_512_step_ms) / max(1.0, prof.dit_512_step_ms), 2)
+        round(100.0 * abs(dit_step_ms - prof.bagel_dit_512_step_ms) / max(1.0, prof.bagel_dit_512_step_ms), 2)
         if dit_step_ms > 0
         else None
     )
@@ -119,7 +119,7 @@ def _run_crossfade_t0(model_dir: Path, out_dir: Path) -> dict[str, Any]:
         "ar_drift_pct": ar_drift_pct,
         "dit_turn_p50_ms": rep.dit_turn_p50_ms,
         "dit_512_step_ms_est": dit_step_ms,
-        "table1_dit_512_step_ms": prof.dit_512_step_ms,
+        "table1_dit_512_step_ms": prof.bagel_dit_512_step_ms,
         "dit_drift_pct": dit_drift_pct,
         "joint_slo_pct": rep.joint_slo_attainment_pct,
         "peak_nvml_mib": rep.peak_nvml_used_mib,
@@ -186,6 +186,7 @@ def _run_baseline_target(target: str, model_dir: Path, out_dir: Path) -> dict[st
         "peak_reserved_mib": rep.peak_pytorch_reserved_mib,
         "ar_tpot_p50_ms": rep.ar_tpot_p50_ms,
         "dit_turn_p50_ms": rep.dit_turn_p50_ms,
+        "sample_errors": rep.meta.get("sample_errors", []),
         "meta_highlights": {
             k: rep.meta[k]
             for k in (

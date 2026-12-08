@@ -164,6 +164,13 @@ def test_prism_kvcached_simulated_2mib_balloon_and_eviction() -> None:
         assert used1 >= len(payload_1a) + len(payload_1b)
         assert pool.mapped_pages_current == 2  # ~2.4 MiB -> 2 x 2 MiB pages
 
+        # Verify deepcopy returns an independent plain NaiveCache without copying the VMM pool.
+        import copy
+
+        cloned = copy.deepcopy(c1)
+        assert cloned is not c1 and not hasattr(cloned, "pool")
+        assert cloned.key_cache[0] == payload_1a
+
         # Balloon out returns all 2 MiB pages to pool while preserving bytes in host backup.
         freed = c1.balloon_out()
         assert freed == 4 * 1024 * 1024

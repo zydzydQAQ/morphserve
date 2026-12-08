@@ -97,6 +97,7 @@ python3 -m pytest -v ${KAIROS_PYTEST_ARGS:-} "${BUILD}/tests/python"
 
 if [ -n "${KAIROS_EXTRA_CMD:-}" ]; then
   echo "== Run KAIROS_EXTRA_CMD =="
+  export BUILD RUN_DIR
   bash -euo pipefail -c "${KAIROS_EXTRA_CMD}"
 fi
 

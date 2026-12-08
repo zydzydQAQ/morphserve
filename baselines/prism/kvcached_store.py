@@ -77,6 +77,29 @@ class KvcachedNaiveCache:
     def merge(caches: Any) -> Any:
         return list(caches)
 
+    @property
+    def seq_lens(self) -> list[int]:
+        k0 = self.key_cache.get(0)
+        if k0 is not None and hasattr(k0, "shape") and len(k0.shape) >= 1:
+            return [int(k0.shape[0])]
+        return [0]
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> Any:
+        import copy
+        from ..common.vanilla_models import resolve_stock_naive_cache_cls
+
+        cls = resolve_stock_naive_cache_cls()
+        cloned = cls(self.num_layers)
+        memo[id(self)] = cloned
+        for lidx in range(self.num_layers):
+            k = self.key_cache.get(lidx)
+            v = self.value_cache.get(lidx)
+            cloned.key_cache[lidx] = k.clone() if hasattr(k, "clone") else copy.deepcopy(k, memo)
+            cloned.value_cache[lidx] = v.clone() if hasattr(v, "clone") else copy.deepcopy(v, memo)
+        if hasattr(cloned, "key_values_lens"):
+            cloned.key_values_lens = copy.deepcopy(self.key_values_lens, memo)
+        return cloned
+
     def commit_to_vmm(self) -> int:
         """Pack live per-layer K/V tensors into `kvcached` 2 MiB VMM pages and free PyTorch copies."""
         return self.pool.commit_cache(self.ctx_id, self)

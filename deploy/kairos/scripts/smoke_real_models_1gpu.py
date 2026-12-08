@@ -8,6 +8,7 @@ watchdog traces so VRAM is cleanly released between models and any stall reports
 from __future__ import annotations
 
 import argparse
+from dataclasses import asdict
 import faulthandler
 import json
 import os
@@ -152,7 +153,7 @@ def _smoke_bagel(model_dir: Path, out_dir: Path) -> dict[str, Any]:
             "status": "ok",
             "wall_s": round(time.perf_counter() - t0, 2),
             "peak_reserved_mib": backend.peak_reserved_mib(),
-            "vmm_stats": vmm.stats(),
+            "vmm_stats": asdict(vmm.stats()),
             "ar1": {"ttft_ms": ar1["ttft_ms"], "n_tpots": len(ar1["tpots_ms"]), "kv_bytes": ar1["kv_bytes"], "text": ar1["text"][:120]},
             "dit": {k: dit[k] for k in ("dit_ms", "h2d_weight_ms", "vae_ms", "cfg_merge_calls", "cfg_shared_attn_calls", "cfg_shared_prefix_len")},
             "image": img_info,
@@ -164,6 +165,11 @@ def _smoke_bagel(model_dir: Path, out_dir: Path) -> dict[str, Any]:
         backend.close()
         preempt.close()
         vmm.close()
+        try:
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.destroy_process_group()
+        except Exception:
+            pass
 
 
 def _smoke_internvlu(model_dir: Path, vendor_dir: Path, out_dir: Path) -> dict[str, Any]:
@@ -251,7 +257,7 @@ def _smoke_internvlu(model_dir: Path, vendor_dir: Path, out_dir: Path) -> dict[s
             "status": "ok",
             "wall_s": round(time.perf_counter() - t0, 2),
             "peak_reserved_mib": backend.peak_reserved_mib(),
-            "vmm_stats": vmm.stats(),
+            "vmm_stats": asdict(vmm.stats()),
             "ar": {"ttft_ms": ar["ttft_ms"], "n_tpots": len(ar["tpots_ms"]), "bridge_bytes": ar["bridge_bytes"], "text": ar["text"][:120]},
             "dit": {k: dit[k] for k in ("dit_ms", "h2d_weight_ms", "vae_ms")},
             "vae_scope_calls": int(budget.vae_scope_calls),
@@ -261,6 +267,11 @@ def _smoke_internvlu(model_dir: Path, vendor_dir: Path, out_dir: Path) -> dict[s
         backend.close()
         preempt.close()
         vmm.close()
+        try:
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                torch.distributed.destroy_process_group()
+        except Exception:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:

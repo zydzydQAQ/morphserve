@@ -1,0 +1,100 @@
+"""Interface tests for `PreemptionController` backed by C++17 `EdfScheduler`."""
+
+from __future__ import annotations
+
+import time
+import pytest
+
+from crossfade.config import PreemptConfig
+from crossfade.runtime.preempt import ArDecodeTask, PreemptionController
+
+
+def test_preemption_controller_yields_services_ar_and_updates_emas() -> None:
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0, guard_ms=4.0, max_ar_batch_size=4), num_layers=28)
+    try:
+        steps = [0]
+
+        def _step() -> tuple[int, bool]:
+            steps[0] += 1
+            return 100 + steps[0], steps[0] >= 3
+
+        task = ArDecodeTask(
+            req_id="r0", ctx_id="c0", max_tokens=3, tpot_slo_ms=50.0, step_fn=_step, arrival_s=time.perf_counter() - 0.1
+        )
+        ctrl.submit_ar(task)
+        assert ctrl.pending_ar_count() == 1
+
+        # Simulate layer execution triggering yields until AR task finishes.
+        for li in range(28):
+            ctrl.maybe_yield(li, step_boundary=False)
+            if task.finished:
+                break
+        if not task.finished:
+            ctrl.drain_all_ar()
+
+        assert task.finished
+        assert task.generated_tokens == [101, 102, 103]
+        assert ctrl.ar_steps_executed == 3
+        assert ctrl.yields_total >= 1
+        ema_l, ema_ar = ctrl.get_emas()
+        assert ema_l > 0.0 and ema_ar > 0.0
+    finally:
+        ctrl.close()
+
+
+def test_preemption_guards_headroom_and_oom_rollback() -> None:
+    allow_headroom = [False]
+    ctrl = PreemptionController(
+        PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0),
+        num_layers=8,
+        headroom_ok_fn=lambda: allow_headroom[0],
+    )
+    try:
+        rolled_back = [False]
+
+        def _oom_step() -> tuple[int, bool]:
+            raise RuntimeError("CUDA out of memory during AR step")
+
+        task = ArDecodeTask(
+            req_id="r_oom",
+            ctx_id="c_oom",
+            max_tokens=4,
+            tpot_slo_ms=50.0,
+            step_fn=_oom_step,
+            rollback_fn=lambda: rolled_back.__setitem__(0, True),
+            arrival_s=time.perf_counter() - 0.1,
+        )
+        ctrl.submit_ar(task)
+
+        # Guard 1 blocks yield while headroom is unavailable.
+        assert ctrl.maybe_yield(7, step_boundary=True) == 0
+        assert not task.finished
+
+        # Enable headroom -> Guard 4 catches OOM and rolls back KV cleanly.
+        allow_headroom[0] = True
+        ctrl.maybe_yield(7, step_boundary=True)
+        assert task.finished
+        assert rolled_back[0]
+        assert "out of memory" in task.error.lower()
+    finally:
+        ctrl.close()
+
+
+@pytest.mark.parametrize("mode", ["non_preemptive", "step_preemptive"])
+def test_non_preemptive_and_step_preemptive_modes(mode: str) -> None:
+    ctrl = PreemptionController(PreemptConfig(mode=mode, tpot_slo_ms=20.0), num_layers=8)
+    try:
+        task = ArDecodeTask(
+            req_id="r1", ctx_id="c1", max_tokens=1, tpot_slo_ms=20.0,
+            step_fn=lambda: (42, True), arrival_s=time.perf_counter() - 0.1,
+        )
+        ctrl.submit_ar(task)
+        assert ctrl.maybe_yield(3, step_boundary=False) == 0
+        step_serviced = ctrl.maybe_yield(7, step_boundary=True)
+        if mode == "non_preemptive":
+            assert step_serviced == 0
+        else:
+            assert step_serviced == 1
+            assert task.finished
+    finally:
+        ctrl.close()

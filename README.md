@@ -1,55 +1,68 @@
-# MorphServe
+# Crossfade
 
-**MorphServe** is a 100% exact (zero-accuracy-loss), paradigm-aware serving system for native unified multimodal (Interleaved AR + DiT) models such as `BAGEL-7B-MoT` (`tight_mot`) and `InternVL-U` (`bridge_mllm_dit`) on multi-GPU servers (`8×A100-40GB PCIe`, `2×8` multi-node clusters, and `8×A800-80GB NVLink` via runtime hardware calibration).
+**Crossfade** is an elastic serving engine for unified multimodal models (e.g., BAGEL-7B-MoT, InternVL-U) running interleaved autoregressive (AR) understanding and diffusion (DiT) generation sessions under joint AR/DiT SLOs.
 
-## Two-Plane Architecture
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete 4-layer DAG, verified invariants, and core domain glossary.
-
-1. **C++17 Control & Runtime Engine (`include/morphserve/` + `src/morphserve/` + `cmd/`)**:
-   - **`vmm/` (`TriPoolVMM` + `PageBackend`)**: Instance-owned dual-tier (`64 MiB` super-handles ↔ `2 MiB` pages) virtual memory pool unifying Persistent Multimodal KV, Scoped `MemPool` + `CUDAPluggableAllocator` Transient Scratchpads, and Opportunistic Secondary Expert slices across `CudaPageAdapter` (`dlopen("libcuda.so.1")` `cuMemMap`) and `HostMmapPageAdapter` (`mmap` CPU tests).
-   - **`runtime/` (`CudaDriver`, `NumaMemfdMirror`, `HalfNodeH2DPacer`, `PeerByteTransport`)**: RAII Linux `memfd_create` + `/proc/<pid>/fd/<fd>` NUMA-bound shared weight mirrors, cross-process `flock` + analytical PCIe half-node H2D pacing, and unified P2P byte transport (`NcclPeerAdapter`, `TcpPeerAdapter`, `InMemoryPeerAdapter`).
-   - **`control/` (`ClusterTopologyProfile`, `OperatorLatencyProfile`, `PolicyConfig`, `WorkerBudgetPlanner`, `PreemptEdfController`, `GpuWaitQueueScheduler`, `PerformanceAtlas`, `DualPathMorphRouter`, `MorphControlEngine`, `ReportAggregator`)**: Authoritative C++17 control plane, 3D roofline performance atlas, EDF slack-coalesced preemption, dual-regime memory planner, and canonical SLO/goodput report aggregation exposed via a pure-C ABI (`include/morphserve/c_api.h` → `libmorphserve_core.so`).
-2. **Python Data & Model Engine (`python/morphserve/`)**:
-   - **`models/` (`CPTGModelAdapter` + `GpuCPTGAdapterMixin`)**: `BagelCPTGAdapter` (`tight_mot`), `InternVLUCPTGAdapter` (`bridge_mllm_dit`), and `SyntheticCPTGAdapter`.
-   - **`kernels/`**: Longest Exact Causal Prefix (`LECP`) CoW KV sharing, Triton `FlashPrefix-CFG` / `Cascade-CFG` two-pass attention + online-softmax LSE merge, bit-exact `float64` zero-CPU `GpuInPlaceLoopback` bicubic resize, and decode-only batch-invariant Triton GEMM/RMSNorm/SDPA (`batch_invariant_gemm`).
-   - **`vmm/`, `worker/`, `router/`, `runtime/`, `engine/`, `bench/`, `tools/`**: Python tensor/lifecycle subsystems atop `morphserve._core` (`libmorphserve_core.so`), `Interleaved-Bench v2`, `ExactnessEvaluator`, runtime hardware calibration (`tools/calibrate_hw_profile.py`), and OSDI '27 evaluation runners.
-
-## Repository Layout
+## Three-Plane Decoupled Architecture
 
 ```text
-morphserve/
-├── include/morphserve/        # Public C++17 headers (.hpp) & pure C ABI (c_api.h)
-│   ├── control/               # Topology, policy, budget_planner, preempt_edf, gpu_wait_queue, atlas, router, report_aggregator, controller
-│   ├── runtime/               # cuda_driver, numa_mirror, h2d_pacer, peer_transport
-│   └── vmm/                   # page_backend, tripool_vmm
-├── src/morphserve/            # C++17 implementations (.cpp) -> libmorphserve_core.so
-├── cmd/                       # Standalone C++17 CUDA VMM probe CLI (tripool_vmm_probe.cpp)
-├── python/morphserve/         # Python data & model engine (torch / Triton / vllm-omni)
-├── tests/
-│   ├── cpp/                   # Native C++17 CTest suites (4 binaries)
-│   └── python/                # Offline & CUDA-driver pytest suites (17 modules)
-├── deploy/kairos/             # build_stage.sh, active Kairos runners, v2 job templates & vendored nlohmann/json
-├── docs/ARCHITECTURE.md       # 4-layer architecture, verified invariants & domain glossary
-├── results/                   # Curated hardware profiles & OSDI '27 JSON artifacts (see results/README.md)
-├── migration_A800.md          # 8×A800-80GB NVLink operational runbook
-├── CMakeLists.txt             # Zero-nvcc / zero-pybind11 C++17 build definition
-└── pyproject.toml             # Package & pytest configuration
+Crossfade/
+├── cpp/control/            # Plane 1: libcrossfade_control.so (C++17, zero CUDA/JSON/OS deps)
+│   ├── topology_atlas.{h,cc}    # Interconnect tiers, PCIe/NVLink/inter-node BW, 3D Morph Atlas
+│   ├── cluster_router.{h,cc}    # Dual-path router, work-steal selector, H2D timeline, causal gamma
+│   ├── gpu_wait_queue.{h,cc}    # Memory-slack / EDF / aging / bypass-cap per-GPU queue
+│   ├── edf_scheduler.{h,cc}     # Sub-step layer-chunked EDF preemption scheduler (Alg. 1)
+│   └── control_c_api.{h,cc}     # Pure binary C ABI (cf_router_*, cf_queue_*, cf_edf_*)
+├── cpp/runtime/            # Plane 2: libcrossfade_runtime.so (C++17, zero policy/JSON deps)
+│   ├── status.h                 # Value-type Status + CF_ERR_OOM propagation
+│   ├── cuda_driver.{h,cc}       # Dynamic libcuda.so loader & portable host pinning
+│   ├── page_backend.{h,cc}      # Virtual PageBackend seam (CudaPageAdapter / HostMmapPageAdapter)
+│   ├── tripool_vmm.{h,cc}       # TriPool-VMM (Arena 1 KV, Arena 2 Transient, Arena 3 Experts)
+│   ├── numa_mirror.{h,cc}       # NUMA-pinned memfd shared expert mirror & half-node H2dLock
+│   ├── peer_transport.{h,cc}    # PeerTransport (NCCL / TCP / InMemoryByteBus)
+│   └── runtime_c_api.{h,cc}     # Pure binary C ABI (cf_vmm_*, cf_mirror_*, cf_transport_*, cf_alloc)
+├── python/crossfade/       # Plane 3: Python Data & Orchestration Plane
+│   ├── _ffi.py                  # Pure ctypes binary bindings to both .so libraries
+│   ├── config.py                # 3 frozen dataclasses: VmmConfig, PreemptConfig, ClusterConfig
+│   ├── protocol.py              # Frozen 3-channel worker commands & SessionResult
+│   ├── orchestrator.py          # Async CrossfadeOrchestrator, ControlRouter, GpuLock, StateShipper
+│   ├── fleet.py                 # WorkerFleet seam: InMemoryFleet, LocalMpFleet, MultiNodeTcpFleet
+│   ├── telemetry.py             # Shared percentile, is_oom_exception, GpuNvmlPoller
+│   ├── runtime/                 # vmm.py, memory.py (HbmBudgetManager), preempt.py, worker.py
+│   ├── models/                  # base.py, vllm_quarantine.py, bagel.py, internvl_u.py, synthetic.py
+│   └── kernels/                 # E1 lecp_cache.py, E2 gpu_loopback.py, E3 batch_invariant.py
+├── eval/                   # External evaluation harness (baselines, workloads, metrics, exactness, runners)
+├── tools/                  # calibrate_hw_profile.py, fetch_hf.py, verify_model.py
+├── deploy/                 # build.sh, test_gate.sh, run_eval.sh
+├── tests/                  # C++ GoogleTest-compatible (2 suites) + Python interface tests (10 suites)
+└── results/                # Immutable OSDI '27 experimental ledger (read-only)
 ```
 
-## Cluster Build & Verification (`jjjkairos`)
+## Build & Verification
 
-All remote operations follow workspace `AGENTS.md` and `../kairos-toolkit/README.md`:
-- **No image builds** (local WSL or cluster). Reuse `192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2`.
-- **Write-once staged source publish**: Stages the Git commit to `.src-<sha>/`; the first container job invokes `deploy/kairos/scripts/build_stage.sh` in container `/tmp` to compile `libmorphserve_core.so` and `tripool_vmm_probe` and atomically publish `builds/<sha>/`:
-  ```bash
-  bash ../kairos-toolkit/tools/deploy_build.sh \
-    --project MORPHSERVE \
-    --repo /mnt/e/000_code/zyd-2026/morphserve \
-    --mode stage \
-    --runtime-image 192.168.1.114:30500/jjjkairos/mllmserve:vllm-omni0.30.0-r2 \
-    --build-cmd 'bash "$SRC_DIR/deploy/kairos/scripts/build_stage.sh"'
-  ```
-- **Stage-1 verification & job submission**: Compile and run all 4 CTest binaries + the pytest suite via the 1×1 GPU Stage-1 gate (`deploy/kairos/scripts/16_osdi27_stage1_1gpu_gate.sh`), and submit queued multi-GPU jobs via `../kairos-toolkit/tools/kairos_queue.py`.
-- **Shared storage discipline**: Ephemeral caches (`HF_HOME`, `TRITON_CACHE_DIR`, `TORCHINDUCTOR_CACHE_DIR`) are forced to container-local `/tmp`; `/data` stop line is strictly enforced (`<= 790G / < 80%` deploy gate, `<= 805G / < 81%` runtime gate, `810G / 82%` hard stop).
-- **8×A800-80GB NVLink runs**: See [migration_A800.md](migration_A800.md) for `uv` CUDA 12.9 setup and runtime topology/SLO calibration (`MORPHSERVE_TOPOLOGY_JSON`, `MORPHSERVE_OP_PROFILE_JSON`).
+```bash
+# 1. Offline zero-dependency C++17 build (or use CMake)
+bash deploy/build.sh
+
+# 2. Full C++ + Python verification gate
+bash deploy/test_gate.sh
+
+# 3. CMake + CTest build
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+```
+
+## Running Evaluations
+
+```bash
+# BAGEL-7B-MoT QPS sweep / static splits / ablations
+bash deploy/run_eval.sh bagel --out-dir out_bagel --mode qps_sweep --qps-list 0.20,0.40,0.80
+
+# InternVL-U dual-regime (40 GB + 12 GiB constrained)
+bash deploy/run_eval.sh internvl_u --out-dir out_ivlu --constrained-gib 12.0
+
+# 2x8 Multi-Node cross-node routing verification or distributed serving
+bash deploy/run_eval.sh multinode --role routing_check
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [GLOSSARY.md](GLOSSARY.md) for system invariants and terminology.

@@ -3,19 +3,14 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "morphserve"
-version = "0.2.0"
-description = "MorphServe: C++17 Control & VMM Engine with Python Tensor Data Engine for Interleaved Multimodal Serving"
+name = "crossfade"
+version = "2.0.0"
+description = "Crossfade: Unified Multi-Modal Serving Engine with Decoupled C++17 Control & Runtime"
 requires-python = ">=3.10"
-
-[project.scripts]
-crossfade-serve = "morphserve.serve:main"
 
 [tool.setuptools.packages.find]
 where = ["python"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests/python"]
-markers = [
-    "slow: slow deploy/build/packaging contract tests (skip with -m 'not slow')",
-]
+asyncio_default_fixture_loop_scope = "function"

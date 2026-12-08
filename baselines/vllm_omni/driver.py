@@ -344,9 +344,14 @@ class VllmOmniServerCluster:
             m_stage = re.match(r"^\s*-\s*stage_id:\s*(\d+)\s*$", line)
             if m_stage:
                 cur_stage = int(m_stage.group(1))
+            if cur_stage == 0 and re.match(r"^\s*max_num_batched_tokens\s*:", line):
+                indent = line[: len(line) - len(line.lstrip())]
+                out_lines.append(f"{indent}max_num_batched_tokens: 16384")
+                out_lines.append(f"{indent}max_model_len: 16384")
+                continue
             if cur_stage == 0 and re.match(r"^\s*gpu_memory_utilization\s*:", line):
                 indent = line[: len(line) - len(line.lstrip())]
-                out_lines.append(f"{indent}gpu_memory_utilization: 0.85")
+                out_lines.append(f"{indent}gpu_memory_utilization: 0.90")
                 continue
             if cur_stage == 1 and re.match(r"^\s*devices\s*:", line):
                 indent = line[: len(line) - len(line.lstrip())]

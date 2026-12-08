@@ -34,7 +34,9 @@ if HAS_TRITON:
         lb = tl.load(Lse_b + offs_m * slb_m + offs_h * slb_h, mask=mask_r, other=-1.0e20).to(tl.float32) * scale_b
         m = tl.maximum(tl.maximum(la, lb), -1.0e30)
         wa, wb = tl.exp(la - m), tl.exp(lb - m)
-        inv = 1.0 / (wa + wb)
+        denom = wa + wb
+        safe_denom = tl.where(denom > 0.0, denom, 1.0)
+        inv = tl.where(denom > 0.0, 1.0 / safe_denom, 0.0)
         oa = tl.load(Oa + offs_r[:, None] * soa_r + offs_d[None, :] * soa_d, mask=mask_r[:, None], other=0.0).to(tl.float32)
         ob = tl.load(Ob + offs_r[:, None] * sob_r + offs_d[None, :] * sob_d, mask=mask_r[:, None], other=0.0).to(tl.float32)
         tl.store(Out + offs_r[:, None] * sout_r + offs_d[None, :] * sout_d, (oa * (wa * inv)[:, None] + ob * (wb * inv)[:, None]).to(Out.dtype.element_ty), mask=mask_r[:, None])
@@ -87,14 +89,35 @@ def _run_unshared_single_branch(qb: Any, k_suf: Any | None, v_suf: Any | None, k
     return out.permute(0, 2, 1, 3).squeeze(0)
 
 
-_FA2_BACKEND_CACHE: dict[tuple[str, int, int, int], tuple[str, float, Any, bool]] = {}
+class _Fa2BackendCache(dict):
+    """5-tuple `(device, dtype, h_q, h_kv, head_dim)` cache with legacy 4-tuple `__contains__` compat."""
+
+    def __contains__(self, key: object) -> bool:
+        if super().__contains__(key):
+            return True
+        if isinstance(key, tuple) and len(key) == 4:
+            dev_s, hq, hkv, d = key
+            dev_str = str(dev_s)
+            return any(
+                isinstance(k, tuple)
+                and len(k) == 5
+                and str(k[0]) == dev_str
+                and k[2] == hq
+                and k[3] == hkv
+                and k[4] == d
+                for k in self.keys()
+            )
+        return False
+
+
+_FA2_BACKEND_CACHE: dict[tuple[Any, Any, int, int, int], tuple[str, float, Any, bool]] = _Fa2BackendCache()
 _FA2_BACKEND_ERRORS: list[str] = []
 
 
-def _get_cu_seqlens(lens: list[int], device: Any, cache: dict[tuple[str, tuple[int, ...]], Any] | None = None) -> Any:
+def _get_cu_seqlens(lens: list[int], device: Any, cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None) -> Any:
     import torch
 
-    key = (str(device), tuple(int(x) for x in lens))
+    key = (device, tuple(int(x) for x in lens))
     if cache is not None and key in cache:
         return cache[key]
     vals = [0]
@@ -108,15 +131,30 @@ def _get_cu_seqlens(lens: list[int], device: Any, cache: dict[tuple[str, tuple[i
 
 def get_fa2_backend_status() -> dict[str, Any]:
     return {
-        "backends": {f"{dev}_hq{hq}_hkv{hkv}_d{d}": kind for (dev, hq, hkv, d), (kind, _, _, _) in _FA2_BACKEND_CACHE.items()},
+        "backends": {
+            f"{dev}_{dt}_hq{hq}_hkv{hkv}_d{d}": kind
+            for (dev, dt, hq, hkv, d), (kind, _, _, _) in _FA2_BACKEND_CACHE.items()
+        },
         "has_active_fa2": any(kind in ("vllm_varlen", "flashinfer") for kind, _, _, _ in _FA2_BACKEND_CACHE.values()),
         "probe_errors": list(_FA2_BACKEND_ERRORS[-8:]),
     }
 
 
 def _normalize_lse_shape(lse: Any, total_q: int, h_q: int, lse_scale: float = 1.0, lse_transposed: bool | None = None) -> Any:
-    if lse.ndim == 3 and lse.shape[0] == 1:
-        lse = lse.squeeze(0)
+    if lse.ndim == 3:
+        if lse.shape[0] == 1:
+            lse = lse.squeeze(0)
+        else:
+            is_t = lse_transposed is True or (
+                lse_transposed is None and lse.shape[1] == h_q and lse.shape[2] != h_q
+            )
+            if is_t:
+                lse = lse.transpose(1, 2)
+            lse = lse.reshape(-1, lse.shape[-1]).contiguous()
+            if lse.shape[0] > total_q:
+                lse = lse[:total_q]
+            out = lse.float()
+            return (out * lse_scale) if lse_scale != 1.0 else out
     if lse.ndim == 2 and (lse_transposed is True or (lse_transposed is None and lse.shape == (h_q, total_q) and h_q != total_q)):
         lse = lse.transpose(0, 1).contiguous()
     out = lse.float()
@@ -153,7 +191,9 @@ def _merge_two_lse_states(o_a: Any, lse_a: Any, o_b: Any, lse_b: Any, out: Any |
     lb_n = _normalize_lse_shape(lse_b, m_tot, h_q, lse_scale, lse_transposed=lse_transposed)
     m = torch.clamp_min(torch.maximum(la_n, lb_n), -1.0e30)
     wa, wb = torch.exp(la_n - m), torch.exp(lb_n - m)
-    inv = 1.0 / (wa + wb)
+    denom = wa + wb
+    safe_denom = torch.where(denom > 0.0, denom, torch.ones_like(denom))
+    inv = torch.where(denom > 0.0, 1.0 / safe_denom, torch.zeros_like(denom))
     merged = (o_a.float() * (wa * inv).unsqueeze(-1) + o_b.float() * (wb * inv).unsqueeze(-1)).to(o_a.dtype)
     if out is not None:
         out.copy_(merged)
@@ -167,12 +207,16 @@ def _verify_fa2_candidate(res: Any, out_ref: Any, lse_ref_ln: Any, m_test: int, 
         return None
     out_c, lse_c = res[0], res[1]
     out_err = float((out_c.float() - out_ref).abs().max().item())
-    lse_t = bool(lse_c.ndim >= 2 and lse_c.shape[-2] == h_q and lse_c.shape[-1] == m_test)
-    for sc in scales:
-        lse_n = _normalize_lse_shape(lse_c, m_test, h_q, sc, lse_transposed=lse_t)
-        lse_err = float((lse_n - lse_ref_ln).abs().max().item()) if lse_n.shape == lse_ref_ln.shape else 999.0
-        if out_err < 0.05 and lse_err < 0.05:
-            return (kind, sc, fn, lse_t)
+    if h_q == m_test:
+        lse_t_candidates: tuple[bool, ...] = (False, True)
+    else:
+        lse_t_candidates = (bool(lse_c.ndim >= 2 and lse_c.shape[-2] == h_q and lse_c.shape[-1] == m_test),)
+    for lse_t in lse_t_candidates:
+        for sc in scales:
+            lse_n = _normalize_lse_shape(lse_c, m_test, h_q, sc, lse_transposed=lse_t)
+            lse_err = float((lse_n - lse_ref_ln).abs().max().item()) if lse_n.shape == lse_ref_ln.shape else 999.0
+            if out_err < 0.05 and lse_err < 0.05:
+                return (kind, sc, fn, lse_t)
     _FA2_BACKEND_ERRORS.append(f"{tag}: mismatch out_err={out_err:.4f} lse_shape={tuple(lse_c.shape)}")
     return None
 
@@ -205,14 +249,17 @@ def register_attn_kernel_hooks(
 
 
 def _probe_fa2_backend(device: Any, dtype: Any, h_q: int, h_kv: int, head_dim: int) -> tuple[str, float, Any, bool]:
-    key = (str(device), h_q, h_kv, head_dim)
+    key = (device, dtype, h_q, h_kv, head_dim)
     if key in _FA2_BACKEND_CACHE:
         return _FA2_BACKEND_CACHE[key]
     import inspect
     import torch
     import torch.nn.functional as F
 
-    ln2, m_test, n_test, sm_scale = 0.6931471805599453, 8, 12, 1.0 / math.sqrt(head_dim)
+    ln2 = 0.6931471805599453
+    m_test = 16 if h_q == 8 else 8
+    n_test = 12
+    sm_scale = 1.0 / math.sqrt(head_dim)
     q = torch.randn((m_test, h_q, head_dim), dtype=dtype, device=device) * 0.5
     k = torch.randn((n_test, h_kv, head_dim), dtype=dtype, device=device) * 0.5
     v = torch.randn((n_test, h_kv, head_dim), dtype=dtype, device=device) * 0.5
@@ -261,7 +308,7 @@ def _probe_fa2_backend(device: Any, dtype: Any, h_q: int, h_kv: int, head_dim: i
 
 def _run_varlen_fa2_with_lse(
     backend: tuple[str, float, Any, bool], q_cat: Any, k_cat: Any, v_cat: Any, q_lens: list[int], k_lens: list[int], sm_scale: float, *,
-    cu_seqlens_cache: dict[tuple[str, tuple[int, ...]], Any] | None = None, raw_lse: bool = False,
+    cu_seqlens_cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None, raw_lse: bool = False,
 ) -> tuple[Any, Any]:
     import torch
 
@@ -317,7 +364,7 @@ def _pack_branch_kv(
 def _run_flash_prefix_cfg(
     q_list: list[Any], k_loc_list: list[Any], v_loc_list: list[Any], k_prefix: Any, v_prefix: Any,
     shared_branch_ids: list[int], k_suffix_list: list[Any | None], v_suffix_list: list[Any | None],
-    sm_scale: float, *, cu_seqlens_cache: dict[tuple[str, tuple[int, ...]], Any] | None = None,
+    sm_scale: float, *, cu_seqlens_cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None,
 ) -> list[Any] | None:
     """FlashPrefix-CFG: Single-read FA2 on shared prefix + compact varlen tail + fused zero-transpose Triton LSE merge."""
     q_len, h_q, head_dim = q_list[0].shape
@@ -353,8 +400,17 @@ def _run_flash_prefix_cfg(
 
     o_tail_sh = o_tail_all[:n_sh_rows]
     eff_t = bool(use_raw and lse_t)
-    lse_tail_sh = lse_tail_all[..., :n_sh_rows] if eff_t else lse_tail_all[:n_sh_rows]
-    o_merged = _merge_two_lse_states(o_pre, lse_pre, o_tail_sh, lse_tail_sh, out=o_tail_sh, lse_transposed=eff_t, lse_scale=(lse_scale if use_raw else 1.0))
+    eff_scale = lse_scale if use_raw else 1.0
+    if lse_tail_all.ndim == 3 and lse_tail_all.shape[0] == 1:
+        lse_tail_all = lse_tail_all.squeeze(0)
+    if lse_tail_all.ndim == 3 and lse_tail_all.shape[0] == len(ordered_ids) and len(ordered_ids) > 1:
+        lse_tail_sh = _normalize_lse_shape(lse_tail_all[: len(b_sh)], n_sh_rows, h_q, eff_scale, lse_transposed=eff_t)
+        lse_pre = _normalize_lse_shape(lse_pre, n_sh_rows, h_q, eff_scale, lse_transposed=eff_t)
+        eff_t = False
+        eff_scale = 1.0
+    else:
+        lse_tail_sh = lse_tail_all[..., :n_sh_rows] if eff_t else lse_tail_all[:n_sh_rows]
+    o_merged = _merge_two_lse_states(o_pre, lse_pre, o_tail_sh, lse_tail_sh, out=o_tail_sh, lse_transposed=eff_t, lse_scale=eff_scale)
     outs: list[Any] = [None] * num_b
     for idx_b, b in enumerate(b_sh):
         outs[b] = o_merged[idx_b * q_len : (idx_b + 1) * q_len]
@@ -373,13 +429,13 @@ def should_use_cascade_cfg_split(q_len: int, l_shared: int, num_shared_branches:
 should_use_flash_prefix_split = should_use_cascade_cfg_split
 
 
-def _get_cached_left_pad_meta(lens: tuple[int, ...], device: Any, cache: dict[tuple[str, tuple[int, ...]], Any] | None = None) -> Any:
+def _get_cached_left_pad_meta(lens: tuple[int, ...], device: Any, cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None) -> Any:
     import torch
 
     max_len = max(lens)
     if all(ln == max_len for ln in lens):
         return None
-    key = (str(device), lens)
+    key = (device, lens)
     if cache is not None and key in cache:
         return cache[key]
     mask = torch.zeros((len(lens), max_len), dtype=torch.bool, device=device)
@@ -405,7 +461,7 @@ def _supports_packed_varlen_attn(attn_noncausal: Any) -> bool:
 def _run_packed_varlen_noncausal_cfg(
     q_list: list[Any], k_loc_list: list[Any], v_loc_list: list[Any], k_prefix: Any | None, v_prefix: Any | None,
     shared_branch_ids: list[int], k_suffix_list: list[Any | None], v_suffix_list: list[Any | None],
-    attn_noncausal: Any, *, cu_seqlens_cache: dict[tuple[str, tuple[int, ...]], Any] | None = None,
+    attn_noncausal: Any, *, cu_seqlens_cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None,
 ) -> list[Any] | None:
     if not _supports_packed_varlen_attn(attn_noncausal):
         return None
@@ -432,7 +488,7 @@ def _run_packed_varlen_noncausal_cfg(
 def _run_unpadded_varlen_cfg(
     q_list: list[Any], k_loc_list: list[Any], v_loc_list: list[Any], k_prefix: Any | None, v_prefix: Any | None,
     shared_branch_ids: list[int], k_suffix_list: list[Any | None], v_suffix_list: list[Any | None],
-    sm_scale: float, *, cu_seqlens_cache: dict[tuple[str, tuple[int, ...]], Any] | None = None,
+    sm_scale: float, *, cu_seqlens_cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None,
 ) -> list[Any] | None:
     q_len, h_q, head_dim = q_list[0].shape
     backend = _probe_fa2_backend(q_list[0].device, q_list[0].dtype, h_q, k_loc_list[0].shape[1], head_dim)
@@ -457,9 +513,9 @@ def _run_unpadded_varlen_cfg(
 def _run_direct_workspace_noncausal_cfg(
     q_list: list[Any], k_loc_list: list[Any], v_loc_list: list[Any], k_prefix: Any | None, v_prefix: Any | None,
     shared_branch_ids: list[int], k_suffix_list: list[Any | None], v_suffix_list: list[Any | None],
-    attn_noncausal: Any, *, direct_ws_cache: dict[tuple[str, str], dict[str, Any]] | None = None,
-    attn_meta_cache: dict[tuple[str, tuple[int, ...]], Any] | None = None,
-) -> list[Any]:
+    attn_noncausal: Any, *, direct_ws_cache: dict[tuple[Any, Any], dict[str, Any]] | None = None,
+    attn_meta_cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None,
+) -> list[Any] | None:
     import torch
 
     num_b, q0 = len(q_list), q_list[0]
@@ -472,7 +528,13 @@ def _run_direct_workspace_noncausal_cfg(
         + (int(k_suffix_list[b].shape[0]) if (k_suffix_list[b] is not None and k_suffix_list[b].shape[0] > 0) else 0)
         for b in range(num_b)
     )
-    max_len, wkey = max(lens), (str(q0.device), str(q0.dtype))
+    max_len = max(lens)
+    needs_pad = any(ln != max_len for ln in lens)
+    meta = _get_cached_left_pad_meta(lens, q0.device, cache=attn_meta_cache) if needs_pad else None
+    if needs_pad and meta is None:
+        # Never pass unmasked zero-padded K/V into `attn_noncausal` (exp(0)=1 corrupts softmax).
+        return None
+    wkey = (q0.device, q0.dtype)
     ws = direct_ws_cache.get(wkey) if direct_ws_cache is not None else None
     q_shape = (num_b, q_len, h_q, head_dim)
     fresh = ws is None or ws["q"].shape != q_shape or ws["k"].shape[0] != num_b or ws["k"].shape[1] < max_len or ws["k"].shape[2:] != (h_kv, head_dim)
@@ -507,7 +569,7 @@ def _run_direct_workspace_noncausal_cfg(
                 k_buf[b, pos : pos + seg].copy_(kt)
                 v_buf[b, pos : pos + seg].copy_(vt)
                 pos += seg
-    o_4d = attn_noncausal(q_buf, k_buf, v_buf, _get_cached_left_pad_meta(lens, q0.device, cache=attn_meta_cache))
+    o_4d = attn_noncausal(q_buf, k_buf, v_buf, meta)
     return [o_4d[b] for b in range(num_b)]
 
 
@@ -516,9 +578,9 @@ def shared_prefix_cfg_attention(
     shared_branch_ids: list[int], k_suffix_list: list[Any | None], v_suffix_list: list[Any | None],
     sm_scale: float | None = None, attn_noncausal: Any | None = None, backend: str = "cascade_cfg",
     stats_out: dict[str, int] | None = None, *,
-    direct_ws_cache: dict[tuple[str, str], dict[str, Any]] | None = None,
-    cu_seqlens_cache: dict[tuple[str, tuple[int, ...]], Any] | None = None,
-    attn_meta_cache: dict[tuple[str, tuple[int, ...]], Any] | None = None,
+    direct_ws_cache: dict[tuple[Any, Any], dict[str, Any]] | None = None,
+    cu_seqlens_cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None,
+    attn_meta_cache: dict[tuple[Any, tuple[int, ...]], Any] | None = None,
 ) -> list[Any]:
     """Dispatch multi-branch CFG attention via arithmetic-intensity-gated FlashPrefix-CFG or direct workspace."""
     import torch
@@ -549,7 +611,9 @@ def shared_prefix_cfg_attention(
             if pv is not None:
                 return pv
         if attn_noncausal is not None and backend in ("cascade_cfg", "flash_prefix", "lossless_varlen", "unpadded_varlen"):
-            return _run_direct_workspace_noncausal_cfg(*args, attn_noncausal, direct_ws_cache=direct_ws_cache, attn_meta_cache=attn_meta_cache)
+            dw = _run_direct_workspace_noncausal_cfg(*args, attn_noncausal, direct_ws_cache=direct_ws_cache, attn_meta_cache=attn_meta_cache)
+            if dw is not None:
+                return dw
 
     outs: list[Any] = [None] * num_b
     for b in range(num_b):

@@ -1758,3 +1758,155 @@ def test_bagel_interceptor_cfg_branch_preempt_scope_and_cache_split_seams() -> N
     assert len(q_br) == 3 and len(q_sub) == 6
     assert torch.equal(out_br, out_sub)
     assert lm.forward is _orig_lm_fwd
+
+
+def test_bagel_interceptor_fp16_mlp_dtype_skip_bias_add_and_cfg_branch_pager_wait() -> None:
+    """Workstream 3 regressions for `BagelExecutionInterceptor`:
+    1) `_run_moe_gen_mlp_block` preserves `torch.float16` (never forcing `torch.bfloat16`);
+    2) `skip_bias_add=True` returned biases are added (never dropped) in `forward_ar_step_batch`;
+    3) `_forward_gen_cfg_branch` waits on `pager.wait_layer_if_needed` before running projections."""
+    torch = pytest.importorskip("torch")
+    from morphserve.worker.bagel_interceptor import _run_moe_gen_mlp_block
+
+    # 1. `_run_moe_gen_mlp_block` preserves `torch.float16` even if a CUDA-like tensor is passed.
+    seen_dtypes: list[Any] = []
+
+    class _Fp16Layer:
+        def post_attention_layernorm(self, h: Any, _ti: Any, _vi: Any) -> Any:
+            return h.float()  # RMSNorm often returns fp32
+
+        def mlp(self, x: Any) -> Any:
+            seen_dtypes.append(("mlp", x.dtype))
+            return x * 0.5
+
+        def mlp_moe_gen(self, x: Any) -> Any:
+            seen_dtypes.append(("mlp_moe_gen", x.dtype))
+            return x * 0.25
+
+    h_fp16 = torch.ones((4, 8), dtype=torch.float16)
+    ti = torch.tensor([0, 2], dtype=torch.long)
+    vi = torch.tensor([1, 3], dtype=torch.long)
+    out_fp16 = _run_moe_gen_mlp_block(_Fp16Layer(), h_fp16, text_indices=ti, vae_indices=vi)
+    assert out_fp16.dtype == torch.float16
+    assert seen_dtypes == [("mlp", torch.float16), ("mlp_moe_gen", torch.float16)]
+    if torch.cuda.is_available():
+        seen_dtypes.clear()
+        out_cuda_fp16 = _run_moe_gen_mlp_block(
+            _Fp16Layer(), h_fp16.cuda(), text_indices=ti.cuda(), vae_indices=vi.cuda()
+        )
+        assert out_cuda_fp16.dtype == torch.float16
+        assert seen_dtypes == [("mlp", torch.float16), ("mlp_moe_gen", torch.float16)]
+
+    # 2. `skip_bias_add=True` on `qkv_proj` and `o_proj` preserves non-None bias in BOTH `use_bi=True` and `use_bi=False`.
+    pipe_skip, cache_cls = _build_packed_ar_transformer_stub(torch, seed=55)
+    pipe_ref, _ = _build_packed_ar_transformer_stub(torch, seed=55)
+
+    class _SkipBiasLinear(torch.nn.Module):
+        def __init__(self, weight: Any, bias: Any, *, skip_bias_add: bool) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(weight.detach().clone())
+            self.bias = torch.nn.Parameter(bias.detach().clone())
+            self.skip_bias_add = skip_bias_add
+            self.tp_size = 1
+
+        def forward(self, x: Any, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
+            if self.skip_bias_add:
+                return torch.nn.functional.linear(x, self.weight, None), self.bias
+            return torch.nn.functional.linear(x, self.weight, self.bias), None
+
+    torch.manual_seed(77)
+    for l_skip, l_ref in zip(pipe_skip.bagel.language_model.model.layers, pipe_ref.bagel.language_model.model.layers):
+        b_qkv = torch.randn(l_skip.self_attn.qkv_proj.lin.weight.shape[0]) * 0.5
+        b_o = torch.randn(l_skip.self_attn.o_proj.lin.weight.shape[0]) * 0.5
+        l_skip.self_attn.qkv_proj = _SkipBiasLinear(l_skip.self_attn.qkv_proj.lin.weight, b_qkv, skip_bias_add=True)
+        l_ref.self_attn.qkv_proj = _SkipBiasLinear(l_ref.self_attn.qkv_proj.lin.weight, b_qkv, skip_bias_add=False)
+        l_skip.self_attn.o_proj = _SkipBiasLinear(l_skip.self_attn.o_proj.lin.weight, b_o, skip_bias_add=True)
+        l_ref.self_attn.o_proj = _SkipBiasLinear(l_ref.self_attn.o_proj.lin.weight, b_o, skip_bias_add=False)
+
+    ic_skip = BagelExecutionInterceptor(pipe_skip, batch_invariant_decode=True)
+    ic_ref = BagelExecutionInterceptor(pipe_ref, batch_invariant_decode=True)
+    tok = torch.tensor([3], dtype=torch.long)
+    pos = torch.tensor([0], dtype=torch.long)
+    try:
+        with torch.inference_mode():
+            logits_skip_bi, _ = ic_skip.forward_ar_step_batch([tok], [pos], [cache_cls(2)], return_logits=True)
+            logits_ref_bi, _ = ic_ref.forward_ar_step_batch([tok], [pos], [cache_cls(2)], return_logits=True)
+            assert torch.allclose(logits_skip_bi, logits_ref_bi, atol=1e-5)
+            assert ic_skip.batch_invariant_gemm_calls > 0
+
+            ic_skip.set_batch_invariant_decode(False)
+            ic_ref.set_batch_invariant_decode(False)
+            logits_skip_std, _ = ic_skip.forward_ar_step_batch([tok], [pos], [cache_cls(2)], return_logits=True)
+            logits_ref_std, _ = ic_ref.forward_ar_step_batch([tok], [pos], [cache_cls(2)], return_logits=True)
+            assert torch.allclose(logits_skip_std, logits_ref_std, atol=1e-5)
+    finally:
+        ic_skip.uninstall()
+        ic_ref.uninstall()
+
+    # 3. `_forward_gen_cfg_branch` calls `pager.wait_layer_if_needed(lidx, ...)` before executing layer projections.
+    waited_layers: list[tuple[int, str]] = []
+
+    class _FakePager:
+        spec = SimpleNamespace(install_module_hooks=False)
+
+        def set_wait_gate(self, _fn: Any) -> None:
+            return None
+
+        def wait_layer_if_needed(self, layer_idx: int, tag: str = "forward") -> None:
+            waited_layers.append((int(layer_idx), str(tag)))
+
+    class _TrackLayer:
+        def __init__(self, idx: int) -> None:
+            self.idx = idx
+            self.self_attn = lambda **kw: (kw["packed_query_sequence"], kw.get("past_key_values"))
+
+        def input_layernorm(self, h: Any, _ti: Any, _vi: Any) -> Any:
+            return h
+
+        def post_attention_layernorm(self, h: Any, _ti: Any, _vi: Any) -> Any:
+            return h
+
+        def mlp(self, x: Any) -> Any:
+            return x
+
+        def mlp_moe_gen(self, x: Any) -> Any:
+            return x
+
+        def __call__(self, *, hidden_states: Any, past_key_values: Any, **_: Any) -> tuple[Any, Any]:
+            assert any(li == self.idx for li, _ in waited_layers), f"pager wait missing before layer {self.idx}"
+            return hidden_states, past_key_values
+
+    lm_p = SimpleNamespace(
+        use_moe=True,
+        layers=[_TrackLayer(0), _TrackLayer(1)],
+        norm=lambda x, _ti, _vi: x,
+        forward=lambda **kw: SimpleNamespace(packed_query_sequence=kw["packed_query_sequence"], past_key_values=None),
+    )
+    pipe_p = SimpleNamespace(
+        device="cpu",
+        bagel=SimpleNamespace(language_model=SimpleNamespace(model=lm_p, lm_head=lambda x: x), forward=lambda *a, **k: None),
+    )
+    ic_p = BagelExecutionInterceptor(pipe_p)
+    ic_p.bind_pager(_FakePager())
+    x_p = torch.zeros((6, 4), dtype=torch.float32)
+    ql_p = torch.tensor([3, 3], dtype=torch.long)
+    ti_p = torch.tensor([0, 3], dtype=torch.long)
+    vi_p = torch.tensor([1, 2, 4, 5], dtype=torch.long)
+    try:
+        for gran in ("grouped_layer", "cfg_branch", "cfg_branch_sublayer"):
+            waited_layers.clear()
+            with ic_p.cfg_branch_preempt_scope(None, granularity=gran):
+                lm_p.forward(
+                    packed_query_sequence=x_p,
+                    query_lens=ql_p,
+                    past_key_values=None,
+                    update_past_key_values=False,
+                    is_causal=False,
+                    mode="gen",
+                    packed_text_indexes=ti_p,
+                    packed_vae_token_indexes=vi_p,
+                )
+            assert [li for li, _ in waited_layers] == [0, 1]
+    finally:
+        ic_p.uninstall()
+

@@ -27,6 +27,7 @@ from .cfg_prefix_attn import (
 )
 from .gpu_loopback import (
     GpuInPlaceLoopback,
+    clear_loopback_caches,
     decode_latent_to_u8_gpu,
     pil_bicubic_resize_gpu,
     pil_bicubic_resize_np,
@@ -57,6 +58,7 @@ __all__ = [
     "batch_invariant_linear",
     "batch_invariant_linear_ref",
     "batch_invariant_rmsnorm",
+    "clear_loopback_caches",
     "cow_fork_context",
     "decode_latent_to_u8_gpu",
     "detect_lecp_prefix_len",

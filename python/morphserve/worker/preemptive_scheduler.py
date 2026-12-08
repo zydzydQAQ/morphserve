@@ -15,24 +15,38 @@ from morphserve._core import get_core_lib
 from .bagel_interceptor import BagelExecutionInterceptor, _sync_cuda_if_present
 
 
-def _record_cuda_timing_event(device: Any) -> Any | None:
+def _is_cuda_timing_device(device: Any) -> bool:
     try:
         import torch
     except ImportError:
-        return None
+        return False
     if not torch.cuda.is_available():
+        return False
+    if device is None:
+        return True
+    if isinstance(device, int):
+        return device >= 0
+    if getattr(device, "type", None) == "cuda":
+        return True
+    return isinstance(device, str) and device.startswith("cuda")
+
+
+def _record_cuda_timing_event(device: Any) -> Any | None:
+    if not _is_cuda_timing_device(device):
         return None
-    if device is not None and (
-        (isinstance(device, int) and device < 0)
-        or (
-            not isinstance(device, int)
-            and not (str(device).startswith("cuda") or getattr(device, "type", None) == "cuda")
-        )
-    ):
-        return None
+    import torch
+
     ev = torch.cuda.Event(enable_timing=True)
     ev.record(torch.cuda.current_stream(device))
     return ev
+
+
+def _normalize_resolution_bucket(resolution_bucket: int | tuple[int, int] | list[int] | None) -> int:
+    if resolution_bucket is None or isinstance(resolution_bucket, bool):
+        return 0
+    if isinstance(resolution_bucket, (tuple, list)):
+        return max((max(0, int(x)) for x in resolution_bucket), default=0)
+    return max(0, int(resolution_bucket))
 
 
 def _parse_budget_ms(cmd: dict[str, Any], default_ms: float) -> float:
@@ -127,13 +141,33 @@ def _rollback_cache_seq_len(cache: Any, target_seq_len: int) -> None:
                 slot_map[lidx] = cur[:target]
 
 
+try:
+    from morphserve.vmm.oom import is_oom_exception as _vmm_is_oom_exception
+except ImportError:
+    _vmm_is_oom_exception = None  # type: ignore[assignment]
+
+
 def _is_oom_err(exc: BaseException) -> bool:
-    if isinstance(exc, MemoryError) or type(exc).__name__ == "OutOfMemoryError":
+    if _vmm_is_oom_exception is not None:
+        try:
+            if _vmm_is_oom_exception(exc):
+                return True
+        except Exception:
+            pass
+    if isinstance(exc, MemoryError) or type(exc).__name__ in ("OutOfMemoryError", "VmmOutOfMemoryError"):
         return True
     low = str(exc).lower()
-    return any(tok in low for tok in ("out of memory", "out of vmm memory", "cudaerrormemoryallocation")) or (
-        "torch_call_dispatcher" in low and "aten::new_empty" in low
-    )
+    return any(
+        tok in low
+        for tok in (
+            "out of memory",
+            "out of vmm memory",
+            "cudaerrormemoryallocation",
+            "cuda_error_out_of_memory",
+            "cublas_status_alloc_failed",
+            "cudnn_status_alloc_failed",
+        )
+    ) or ("torch_call_dispatcher" in low and "aten::new_empty" in low)
 
 
 # ==================== 1. EDF Kernel Seam (C++ RAII & Pure-Python Parity Mirror) ====================
@@ -510,6 +544,7 @@ class DitSloBudgetTracker:
         "start_ms",
         "est_wave_ms",
         "generous_aged_slack_ms",
+        "resolution_bucket",
         "_clock",
     )
 
@@ -526,6 +561,7 @@ class DitSloBudgetTracker:
         clock: Callable[[], float] | None = None,
         est_wave_ms: float = 1600.0,
         generous_aged_slack_ms: float | None = None,
+        resolution_bucket: int = 0,
     ) -> None:
         self._clock: Callable[[], float] = clock or time.perf_counter
         self.guard_enabled = bool(guard_enabled)
@@ -543,6 +579,7 @@ class DitSloBudgetTracker:
         self.generous_aged_slack_ms = (
             float(generous_aged_slack_ms) if generous_aged_slack_ms is not None else (self.est_wave_ms + 2400.0)
         )
+        self.resolution_bucket = _normalize_resolution_bucket(resolution_bucket)
 
     @classmethod
     def from_dit_cmd(
@@ -599,6 +636,7 @@ class DitSloBudgetTracker:
             clock=clock,
             est_wave_ms=est_wave_ms,
             generous_aged_slack_ms=generous_aged_slack_ms,
+            resolution_bucket=max(int(hw_key[0]), int(hw_key[1])),
         )
 
     def remaining_wall_ms(
@@ -781,6 +819,7 @@ class SessionPolicy:
     allow_poll_on_drain: bool | None = None
     init_layer_ms: float | None = None
     preserve_layer_calibration: bool = False
+    resolution_bucket: int | tuple[int, int] | None = None
     init_ar_step_ms: float | None = None
     drain_context_factory: Callable[[], Any] | None = None
     heavy_defer_cap_ms: float = 2500.0
@@ -1085,12 +1124,21 @@ class PreemptionController:
         self._pace_pending_event: Any = None
         self._step0_h2d_streaming: bool = False
         self._layer_calibrated: bool = False
+        self._active_resolution_bucket: int = 0
+        self._layer_calibrated_by_bucket: dict[int, bool] = {}
         self._primary_branches: int = 1
         self._last_num_branches: int | None = None
-        self._ema_layer_ms_by_branches: dict[int, float] = {}
+        self._ema_layer_ms_by_branches: dict[Any, float] = {}
         self._cfg_layer_samples: int = 0
         self._nocfg_layer_samples: int = 0
         self._last_finish_admitted: int = 0
+        self._ar_ev_pair: tuple[Any, Any] | None = None
+        self._pace_ev_pool: list[Any] | None = None
+        self._pace_ev_cursor: int = 0
+        self._step_ev_pool: list[tuple[Any, Any]] | None = None
+        self._step_ev_cursor: int = 0
+        self._active_step_ev: tuple[int, Any, Any] | None = None
+        self._pending_step_events: deque[tuple[int, int, Any, Any, float]] = deque()
 
         self.yield_count: int = 0
         self.ar_steps_executed: int = 0
@@ -1281,10 +1329,48 @@ class PreemptionController:
     def in_ar_yield(self) -> bool:
         return self._ar_yield_depth > 0
 
+    def _bucket_ema_get(self, num_branches: int, *, res_bucket: int | None = None) -> float | None:
+        rk = self._active_resolution_bucket if res_bucket is None else int(res_bucket)
+        nb = max(1, int(num_branches))
+        val = self._ema_layer_ms_by_branches.get((rk, nb))
+        if val is not None:
+            return float(val)
+        if rk == 0 and nb in self._ema_layer_ms_by_branches:
+            return float(self._ema_layer_ms_by_branches[nb])
+        return None
+
+    def _bucket_ema_entries(self, res_bucket: int | None = None) -> dict[int, float]:
+        rk = self._active_resolution_bucket if res_bucket is None else int(res_bucket)
+        out: dict[int, float] = {}
+        for k, v in self._ema_layer_ms_by_branches.items():
+            if isinstance(k, tuple) and len(k) == 2 and int(k[0]) == rk:
+                out[int(k[1])] = float(v)
+            elif rk == 0 and isinstance(k, int):
+                out.setdefault(int(k), float(v))
+        return out
+
+    def _clear_bucket_emas(self, res_bucket: int | None = None, *, clear_all: bool = False) -> None:
+        if clear_all:
+            self._ema_layer_ms_by_branches.clear()
+            self._layer_calibrated_by_bucket.clear()
+            return
+        rk = self._active_resolution_bucket if res_bucket is None else int(res_bucket)
+        drop = [
+            k
+            for k in self._ema_layer_ms_by_branches
+            if (isinstance(k, tuple) and len(k) == 2 and int(k[0]) == rk)
+            or (rk == 0 and isinstance(k, int))
+        ]
+        for k in drop:
+            self._ema_layer_ms_by_branches.pop(k, None)
+        self._layer_calibrated_by_bucket.pop(rk, None)
+
     @property
     def ema_layer_ms_nocfg(self) -> float | None:
-        if self._primary_branches >= 2 and 1 in self._ema_layer_ms_by_branches:
-            return float(self._ema_layer_ms_by_branches[1])
+        if self._primary_branches >= 2:
+            val = self._bucket_ema_get(1)
+            if val is not None:
+                return val
         return None
 
     @property
@@ -1305,12 +1391,102 @@ class PreemptionController:
         factory = self._cuda_event_factory or _record_cuda_timing_event
         return factory(self.device)
 
+    def _get_reusable_ar_events(self) -> tuple[Any, Any] | None:
+        if self._cuda_event_factory is not None:
+            return None
+        if self._ar_ev_pair is None:
+            if not _is_cuda_timing_device(self.device):
+                return None
+            import torch
+
+            self._ar_ev_pair = (
+                torch.cuda.Event(enable_timing=True),
+                torch.cuda.Event(enable_timing=True),
+            )
+        return self._ar_ev_pair
+
+    def _record_pacing_event(self) -> Any | None:
+        if self._cuda_event_factory is not None:
+            return self._cuda_event_factory(self.device)
+        if self._pace_ev_pool is None:
+            if not _is_cuda_timing_device(self.device):
+                return None
+            import torch
+
+            self._pace_ev_pool = [torch.cuda.Event(enable_timing=True) for _ in range(3)]
+        import torch
+
+        ev = self._pace_ev_pool[self._pace_ev_cursor % len(self._pace_ev_pool)]
+        self._pace_ev_cursor = (self._pace_ev_cursor + 1) % len(self._pace_ev_pool)
+        ev.record(torch.cuda.current_stream(self.device))
+        return ev
+
+    def _ensure_step_ev_pool(self) -> list[tuple[Any, Any]] | None:
+        if self._cuda_event_factory is not None:
+            return None
+        if self._step_ev_pool is None:
+            if not _is_cuda_timing_device(self.device):
+                return None
+            import torch
+
+            self._step_ev_pool = [
+                (torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True))
+                for _ in range(4)
+            ]
+        return self._step_ev_pool
+
+    def resolve_pending_step_times(self, *, synchronize: bool = False) -> int:
+        """Harvest completed GPU timing events into `self.step_times_ms`."""
+        resolved = 0
+        while self._pending_step_events:
+            _slot_idx, step_idx, ev_s, ev_e, ar_delta_ms = self._pending_step_events[0]
+            if not synchronize and callable(getattr(ev_e, "query", None)):
+                try:
+                    if not ev_e.query():
+                        break
+                except Exception:
+                    self._pending_step_events.popleft()
+                    continue
+            self._pending_step_events.popleft()
+            try:
+                if synchronize and callable(getattr(ev_e, "synchronize", None)):
+                    if not callable(getattr(ev_e, "query", None)) or not ev_e.query():
+                        ev_e.synchronize()
+                gpu_ms = max(0.0, float(ev_s.elapsed_time(ev_e)) - float(ar_delta_ms))
+                if 0 <= step_idx < len(self.step_times_ms):
+                    self.step_times_ms[step_idx] = gpu_ms
+                resolved += 1
+            except Exception:
+                pass
+        return resolved
+
+    def on_dit_step_start(self) -> None:
+        """Record a pre-allocated start timing event before a DiT denoising step begins."""
+        self.resolve_pending_step_times(synchronize=False)
+        pool = self._ensure_step_ev_pool()
+        if pool is not None:
+            import torch
+
+            slot_idx = self._step_ev_cursor % len(pool)
+            self._step_ev_cursor = (slot_idx + 1) % len(pool)
+            while any(item[0] == slot_idx for item in self._pending_step_events):
+                self.resolve_pending_step_times(synchronize=True)
+            ev_s, ev_e = pool[slot_idx]
+            ev_s.record(torch.cuda.current_stream(self.device))
+            self._active_step_ev = (slot_idx, ev_s, ev_e)
+            return
+        if self._cuda_event_factory is not None:
+            ev_s = self._cuda_event_factory(self.device)
+            self._active_step_ev = (-1, ev_s, None) if ev_s is not None else None
+        else:
+            self._active_step_ev = None
+
     def _sync_device(self) -> None:
         sync_fn = self._cuda_sync or _sync_cuda_if_present
         sync_fn(self.device)
 
     def _reset_pacing(self, *, record_anchor: bool = False) -> None:
-        self._pace_anchor_event = self._record_timing_event() if record_anchor else None
+        self._pace_anchor_event = self._record_pacing_event() if record_anchor else None
         self._pace_pending_event = None
         self._pace_pending_layers = 0
         self._pace_layers_accum = 0
@@ -1321,7 +1497,13 @@ class PreemptionController:
         self._layers_since_sync = 0.0
         self._last_sync_is_true_sync = true_sync
 
-    def reset_telemetry(self, *, preserve_layer_calibration: bool = False) -> None:
+    def reset_telemetry(
+        self,
+        *,
+        preserve_layer_calibration: bool = False,
+        resolution_bucket: int | tuple[int, int] | None = None,
+        init_layer_ms: float | None = None,
+    ) -> None:
         self.yield_count = 0
         self.ar_steps_executed = 0
         self.batched_ar_yields = 0
@@ -1331,14 +1513,48 @@ class PreemptionController:
         self.ar_compute_total_ms = 0.0
         self.ar_batch_width_step_counts = {}
         self.step_times_ms = []
+        self._active_step_ev = None
+        self._pending_step_events.clear()
         self._primary_branches = 1
         self._last_num_branches = None
         self._cfg_layer_samples = 0
         self._nocfg_layer_samples = 0
+
+        if resolution_bucket is not None:
+            self._active_resolution_bucket = _normalize_resolution_bucket(resolution_bucket)
+        rk = self._active_resolution_bucket
+
         if not preserve_layer_calibration:
             self.layer_times_ms = []
             self._layer_calibrated = False
-            self._ema_layer_ms_by_branches = {}
+            if resolution_bucket is None:
+                self._clear_bucket_emas(clear_all=True)
+            else:
+                self._clear_bucket_emas(res_bucket=rk, clear_all=False)
+            if init_layer_ms is not None:
+                self.ema_layer_ms = float(init_layer_ms)
+        else:
+            entries = self._bucket_ema_entries(rk)
+            cached_primary = entries[max(entries)] if entries else None
+            if init_layer_ms is not None:
+                init_val = float(init_layer_ms)
+                if cached_primary is not None and abs(init_val - cached_primary) > 0.15 * max(1.0, cached_primary):
+                    self._clear_bucket_emas(res_bucket=rk, clear_all=False)
+                    self.layer_times_ms = []
+                    self._layer_calibrated = False
+                    self.ema_layer_ms = init_val
+                else:
+                    self.ema_layer_ms = init_val
+                    if resolution_bucket is not None:
+                        self._layer_calibrated = bool(self._layer_calibrated_by_bucket.get(rk, bool(entries)))
+            elif resolution_bucket is not None:
+                if cached_primary is not None:
+                    self.ema_layer_ms = cached_primary
+                    self._layer_calibrated = bool(self._layer_calibrated_by_bucket.get(rk, True))
+                else:
+                    self.layer_times_ms = []
+                    self._layer_calibrated = False
+
         self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
         self.active_ar_tasks.clear()
         self.completed_ar_tasks.clear()
@@ -1351,8 +1567,9 @@ class PreemptionController:
         nb = max(1, int(num_branches))
         if nb >= self._primary_branches:
             return float(self.ema_layer_ms)
-        if nb in self._ema_layer_ms_by_branches:
-            return float(self._ema_layer_ms_by_branches[nb])
+        val = self._bucket_ema_get(nb)
+        if val is not None:
+            return val
         return max(1.0, float(self.ema_layer_ms) * float(nb) / float(max(1, self._primary_branches)))
 
     def current_unit_ema_ms(self) -> float:
@@ -1364,18 +1581,30 @@ class PreemptionController:
         if not (1.0 <= obs_ms <= 250.0):
             return
         nb = max(1, int(num_branches))
+        rk = self._active_resolution_bucket
         if nb >= self._primary_branches:
             self._primary_branches = nb
             ema_now = self._edf.record_layer(obs_ms)
-            self._ema_layer_ms_by_branches[nb] = float(ema_now)
+            self._ema_layer_ms_by_branches[(rk, nb)] = float(ema_now)
             self._cfg_layer_samples += 1
             self.last_effective_chunk_layers = self.compute_adaptive_chunk_layers()
         else:
-            prev = self._ema_layer_ms_by_branches.get(nb)
-            self._ema_layer_ms_by_branches[nb] = obs_ms if prev is None else (0.7 * prev + 0.3 * obs_ms)
+            prev = self._bucket_ema_get(nb, res_bucket=rk)
+            self._ema_layer_ms_by_branches[(rk, nb)] = obs_ms if prev is None else (0.7 * prev + 0.3 * obs_ms)
             self._nocfg_layer_samples += 1
 
-    def begin_session_clock(self) -> float:
+    def begin_session_clock(self, *, resolution_bucket: int | tuple[int, int] | None = None) -> float:
+        if resolution_bucket is not None:
+            self._active_resolution_bucket = _normalize_resolution_bucket(resolution_bucket)
+            entries = self._bucket_ema_entries(self._active_resolution_bucket)
+            if entries:
+                self.ema_layer_ms = entries[max(entries)]
+                self._layer_calibrated = bool(
+                    self._layer_calibrated_by_bucket.get(self._active_resolution_bucket, True)
+                )
+            else:
+                self._layer_calibrated = False
+                self.layer_times_ms = []
         now = self._clock()
         self._run_t0_s = now
         self._mark_sync_checkpoint(now, true_sync=True)
@@ -1400,7 +1629,13 @@ class PreemptionController:
         self._pending_arrivals.append((float(offset_ms) / 1000.0, task))
         self._pending_arrivals.sort(key=lambda pair: pair[0])
 
-    def admit_due_arrivals(self, now_s: float, *, admit_next_unit_ms: float | None = None) -> int:
+    def admit_due_arrivals(
+        self,
+        now_s: float,
+        *,
+        admit_next_unit_ms: float | None = None,
+        draining: bool = False,
+    ) -> int:
         admitted = 0
         while self._pending_arrivals and (self._run_t0_s + self._pending_arrivals[0][0]) <= now_s:
             rel_s, task = self._pending_arrivals.pop(0)
@@ -1411,7 +1646,7 @@ class PreemptionController:
             sess = self._active_session
             polled: list[ArDecodeTask] | None = None
             if sess is not None:
-                if sess._has_admitter and sess._poll_enabled:
+                if sess._has_admitter and (sess._poll_enabled or bool(sess._deferred) or draining):
                     polled = sess.poll_arrivals(now_s, next_unit_ms=admit_next_unit_ms)
             elif self._legacy_external_arrival_poll is not None:
                 polled = self._legacy_external_arrival_poll(now_s)
@@ -1557,7 +1792,17 @@ class PreemptionController:
                     [t.kv_cache for t in live_tasks],
                 )
 
-            ev_s0 = self._record_timing_event()
+            reusable_pair = self._get_reusable_ar_events()
+            stream = None
+            if reusable_pair is not None:
+                import torch
+
+                stream = torch.cuda.current_stream(self.device)
+                ev_s0, ev_s1 = reusable_pair
+                ev_s0.record(stream)
+            else:
+                ev_s0 = self._record_timing_event()
+                ev_s1 = None
             try:
                 next_tokens, updated_caches = _call_batch()
             except BaseException as exc:
@@ -1566,9 +1811,18 @@ class PreemptionController:
                 if _is_oom_err(exc) and self._reclaim_on_oom(live_tasks) > 0:
                     for t in live_tasks:
                         if callable(getattr(t.kv_cache, "set_fast_ar_mode", None)):
-                            t.kv_cache.set_fast_ar_mode(True, reserve_tokens=max(16, t.max_tokens + 4))
+                            try:
+                                t.kv_cache.set_fast_ar_mode(True, reserve_tokens=max(16, t.max_tokens + 4))
+                            except Exception as fast_exc:
+                                if not _is_oom_err(fast_exc):
+                                    raise
+                                if callable(getattr(t.kv_cache, "invalidate_fast_ar", None)):
+                                    t.kv_cache.invalidate_fast_ar()
                     t0 = self._clock()
-                    ev_s0 = self._record_timing_event()
+                    if reusable_pair is not None:
+                        ev_s0.record(stream)
+                    else:
+                        ev_s0 = self._record_timing_event()
                     try:
                         next_tokens, updated_caches = _call_batch()
                     except BaseException:
@@ -1577,7 +1831,10 @@ class PreemptionController:
                         raise
                 else:
                     raise
-            ev_s1 = self._record_timing_event() if ev_s0 is not None else None
+            if reusable_pair is not None:
+                ev_s1.record(stream)
+            else:
+                ev_s1 = self._record_timing_event() if ev_s0 is not None else None
 
             raw_iter = next_tokens.detach().cpu().tolist() if hasattr(next_tokens, "detach") else list(next_tokens)
             next_ids = [int(x) for x in raw_iter]
@@ -1836,7 +2093,7 @@ class PreemptionController:
     def drain_remaining_ar_tasks(self) -> None:
         while self._pending_arrivals or self.active_ar_tasks:
             now_s = self._clock()
-            self.admit_due_arrivals(now_s)
+            self.admit_due_arrivals(now_s, draining=True)
             if not self.active_ar_tasks and self._pending_arrivals:
                 rel_s, task = self._pending_arrivals.pop(0)
                 task.arrival_time_s = task.last_step_time_s = max(now_s, self._run_t0_s + rel_s)
@@ -1882,12 +2139,26 @@ class PreemptionController:
         ):
             self._sync_device()
             now_s = self._clock()
-            dt_l = (now_s - t_layer_start_s) * 1000.0
+            dt_l = max(0.0, (now_s - t_layer_start_s) * 1000.0)
             self.layer_times_ms.append(dt_l)
             self._record_layer_obs(dt_l, eff_b)
             if len(self.layer_times_ms) >= num_layers:
                 self._layer_calibrated = True
+                self._layer_calibrated_by_bucket[self._active_resolution_bucket] = True
             self._mark_sync_checkpoint(now_s, true_sync=True)
+            # Never blind Step-0 calibration to incoming external AR arrivals: admit after clean timing capture.
+            self.admit_due_arrivals(now_s)
+            if self.active_ar_tasks:
+                cur_ema = self._active_layer_ema_ms(eff_b)
+                eff_ms = max(cur_ema, 24.0) if self._step0_h2d_streaming else cur_ema
+                post_admit_now = self._clock()
+                earliest = min(t.next_deadline_s() for t in self.active_ar_tasks)
+                active_w = max(1, min(self._max_microbatch_cap, len(self.active_ar_tasks)))
+                if self._edf.should_yield(post_admit_now, earliest, eff_ms, active_w):
+                    self._reset_pacing(record_anchor=False)
+                    self._service_due_with_recheck(eff_ms)
+                else:
+                    self._mark_sync_checkpoint(post_admit_now, true_sync=True)
             self._reset_pacing(record_anchor=(self.mode == "layer_chunk"))
             return
 
@@ -1904,7 +2175,7 @@ class PreemptionController:
         if not should_yield and self.mode == "layer_chunk" and not self.active_ar_tasks:
             pace_chunk = max(1, min(4, int(round(38.0 / max(1.0, cur_ema)))))
             if self._pace_layers_accum >= pace_chunk:
-                ev_cur = self._record_timing_event()
+                ev_cur = self._record_pacing_event()
                 if ev_cur is not None:
                     if self._pace_pending_event is not None:
                         self._pace_pending_event.synchronize()
@@ -1953,6 +2224,10 @@ class PreemptionController:
 
     def on_dit_step_complete(self, step_start_s: float, ar_compute_before_ms: float) -> None:
         step_b = self._last_num_branches if self._last_num_branches is not None else self._primary_branches
+        active_ev = self._active_step_ev
+        self._active_step_ev = None
+        ar_delta_ms = float(self.ar_compute_total_ms - ar_compute_before_ms)
+
         if self.mode in ("step_preemptive", "step_preemptive_whole_turn", "layer_chunk"):
             self.admit_due_arrivals(self._clock())
             if not (
@@ -1965,19 +2240,73 @@ class PreemptionController:
                 self._step0_h2d_streaming = False
                 if self.mode != "layer_chunk":
                     self._mark_sync_checkpoint(now_s, true_sync=False)
-                self.step_times_ms.append(
-                    (now_s - step_start_s) * 1000.0 - (self.ar_compute_total_ms - ar_compute_before_ms)
-                )
+                self.resolve_pending_step_times(synchronize=False)
+                wall_step_ms = max(0.0, (now_s - step_start_s) * 1000.0 - ar_delta_ms)
+                recorded_async = False
+                if active_ev is not None:
+                    slot_idx, ev_s, ev_e = active_ev
+                    if ev_e is not None:
+                        try:
+                            import torch
+
+                            ev_e.record(torch.cuda.current_stream(self.device))
+                        except Exception:
+                            ev_e = None
+                    elif self._cuda_event_factory is not None:
+                        ev_e = self._cuda_event_factory(self.device)
+                    if ev_e is not None:
+                        step_idx = len(self.step_times_ms)
+                        ready = False
+                        if callable(getattr(ev_e, "query", None)):
+                            try:
+                                ready = bool(ev_e.query())
+                            except Exception:
+                                ready = False
+                        if ready:
+                            try:
+                                gpu_ms = max(0.0, float(ev_s.elapsed_time(ev_e)) - ar_delta_ms)
+                                self.step_times_ms.append(gpu_ms)
+                                recorded_async = True
+                            except Exception:
+                                recorded_async = False
+                        else:
+                            # Step still executing on GPU: hold previous real GPU duration provisionally
+                            # (never ~1 ms CPU kernel-enqueue time) and replace once `ev_e` completes.
+                            est_ms = self.step_times_ms[-1] if self.step_times_ms else wall_step_ms
+                            self.step_times_ms.append(est_ms)
+                            self._pending_step_events.append((slot_idx, step_idx, ev_s, ev_e, ar_delta_ms))
+                            recorded_async = True
+                if not recorded_async:
+                    self.step_times_ms.append(wall_step_ms)
                 self._fire_dit_step_done()
                 return
 
+        ev_s = ev_e = None
+        if active_ev is not None:
+            _slot_idx, ev_s, ev_e = active_ev
+            if ev_e is not None:
+                try:
+                    import torch
+
+                    ev_e.record(torch.cuda.current_stream(self.device))
+                except Exception:
+                    ev_e = None
+            elif self._cuda_event_factory is not None:
+                ev_e = self._cuda_event_factory(self.device)
         self._sync_device()
         now_s = self._clock()
         self._record_elapsed_layers_if_true_sync(now_s, step_b)
         self._mark_sync_checkpoint(now_s, true_sync=True)
         self._reset_pacing(record_anchor=False)
         self._step0_h2d_streaming = False
-        self.step_times_ms.append((now_s - step_start_s) * 1000.0 - (self.ar_compute_total_ms - ar_compute_before_ms))
+        self.resolve_pending_step_times(synchronize=True)
+        step_ms = (now_s - step_start_s) * 1000.0 - ar_delta_ms
+        if ev_s is not None and ev_e is not None:
+            try:
+                step_ms = max(0.0, float(ev_s.elapsed_time(ev_e)) - ar_delta_ms)
+            except Exception:
+                pass
+        self.step_times_ms.append(step_ms)
 
         if self.mode in ("step_preemptive", "step_preemptive_whole_turn", "layer_chunk"):
             self.admit_due_arrivals(now_s)
@@ -2118,6 +2447,7 @@ class PreemptionSession:
         drain_context_factory: Callable[[], Any] | None = None,
         init_layer_ms: float | None = None,
         preserve_layer_calibration: bool = False,
+        resolution_bucket: int | tuple[int, int] | None = None,
         init_ar_step_ms: float | None = None,
         rem_dit_slack_fn: Callable[[], float | None] | None = None,
         has_pending_cmds: Callable[[], bool] | None = None,
@@ -2136,6 +2466,7 @@ class PreemptionSession:
                 drain_context_factory=drain_context_factory,
                 init_layer_ms=init_layer_ms,
                 preserve_layer_calibration=bool(preserve_layer_calibration),
+                resolution_bucket=resolution_bucket,
                 init_ar_step_ms=init_ar_step_ms,
                 release_cache_fn=release_cache_fn,
             )
@@ -2275,6 +2606,8 @@ class PreemptionSession:
         budget = self._policy.dit_budget
         if budget is not None and budget.dit_slo_intact:
             ctrl = self.controller
+            if isinstance(ctrl, PreemptionController):
+                ctrl.resolve_pending_step_times(synchronize=False)
             return budget.can_poll(
                 step_times_ms=(ctrl.step_times_ms if ctrl is not None else ()),
                 ar_compute_total_ms=(float(ctrl.ar_compute_total_ms) if ctrl is not None else 0.0),
@@ -2291,6 +2624,8 @@ class PreemptionSession:
         budget = self._policy.dit_budget
         if budget is not None and budget.dit_slo_intact:
             ctrl = self.controller
+            if isinstance(ctrl, PreemptionController):
+                ctrl.resolve_pending_step_times(synchronize=False)
             is_heavy = bool(self._admitter.is_heavy(cmd, has_live_ar=has_live_ar))
             return budget.can_admit_for_dit_slo(
                 cmd,
@@ -2533,6 +2868,8 @@ class PreemptionSession:
     def drain(self, *, stop_polling_after: bool = False) -> None:
         if self.controller is None:
             return
+        if isinstance(self.controller, PreemptionController):
+            self.controller.resolve_pending_step_times(synchronize=False)
         self.flush_completed()
         ctx_factory = self._policy.drain_context_factory or nullcontext
         prev_draining = self._draining
@@ -2540,7 +2877,10 @@ class PreemptionSession:
         try:
             while self._deferred or self.controller.active_ar_tasks:
                 if self._deferred and not self.controller.active_ar_tasks:
-                    self.controller.admit_due_arrivals(self._clock())
+                    if isinstance(self.controller, PreemptionController):
+                        self.controller.admit_due_arrivals(self._clock(), draining=True)
+                    elif callable(getattr(self.controller, "admit_due_arrivals", None)):
+                        self.controller.admit_due_arrivals(self._clock())
                     if not self.controller.active_ar_tasks:
                         break
                 with ctx_factory():
@@ -2573,9 +2913,21 @@ class PreemptionSession:
         ctrl = self.controller
         if ctrl is not None:
             self._poll_enabled = True
-            ctrl.reset_telemetry(preserve_layer_calibration=self._policy.preserve_layer_calibration)
-            if self._policy.init_layer_ms is not None:
-                ctrl.ema_layer_ms = float(self._policy.init_layer_ms)
+            if isinstance(ctrl, PreemptionController):
+                eff_res_bucket = self._policy.resolution_bucket
+                if eff_res_bucket is None and self._policy.dit_budget is not None:
+                    tb = int(getattr(self._policy.dit_budget, "resolution_bucket", 0) or 0)
+                    if tb > 0:
+                        eff_res_bucket = tb
+                ctrl.reset_telemetry(
+                    preserve_layer_calibration=self._policy.preserve_layer_calibration,
+                    resolution_bucket=eff_res_bucket,
+                    init_layer_ms=self._policy.init_layer_ms,
+                )
+            else:
+                ctrl.reset_telemetry(preserve_layer_calibration=self._policy.preserve_layer_calibration)
+                if self._policy.init_layer_ms is not None:
+                    ctrl.ema_layer_ms = float(self._policy.init_layer_ms)
             if self._policy.init_ar_step_ms is not None:
                 ctrl.ema_ar_step_ms = float(self._policy.init_ar_step_ms)
             ctrl.last_effective_chunk_layers = ctrl.compute_adaptive_chunk_layers()

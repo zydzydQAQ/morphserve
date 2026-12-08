@@ -15,11 +15,54 @@ from morphserve.kernels import (
     apply_batch_invariant_linear,
     apply_batch_invariant_mlp,
     apply_batch_invariant_rmsnorm,
+    batch_invariant_linear,
+    batch_invariant_rmsnorm,
     env_batch_invariant_decode_enabled,
     extract_linear_weight_bias,
+    extract_rmsnorm_weight_eps,
     shared_prefix_cfg_attention,
 )
 from morphserve.vmm import VmmNaiveCache
+
+try:
+    from morphserve.vmm.oom import is_oom_exception as _vmm_is_oom_exception
+except ImportError:
+    _vmm_is_oom_exception = None  # type: ignore[assignment]
+
+
+def _is_interceptor_oom(exc: BaseException) -> bool:
+    if _vmm_is_oom_exception is not None:
+        try:
+            if _vmm_is_oom_exception(exc):
+                return True
+        except Exception:
+            pass
+    if isinstance(exc, MemoryError) or type(exc).__name__ in ("OutOfMemoryError", "VmmOutOfMemoryError"):
+        return True
+    low = str(exc).lower()
+    return any(
+        tok in low
+        for tok in (
+            "out of memory",
+            "out of vmm memory",
+            "cudaerrormemoryallocation",
+            "cuda_error_out_of_memory",
+            "cublas_status_alloc_failed",
+            "cudnn_status_alloc_failed",
+        )
+    )
+
+
+def _unpack_add_bias(res: Any) -> Any:
+    """Unpack `(out, bias)` tuples from linear wrappers and add non-None `bias` (`skip_bias_add=True`)."""
+    if isinstance(res, tuple):
+        out, bias = res[0], res[1]
+        if bias is not None:
+            if hasattr(out, "dtype") and hasattr(bias, "dtype") and bias.dtype != out.dtype and hasattr(bias, "to"):
+                return out + bias.to(dtype=out.dtype)
+            return out + bias
+        return out
+    return res
 
 
 @dataclass
@@ -28,16 +71,42 @@ class _FallbackNavitOutput:
     past_key_values: Any
 
 
-def _make_navit_output(seq: Any, pkv: Any) -> Any:
-    from morphserve.models.vllm_omni_quarantine import resolve_bagel_types
+_CACHED_NAVIT_OUTPUT_CLS: type | None = None
+_CACHED_NAIVE_CACHE_CLS: type | None = None
+_NAIVE_MERGE_HOOK_INSTALLED: bool = False
 
-    return resolve_bagel_types().navit_output_cls(packed_query_sequence=seq, past_key_values=pkv)
+
+def reset_bagel_type_cache() -> None:
+    """Clear cached BAGEL output/cache type factories and merge-hook flag."""
+    global _CACHED_NAVIT_OUTPUT_CLS, _CACHED_NAIVE_CACHE_CLS, _NAIVE_MERGE_HOOK_INSTALLED
+    _CACHED_NAVIT_OUTPUT_CLS = None
+    _CACHED_NAIVE_CACHE_CLS = None
+    _NAIVE_MERGE_HOOK_INSTALLED = False
+
+
+def _resolve_cached_bagel_types() -> tuple[type, type]:
+    global _CACHED_NAVIT_OUTPUT_CLS, _CACHED_NAIVE_CACHE_CLS
+    if _CACHED_NAVIT_OUTPUT_CLS is None or _CACHED_NAIVE_CACHE_CLS is None:
+        from morphserve.models.vllm_omni_quarantine import resolve_bagel_types
+
+        types = resolve_bagel_types()
+        _CACHED_NAVIT_OUTPUT_CLS = types.navit_output_cls
+        _CACHED_NAIVE_CACHE_CLS = types.naive_cache_cls
+    return _CACHED_NAVIT_OUTPUT_CLS, _CACHED_NAIVE_CACHE_CLS
+
+
+def _make_navit_output(seq: Any, pkv: Any) -> Any:
+    cls = _CACHED_NAVIT_OUTPUT_CLS
+    if cls is None:
+        cls, _ = _resolve_cached_bagel_types()
+    return cls(packed_query_sequence=seq, past_key_values=pkv)
 
 
 def _make_empty_naive_cache(num_layers: int) -> Any:
-    from morphserve.models.vllm_omni_quarantine import resolve_bagel_types
-
-    return resolve_bagel_types().naive_cache_cls(num_layers)
+    cls = _CACHED_NAIVE_CACHE_CLS
+    if cls is None:
+        _, cls = _resolve_cached_bagel_types()
+    return cls(num_layers)
 
 
 DEFAULT_CFG_BRANCH_NAMES: tuple[str, ...] = ("main", "cfg_text", "cfg_img")
@@ -189,15 +258,15 @@ def _run_moe_gen_mlp_block(
     text_indices: Any,
     vae_indices: Any,
 ) -> Any:
-    """Exact MoT MLP residual block for MoT `gen` decoder layers."""
+    """Exact MoT MLP residual block for MoT `gen` decoder layers (preserves `hidden.dtype`)."""
     import torch
 
     residual = hidden
-    target_dtype = torch.bfloat16 if getattr(hidden, "is_cuda", False) else hidden.dtype
+    target_dtype = hidden.dtype
     packed_normed = decoder_layer.post_attention_layernorm(hidden, text_indices, vae_indices).to(target_dtype)
-    mlp_out = torch.zeros_like(hidden).to(target_dtype)
-    mlp_out[text_indices] = decoder_layer.mlp(packed_normed[text_indices])
-    mlp_out[vae_indices] = decoder_layer.mlp_moe_gen(packed_normed[vae_indices])
+    mlp_out = torch.zeros_like(hidden, dtype=target_dtype)
+    mlp_out[text_indices] = decoder_layer.mlp(packed_normed[text_indices]).to(target_dtype)
+    mlp_out[vae_indices] = decoder_layer.mlp_moe_gen(packed_normed[vae_indices]).to(target_dtype)
     return residual + mlp_out
 
 
@@ -209,7 +278,7 @@ def _sync_cuda_if_present(device: Any = None) -> None:
         if torch.cuda.is_available():
             if device is None:
                 torch.cuda.current_stream().synchronize()
-            elif str(device).startswith("cuda") or getattr(device, "type", None) == "cuda":
+            elif getattr(device, "type", None) == "cuda" or (isinstance(device, str) and device.startswith("cuda")):
                 torch.cuda.current_stream(device).synchronize()
     except ImportError:
         pass
@@ -246,12 +315,16 @@ _ORIG_NAIVE_MERGE: Any = None
 
 def _ensure_contextvar_naive_merge_hook() -> None:
     """Install one idempotent ContextVar-dispatched merge hook on `NaiveCache` (no cross-instance clobber)."""
+    global _NAIVE_MERGE_HOOK_INSTALLED
+    if _NAIVE_MERGE_HOOK_INSTALLED:
+        return
     from morphserve.models.vllm_omni_quarantine import (
         ensure_cfg_attn_providers_registered,
         install_naive_cache_merge_hook,
     )
 
     ensure_cfg_attn_providers_registered()
+    _resolve_cached_bagel_types()
 
     def _dispatch(caches: Sequence[Any], orig_merge: Callable[[Sequence[Any]], Any]) -> Any:
         ic = _ACTIVE_CFG_INTERCEPTOR.get()
@@ -267,6 +340,73 @@ def _ensure_contextvar_naive_merge_hook() -> None:
         return sp
 
     install_naive_cache_merge_hook(_dispatch)
+    _NAIVE_MERGE_HOOK_INSTALLED = True
+
+
+def _resolve_bi_linear_spec(mod: Any) -> tuple[Any, Any | None, bool] | None:
+    if mod is None or int(getattr(mod, "tp_size", 1) or 1) > 1:
+        return None
+    wb = extract_linear_weight_bias(mod)
+    if wb is None:
+        return None
+    w, b = wb
+    return w, b, bool(getattr(mod, "skip_bias_add", False))
+
+
+def _resolve_bi_mlp_spec(mlp_mod: Any) -> tuple[Any, ...] | None:
+    if mlp_mod is None:
+        return None
+    act_fn = getattr(mlp_mod, "act_fn", None)
+    if not callable(act_fn):
+        return None
+    down = getattr(mlp_mod, "down_proj", None)
+    down_spec = _resolve_bi_linear_spec(down)
+    if down_spec is None:
+        return None
+    gate_up = getattr(mlp_mod, "gate_up_proj", None)
+    if gate_up is not None:
+        gu_spec = _resolve_bi_linear_spec(gate_up)
+        if gu_spec is not None:
+            return ("A", gu_spec, act_fn, down_spec)
+    gate = getattr(mlp_mod, "gate_proj", None)
+    up = getattr(mlp_mod, "up_proj", None)
+    if gate is not None and up is not None:
+        gate_spec = _resolve_bi_linear_spec(gate)
+        up_spec = _resolve_bi_linear_spec(up)
+        if gate_spec is not None and up_spec is not None:
+            return ("B", gate_spec, up_spec, act_fn, down_spec)
+    return None
+
+
+def _run_bi_linear_spec(
+    mod: Any,
+    spec: tuple[Any, Any | None, bool] | None,
+    x: Any,
+    *,
+    return_tuple: bool,
+) -> Any:
+    if spec is None:
+        return mod(x)
+    w, b, skip_bias = spec
+    if hasattr(x, "dtype") and hasattr(w, "dtype") and x.dtype != w.dtype and hasattr(x, "to"):
+        x = x.to(w.dtype)
+    eff_bias = None if skip_bias else b
+    out = batch_invariant_linear(x, w, eff_bias)
+    if return_tuple:
+        return out, (b if skip_bias else None)
+    return _unpack_add_bias((out, b)) if skip_bias else out
+
+
+def _run_bi_rmsnorm_spec(norm_mod: Any, we: tuple[Any, float] | None, x: Any) -> Any:
+    if we is None:
+        return norm_mod(x)
+    w, eps = we
+    if hasattr(x, "shape") and hasattr(w, "shape") and int(x.shape[-1]) != int(w.shape[0]):
+        return norm_mod(x)
+    return batch_invariant_rmsnorm(x, w, eps=eps)
+
+
+_UNSET_SPEC: Any = object()
 
 
 class BagelExecutionInterceptor:
@@ -295,15 +435,29 @@ class BagelExecutionInterceptor:
         self._cfg_branch_record_events: bool = False
         self._cfg_branch_step_idx: int = 0
         self._orig_forward_gens: list[tuple[Any, Any]] = []
-        self._direct_ws_cache: dict[tuple[str, str], dict[str, Any]] = {}
-        self._cu_seqlens_cache: dict[tuple[str, tuple[int, ...]], Any] = {}
-        self._attn_meta_cache: dict[tuple[str, tuple[int, ...]], Any] = {}
-        self._o_proj_idx_cache: dict[tuple[str, int, int], tuple[Any, Any]] = {}
+        self._direct_ws_cache: dict[tuple[Any, Any], dict[str, Any]] = {}
+        self._cu_seqlens_cache: dict[tuple[Any, tuple[int, ...]], Any] = {}
+        self._attn_meta_cache: dict[tuple[Any, tuple[int, ...]], Any] = {}
+        self._o_proj_idx_cache: dict[tuple[Any, int, int], tuple[Any, Any]] = {}
+        self._supports_packed_ar_cache: tuple[tuple[int, int, int, int, int, int], bool] | None = None
+        self._ar_layer_plan_cache: tuple[tuple[int, int, int, int, int, int], list[tuple[Any, ...]], tuple[Any, Any]] | None = None
         self.batch_invariant_decode: bool = (
             env_batch_invariant_decode_enabled() if batch_invariant_decode is None else bool(batch_invariant_decode)
         )
         self.reset_cfg_telemetry()
         self.reset_ar_telemetry()
+
+    def invalidate_ar_cache(self) -> None:
+        """Clear cached per-layer AR projection/RMSNorm descriptors and packed-AR support flag."""
+        self._supports_packed_ar_cache = None
+        self._ar_layer_plan_cache = None
+
+    def rebind(self) -> None:
+        """Re-resolve model attributes and clear cached static AR descriptors after pipeline/weight changes."""
+        self.bagel = self.pipeline.bagel
+        self.lm_model = self.pipeline.bagel.language_model.model
+        self.device = getattr(self.pipeline, "device", None)
+        self.invalidate_ar_cache()
 
     def set_batch_invariant_decode(self, enabled: bool) -> None:
         """Enable or disable Innovation 1 decode-only batch-invariant GEMMs for `B=1..16` AR decode."""
@@ -325,6 +479,7 @@ class BagelExecutionInterceptor:
         self._cu_seqlens_cache.clear()
         self._attn_meta_cache.clear()
         self._o_proj_idx_cache.clear()
+        self.invalidate_ar_cache()
         SharedPrefixCache.clear_memo()
 
     @classmethod
@@ -351,6 +506,19 @@ class BagelExecutionInterceptor:
         self.pager = pager
         if pager is not None and hasattr(pager, "set_wait_gate"):
             pager.set_wait_gate(lambda: self.is_gen_compute_active)
+
+    def _wait_pager_layer(self, layer_idx: int, *, force_even_with_hooks: bool = False) -> None:
+        pager = self.pager
+        if pager is None:
+            return
+        wait_fn = getattr(pager, "wait_layer_if_needed", None)
+        if not callable(wait_fn):
+            return
+        pager_hooks = bool(getattr(getattr(pager, "spec", None), "install_module_hooks", False))
+        if force_even_with_hooks:
+            wait_fn(layer_idx, "forward" if pager_hooks else "interceptor_gen")
+        elif not pager_hooks:
+            wait_fn(layer_idx, "interceptor_gen")
 
     def _install_cfg_gen_hooks(self) -> None:
         if self._cfg_hooks_installed:
@@ -396,7 +564,7 @@ class BagelExecutionInterceptor:
 
                     t_idx, v_idx = packed_text_indexes, packed_vae_token_indexes
                     packed_query_sequence = packed_query_sequence.to(torch.bfloat16)
-                    qkv, _ = mod.qkv_proj(packed_query_sequence, t_idx, v_idx)
+                    qkv = _unpack_add_bias(mod.qkv_proj(packed_query_sequence, t_idx, v_idx))
                     q, k, v = qkv.split([mod.q_size, mod.kv_size, mod.kv_size], dim=-1)
                     q = mod.q_norm(q.view(-1, mod.num_heads, mod.head_dim).to(torch.float32), t_idx, v_idx)
                     k = mod.k_norm(k.view(-1, mod.num_kv_heads, mod.head_dim).to(torch.float32), t_idx, v_idx)
@@ -439,7 +607,7 @@ class BagelExecutionInterceptor:
                     text_attn, vae_attn = attn_out[:, :text_per].reshape(-1, mod.q_size), attn_out[:, text_per:].reshape(-1, mod.q_size)
                     text_len, vae_len = text_attn.shape[0], vae_attn.shape[0]
                     local_packed = torch.cat([text_attn, vae_attn], dim=0)
-                    o_key = (str(local_packed.device), int(text_len), int(vae_len))
+                    o_key = (local_packed.device, int(text_len), int(vae_len))
                     cached_o = ic._o_proj_idx_cache.get(o_key)
                     if cached_o is None:
                         local_text_idx = torch.arange(text_len, device=local_packed.device)
@@ -449,7 +617,7 @@ class BagelExecutionInterceptor:
                         ic._o_proj_idx_cache[o_key] = (local_text_idx, local_vae_idx)
                     else:
                         local_text_idx, local_vae_idx = cached_o
-                    local_out, _ = mod.o_proj(local_packed, local_text_idx, local_vae_idx)
+                    local_out = _unpack_add_bias(mod.o_proj(local_packed, local_text_idx, local_vae_idx))
                     full_out = local_out.new_zeros((packed_query_sequence.shape[0], mod.hidden_size))
                     full_out[t_idx], full_out[v_idx] = local_out[:text_len], local_out[text_len:]
                     return full_out, past_key_values
@@ -493,15 +661,18 @@ class BagelExecutionInterceptor:
         *,
         num_rows: int = -1,
         use_batch_invariant: bool = False,
+        qkv_spec: Any = _UNSET_SPEC,
     ) -> tuple[Any, Any, Any]:
         import torch
 
         if use_batch_invariant:
-            qkv, _ = apply_batch_invariant_linear(attn_mod.qkv_proj, hidden, return_tuple=True)
-            if int(getattr(attn_mod.qkv_proj, "tp_size", 1) or 1) == 1 and extract_linear_weight_bias(attn_mod.qkv_proj) is not None:
+            if qkv_spec is _UNSET_SPEC:
+                qkv_spec = _resolve_bi_linear_spec(attn_mod.qkv_proj)
+            qkv = _unpack_add_bias(_run_bi_linear_spec(attn_mod.qkv_proj, qkv_spec, hidden, return_tuple=True))
+            if qkv_spec is not None:
                 self.batch_invariant_gemm_calls += 1
         else:
-            qkv, _ = attn_mod.qkv_proj(hidden)
+            qkv = _unpack_add_bias(attn_mod.qkv_proj(hidden))
         q, k, v = qkv.split([attn_mod.q_size, attn_mod.kv_size, attn_mod.kv_size], dim=-1)
         q = attn_mod.q_norm(q.view(num_rows, attn_mod.num_heads, attn_mod.head_dim).to(torch.float32))
         k = attn_mod.k_norm(k.view(num_rows, attn_mod.num_kv_heads, attn_mod.head_dim).to(torch.float32))
@@ -533,13 +704,66 @@ class BagelExecutionInterceptor:
             cache.key_cache[lidx], cache.value_cache[lidx] = fk, fv
         return fk, fv, prev_len
 
+    def _ar_model_identity_key(self) -> tuple[int, int, int, int, int, int]:
+        lm = self.lm_model
+        lm_outer = getattr(self.bagel, "language_model", None)
+        layers = getattr(lm, "layers", None)
+        n_layers = len(layers) if layers is not None else 0
+        first_layer = layers[0] if n_layers > 0 else None
+        first_qkv = getattr(getattr(first_layer, "self_attn", None), "qkv_proj", None) if first_layer is not None else None
+        lm_head = getattr(lm_outer, "lm_head", None) if lm_outer is not None else None
+        return (id(lm), id(lm_outer), n_layers, id(first_layer), id(first_qkv), id(lm_head))
+
     def _supports_packed_ar_gemm(self) -> bool:
+        mkey = self._ar_model_identity_key()
+        cached = self._supports_packed_ar_cache
+        if cached is not None and cached[0] == mkey:
+            return cached[1]
         lm, lm_outer = self.lm_model, getattr(self.bagel, "language_model", None)
         layers = getattr(lm, "layers", None)
         if not (layers and hasattr(lm, "embed_tokens") and hasattr(lm, "rotary_emb") and hasattr(lm, "norm") and lm_outer is not None and callable(getattr(lm_outer, "lm_head", None))):
-            return False
-        f = layers[0]
-        return all(hasattr(f, a) for a in ("input_layernorm", "post_attention_layernorm", "mlp", "self_attn")) and hasattr(f.self_attn, "qkv_proj") and hasattr(f.self_attn, "o_proj")
+            ok = False
+        else:
+            f = layers[0]
+            ok = (
+                all(hasattr(f, a) for a in ("input_layernorm", "post_attention_layernorm", "mlp", "self_attn"))
+                and hasattr(f.self_attn, "qkv_proj")
+                and hasattr(f.self_attn, "o_proj")
+            )
+        self._supports_packed_ar_cache = (mkey, ok)
+        return ok
+
+    def _get_ar_layer_plan(self) -> tuple[list[tuple[Any, ...]], tuple[Any, Any]]:
+        mkey = self._ar_model_identity_key()
+        cached = self._ar_layer_plan_cache
+        if cached is not None and cached[0] == mkey:
+            return cached[1], cached[2]
+        lm, lm_outer = self.lm_model, self.bagel.language_model
+        layer_specs: list[tuple[Any, ...]] = []
+        for decoder_layer in lm.layers:
+            attn_mod = decoder_layer.self_attn
+            head_dim = int(attn_mod.head_dim)
+            layer_specs.append(
+                (
+                    decoder_layer,
+                    attn_mod,
+                    head_dim // 2,
+                    1.0 / (head_dim**0.5),
+                    attn_mod.num_heads != attn_mod.num_kv_heads,
+                    int(attn_mod.q_size),
+                    extract_rmsnorm_weight_eps(decoder_layer.input_layernorm),
+                    _resolve_bi_linear_spec(attn_mod.qkv_proj),
+                    _resolve_bi_linear_spec(attn_mod.o_proj),
+                    extract_rmsnorm_weight_eps(decoder_layer.post_attention_layernorm),
+                    _resolve_bi_mlp_spec(decoder_layer.mlp),
+                )
+            )
+        final_spec = (
+            extract_rmsnorm_weight_eps(lm.norm),
+            _resolve_bi_linear_spec(lm_outer.lm_head),
+        )
+        self._ar_layer_plan_cache = (mkey, layer_specs, final_spec)
+        return layer_specs, final_spec
 
     def forward_ar_step_batch(
         self,
@@ -593,69 +817,94 @@ class BagelExecutionInterceptor:
         if do_update:
             for c in updated_caches:
                 if isinstance(c, VmmNaiveCache) and not c.fast_ar_active:
-                    c.set_fast_ar_mode(True, reserve_tokens=128)
+                    try:
+                        c.set_fast_ar_mode(True, reserve_tokens=128)
+                    except Exception as fast_exc:
+                        if not _is_interceptor_oom(fast_exc):
+                            raise
+                        c.invalidate_fast_ar()
 
-        first_half_d = lm.layers[0].self_attn.head_dim // 2
+        layer_specs, (final_norm_we, lm_head_spec) = self._get_ar_layer_plan()
+        first_half_d = layer_specs[0][2]
         cos_h0, sin_h0 = cos[..., :first_half_d], sin[..., :first_half_d]
         use_bi = bool(self.batch_invariant_decode and 1 <= batch_size <= MAX_BATCH_INVARIANT_M)
-        for layer_idx, decoder_layer in enumerate(lm.layers):
-            attn_mod = decoder_layer.self_attn
-            half_d = attn_mod.head_dim // 2
+        for (
+            layer_idx,
+            (
+                decoder_layer,
+                attn_mod,
+                half_d,
+                sm_scale,
+                use_gqa,
+                q_size,
+                in_norm_we,
+                qkv_spec,
+                o_spec,
+                post_norm_we,
+                mlp_spec,
+            ),
+        ) in enumerate(layer_specs):
             cos_h, sin_h = (cos_h0, sin_h0) if half_d == first_half_d else (cos[..., :half_d], sin[..., :half_d])
             in_norm = (
-                apply_batch_invariant_rmsnorm(decoder_layer.input_layernorm, hidden)
+                _run_bi_rmsnorm_spec(decoder_layer.input_layernorm, in_norm_we, hidden)
                 if use_bi
                 else decoder_layer.input_layernorm(hidden)
             )
             q, k, v = self._project_und_qkv_rope(
-                attn_mod, in_norm, cos_h, sin_h, num_rows=batch_size, use_batch_invariant=use_bi
+                attn_mod,
+                in_norm,
+                cos_h,
+                sin_h,
+                num_rows=batch_size,
+                use_batch_invariant=use_bi,
+                qkv_spec=qkv_spec,
             )
-            sm_scale, use_gqa = 1.0 / (attn_mod.head_dim**0.5), attn_mod.num_heads != attn_mod.num_kv_heads
 
             if batch_size == 1:
                 fk, fv, _ = self._append_cache_kv(updated_caches[0], layer_idx, k, v, update_past_key_values=do_update)
-                attn_packed = _sdpa_4d(q, fk, fv, scale=sm_scale, enable_gqa=use_gqa).reshape(1, attn_mod.q_size)
+                attn_packed = _sdpa_4d(q, fk, fv, scale=sm_scale, enable_gqa=use_gqa).reshape(1, q_size)
             else:
-                attn_packed = torch.empty((batch_size, attn_mod.q_size), dtype=v.dtype, device=q.device)
+                attn_packed = torch.empty((batch_size, q_size), dtype=v.dtype, device=q.device)
                 for b in range(batch_size):
                     fkb, fvb, _ = self._append_cache_kv(updated_caches[b], layer_idx, k[b : b + 1], v[b : b + 1], update_past_key_values=do_update)
-                    attn_packed[b : b + 1] = _sdpa_4d(q[b : b + 1], fkb, fvb, scale=sm_scale, enable_gqa=use_gqa).reshape(1, attn_mod.q_size)
+                    attn_packed[b : b + 1] = _sdpa_4d(q[b : b + 1], fkb, fvb, scale=sm_scale, enable_gqa=use_gqa).reshape(1, q_size)
             self.ar_q1_fast_attn_calls += batch_size
 
             if use_bi:
-                attn_proj, _ = apply_batch_invariant_linear(attn_mod.o_proj, attn_packed, return_tuple=True)
-                if int(getattr(attn_mod.o_proj, "tp_size", 1) or 1) == 1 and extract_linear_weight_bias(attn_mod.o_proj) is not None:
+                attn_proj = _unpack_add_bias(_run_bi_linear_spec(attn_mod.o_proj, o_spec, attn_packed, return_tuple=True))
+                if o_spec is not None:
                     self.batch_invariant_gemm_calls += 1
             else:
-                attn_proj, _ = attn_mod.o_proj(attn_packed)
+                attn_proj = _unpack_add_bias(attn_mod.o_proj(attn_packed))
             hidden = hidden + attn_proj
             post_norm = (
-                apply_batch_invariant_rmsnorm(decoder_layer.post_attention_layernorm, hidden)
+                _run_bi_rmsnorm_spec(decoder_layer.post_attention_layernorm, post_norm_we, hidden)
                 if use_bi
                 else decoder_layer.post_attention_layernorm(hidden)
             )
-            if use_bi:
-                mlp_out = apply_batch_invariant_mlp(decoder_layer.mlp, post_norm)
-                gu = getattr(decoder_layer.mlp, "gate_up_proj", None)
-                dn = getattr(decoder_layer.mlp, "down_proj", None)
-                if (gu is not None and dn is not None and extract_linear_weight_bias(gu) is not None and extract_linear_weight_bias(dn) is not None) or (
-                    extract_linear_weight_bias(getattr(decoder_layer.mlp, "gate_proj", None)) is not None
-                    and extract_linear_weight_bias(getattr(decoder_layer.mlp, "up_proj", None)) is not None
-                    and extract_linear_weight_bias(dn) is not None
-                ):
-                    self.batch_invariant_gemm_calls += 2
+            if use_bi and mlp_spec is not None:
+                if mlp_spec[0] == "A":
+                    _, gu_spec, act_fn, down_spec = mlp_spec
+                    gu_out = _unpack_add_bias(_run_bi_linear_spec(decoder_layer.mlp.gate_up_proj, gu_spec, post_norm, return_tuple=True))
+                    mlp_out = _unpack_add_bias(_run_bi_linear_spec(decoder_layer.mlp.down_proj, down_spec, act_fn(gu_out), return_tuple=True))
+                else:
+                    _, gate_spec, up_spec, act_fn, down_spec = mlp_spec
+                    g_out = _unpack_add_bias(_run_bi_linear_spec(decoder_layer.mlp.gate_proj, gate_spec, post_norm, return_tuple=True))
+                    u_out = _unpack_add_bias(_run_bi_linear_spec(decoder_layer.mlp.up_proj, up_spec, post_norm, return_tuple=True))
+                    mlp_out = _unpack_add_bias(_run_bi_linear_spec(decoder_layer.mlp.down_proj, down_spec, act_fn(g_out) * u_out, return_tuple=True))
+                self.batch_invariant_gemm_calls += 2
             else:
                 mlp_out = decoder_layer.mlp(post_norm)
             hidden = hidden + mlp_out
 
-        normed_h = apply_batch_invariant_rmsnorm(lm.norm, hidden) if use_bi else lm.norm(hidden)
+        normed_h = _run_bi_rmsnorm_spec(lm.norm, final_norm_we, hidden) if use_bi else lm.norm(hidden)
+        lm_h = self.bagel.language_model.lm_head
         if use_bi:
-            lm_h = self.bagel.language_model.lm_head
-            logits = apply_batch_invariant_linear(lm_h, normed_h, return_tuple=False)
-            if int(getattr(lm_h, "tp_size", 1) or 1) == 1 and extract_linear_weight_bias(lm_h) is not None:
+            logits = _run_bi_linear_spec(lm_h, lm_head_spec, normed_h, return_tuple=False)
+            if lm_head_spec is not None:
                 self.batch_invariant_gemm_calls += 1
         else:
-            logits = self.bagel.language_model.lm_head(normed_h)
+            logits = lm_h(normed_h)
         return (logits if return_logits else torch.argmax(logits, dim=-1)), updated_caches
 
     def _install_und_attn_hooks(self) -> None:
@@ -693,7 +942,7 @@ class BagelExecutionInterceptor:
                     else:
                         attn = mod.attn_causal if is_causal else mod.attn_noncausal
                         attn_out = attn(q.unsqueeze(0), fk.unsqueeze(0), fv.unsqueeze(0))
-                    attn_out, _ = mod.o_proj(attn_out.squeeze(0).reshape(-1, mod.q_size))
+                    attn_out = _unpack_add_bias(mod.o_proj(attn_out.squeeze(0).reshape(-1, mod.q_size)))
                     return attn_out, past_key_values
 
                 return _fast_forward_und
@@ -755,6 +1004,7 @@ class BagelExecutionInterceptor:
             )
             nb = int(len(query_lens)) if (query_lens is not None and hasattr(query_lens, "__len__")) else 1
             for lidx, decoder_layer in enumerate(layers):
+                self._wait_pager_layer(lidx, force_even_with_hooks=False)
                 ev_pair = None
                 if record_events:
                     ev0 = torch.cuda.Event(enable_timing=True)
@@ -860,6 +1110,7 @@ class BagelExecutionInterceptor:
         split_sublayer = bool(granularity == "cfg_branch_sublayer" and use_moe)
 
         for lidx, decoder_layer in enumerate(layers):
+            self._wait_pager_layer(lidx, force_even_with_hooks=split_sublayer)
             for bidx in range(num_branches):
                 is_last_pair = (lidx == (num_layers - 1)) and (bidx == (num_branches - 1))
                 bname = _branch_label(bidx)
@@ -1217,6 +1468,8 @@ class BagelExecutionInterceptor:
         def _intercepted_bagel_forward(*args: Any, **kwargs: Any) -> Any:
             sched, t_s0 = ic._active_scheduler, time.perf_counter()
             ar_before_ms = float(sched.ar_compute_total_ms) if sched is not None else 0.0
+            if sched is not None and callable(getattr(sched, "on_dit_step_start", None)):
+                sched.on_dit_step_start()
             ic._gen_depth += 1
             try:
                 out = ic._orig_bagel_forward(*args, **kwargs)

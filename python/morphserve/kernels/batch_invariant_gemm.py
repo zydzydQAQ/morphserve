@@ -366,6 +366,14 @@ def apply_batch_invariant_linear(
     return out
 
 
+def _add_returned_bias(out: Any, bias: Any | None) -> Any:
+    if bias is None:
+        return out
+    if _TORCH is not None and _TORCH.is_tensor(out) and _TORCH.is_tensor(bias) and bias.dtype != out.dtype:
+        return out + bias.to(dtype=out.dtype)
+    return out + bias
+
+
 def apply_batch_invariant_mlp(mlp_mod: Any, x: Any, *, max_batch_m: int = MAX_BATCH_INVARIANT_M) -> Any:
     """Execute a Qwen2/BAGEL SwiGLU MLP using batch-invariant decode GEMMs for all projections."""
     # Pattern A (vLLM Qwen2MLP): `gate_up_proj` -> `act_fn` (`SiluAndMul`) -> `down_proj`.
@@ -381,10 +389,11 @@ def apply_batch_invariant_mlp(mlp_mod: Any, x: Any, *, max_batch_m: int = MAX_BA
         and extract_linear_weight_bias(gate_up) is not None
         and extract_linear_weight_bias(down) is not None
     ):
-        gu_out, _ = apply_batch_invariant_linear(gate_up, x, return_tuple=True, max_batch_m=max_batch_m)
+        gu_res = apply_batch_invariant_linear(gate_up, x, return_tuple=True, max_batch_m=max_batch_m)
+        gu_out = _add_returned_bias(gu_res[0], gu_res[1]) if isinstance(gu_res, tuple) else gu_res
         act = act_fn(gu_out)
-        down_out, _ = apply_batch_invariant_linear(down, act, return_tuple=True, max_batch_m=max_batch_m)
-        return down_out
+        down_res = apply_batch_invariant_linear(down, act, return_tuple=True, max_batch_m=max_batch_m)
+        return _add_returned_bias(down_res[0], down_res[1]) if isinstance(down_res, tuple) else down_res
 
     # Pattern B (HF Qwen2MLP): `gate_proj`, `up_proj`, `act_fn`, `down_proj`.
     gate = getattr(mlp_mod, "gate_proj", None)
@@ -394,13 +403,19 @@ def apply_batch_invariant_mlp(mlp_mod: Any, x: Any, *, max_batch_m: int = MAX_BA
         and up is not None
         and down is not None
         and callable(act_fn)
+        and int(getattr(gate, "tp_size", 1) or 1) == 1
+        and int(getattr(up, "tp_size", 1) or 1) == 1
+        and int(getattr(down, "tp_size", 1) or 1) == 1
         and extract_linear_weight_bias(gate) is not None
         and extract_linear_weight_bias(up) is not None
         and extract_linear_weight_bias(down) is not None
     ):
-        g_out = apply_batch_invariant_linear(gate, x, return_tuple=False, max_batch_m=max_batch_m)
-        u_out = apply_batch_invariant_linear(up, x, return_tuple=False, max_batch_m=max_batch_m)
-        return apply_batch_invariant_linear(down, act_fn(g_out) * u_out, return_tuple=False, max_batch_m=max_batch_m)
+        g_res = apply_batch_invariant_linear(gate, x, return_tuple=True, max_batch_m=max_batch_m)
+        g_out = _add_returned_bias(g_res[0], g_res[1]) if isinstance(g_res, tuple) else g_res
+        u_res = apply_batch_invariant_linear(up, x, return_tuple=True, max_batch_m=max_batch_m)
+        u_out = _add_returned_bias(u_res[0], u_res[1]) if isinstance(u_res, tuple) else u_res
+        d_res = apply_batch_invariant_linear(down, act_fn(g_out) * u_out, return_tuple=True, max_batch_m=max_batch_m)
+        return _add_returned_bias(d_res[0], d_res[1]) if isinstance(d_res, tuple) else d_res
 
     return mlp_mod(x)
 

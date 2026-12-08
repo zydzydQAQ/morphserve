@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import threading
 from typing import Any
 
 
@@ -23,7 +25,18 @@ def decode_latent_to_u8_gpu(bagel: Any, vae: Any, latent: Any, image_shape: tupl
 
     H, W = int(image_shape[0]), int(image_shape[1])
     h, w, p, c = H // bagel.latent_downsample, W // bagel.latent_downsample, bagel.latent_patch_size, bagel.latent_channel
-    lat = torch.einsum("nhwpqc->nchpwq", latent.reshape(1, h, w, p, p, c)).reshape(1, c, h * p, w * p).to(next(vae.parameters()).dtype)
+    params_fn = getattr(vae, "parameters", None)
+    first_param = next(params_fn(), None) if callable(params_fn) else None
+    target_dtype = first_param.dtype if first_param is not None else latent.dtype
+    param_dev = getattr(first_param, "device", None) if first_param is not None else None
+    target_device = (
+        param_dev if (param_dev is not None and getattr(param_dev, "type", None) != "meta") else latent.device
+    )
+    lat = (
+        torch.einsum("nhwpqc->nchpwq", latent.reshape(1, h, w, p, p, c))
+        .reshape(1, c, h * p, w * p)
+        .to(device=target_device, dtype=target_dtype)
+    )
     return ((vae.decode(lat) * 0.5 + 0.5).clamp(0.0, 1.0)[0] * 255.0).to(torch.uint8)
 
 
@@ -106,12 +119,21 @@ def _extract_target_hw(size_cfg: Any, h: int, w: int) -> tuple[int, int]:
     return h, w
 
 
-_PIL_BICUBIC_WEIGHT_CACHE: dict[tuple[str, int, int], Any] = {}
-_TV_BICUBIC_U8_CACHE: dict[tuple[str, int, int], tuple[Any, float, float]] = {}
+_LOOPBACK_CACHE_MAX_ENTRIES = 32
+_LOOPBACK_CACHE_LOCK = threading.RLock()
+_PIL_BICUBIC_WEIGHT_CACHE: OrderedDict[tuple[Any, int, int], Any] = OrderedDict()
+_TV_BICUBIC_U8_CACHE: OrderedDict[tuple[Any, int, int], tuple[Any, float, float]] = OrderedDict()
 _PIL_BICUBIC_FIXED_BITS = 22
 _PIL_BICUBIC_FIXED_SCALE = float(1 << _PIL_BICUBIC_FIXED_BITS)
 _PIL_BICUBIC_HALF_BIAS = float(1 << (_PIL_BICUBIC_FIXED_BITS - 1))
 _PIL_BICUBIC_INV_SCALE = 1.0 / _PIL_BICUBIC_FIXED_SCALE
+
+
+def clear_loopback_caches() -> None:
+    """Evict all cached PIL/torchvision bicubic resize weight matrices."""
+    with _LOOPBACK_CACHE_LOCK:
+        _PIL_BICUBIC_WEIGHT_CACHE.clear()
+        _TV_BICUBIC_U8_CACHE.clear()
 
 
 def _compute_pil_bicubic_weights_np(in_size: int, out_size: int) -> Any:
@@ -148,12 +170,21 @@ def pil_bicubic_resize_np(img_chw_f32: Any, target_h: int, target_w: int) -> Any
 
 
 def _get_pil_bicubic_weights(in_size: int, out_size: int, device: Any) -> Any:
-    key = (str(device), int(in_size), int(out_size))
-    if key not in _PIL_BICUBIC_WEIGHT_CACHE:
-        import torch
+    key = (device, int(in_size), int(out_size))
+    with _LOOPBACK_CACHE_LOCK:
+        cached = _PIL_BICUBIC_WEIGHT_CACHE.get(key)
+        if cached is not None:
+            _PIL_BICUBIC_WEIGHT_CACHE.move_to_end(key)
+            return cached
+    import torch
 
-        _PIL_BICUBIC_WEIGHT_CACHE[key] = torch.from_numpy(_compute_pil_bicubic_weights_np(in_size, out_size)).to(device=device, dtype=torch.float64)
-    return _PIL_BICUBIC_WEIGHT_CACHE[key]
+    w = torch.from_numpy(_compute_pil_bicubic_weights_np(in_size, out_size)).to(device=device, dtype=torch.float64)
+    with _LOOPBACK_CACHE_LOCK:
+        _PIL_BICUBIC_WEIGHT_CACHE[key] = w
+        _PIL_BICUBIC_WEIGHT_CACHE.move_to_end(key)
+        while len(_PIL_BICUBIC_WEIGHT_CACHE) > _LOOPBACK_CACHE_MAX_ENTRIES:
+            _PIL_BICUBIC_WEIGHT_CACHE.popitem(last=False)
+    return w
 
 
 def pil_bicubic_resize_gpu(img_f32: Any, target_h: int, target_w: int) -> Any:
@@ -202,13 +233,22 @@ def _compute_tv_bicubic_u8_spec_np(in_size: int, out_size: int) -> tuple[Any, fl
 
 
 def _get_tv_bicubic_u8_spec(in_size: int, out_size: int, device: Any) -> tuple[Any, float, float]:
-    key = (str(device), int(in_size), int(out_size))
-    if key not in _TV_BICUBIC_U8_CACHE:
-        import torch
+    key = (device, int(in_size), int(out_size))
+    with _LOOPBACK_CACHE_LOCK:
+        cached = _TV_BICUBIC_U8_CACHE.get(key)
+        if cached is not None:
+            _TV_BICUBIC_U8_CACHE.move_to_end(key)
+            return cached
+    import torch
 
-        w_np, bias, inv_s = _compute_tv_bicubic_u8_spec_np(in_size, out_size)
-        _TV_BICUBIC_U8_CACHE[key] = (torch.from_numpy(w_np).to(device=device, dtype=torch.float64), bias, inv_s)
-    return _TV_BICUBIC_U8_CACHE[key]
+    w_np, bias, inv_s = _compute_tv_bicubic_u8_spec_np(in_size, out_size)
+    spec = (torch.from_numpy(w_np).to(device=device, dtype=torch.float64), bias, inv_s)
+    with _LOOPBACK_CACHE_LOCK:
+        _TV_BICUBIC_U8_CACHE[key] = spec
+        _TV_BICUBIC_U8_CACHE.move_to_end(key)
+        while len(_TV_BICUBIC_U8_CACHE) > _LOOPBACK_CACHE_MAX_ENTRIES:
+            _TV_BICUBIC_U8_CACHE.popitem(last=False)
+    return spec
 
 
 def tv_bicubic_u8_resize_gpu(img_u8: Any, target_h: int, target_w: int) -> Any:
@@ -247,6 +287,8 @@ def _vit_preprocess_u8_gpu(img_u8: Any, image_processor: Any) -> Any:
                 if th != h or tw != w:
                     proc_in = tv_bicubic_u8_resize_gpu(img_u8, th, tw)
                 resized_exact = True
+        out: Any = None
+        last_exc: TypeError | None = None
         for kw in (
             ({"do_resize": False, "return_tensors": "pt", "input_data_format": "channels_first"} if resized_exact else {"return_tensors": "pt", "input_data_format": "channels_first"}),
             {"return_tensors": "pt", "input_data_format": "channels_first"},
@@ -254,9 +296,15 @@ def _vit_preprocess_u8_gpu(img_u8: Any, image_processor: Any) -> Any:
         ):
             try:
                 out = image_processor(images=proc_in, **kw)
+                last_exc = None
                 break
-            except TypeError:
+            except TypeError as exc:
+                last_exc = exc
                 continue
+        if last_exc is not None or out is None:
+            raise TypeError(
+                f"image_processor {type(image_processor).__name__} rejected all fast GPU preprocessing signatures"
+            ) from last_exc
         pv = out.pixel_values[0] if hasattr(out, "pixel_values") else out["pixel_values"][0]
         return pv.to(device=device, dtype=torch.float32)
 
@@ -332,12 +380,17 @@ def update_context_from_u8_gpu(pipeline: Any, ctx: dict[str, Any], img_u8: Any, 
     with torch.inference_mode():
         if update_vae:
             seed = 10007 + (int(ctx["ropes"][0]) if ctx.get("ropes") else 0)
-            torch.manual_seed(seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(seed)
-            vae_inp, new_lens, new_rope = prepare_vae_images_gpu(bagel, [img_u8], ctx["kv_lens"], ctx["ropes"], pipeline.new_token_ids)
-            with torch.autocast(device_type=device.type, enabled=ac_enabled, dtype=dtype):
-                ctx["past_key_values"] = bagel.forward_cache_update_vae(pipeline.vae, ctx["past_key_values"], **vae_inp)
+            use_cuda_rng = bool(torch.cuda.is_available() and (device.type == "cuda" or torch.cuda.is_initialized()))
+            fork_devices = list(range(torch.cuda.device_count())) if use_cuda_rng else []
+            with torch.random.fork_rng(devices=fork_devices):
+                if use_cuda_rng:
+                    torch.manual_seed(seed)
+                    torch.cuda.manual_seed_all(seed)
+                else:
+                    torch.default_generator.manual_seed(seed)
+                vae_inp, new_lens, new_rope = prepare_vae_images_gpu(bagel, [img_u8], ctx["kv_lens"], ctx["ropes"], pipeline.new_token_ids)
+                with torch.autocast(device_type=device.type, enabled=ac_enabled, dtype=dtype):
+                    ctx["past_key_values"] = bagel.forward_cache_update_vae(pipeline.vae, ctx["past_key_values"], **vae_inp)
             ctx["kv_lens"], ctx["ropes"] = new_lens, new_rope
         if update_vit:
             vit_inp, new_lens, new_rope = prepare_vit_images_gpu(bagel, pipeline.image_processor, [img_u8], ctx["kv_lens"], ctx["ropes"], pipeline.new_token_ids)

@@ -812,3 +812,306 @@ def test_preemption_session_oom_exit_routes_cache_release_via_coordinator_hook(
     assert events.index("gc_collect") < events.index("admitter_release_cache") < events.index("drain_step")
     assert bare_calls == []
 
+
+def test_step0_calibration_admits_due_ar_arrivals_without_contaminating_layer_times() -> None:
+    """Step-0 calibration must admit & service due external AR arrivals on every layer without
+    contaminating calibrated `layer_times_ms` with yield duration."""
+    clock = _FakeClock(100.0)
+    served: list[str] = []
+
+    def _step_exec(task: ArDecodeTask) -> None:
+        served.append(task.req_id)
+        # Simulate a 50 ms AR decode step during the Step-0 yield!
+        clock.advance_ms(50.0)
+        task.generated_token_ids.append(1)
+        task.last_step_time_s = clock()
+        if len(task.generated_token_ids) >= task.max_tokens:
+            task.finished = True
+
+    ctrl = PreemptionController(
+        num_layers=4,
+        device="cpu",
+        mode="layer_chunk",
+        tpot_slo_ms=101.4,
+        guard_ms=12.0,
+        init_layer_ms=10.5,
+        init_ar_step_ms=51.0,
+        edf_kernel=PythonEdfKernel(4, 101.4, 12.0, 10.5, 51.0, 8),
+        ar_step_executor=_step_exec,
+        clock=clock,
+    )
+    admitter = _RecordingAdmitter(tpot_slo_ms=60.0, clock=clock)
+    with PreemptionSession(ctrl, admitter=admitter, policy=SessionPolicy(preserve_layer_calibration=False)):
+        ctrl.begin_session_clock()
+        assert ctrl.layer_calibrated is False
+
+        # Layer 0: no arrivals yet (10 ms layer)
+        t0 = clock()
+        clock.advance_ms(10.0)
+        ctrl.on_gen_layer_complete(0, 4, t0, num_branches=3)
+        assert ctrl.layer_times_ms == pytest.approx([10.0])
+
+        # Layer 1: external AR arrives during Layer 1 with tight deadline -> MUST be admitted & yielded in Step 0!
+        admitter.inbox.append({"cmd_id": "step0_ar", "ctx_id": "c0", "max_ar_tokens": 1, "tpot_slo_ms": 60.0})
+        t1 = clock()
+        clock.advance_ms(11.0)
+        ctrl.on_gen_layer_complete(1, 4, t1, num_branches=3)
+        assert [cid for cid, _, _ in admitter.admitted] == ["step0_ar"]
+        assert served == ["step0_ar"]
+        assert admitter.completed == ["step0_ar"]
+        # Layer 1 timing must remain exact 11.0 ms (uncontaminated by the 50 ms AR decode yield)!
+        assert ctrl.layer_times_ms == pytest.approx([10.0, 11.0])
+
+        # Layer 2 & 3 finish calibration cleanly with uncontaminated durations.
+        t2 = clock()
+        clock.advance_ms(10.5)
+        ctrl.on_gen_layer_complete(2, 4, t2, num_branches=3)
+        t3 = clock()
+        clock.advance_ms(10.5)
+        ctrl.on_gen_layer_complete(3, 4, t3, num_branches=3)
+        assert ctrl.layer_calibrated is True
+        assert ctrl.layer_times_ms == pytest.approx([10.0, 11.0, 10.5, 10.5])
+
+
+def test_cross_resolution_ema_isolation_512_vs_1024() -> None:
+    """512px and 1024px layer EMAs must stay isolated across sessions (explicit buckets & fallback prior change)."""
+    clock = _FakeClock(200.0)
+    ctrl = PreemptionController(
+        num_layers=28,
+        device="cpu",
+        mode="layer_chunk",
+        tpot_slo_ms=101.4,
+        guard_ms=12.0,
+        init_layer_ms=10.5,
+        init_ar_step_ms=51.0,
+        edf_kernel=PythonEdfKernel(28, 101.4, 12.0, 10.5, 51.0, 8),
+        clock=clock,
+    )
+
+    # 1. Calibrate 512px bucket (CFG=10.5 ms, non-CFG=3.5 ms)
+    with PreemptionSession(
+        ctrl,
+        policy=SessionPolicy(init_layer_ms=10.5, preserve_layer_calibration=False, resolution_bucket=512),
+    ):
+        for _ in range(10):
+            ctrl._record_layer_obs(10.5, num_branches=3)
+            ctrl._record_layer_obs(3.5, num_branches=1)
+        assert ctrl._active_layer_ema_ms(3) == pytest.approx(10.5, abs=0.2)
+        assert ctrl._active_layer_ema_ms(1) == pytest.approx(3.5, abs=0.2)
+
+    # 2. Calibrate 1024px bucket (CFG=40.0 ms, non-CFG=13.5 ms) — must NOT overwrite 512px bucket!
+    with PreemptionSession(
+        ctrl,
+        policy=SessionPolicy(init_layer_ms=40.0, preserve_layer_calibration=False, resolution_bucket=1024),
+    ):
+        for _ in range(10):
+            ctrl._record_layer_obs(40.0, num_branches=3)
+            ctrl._record_layer_obs(13.5, num_branches=1)
+        assert ctrl._active_layer_ema_ms(3) == pytest.approx(40.0, abs=0.2)
+        assert ctrl._active_layer_ema_ms(1) == pytest.approx(13.5, abs=0.2)
+
+    # 3. Return to 512px with `preserve_layer_calibration=True` -> restores 512px (10.5 / 3.5), zero 1024px bleed!
+    with PreemptionSession(
+        ctrl,
+        policy=SessionPolicy(init_layer_ms=10.5, preserve_layer_calibration=True, resolution_bucket=512),
+    ):
+        ctrl._primary_branches = 3
+        assert ctrl._active_layer_ema_ms(3) == pytest.approx(10.5, abs=0.2)
+        assert ctrl._active_layer_ema_ms(1) == pytest.approx(3.5, abs=0.2)
+
+    # 4. Return to 1024px with `preserve_layer_calibration=True` -> restores 1024px (40.0 / 13.5), zero 512px bleed!
+    with PreemptionSession(
+        ctrl,
+        policy=SessionPolicy(init_layer_ms=40.0, preserve_layer_calibration=True, resolution_bucket=1024),
+    ):
+        ctrl._primary_branches = 3
+        assert ctrl._active_layer_ema_ms(3) == pytest.approx(40.0, abs=0.2)
+        assert ctrl._active_layer_ema_ms(1) == pytest.approx(13.5, abs=0.2)
+
+    # 5. Legacy caller omitting `resolution_bucket` (bucket 0) switching 40 ms -> 10.5 ms with `preserve_layer_calibration=True`:
+    ctrl_legacy = PreemptionController(
+        num_layers=28,
+        device="cpu",
+        mode="layer_chunk",
+        init_layer_ms=40.0,
+        edf_kernel=PythonEdfKernel(28, 101.4, 12.0, 40.0, 51.0, 8),
+        clock=clock,
+    )
+    for _ in range(8):
+        ctrl_legacy._record_layer_obs(40.0, num_branches=3)
+        ctrl_legacy._record_layer_obs(13.5, num_branches=1)
+    ctrl_legacy.reset_telemetry(preserve_layer_calibration=True, init_layer_ms=10.5)
+    ctrl_legacy._primary_branches = 3
+    assert ctrl_legacy.ema_layer_ms == pytest.approx(10.5)
+    # Stale 13.5 ms 1024px non-CFG entry must be cleared, NOT returned for 512px!
+    assert ctrl_legacy._active_layer_ema_ms(1) == pytest.approx(3.5)
+
+
+def test_async_dit_step_times_uses_cuda_events_not_enqueue_wall_time() -> None:
+    """Async fast-path `on_dit_step_complete` must NOT corrupt `step_times_ms` with ~1 ms CPU enqueue time."""
+    clock = _FakeClock(300.0)
+
+    class _AsyncStepEv:
+        def __init__(self, *, elapsed_ms: float = 0.0, ready: bool = False) -> None:
+            self.elapsed_ms = elapsed_ms
+            self.ready = ready
+
+        def query(self) -> bool:
+            return self.ready
+
+        def synchronize(self) -> None:
+            self.ready = True
+
+        def elapsed_time(self, _other: Any) -> float:
+            return self.elapsed_ms
+
+    ev_s2 = _AsyncStepEv(elapsed_ms=942.5, ready=True)
+    ev_e2 = _AsyncStepEv(ready=False)
+    ev_s3 = _AsyncStepEv(elapsed_ms=938.0, ready=True)
+    ev_e3 = _AsyncStepEv(ready=True)
+    ev_iter = iter([ev_s2, ev_e2, ev_s3, ev_e3])
+
+    ctrl = PreemptionController(
+        num_layers=4,
+        device="cpu",
+        mode="layer_chunk",
+        edf_kernel=PythonEdfKernel(4, 101.4, 12.0, 10.5, 51.0, 8),
+        clock=clock,
+        cuda_event_factory=lambda _dev: next(ev_iter, None),
+    )
+    ctrl.step_times_ms.extend([950.0, 945.0])  # First 2 steps already synced
+
+    # Step 2 async launch takes only 1.2 ms on CPU while GPU event `ev_e2` is still in flight.
+    ctrl.on_dit_step_start()
+    t_s2 = clock()
+    clock.advance_ms(1.2)
+    ctrl.on_dit_step_complete(step_start_s=t_s2, ar_compute_before_ms=0.0)
+    assert len(ctrl.step_times_ms) == 3
+    # Provisional estimate holds prior GPU step duration (~945 ms), NEVER 1.2 ms CPU enqueue time!
+    assert ctrl.step_times_ms[2] == pytest.approx(945.0)
+
+    # Once GPU completes Step 2, Step 3 start harvests exact 942.5 ms for Step 2!
+    ev_e2.ready = True
+    ctrl.on_dit_step_start()
+    assert ctrl.step_times_ms[2] == pytest.approx(942.5)
+    t_s3 = clock()
+    clock.advance_ms(1.0)
+    ctrl.on_dit_step_complete(step_start_s=t_s3, ar_compute_before_ms=0.0)
+    assert ctrl.step_times_ms[3] == pytest.approx(938.0)
+
+
+def test_execute_packed_ar_oom_retry_falls_back_when_set_fast_ar_mode_ooms() -> None:
+    """`VmmOutOfMemoryError` inside `set_fast_ar_mode` during OOM retry must fall back to slow-path append."""
+    from morphserve.worker.preemptive_scheduler import _is_oom_err
+
+    assert _is_oom_err(RuntimeError("CUBLAS_STATUS_ALLOC_FAILED when calling cublasCreate")) is True
+    assert _is_oom_err(RuntimeError("CUDNN_STATUS_ALLOC_FAILED")) is True
+
+    class _FlakyFastArCache:
+        def __init__(self) -> None:
+            self.num_layers = 1
+            self.key_cache = {0: None}
+            self.value_cache = {0: None}
+            self.fast_ar_calls = 0
+            self.invalidated = 0
+
+        def set_fast_ar_mode(self, enabled: bool, reserve_tokens: int = 128) -> None:
+            del reserve_tokens
+            if enabled:
+                self.fast_ar_calls += 1
+                raise VmmOutOfMemoryError("TriPool OOM reserving fast AR slab")
+
+        def invalidate_fast_ar(self) -> None:
+            self.invalidated += 1
+
+    lm_model = SimpleNamespace(layers=[SimpleNamespace()], forward=lambda **kw: None)
+    pipe = SimpleNamespace(
+        device="cpu",
+        bagel=SimpleNamespace(language_model=SimpleNamespace(model=lm_model, lm_head=lambda x: x), forward=lambda *a, **k: None),
+    )
+    ic = BagelExecutionInterceptor.for_pipeline(pipe)
+    attempts = [0]
+
+    def _oom_once(toks: Any, pos: Any, caches: Any) -> tuple[list[int], list[Any]]:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            raise VmmOutOfMemoryError("initial batch OOM")
+        return [11 for _ in toks], list(caches)
+
+    orig_fwd = ic.forward_ar_step_batch
+    ic.forward_ar_step_batch = _oom_once  # type: ignore[method-assign]
+    try:
+        ctrl = PreemptionController(
+            num_layers=1,
+            device="cpu",
+            mode="layer_chunk",
+            edf_kernel=PythonEdfKernel(1, 101.4, 12.0, 10.5, 51.0, 8),
+            pipeline=pipe,
+            cuda_event_factory=lambda _dev: None,
+        )
+        ctrl.on_oom_reclaim = lambda _tasks: 1
+        cache = _FlakyFastArCache()
+        task = ArDecodeTask(
+            req_id="ar_retry",
+            kv_cache=cache,
+            curr_tokens=5,
+            pos_ids=0,
+            max_tokens=3,
+            end_token_id=None,
+            tpot_slo_ms=101.4,
+            generated_token_ids=[1],
+        )
+        served = ctrl._execute_packed_ar_tasks([task], sync_gpu=False)
+        assert served == 1
+        assert attempts[0] == 2
+        assert cache.fast_ar_calls == 1
+        assert cache.invalidated == 1
+        assert task.generated_token_ids == [1, 5]
+    finally:
+        ic.forward_ar_step_batch = orig_fwd  # type: ignore[method-assign]
+        ic.uninstall()
+
+
+def test_preemption_session_drain_flushes_deferred_after_stop_polling() -> None:
+    """Calling `drain()` after `stop_polling()` must flush already-`_deferred` commands without polling new ones."""
+    clock = _FakeClock(400.0)
+
+    def _step_exec(task: ArDecodeTask) -> None:
+        task.generated_token_ids.append(1)
+        task.last_step_time_s = clock()
+        if len(task.generated_token_ids) >= task.max_tokens:
+            task.finished = True
+
+    ctrl = PreemptionController(
+        num_layers=4,
+        device="cpu",
+        mode="layer_chunk",
+        edf_kernel=PythonEdfKernel(4, 101.4, 12.0, 10.5, 51.0, 8),
+        ar_step_executor=_step_exec,
+        clock=clock,
+    )
+    admitter = _RecordingAdmitter(clock=clock)
+    with PreemptionSession(ctrl, admitter=admitter, policy=SessionPolicy()) as sess:
+        ctrl.begin_session_clock()
+        admitter.inbox.extend(
+            [
+                {"cmd_id": "live_0", "ctx_id": "c0", "max_ar_tokens": 1},
+                {"cmd_id": "def_heavy", "ctx_id": "c1", "image_paths": ["x.png"], "max_ar_tokens": 1},
+            ]
+        )
+        ctrl.admit_due_arrivals(clock())
+        assert [cid for cid, _, _ in admitter.admitted] == ["live_0"]
+        assert sess.deferred_cmd_ids == ["def_heavy"]
+
+        # Stop polling for NEW arrivals, enqueue a late command, and drain!
+        sess.stop_polling()
+        admitter.inbox.append({"cmd_id": "late_unpolled", "ctx_id": "c2", "max_ar_tokens": 1})
+        sess.drain(stop_polling_after=True)
+
+        assert [cid for cid, _, _ in admitter.admitted] == ["live_0", "def_heavy"]
+        assert admitter.completed == ["live_0", "def_heavy"]
+        assert sess.deferred_cmd_ids == []
+        # Late command arriving after `stop_polling()` was NEVER polled!
+        assert [c["cmd_id"] for c in admitter.inbox] == ["late_unpolled"]
+
+

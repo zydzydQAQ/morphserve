@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import threading
 from typing import Any, Callable, Sequence
 
 
@@ -34,20 +35,58 @@ def _preserve_vmm_owner_tag(src: Any, view: Any) -> Any:
     return view
 
 
+def _prepare_cache_read_once(cache: Any) -> None:
+    """Flush fast-AR buffers, touch LRU, and swap-in resident pages once before raw dict reads."""
+    flush_fn = getattr(cache, "flush_fast_ar_if_dirty", None)
+    if callable(flush_fn):
+        flush_fn()
+    touch_fn = getattr(cache, "_touch_access", None)
+    if callable(touch_fn):
+        touch_fn()
+    parent_fn = getattr(cache, "_ensure_cow_parent_resident_if_any", None)
+    if callable(parent_fn):
+        parent_fn()
+    ens_fn = getattr(cache, "ensure_resident", None)
+    if callable(ens_fn):
+        ens_fn()
+
+
+def _read_layer_slot(slot_map: Any, is_dict: bool, layer_idx: int) -> Any:
+    return dict.get(slot_map, layer_idx) if is_dict else slot_map[layer_idx]
+
+
 def detect_lecp_prefix_len(cache_a: Any, cache_b: Any, layer_check_indices: Sequence[int] | None = None) -> int:
     """Detect Longest Exact Causal Prefix length `L` where `cache_a[:L] == cache_b[:L]` bitwise."""
-    ka0, kb0 = cache_a.key_cache[0], cache_b.key_cache[0]
+    _prepare_cache_read_once(cache_a)
+    _prepare_cache_read_once(cache_b)
+    ka_map, va_map = cache_a.key_cache, cache_a.value_cache
+    kb_map, vb_map = cache_b.key_cache, cache_b.value_cache
+    ka_d, va_d = isinstance(ka_map, dict), isinstance(va_map, dict)
+    kb_d, vb_d = isinstance(kb_map, dict), isinstance(vb_map, dict)
+
+    ka0 = _read_layer_slot(ka_map, ka_d, 0)
+    kb0 = _read_layer_slot(kb_map, kb_d, 0)
     if ka0 is None or kb0 is None:
         return 0
     l_min = min(int(ka0.shape[0]), int(kb0.shape[0]))
     if l_min == 0:
         return 0
-    num_layers = len(cache_a.key_cache)
-    if _is_same_storage_prefix(ka0, kb0, l_min) and _is_same_storage_prefix(cache_a.value_cache[0], cache_b.value_cache[0], l_min):
-        if all(_is_same_storage_prefix(cache_a.key_cache[l], cache_b.key_cache[l], l_min) and _is_same_storage_prefix(cache_a.value_cache[l], cache_b.value_cache[l], l_min) for l in range(num_layers)):
+    num_layers = len(ka_map)
+    va0 = _read_layer_slot(va_map, va_d, 0)
+    vb0 = _read_layer_slot(vb_map, vb_d, 0)
+    if _is_same_storage_prefix(ka0, kb0, l_min) and _is_same_storage_prefix(va0, vb0, l_min):
+        if all(
+            _is_same_storage_prefix(_read_layer_slot(ka_map, ka_d, l), _read_layer_slot(kb_map, kb_d, l), l_min)
+            and _is_same_storage_prefix(_read_layer_slot(va_map, va_d, l), _read_layer_slot(vb_map, vb_d, l), l_min)
+            for l in range(num_layers)
+        ):
             return l_min
     cow_hint = max(int(getattr(cache_a, "_cow_shared_prefix_len", 0) or 0), int(getattr(cache_b, "_cow_shared_prefix_len", 0) or 0))
-    if 0 < cow_hint <= l_min and _is_same_storage_prefix(ka0, kb0, cow_hint):
+    if 0 < cow_hint <= l_min and all(
+        _is_same_storage_prefix(_read_layer_slot(ka_map, ka_d, l), _read_layer_slot(kb_map, kb_d, l), cow_hint)
+        and _is_same_storage_prefix(_read_layer_slot(va_map, va_d, l), _read_layer_slot(vb_map, vb_d, l), cow_hint)
+        for l in range(num_layers)
+    ):
         return cow_hint
 
     import torch
@@ -56,15 +95,15 @@ def detect_lecp_prefix_len(cache_a: Any, cache_b: Any, layer_check_indices: Sequ
 
     def _prefix_eq(length: int) -> bool:
         return all(
-            torch.equal(cache_a.key_cache[l][:length], cache_b.key_cache[l][:length])
-            and torch.equal(cache_a.value_cache[l][:length], cache_b.value_cache[l][:length])
+            torch.equal(_read_layer_slot(ka_map, ka_d, l)[:length], _read_layer_slot(kb_map, kb_d, l)[:length])
+            and torch.equal(_read_layer_slot(va_map, va_d, l)[:length], _read_layer_slot(vb_map, vb_d, l)[:length])
             for l in check_layers
         )
 
     if _prefix_eq(l_min):
         return l_min
     diff_k = (ka0[:l_min] != kb0[:l_min]).reshape(l_min, -1).any(dim=1)
-    diff_v = (cache_a.value_cache[0][:l_min] != cache_b.value_cache[0][:l_min]).reshape(l_min, -1).any(dim=1)
+    diff_v = (va0[:l_min] != vb0[:l_min]).reshape(l_min, -1).any(dim=1)
     nz = torch.nonzero(diff_k | diff_v, as_tuple=False)
     cand = int(nz[0].item()) if nz.numel() > 0 else l_min
     if cand == 0 or _prefix_eq(cand):
@@ -131,6 +170,7 @@ class SharedPrefixCache:
     """Zero-copy multi-branch CFG KV container replacing `NaiveCache.merge(cfg_branch_caches)`."""
 
     _lecp_memo: dict[tuple[Any, ...], tuple[int, tuple[int, ...]]] = {}
+    _lecp_memo_lock: threading.RLock = threading.RLock()
 
     def __init__(
         self, num_layers: int, num_branches: int, shared_prefix_len: int,
@@ -171,20 +211,39 @@ class SharedPrefixCache:
 
     @classmethod
     def clear_memo(cls) -> None:
-        cls._lecp_memo.clear()
+        with cls._lecp_memo_lock:
+            cls._lecp_memo.clear()
 
     @classmethod
     def from_branch_caches(cls, caches: Sequence[Any], min_shared_tokens: int = 32, verify_all_layers: bool = True) -> "SharedPrefixCache":
         num_b, num_l = len(caches), int(caches[0].num_layers)
-        sig, lens = [], []
+        # Ensure each branch cache is flushed & resident once upfront to eliminate 168x `_prepare_read()` calls per step.
+        kv_maps: list[tuple[Any, Any, bool, bool]] = []
+        sig: list[Any] = [int(min_shared_tokens), bool(verify_all_layers)]
+        lens: list[int] = []
         for c in caches:
-            k0, v0 = c.key_cache[0], c.value_cache[0]
+            _prepare_cache_read_once(c)
+            kc, vc = c.key_cache, c.value_cache
+            kc_d, vc_d = isinstance(kc, dict), isinstance(vc, dict)
+            kv_maps.append((kc, vc, kc_d, vc_d))
+            k0 = _read_layer_slot(kc, kc_d, 0)
+            v0 = _read_layer_slot(vc, vc_d, 0)
             ln = int(k0.shape[0]) if k0 is not None else 0
             lens.append(ln)
-            sig.extend((id(c), ln, int(k0.data_ptr()) if k0 is not None else 0, int(v0.data_ptr()) if v0 is not None else 0, int(getattr(c, "_cow_shared_prefix_len", 0) or 0)))
+            sig.extend(
+                (
+                    id(c),
+                    ln,
+                    int(k0.data_ptr()) if k0 is not None else 0,
+                    int(v0.data_ptr()) if v0 is not None else 0,
+                    int(getattr(c, "_cow_shared_prefix_len", 0) or 0),
+                    int(getattr(c, "mutation_gen", 0) or 0),
+                )
+            )
         memo_key = tuple(sig)
 
-        cached = cls._lecp_memo.get(memo_key)
+        with cls._lecp_memo_lock:
+            cached = cls._lecp_memo.get(memo_key)
         if cached is not None:
             l_shared, shared_ids = cached[0], list(cached[1])
         else:
@@ -199,27 +258,43 @@ class SharedPrefixCache:
                 grp = [0] + [b for b, pl in pair_lens.items() if pl >= cand_l]
                 if (len(grp) - 1) * cand_l > best_sav:
                     best_sav, l_shared, shared_ids = (len(grp) - 1) * cand_l, cand_l, grp
-            if len(cls._lecp_memo) > 256:
-                cls._lecp_memo.clear()
-            cls._lecp_memo[memo_key] = (l_shared, tuple(shared_ids))
+            with cls._lecp_memo_lock:
+                if len(cls._lecp_memo) > 256:
+                    cls._lecp_memo.clear()
+                cls._lecp_memo[memo_key] = (l_shared, tuple(shared_ids))
 
         shared_set = set(shared_ids)
         unshared_ids = [b for b in range(num_b) if b not in shared_set]
-        sp_k = {l: (caches[0].key_cache[l][:l_shared] if l_shared > 0 else None) for l in range(num_l)}
-        sp_v = {l: (caches[0].value_cache[l][:l_shared] if l_shared > 0 else None) for l in range(num_l)}
+        c0_k, c0_v, c0_kd, c0_vd = kv_maps[0]
+        if l_shared > 0:
+            sp_k = {}
+            sp_v = {}
+            for l in range(num_l):
+                tk = _read_layer_slot(c0_k, c0_kd, l)
+                tv = _read_layer_slot(c0_v, c0_vd, l)
+                sp_k[l] = _preserve_vmm_owner_tag(tk, tk[:l_shared]) if tk is not None else None
+                sp_v[l] = _preserve_vmm_owner_tag(tv, tv[:l_shared]) if tv is not None else None
+        else:
+            sp_k = {l: None for l in range(num_l)}
+            sp_v = {l: None for l in range(num_l)}
         bs_k = [{l: None for l in range(num_l)} for _ in range(num_b)]
         bs_v = [{l: None for l in range(num_l)} for _ in range(num_b)]
         specs: list[CoWBranchSpec] = []
         for b, ln in enumerate(lens):
+            cb_k, cb_v, cb_kd, cb_vd = kv_maps[b]
             if b in shared_set:
                 suf = ln - l_shared
                 if suf > 0:
                     for l in range(num_l):
-                        bs_k[b][l], bs_v[b][l] = caches[b].key_cache[l][l_shared:ln], caches[b].value_cache[l][l_shared:ln]
+                        tk = _read_layer_slot(cb_k, cb_kd, l)
+                        tv = _read_layer_slot(cb_v, cb_vd, l)
+                        bs_k[b][l] = _preserve_vmm_owner_tag(tk, tk[l_shared:ln]) if tk is not None else None
+                        bs_v[b][l] = _preserve_vmm_owner_tag(tv, tv[l_shared:ln]) if tv is not None else None
                 specs.append(CoWBranchSpec(b, ln, l_shared, suf))
             else:
                 if ln > 0:
                     for l in range(num_l):
-                        bs_k[b][l], bs_v[b][l] = caches[b].key_cache[l], caches[b].value_cache[l]
+                        bs_k[b][l] = _read_layer_slot(cb_k, cb_kd, l)
+                        bs_v[b][l] = _read_layer_slot(cb_v, cb_vd, l)
                 specs.append(CoWBranchSpec(b, ln, 0, ln))
         return cls(num_l, num_b, l_shared, shared_ids, unshared_ids, sp_k, sp_v, bs_k, bs_v, specs)

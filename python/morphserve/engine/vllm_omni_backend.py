@@ -525,9 +525,20 @@ class VllmOmniUnifiedBackend:
         engine: CrossfadeServingEngine,
         *,
         staging_dir: Path | None = None,
+        default_sampling_params: Mapping[str, Any] | None = None,
+        default_extra_args: Mapping[str, Any] | None = None,
     ) -> None:
         self.engine = engine
         self.staging_dir: Path | None = Path(staging_dir) if staging_dir is not None else None
+        self.default_sampling_params: dict[str, Any] = (
+            dict(default_sampling_params) if isinstance(default_sampling_params, Mapping) else {}
+        )
+        merged_default_extra: dict[str, Any] = {}
+        if isinstance(self.default_sampling_params.get("extra_args"), Mapping):
+            merged_default_extra.update(dict(self.default_sampling_params["extra_args"]))
+        if isinstance(default_extra_args, Mapping):
+            merged_default_extra.update(dict(default_extra_args))
+        self.default_extra_args: dict[str, Any] = merged_default_extra
         self._req_seq = 0
         self._ephemeral_seq = 0
 
@@ -542,6 +553,8 @@ class VllmOmniUnifiedBackend:
         tmp_root: Path | None = None,
         staging_dir: Path | None = None,
         use_unified_runtime: bool | None = None,
+        default_sampling_params: Mapping[str, Any] | None = None,
+        default_extra_args: Mapping[str, Any] | None = None,
         **policy_overrides: Any,
     ) -> "VllmOmniUnifiedBackend":
         model_str = str(od_config.model)
@@ -573,7 +586,12 @@ class VllmOmniUnifiedBackend:
             tmp_root=eff_tmp_root,
             fleet=eff_fleet,
         )
-        return cls(engine, staging_dir=staging_dir)
+        return cls(
+            engine,
+            staging_dir=staging_dir,
+            default_sampling_params=default_sampling_params,
+            default_extra_args=default_extra_args,
+        )
 
     def start(self) -> dict[str, Any]:
         return self.engine.start()
@@ -655,7 +673,8 @@ class VllmOmniUnifiedBackend:
             eff_close = False if close_session is None else bool(close_session)
 
         raw_sp_extra = getattr(sampling_params, "extra_args", None) if sampling_params is not None else None
-        sp_extra: dict[str, Any] = dict(raw_sp_extra) if isinstance(raw_sp_extra, Mapping) else {}
+        req_sp_extra: dict[str, Any] = dict(raw_sp_extra) if isinstance(raw_sp_extra, Mapping) else {}
+        sp_extra: dict[str, Any] = {**self.default_extra_args, **req_sp_extra}
 
         if isinstance(prompt, str):
             prompt_text = prompt
@@ -693,14 +712,37 @@ class VllmOmniUnifiedBackend:
         raw_max_tok = getattr(sampling_params, "max_tokens", None) if sampling_params is not None else None
         raw_seed = getattr(sampling_params, "seed", None) if sampling_params is not None else None
 
-        height = int(raw_h) if raw_h is not None else int(sp_extra.get("height", 512))
-        width = int(raw_w) if raw_w is not None else int(sp_extra.get("width", 512))
-        dit_steps = int(raw_steps) if raw_steps is not None else int(sp_extra.get("dit_steps", 20))
-        max_ar_tokens = int(raw_max_tok) if raw_max_tok is not None else int(sp_extra.get("max_ar_tokens", 48))
+        def_sp = self.default_sampling_params
+
+        def _resolve_int(
+            req_val: Any,
+            extra_key: str,
+            default_keys: tuple[str, ...],
+            fallback: int,
+        ) -> int:
+            if req_val is not None:
+                return int(req_val)
+            if req_sp_extra.get(extra_key) is not None:
+                return int(req_sp_extra[extra_key])
+            for dk in default_keys:
+                if def_sp.get(dk) is not None:
+                    return int(def_sp[dk])
+            if self.default_extra_args.get(extra_key) is not None:
+                return int(self.default_extra_args[extra_key])
+            return fallback
+
+        height = _resolve_int(raw_h, "height", ("height",), 512)
+        width = _resolve_int(raw_w, "width", ("width",), 512)
+        dit_steps = _resolve_int(raw_steps, "dit_steps", ("num_inference_steps", "dit_steps"), 20)
+        max_ar_tokens = _resolve_int(raw_max_tok, "max_ar_tokens", ("max_tokens", "max_ar_tokens"), 48)
         if raw_seed is not None:
             seed: int | None = int(raw_seed)
-        elif sp_extra.get("seed") is not None:
-            seed = int(sp_extra["seed"])
+        elif req_sp_extra.get("seed") is not None:
+            seed = int(req_sp_extra["seed"])
+        elif def_sp.get("seed") is not None:
+            seed = int(def_sp["seed"])
+        elif self.default_extra_args.get("seed") is not None:
+            seed = int(self.default_extra_args["seed"])
         else:
             seed = None
 
@@ -793,7 +835,7 @@ class CrossfadeAsyncOmni:
         model: str | Path,
         *,
         deploy_config: Path | str | None = None,
-        policy: EnginePolicyConfig | str = "morphserve",
+        policy: EnginePolicyConfig | str | None = None,
         num_gpus: int | None = None,
         fleet: WorkerFleet | None = None,
         use_unified_runtime: bool | None = None,
@@ -815,14 +857,17 @@ class CrossfadeAsyncOmni:
         if backend is not None:
             self.backend = backend
         else:
+            eff_policy_arg: EnginePolicyConfig | str = (
+                policy if policy is not None else (self.deploy_config.get("policy") or "morphserve")
+            )
             eff_num_gpus = max(
                 1,
                 int(
                     num_gpus
                     if num_gpus is not None
                     else (
-                        policy.num_gpus
-                        if isinstance(policy, EnginePolicyConfig)
+                        eff_policy_arg.num_gpus
+                        if isinstance(eff_policy_arg, EnginePolicyConfig)
                         else self.deploy_config.get("num_gpus", 1)
                     )
                 ),
@@ -831,12 +876,14 @@ class CrossfadeAsyncOmni:
             od_cfg = SimpleNamespace(model=self.model, num_gpus=eff_num_gpus, model_class_name=eff_cls)
             self.backend = VllmOmniUnifiedBackend.from_omni_config(
                 od_cfg,
-                policy=policy,
+                policy=eff_policy_arg,
                 fleet=fleet,
                 bench_root=bench_root,
                 tmp_root=tmp_root,
                 staging_dir=staging_dir,
                 use_unified_runtime=use_unified_runtime,
+                default_sampling_params=self._default_sampling_params,
+                default_extra_args=self._default_extra_args,
                 **policy_overrides,
             )
 
@@ -922,7 +969,7 @@ class CrossfadeOmni:
         model: str | Path,
         *,
         deploy_config: Path | str | None = None,
-        policy: EnginePolicyConfig | str = "morphserve",
+        policy: EnginePolicyConfig | str | None = None,
         num_gpus: int | None = None,
         fleet: WorkerFleet | None = None,
         use_unified_runtime: bool | None = None,

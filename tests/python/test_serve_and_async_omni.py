@@ -874,3 +874,286 @@ def test_serving_app_error_status_codes_on_unstarted_and_admission_rejection(tmp
 
     asyncio.run(_run())
 
+
+def test_deploy_config_wires_policy_sampling_defaults_and_think_in_async_omni_and_serve(tmp_path: Path) -> None:
+    """Spec (a)#2: deploy_config policy, default_sampling_params, and extra_args (`think: true`) flow through both CrossfadeAsyncOmni and serve.py."""
+    think_yaml = tmp_path / "bagel_think.yaml"
+    think_yaml.write_text(
+        """
+pipeline: bagel_think
+policy: monolithic_dp
+stage_args:
+  - stage_id: 0
+    runtime:
+      devices: "0"
+    default_sampling_params:
+      max_tokens: 7
+      seed: 314
+  - stage_id: 1
+    runtime:
+      devices: "1"
+    default_sampling_params:
+      height: 768
+      width: 512
+      num_inference_steps: 3
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    model_path = str(tmp_path / "BAGEL-7B-MoT")
+
+    # 1. CrossfadeAsyncOmni & CrossfadeOmni honor deploy_config["policy"] when policy is omitted,
+    #    while an explicit policy argument still takes precedence.
+    omni_default_pol = CrossfadeAsyncOmni(model=model_path, deploy_config=think_yaml, tmp_root=tmp_path / "ao_p1")
+    assert omni_default_pol.engine.policy.policy_name == "monolithic_dp"
+    assert omni_default_pol.backend.default_extra_args.get("think") is True
+    assert omni_default_pol.backend.default_sampling_params.get("max_tokens") == 7
+    assert omni_default_pol.backend.default_sampling_params.get("seed") == 314
+
+    omni_override_pol = CrossfadeAsyncOmni(
+        model=model_path,
+        deploy_config=think_yaml,
+        policy="morphserve",
+        tmp_root=tmp_path / "ao_p2",
+    )
+    assert omni_override_pol.engine.policy.policy_name == "morphserve"
+
+    omni_sync_default_pol = CrossfadeOmni(model=model_path, deploy_config=think_yaml, tmp_root=tmp_path / "so_p1")
+    assert omni_sync_default_pol.engine.policy.policy_name == "monolithic_dp"
+
+    # 2. CrossfadeAsyncOmni runtime defaults + explicit request overrides
+    pol_fast = _fast_policy("monolithic_dp", num_gpus=2)
+    rec_fleet_ao = _make_fleet(pol_fast, png=True, record=True)
+    omni_run = CrossfadeAsyncOmni(
+        model=model_path,
+        deploy_config=think_yaml,
+        fleet=rec_fleet_ao,
+        tmp_root=tmp_path / "ao_run_tmp",
+        staging_dir=tmp_path / "ao_run_stage",
+        inter_turn_think_s_range=(0.0, 0.0),
+        use_shared_numa_mirror=False,
+        super_pool_mib=256,
+        fine_kv_pool_mib=64,
+        super_handle_mib=16,
+    )
+    assert omni_run.engine.policy.policy_name == "monolithic_dp"
+
+    async def _run_async_omni() -> None:
+        async with omni_run:
+            # 2a. AR turn omitting max_tokens/seed stays ar_only and inherits default max_tokens=7
+            rec_fleet_ao.sent.clear()
+            ar_outs = [
+                out
+                async for out in omni_run.generate(
+                    "Explain alpine weather",
+                    sampling_params_list=[SimpleNamespace(extra_args={"tag": "ar_default"})],
+                    session_id="ao_s1",
+                )
+            ]
+            assert ar_outs[0].turn.modality_plan == "ar_only"
+            assert ar_outs[0].turn.tokens == 7
+
+            # 2b. DiT turn with only height=512 inherits think:True -> cot_then_dit, max_tokens=7, dit_steps=3, width=512, seed=314
+            rec_fleet_ao.sent.clear()
+            cot_outs = [
+                out
+                async for out in omni_run.generate(
+                    "Paint alpine peak",
+                    sampling_params_list=[SimpleNamespace(height=512)],
+                    session_id="ao_s1",
+                )
+            ]
+            assert cot_outs[0].turn.modality_plan == "cot_then_dit"
+            assert cot_outs[0].turn.tokens == 7
+            dit_cmds = [p for _, p in rec_fleet_ao.sent if p.get("op") == "EXEC_DIT"]
+            assert len(dit_cmds) == 1
+            assert dit_cmds[0]["height"] == 512
+            assert dit_cmds[0]["width"] == 512
+            assert dit_cmds[0]["dit_steps"] == 3
+            assert dit_cmds[0]["seed"] == 314
+
+            # 2c. Explicit request params override deploy_config defaults (think=False -> dit_t2i, seed=999, steps=2)
+            rec_fleet_ao.sent.clear()
+            ovr_outs = [
+                out
+                async for out in omni_run.generate(
+                    "Paint explicit override",
+                    sampling_params_list=[
+                        SimpleNamespace(
+                            height=512,
+                            width=512,
+                            num_inference_steps=2,
+                            seed=999,
+                            extra_args={"think": False},
+                        )
+                    ],
+                    session_id="ao_s1",
+                    close_session=True,
+                )
+            ]
+            assert ovr_outs[0].turn.modality_plan == "dit_t2i"
+            dit_cmds_ovr = [p for _, p in rec_fleet_ao.sent if p.get("op") == "EXEC_DIT"]
+            assert len(dit_cmds_ovr) == 1
+            assert dit_cmds_ovr[0]["dit_steps"] == 2
+            assert dit_cmds_ovr[0]["seed"] == 999
+
+    asyncio.run(_run_async_omni())
+
+    # 3. serve.py CLI parser & build_serving_app_from_args honor deploy_config policy, default_sampling_params & extra_args
+    parser = build_arg_parser()
+    args_deploy = parser.parse_args(
+        [
+            "--model",
+            model_path,
+            "--deploy-config",
+            str(think_yaml),
+            "--tmp-root",
+            str(tmp_path / "srv_dc_tmp"),
+            "--staging-dir",
+            str(tmp_path / "srv_dc_stage"),
+        ]
+    )
+    assert args_deploy.policy is None
+
+    rec_fleet_srv = _make_fleet(pol_fast, png=True, record=True)
+    app_deploy = build_serving_app_from_args(args_deploy, fleet=rec_fleet_srv)
+    assert app_deploy.backend.engine.policy.policy_name == "monolithic_dp"
+    assert app_deploy.backend.default_extra_args.get("think") is True
+    assert app_deploy.backend.default_sampling_params.get("max_tokens") == 7
+    assert app_deploy.backend.default_sampling_params.get("seed") == 314
+
+    # Explicit --policy overrides deploy_config["policy"]
+    args_cli_pol = parser.parse_args(
+        [
+            "--model",
+            model_path,
+            "--deploy-config",
+            str(think_yaml),
+            "--policy",
+            "morphserve",
+        ]
+    )
+    app_cli_pol = build_serving_app_from_args(args_cli_pol, fleet=_make_fleet(_fast_policy("morphserve", num_gpus=2)))
+    assert app_cli_pol.backend.engine.policy.policy_name == "morphserve"
+
+    # 4. HTTP /v1/chat/completions & /v1/images/generations inherit think:True and default_sampling_params,
+    #    while explicit request fields still take precedence!
+    async def _run_serve_http() -> None:
+        async with app_deploy.backend:
+            # 4a. /v1/chat/completions text-only inherits max_tokens=7 (and stays ar_only)
+            rec_fleet_srv.sent.clear()
+            st1, _, b1 = await app_deploy.handle_http(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps({"messages": [{"role": "user", "content": "hi deploy config"}]}).encode("utf-8"),
+            )
+            assert st1 == 200
+            d1 = json.loads(b1)
+            assert d1["crossfade"]["modality_plan"] == "ar_only"
+            assert d1["usage"]["completion_tokens"] == 7
+
+            # 4b. /v1/chat/completions with height=512 inherits think:True -> cot_then_dit, max_tokens=7, dit_steps=3, seed=314
+            rec_fleet_srv.sent.clear()
+            st2, _, b2 = await app_deploy.handle_http(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "messages": [{"role": "user", "content": "draw snow ridge"}],
+                        "height": 512,
+                    }
+                ).encode("utf-8"),
+            )
+            assert st2 == 200
+            d2 = json.loads(b2)
+            assert d2["crossfade"]["modality_plan"] == "cot_then_dit"
+            assert d2["usage"]["completion_tokens"] == 7
+            dit_c2 = [p for _, p in rec_fleet_srv.sent if p.get("op") == "EXEC_DIT"]
+            assert len(dit_c2) == 1
+            assert dit_c2[0]["height"] == 512
+            assert dit_c2[0]["width"] == 512
+            assert dit_c2[0]["dit_steps"] == 3
+            assert dit_c2[0]["seed"] == 314
+
+            # 4c. /v1/images/generations omitting size/steps/seed inherits think:True -> cot_then_dit, 768x512, steps=3, seed=314
+            rec_fleet_srv.sent.clear()
+            st3, _, b3 = await app_deploy.handle_http(
+                "POST",
+                "/v1/images/generations",
+                body=json.dumps({"prompt": "draw harbor"}).encode("utf-8"),
+            )
+            assert st3 == 200
+            d3 = json.loads(b3)
+            assert d3["crossfade"]["modality_plan"] == "cot_then_dit"
+            dit_c3 = [p for _, p in rec_fleet_srv.sent if p.get("op") == "EXEC_DIT"]
+            assert len(dit_c3) == 1
+            assert dit_c3[0]["height"] == 768
+            assert dit_c3[0]["width"] == 512
+            assert dit_c3[0]["dit_steps"] == 3
+            assert dit_c3[0]["seed"] == 314
+
+            # 4d. /v1/images/generations explicit fields override deploy_config (think=False -> dit_t2i, 512x512, steps=2, seed=88)
+            rec_fleet_srv.sent.clear()
+            st4, _, b4 = await app_deploy.handle_http(
+                "POST",
+                "/v1/images/generations",
+                body=json.dumps(
+                    {
+                        "prompt": "draw direct",
+                        "size": "512x512",
+                        "num_inference_steps": 2,
+                        "seed": 88,
+                        "extra_args": {"think": False},
+                    }
+                ).encode("utf-8"),
+            )
+            assert st4 == 200
+            d4 = json.loads(b4)
+            assert d4["crossfade"]["modality_plan"] == "dit_t2i"
+            dit_c4 = [p for _, p in rec_fleet_srv.sent if p.get("op") == "EXEC_DIT"]
+            assert len(dit_c4) == 1
+            assert dit_c4[0]["height"] == 512
+            assert dit_c4[0]["width"] == 512
+            assert dit_c4[0]["dit_steps"] == 2
+            assert dit_c4[0]["seed"] == 88
+
+    asyncio.run(_run_serve_http())
+
+
+def test_serve_runtime_mode_omitted_honors_env_var_and_explicit_legacy_overrides(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec (c)#4: omitted --runtime-mode honors MORPHSERVE_USE_UNIFIED_RUNTIME=1; explicit --runtime-mode legacy overrides it."""
+    parser = build_arg_parser()
+    model_path = str(tmp_path / "BAGEL-7B-MoT")
+
+    # 1. Env unset + --runtime-mode omitted -> legacy (False)
+    monkeypatch.delenv("MORPHSERVE_USE_UNIFIED_RUNTIME", raising=False)
+    args_unset = parser.parse_args(["--model", model_path, "--num-gpus", "2"])
+    assert args_unset.runtime_mode is None
+    app_unset = build_serving_app_from_args(args_unset)
+    assert getattr(app_unset.backend.engine.fleet, "use_unified_runtime", None) is False
+
+    # 2. MORPHSERVE_USE_UNIFIED_RUNTIME=1 + --runtime-mode omitted -> unified (True)
+    monkeypatch.setenv("MORPHSERVE_USE_UNIFIED_RUNTIME", "1")
+    args_env = parser.parse_args(["--model", model_path, "--num-gpus", "2"])
+    assert args_env.runtime_mode is None
+    app_env = build_serving_app_from_args(args_env)
+    assert getattr(app_env.backend.engine.fleet, "use_unified_runtime", None) is True
+
+    # 3. MORPHSERVE_USE_UNIFIED_RUNTIME=1 + explicit --runtime-mode legacy -> legacy (False)
+    args_legacy = parser.parse_args(["--model", model_path, "--num-gpus", "2", "--runtime-mode", "legacy"])
+    assert args_legacy.runtime_mode == "legacy"
+    app_legacy = build_serving_app_from_args(args_legacy)
+    assert getattr(app_legacy.backend.engine.fleet, "use_unified_runtime", None) is False
+
+    # 4. MORPHSERVE_USE_UNIFIED_RUNTIME=0 + explicit --runtime-mode unified -> unified (True)
+    monkeypatch.setenv("MORPHSERVE_USE_UNIFIED_RUNTIME", "0")
+    args_unified = parser.parse_args(["--model", model_path, "--num-gpus", "2", "--runtime-mode", "unified"])
+    assert args_unified.runtime_mode == "unified"
+    app_unified = build_serving_app_from_args(args_unified)
+    assert getattr(app_unified.backend.engine.fleet, "use_unified_runtime", None) is True
+
+

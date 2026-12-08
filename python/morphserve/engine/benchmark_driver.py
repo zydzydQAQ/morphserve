@@ -167,17 +167,26 @@ class BenchmarkSuiteDriver:
                     ar_turn_image_res.append(int(res.image_res))
                     ar_batch_widths.append(int(res.ar_batch_width))
 
-                path_a_ships += int(res.path_a_shipped)
+                path_a_ships += int(res.path_a_ship_count) if res.path_a_ship_count > 0 else int(res.path_a_shipped)
                 path_b_morphs += int(res.path_b_morphed)
                 path_b_weight_morphs += int(res.path_b_morphed)
                 path_b_local_hot += int(res.path_b_local_hot)
                 transient_expert_reloads += int(res.transient_expert_reloads)
-                if res.cross_node_ship_bytes > 0:
+                if res.cross_node_ship_count > 0:
+                    cross_node_ships += int(res.cross_node_ship_count)
+                elif res.cross_node_ship_bytes > 0:
                     cross_node_ships += 1
+                if res.cross_node_ship_bytes_list:
+                    cross_node_ship_bytes_list.extend(int(b) for b in res.cross_node_ship_bytes_list)
+                elif res.cross_node_ship_bytes > 0:
                     cross_node_ship_bytes_list.append(int(res.cross_node_ship_bytes))
-                if res.ship_bytes > 0:
+                if res.ship_bytes_list:
+                    ship_bytes_list.extend(int(b) for b in res.ship_bytes_list)
+                elif res.ship_bytes > 0:
                     ship_bytes_list.append(int(res.ship_bytes))
-                if res.path_a_shipped or res.ship_ms > 0.0:
+                if res.ship_ms_list:
+                    ship_ms_list.extend(float(ms) for ms in res.ship_ms_list)
+                elif res.ship_ms > 0.0:
                     ship_ms_list.append(float(res.ship_ms))
                 preempted_ar_turns += int(res.preempted_ar)
                 total_yields += int(res.yield_count)

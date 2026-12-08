@@ -781,3 +781,170 @@ def test_option_a_full_stack_seam_a_through_seam_b_unified_runtime(tmp_path: Pat
 
     asyncio.run(_run())
 
+
+def test_benchmark_suite_driver_preserves_multiship_counts_and_lists_parity(tmp_path: Path) -> None:
+    """Spec (c)#1: multi-ship turns (return-ship / OOM-retry) preserve exact counts & lists in TurnResult and BenchmarkSuiteDriver."""
+    from morphserve.engine.cluster_engine import _TurnExecOutcome, _build_turn_record
+    from morphserve.engine.serving_engine import _outcome_to_turn_result
+    from morphserve.router import default_topology_for
+
+    # 1. Direct `_outcome_to_turn_result` contract with 2 Path-A & 2 cross-node ships on one turn.
+    raw_outcome = _TurnExecOutcome(
+        session_id="s_multi",
+        turn_idx=0,
+        modality_plan="cot_then_dit",
+        status="ok",
+        text="syn_ar(multi)",
+        tokens=4,
+        ar_ttft_ms=12.0,
+        ar_tpots_ms=[3.0, 3.0, 3.0],
+        ar_batch_width=1,
+        dit_ms=55.0,
+        height=512,
+        dit_steps=2,
+        kv_bytes=8192,
+        resident_alpha_mean=0.8,
+        path_a_ships=2,
+        cross_node_ships=2,
+        cross_node_ship_bytes_list=[4096, 8192],
+        ship_bytes_list=[4096, 8192],
+        ship_ms_list=[1.25, 2.5],
+        oom_retries=1,
+        slo_met=True,
+        turn_record=_build_turn_record(
+            turn_idx=0,
+            modality_plan="cot_then_dit",
+            status="ok",
+            ar_ttft_ms=12.0,
+            ar_tpots_ms=[3.0, 3.0, 3.0],
+            dit_ms=55.0,
+            height=512,
+            dit_steps=2,
+            kv_bytes=8192,
+            shipped=True,
+            morphed=False,
+        ),
+        ar_observations=[
+            {
+                "ttft_ms": 12.0,
+                "tpots_ms": [3.0, 3.0, 3.0],
+                "has_image": False,
+                "num_images": 0,
+                "image_res": 0,
+                "batch_width": 1,
+            }
+        ],
+        committed_ar_text="syn_ar(multi)",
+        add_to_session_breakdown=True,
+    )
+    tr = _outcome_to_turn_result(raw_outcome)
+    assert tr.path_a_shipped is True
+    assert tr.path_a_ship_count == 2
+    assert tr.cross_node_ship_count == 2
+    assert tr.cross_node_ship_bytes == 12288
+    assert tr.cross_node_ship_bytes_list == (4096, 8192)
+    assert tr.ship_bytes == 12288
+    assert tr.ship_bytes_list == (4096, 8192)
+    assert tr.ship_ms == pytest.approx(3.75)
+    assert tr.ship_ms_list == (1.25, 2.5)
+
+    # 2. End-to-end SessionOutcome + ClusterRunReport parity between MorphServeClusterEngine and BenchmarkSuiteDriver
+    #    when a single turn records 2 Path-A ships, 2 cross-node ships, and 2 distinct ship_bytes / ship_ms entries.
+    pol = _fast_policy(num_gpus=2)
+    topo = default_topology_for(2, gpus_per_node=1)
+    suite = WorkloadSuite(
+        name="multiship_parity",
+        trace_source="unit_synthetic",
+        base_qps=1.0,
+        sessions=[
+            InterleavedSession(
+                session_id="s_multi",
+                quadrant="visual_cot_highres",
+                source_dataset="unit",
+                arrival_offset_s=0.0,
+                turns=[
+                    InterleavedTurn(
+                        turn_idx=0,
+                        modality_plan="cot_then_dit",
+                        prompt="retry ship turn",
+                        max_ar_tokens=4,
+                        height=512,
+                        width=512,
+                        dit_steps=2,
+                    ),
+                ],
+            )
+        ],
+    )
+    opts = RunWindowOptions(inter_turn_think_s_range=(0.0, 0.0), steady_window_mode="session_trim")
+
+    def _make_stub_exec(outcome_template: _TurnExecOutcome):
+        async def _fake_exec(state: Any, turn: Any, **kwargs: Any) -> _TurnExecOutcome:
+            state.turn_idx += 1
+            return _TurnExecOutcome(
+                session_id=state.session_id,
+                turn_idx=turn.turn_idx,
+                modality_plan=turn.modality_plan,
+                status="ok",
+                text=outcome_template.text,
+                tokens=outcome_template.tokens,
+                ar_ttft_ms=outcome_template.ar_ttft_ms,
+                ar_tpots_ms=list(outcome_template.ar_tpots_ms),
+                ar_batch_width=outcome_template.ar_batch_width,
+                dit_ms=outcome_template.dit_ms,
+                height=turn.height,
+                dit_steps=turn.dit_steps,
+                kv_bytes=outcome_template.kv_bytes,
+                resident_alpha_mean=outcome_template.resident_alpha_mean,
+                path_a_ships=2,
+                cross_node_ships=2,
+                cross_node_ship_bytes_list=[4096, 8192],
+                ship_bytes_list=[4096, 8192],
+                ship_ms_list=[1.25, 2.5],
+                oom_retries=1,
+                slo_met=True,
+                turn_record=dict(outcome_template.turn_record),
+                ar_observations=[dict(o) for o in outcome_template.ar_observations],
+                committed_ar_text=outcome_template.committed_ar_text,
+                add_to_session_breakdown=True,
+            )
+
+        return _fake_exec
+
+    cluster_eng = MorphServeClusterEngine(pol, fleet=_make_fleet(pol), topology=topo, tmp_root=tmp_path / "legacy_ms")
+    serving_eng = CrossfadeServingEngine(pol, fleet=_make_fleet(pol), topology=topo, tmp_root=tmp_path / "driver_ms")
+    driver = BenchmarkSuiteDriver(serving_eng)
+    try:
+        cluster_eng._execute_single_turn = _make_stub_exec(raw_outcome)  # type: ignore[method-assign]
+        serving_eng._cluster._execute_single_turn = _make_stub_exec(raw_outcome)  # type: ignore[method-assign]
+
+        cluster_eng.start()
+        serving_eng.start()
+
+        # Verify SessionOutcome parity directly
+        async def _compare_outcomes() -> tuple[Any, Any]:
+            t0 = time.perf_counter()
+            leg_out = await cluster_eng._run_session_coro(
+                suite.sessions[0], t0, pol, cluster_eng._ctrl_handle
+            )
+            drv_out = await driver._run_session(suite.sessions[0], t0, pol)
+            return leg_out, drv_out
+
+        leg_out, drv_out = asyncio.run(_compare_outcomes())
+        assert drv_out.path_a_ships == leg_out.path_a_ships == 2
+        assert drv_out.cross_node_ships == leg_out.cross_node_ships == 2
+        assert drv_out.cross_node_ship_bytes_list == leg_out.cross_node_ship_bytes_list == [4096, 8192]
+        assert drv_out.ship_bytes_list == leg_out.ship_bytes_list == [4096, 8192]
+        assert drv_out.ship_ms_list == leg_out.ship_ms_list == [1.25, 2.5]
+
+        # Verify aggregated ClusterRunReport parity (including max_cross_node_ship_bytes == 8192, not summed 12288)
+        leg_rep = cluster_eng.run_suite(suite, target_qps=1.0, run_options=opts)
+        drv_rep = driver.run_suite(suite, target_qps=1.0, run_options=opts)
+        assert drv_rep.path_a_ships == leg_rep.path_a_ships == 2
+        assert drv_rep.cross_node_ships == leg_rep.cross_node_ships == 2
+        assert drv_rep.max_cross_node_ship_bytes == leg_rep.max_cross_node_ship_bytes == 8192
+    finally:
+        cluster_eng.shutdown()
+        serving_eng.shutdown()
+
+

@@ -95,6 +95,11 @@ class TurnResult:
     image_res: int = 0
     slo_met: bool = True
     error: str = ""
+    path_a_ship_count: int = 0
+    cross_node_ship_count: int = 0
+    cross_node_ship_bytes_list: tuple[int, ...] = ()
+    ship_bytes_list: tuple[int, ...] = ()
+    ship_ms_list: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +136,11 @@ def _outcome_to_turn_result(outcome: _TurnExecOutcome) -> TurnResult:
         status_val = outcome.status  # type: ignore[assignment]
     else:
         status_val = "error"
+    path_a_ship_count = int(outcome.path_a_ships)
+    cross_node_ship_count = int(outcome.cross_node_ships)
+    cross_node_ship_bytes_list = tuple(int(x) for x in outcome.cross_node_ship_bytes_list)
+    ship_bytes_list = tuple(int(x) for x in outcome.ship_bytes_list)
+    ship_ms_list = tuple(float(x) for x in outcome.ship_ms_list)
     return TurnResult(
         session_id=outcome.session_id,
         turn_idx=int(outcome.turn_idx),
@@ -146,12 +156,12 @@ def _outcome_to_turn_result(outcome: _TurnExecOutcome) -> TurnResult:
         dit_ms=outcome.dit_ms,
         kv_bytes=int(outcome.kv_bytes),
         resident_alpha_mean=float(outcome.resident_alpha_mean),
-        path_a_shipped=bool(outcome.path_a_ships > 0),
+        path_a_shipped=bool(path_a_ship_count > 0),
         path_b_morphed=bool(outcome.path_b_morphs > 0),
         path_b_local_hot=bool(outcome.path_b_local_hot > 0),
-        cross_node_ship_bytes=int(sum(outcome.cross_node_ship_bytes_list)),
-        ship_bytes=int(sum(outcome.ship_bytes_list)),
-        ship_ms=round(float(sum(outcome.ship_ms_list)), 3),
+        cross_node_ship_bytes=int(sum(cross_node_ship_bytes_list)),
+        ship_bytes=int(sum(ship_bytes_list)),
+        ship_ms=round(float(sum(ship_ms_list)), 3),
         preempted_ar=bool(outcome.preempted_ar_count > 0),
         yield_count=int(outcome.yield_count),
         oom_retries=int(outcome.oom_retries),
@@ -168,6 +178,11 @@ def _outcome_to_turn_result(outcome: _TurnExecOutcome) -> TurnResult:
         image_res=int(outcome.image_res),
         slo_met=bool(outcome.slo_met),
         error=str(outcome.error),
+        path_a_ship_count=path_a_ship_count,
+        cross_node_ship_count=cross_node_ship_count,
+        cross_node_ship_bytes_list=cross_node_ship_bytes_list,
+        ship_bytes_list=ship_bytes_list,
+        ship_ms_list=ship_ms_list,
     )
 
 

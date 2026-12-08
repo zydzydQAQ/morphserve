@@ -242,3 +242,85 @@ def test_dead_bagel_adapter_reexports_deleted() -> None:
     )
     for name in removed:
         assert not hasattr(ba_mod, name), f"dead re-export {name!r} still present on bagel_adapter"
+
+
+def test_register_attn_kernel_hooks_invalidates_fa2_cache_only_when_modules_change(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Spec (c)#5: register_attn_kernel_hooks clears _FA2_BACKEND_CACHE & _FA2_BACKEND_ERRORS iff fa2_module_names changes."""
+    import sys
+    import types
+
+    torch = pytest.importorskip("torch")
+    import torch.nn.functional as F
+
+    from morphserve.kernels import cfg_prefix_attn as cpa
+
+    def _fake_varlen_fa2(
+        q: Any,
+        k: Any,
+        v: Any,
+        *,
+        cu_seqlens_q: Any,
+        cu_seqlens_k: Any,
+        max_seqlen_q: int,
+        max_seqlen_k: int,
+        softmax_scale: float,
+        causal: bool = False,
+        return_softmax_lse: bool = False,
+    ) -> Any:
+        _ = (cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal)
+        scores = torch.einsum("qhd,khd->hqk", q.float(), k.float()) * float(softmax_scale)
+        lse = torch.logsumexp(scores, dim=-1).transpose(0, 1).contiguous()
+        out = torch.einsum("hqk,khd->qhd", F.softmax(scores, dim=-1), v.float()).to(q.dtype).contiguous()
+        return (out, lse) if return_softmax_lse else out
+
+    fake_mod = types.ModuleType("_fake_fa2_probe_mod")
+    fake_mod.flash_attn_varlen_func = _fake_varlen_fa2  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "_fake_fa2_probe_mod", fake_mod)
+
+    prev = cpa.register_attn_kernel_hooks(
+        attn_meta_factory=cpa._ATTN_KERNEL_HOOKS.attn_meta_factory,
+        fa2_module_names=("_missing_fa2_probe_mod",),
+    )
+    try:
+        # 1. Probe before registering the working FA2 hook -> caches ("none", ...) & records probe error
+        cpa._FA2_BACKEND_CACHE.clear()
+        cpa._FA2_BACKEND_ERRORS.clear()
+        res_before = cpa._probe_fa2_backend(torch.device("cpu"), torch.float32, 2, 2, 16)
+        assert res_before[0] == "none"
+        key = ("cpu", 2, 2, 16)
+        assert key in cpa._FA2_BACKEND_CACHE
+        assert len(cpa._FA2_BACKEND_ERRORS) > 0
+        err_count_before = len(cpa._FA2_BACKEND_ERRORS)
+
+        # 2. Re-registering with UNCHANGED fa2_module_names (explicit or None) must NOT invalidate cache
+        cpa.register_attn_kernel_hooks(attn_meta_factory=prev.attn_meta_factory, fa2_module_names=None)
+        assert key in cpa._FA2_BACKEND_CACHE
+        assert len(cpa._FA2_BACKEND_ERRORS) == err_count_before
+
+        cpa.register_attn_kernel_hooks(
+            attn_meta_factory=prev.attn_meta_factory,
+            fa2_module_names=("_missing_fa2_probe_mod",),
+        )
+        assert key in cpa._FA2_BACKEND_CACHE
+        assert len(cpa._FA2_BACKEND_ERRORS) == err_count_before
+
+        # 3. Changing fa2_module_names invalidates both _FA2_BACKEND_CACHE and _FA2_BACKEND_ERRORS
+        cpa.register_attn_kernel_hooks(
+            attn_meta_factory=prev.attn_meta_factory,
+            fa2_module_names=("_fake_fa2_probe_mod",),
+        )
+        assert cpa._FA2_BACKEND_CACHE == {}
+        assert cpa._FA2_BACKEND_ERRORS == []
+
+        # 4. Subsequent probe discovers the newly registered FA2 backend instead of returning stale ("none", ...)
+        res_after = cpa._probe_fa2_backend(torch.device("cpu"), torch.float32, 2, 2, 16)
+        assert res_after[0] == "vllm_varlen"
+        assert res_after[2] is _fake_varlen_fa2
+    finally:
+        cpa.register_attn_kernel_hooks(
+            attn_meta_factory=prev.attn_meta_factory,
+            fa2_module_names=prev.fa2_module_names,
+        )
+

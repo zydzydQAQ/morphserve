@@ -198,6 +198,9 @@ def register_attn_kernel_hooks(
     prev = _ATTN_KERNEL_HOOKS
     next_mods = prev.fa2_module_names if fa2_module_names is None else tuple(fa2_module_names)
     _ATTN_KERNEL_HOOKS = AttnKernelHooks(attn_meta_factory=attn_meta_factory, fa2_module_names=next_mods)
+    if next_mods != prev.fa2_module_names:
+        _FA2_BACKEND_CACHE.clear()
+        _FA2_BACKEND_ERRORS.clear()
     return prev
 
 

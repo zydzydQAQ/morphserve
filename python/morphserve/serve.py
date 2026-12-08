@@ -423,46 +423,61 @@ class CrossfadeServingApp:
         if not prompt:
             return _error_response(400, "'prompt' must be a non-empty string")
 
-        size_str = str(req.get("size", "512x512"))
-        m_size = _SIZE_RE.match(size_str)
-        if m_size is None:
-            return _error_response(400, f"Invalid 'size'={size_str!r}; expected '<width>x<height>' (e.g. '512x512')")
-        width, height = int(m_size.group(1)), int(m_size.group(2))
-        if width <= 0 or height <= 0:
-            return _error_response(400, f"Invalid non-positive image size {size_str!r}")
+        raw_size = req.get("size")
+        width: int | None = None
+        height: int | None = None
+        if raw_size is not None:
+            size_str = str(raw_size)
+            m_size = _SIZE_RE.match(size_str)
+            if m_size is None:
+                return _error_response(400, f"Invalid 'size'={size_str!r}; expected '<width>x<height>' (e.g. '512x512')")
+            width, height = int(m_size.group(1)), int(m_size.group(2))
+            if width <= 0 or height <= 0:
+                return _error_response(400, f"Invalid non-positive image size {size_str!r}")
 
         response_format = str(req.get("response_format", "b64_json")).strip().lower()
         if response_format not in ("b64_json", "url"):
             return _error_response(400, f"Unsupported response_format={response_format!r}; expected 'b64_json' or 'url'")
 
-        steps = req.get("num_inference_steps", req.get("dit_steps", 20))
+        raw_steps = req.get("num_inference_steps", req.get("dit_steps"))
+        steps: int | None = int(raw_steps) if raw_steps is not None else None
+        raw_max_tokens = req.get("max_tokens")
+        max_tokens: int | None = int(raw_max_tokens) if raw_max_tokens is not None else None
         seed = req.get("seed")
         session_id = str(req["session_id"]) if req.get("session_id") is not None else None
         close_session = bool(req["close_session"]) if req.get("close_session") is not None else None
         use_prev_image = bool(req.get("use_prev_image", False))
 
-        extra_args: dict[str, Any] = {}
+        raw_extra = req.get("extra_args")
+        extra_args: dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
         if response_format == "url" and self.backend.staging_dir is None:
             gen_dir = self.backend.engine.tmp_root / "http_generated"
             gen_dir.mkdir(parents=True, exist_ok=True)
             extra_args["save_image_path"] = str(gen_dir / f"img_{uuid.uuid4().hex[:12]}.png")
 
+        eff_extra = {**self.backend.default_extra_args, **extra_args}
+        want_think = bool(eff_extra.get("think") or eff_extra.get("cot") or eff_extra.get("enable_think"))
+        img_prompt_payload: dict[str, Any] = {
+            "prompt": prompt,
+            "modalities": ["text", "image"] if want_think else ["image"],
+            "use_prev_image": use_prev_image,
+        }
+        if req.get("modality_plan") is not None:
+            img_prompt_payload["modality_plan"] = req["modality_plan"]
+
         sp = merge_sampling_params_list(
             SimpleNamespace(
                 height=height,
                 width=width,
-                num_inference_steps=int(steps),
+                num_inference_steps=steps,
+                max_tokens=max_tokens,
                 seed=int(seed) if seed is not None else None,
                 extra_args=extra_args or None,
             )
         )
         try:
             out = await self.backend.generate(
-                {
-                    "prompt": prompt,
-                    "modalities": ["image"],
-                    "use_prev_image": use_prev_image,
-                },
+                img_prompt_payload,
                 sp,
                 session_id=session_id,
                 close_session=close_session,
@@ -737,7 +752,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Explicit model family override (default: infer from --model).",
     )
-    parser.add_argument("--policy", type=str, default="morphserve", help="Crossfade EnginePolicyConfig preset name.")
+    parser.add_argument(
+        "--policy",
+        type=str,
+        default=None,
+        help="Crossfade EnginePolicyConfig preset name (defaults to deploy config or 'morphserve').",
+    )
     parser.add_argument("--num-gpus", type=int, default=None, help="Number of GPUs (defaults to deploy config or 1).")
     parser.add_argument("--host", type=str, default="127.0.0.1", help="HTTP bind host.")
     parser.add_argument("--port", type=int, default=8000, help="HTTP bind port.")
@@ -745,8 +765,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--runtime-mode",
         choices=("legacy", "unified"),
-        default="legacy",
-        help="Worker adapter runtime mode: legacy (Tier-0 default) or unified (UnifiedModelRuntime).",
+        default=None,
+        help="Worker adapter runtime mode: legacy or unified (defaults to MORPHSERVE_USE_UNIFIED_RUNTIME or legacy).",
     )
     parser.add_argument(
         "--server",
@@ -768,7 +788,10 @@ def build_serving_app_from_args(
     deploy_cfg = parse_omni_deploy_config(args.deploy_config) if args.deploy_config is not None else {}
     model_str = str(args.model or deploy_cfg.get("model") or ".")
     eff_num_gpus = max(1, int(args.num_gpus if args.num_gpus is not None else deploy_cfg.get("num_gpus", 1)))
-    use_unified = str(args.runtime_mode).strip().lower() == "unified"
+    eff_policy = str(getattr(args, "policy", None) or deploy_cfg.get("policy") or "morphserve")
+
+    raw_rt_mode = getattr(args, "runtime_mode", None)
+    use_unified: bool | None = None if raw_rt_mode is None else (str(raw_rt_mode).strip().lower() == "unified")
 
     policy_overrides: dict[str, Any] = {}
     if getattr(args, "model_family", "auto") != "auto":
@@ -781,11 +804,13 @@ def build_serving_app_from_args(
     )
     backend = VllmOmniUnifiedBackend.from_omni_config(
         od_cfg,
-        policy=str(args.policy),
+        policy=eff_policy,
         fleet=fleet,
         tmp_root=getattr(args, "tmp_root", None),
         staging_dir=getattr(args, "staging_dir", None),
         use_unified_runtime=use_unified,
+        default_sampling_params=deploy_cfg.get("default_sampling_params"),
+        default_extra_args=deploy_cfg.get("extra_args"),
         **policy_overrides,
     )
     model_label = Path(model_str).name or model_str

@@ -1733,10 +1733,10 @@ def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swap
         BagelCPTGAdapter,
         BagelSessionContext,
         _FallbackNaiveCache,
-        _NeedsMainThreadRecomputeError,
         pack_bagel_multi_context,
         unpack_bagel_multi_context,
     )
+    from morphserve.models.base import NeedsMainThreadRecomputeError
 
     # 1. Stream pack/unpack preserves recompute CFG split metadata across GPUs.
     pkv = _FallbackNaiveCache(num_layers=2)
@@ -1783,9 +1783,9 @@ def test_bagel_stream_transfer_preserves_recompute_cfg_split_and_guards_vmm_swap
     raised = False
     try:
         ad.prepare_stream_send("c_vmm_swapped", include_cfg_dup=False)
-    except _NeedsMainThreadRecomputeError:
+    except NeedsMainThreadRecomputeError:
         raised = True
-    assert raised, "prepare_stream_send MUST raise _NeedsMainThreadRecomputeError for VMM-swapped contexts"
+    assert raised, "prepare_stream_send MUST raise NeedsMainThreadRecomputeError for VMM-swapped contexts"
 
     # 3. `prism_tetriserve_coloc` BAGEL quota budget allocates 1024 MiB fine KV + honest CUDA/NCCL reserve at >=32 GiB.
     ov_p, bud_p = WorkerBudgetPlanner.compute_bagel_quota_overrides(
@@ -4317,7 +4317,7 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         #        defers ALL swapped turns when `has_live_ar == True` or `swapped_bytes > 128 MiB`, AND Phase-2
         #        1024px `generate_dit` runs pre-`vae.decode` `empty_cache()` at `free_drv < 5,632 MiB` (incl. 4,096 MiB)
         #        with `unused_pt >= 384 MiB`! ---
-        captured_heavy_cb: list[Any] = []
+        captured_sessions_heavy: list[PreemptionSession] = []
         empty_cache_calls: list[str] = []
         dit_phase = ["pre_dit"]
 
@@ -4368,10 +4368,8 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         orig_gen = pipe.bagel.generate_image
 
         def _capture_gen(**kw: Any):
-            if ad.sched is not None and ad.sched.external_arrival_poll is not None:
-                owner = getattr(ad.sched.external_arrival_poll, "__self__", None)
-                if isinstance(owner, PreemptionSession):
-                    captured_heavy_cb.append(owner._is_heavy_cmd)
+            if ad.sched is not None and ad.sched.active_session is not None:
+                captured_sessions_heavy.append(ad.sched.active_session)
             out = orig_gen(**kw)
             dit_phase[0] = "post_dit"
             return out
@@ -4414,29 +4412,20 @@ def test_bagel_40gb_tpot_and_swap_fixes_preempt_heavy_defrag_and_no_premature_sw
         )
         assert res_dit["status"] == "ok"
         assert empty_cache_calls == ["post_dit"]
-        assert len(captured_heavy_cb) == 1 and callable(captured_heavy_cb[0])
-        is_heavy = captured_heavy_cb[0]
+        assert len(captured_sessions_heavy) == 1
+        ps_heavy = captured_sessions_heavy[0]
         # `has_live_ar == False`: tiny <= 128 MiB swapped text turns are NOT heavy; > 128 MiB / recompute ARE heavy!
-        assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is False
-        assert is_heavy({"ctx_id": "boundary_swapped", "prompt": "hi"}) is False
-        assert is_heavy({"ctx_id": "large_swapped", "prompt": "hi"}) is True
-        assert is_heavy({"ctx_id": "dropped_recomp", "prompt": "hi"}) is True
-        assert is_heavy({"ctx_id": "hot_text", "prompt": "hi"}) is False
-        assert is_heavy({"ctx_id": "hot_text", "prompt": "hi", "image_paths": ["a.png"]}) is True
-        # `has_live_ar == True`: even tiny 64 MiB swapped context IS heavy to protect active AR TPOT SLO!
-        ad.sched.active_ar_tasks.append(SimpleNamespace(req_id="live_ar"))  # type: ignore[arg-type]
-        try:
-            assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is True
-            assert is_heavy({"ctx_id": "hot_text", "prompt": "hi"}) is False
-        finally:
-            ad.sched.active_ar_tasks.clear()
-        # Same-wave admission (`_poll_has_live_ar == True` while `active_ar_tasks` is still empty):
-        ad.sched._poll_has_live_ar = True
-        try:
-            assert is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}) is True
-            assert is_heavy({"ctx_id": "hot_text", "prompt": "hi"}) is False
-        finally:
-            ad.sched._poll_has_live_ar = False
+        assert ps_heavy.admitter.is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}, has_live_ar=False) is False
+        assert ps_heavy.admitter.is_heavy({"ctx_id": "boundary_swapped", "prompt": "hi"}, has_live_ar=False) is False
+        assert ps_heavy.admitter.is_heavy({"ctx_id": "large_swapped", "prompt": "hi"}, has_live_ar=False) is True
+        assert ps_heavy.admitter.is_heavy({"ctx_id": "dropped_recomp", "prompt": "hi"}, has_live_ar=False) is True
+        assert ps_heavy.admitter.is_heavy({"ctx_id": "hot_text", "prompt": "hi"}, has_live_ar=False) is False
+        assert ps_heavy.admitter.is_heavy({"ctx_id": "hot_text", "prompt": "hi", "image_paths": ["a.png"]}, has_live_ar=False) is True
+        # `has_live_ar == True` (both active AR and same-wave admission): even tiny 64 MiB swapped context IS heavy!
+        assert ps_heavy.admitter.is_heavy({"ctx_id": "small_swapped", "prompt": "hi"}, has_live_ar=True) is True
+        assert ps_heavy.admitter.is_heavy({"ctx_id": "hot_text", "prompt": "hi"}, has_live_ar=True) is False
+        # Sub-layer trigger parity: `BagelArTurnAdmitter.has_pending_commands()` MUST return False!
+        assert ps_heavy.admitter.has_pending_commands() is False
 
         # Negative boundary 1: `unused_pt = 256 MiB < 384 MiB` at `free_drv = 4,096 MiB` MUST NOT trigger.
         empty_cache_calls.clear()
@@ -5794,11 +5783,13 @@ def test_dit_slo_preempt_guard_toggle_on_bagel_and_internvlu(tmp_path: Path) -> 
                 emit_preempt_ack=lambda _a: None,
             )
             if expect_guard:
-                assert ps._can_poll_cmds is not None and ps._can_poll_cmds() is False
-                assert ps._can_admit_cmd is not None and ps._can_admit_cmd({"ctx_id": "ar_1", "max_ar_tokens": 32}) is False
+                assert ps.policy.dit_budget is not None and ps.policy.dit_budget.dit_slo_intact is True
+                assert ps.can_poll() is False
+                assert ps.can_admit({"ctx_id": "ar_1", "max_ar_tokens": 32}) is False
             else:
-                assert ps._can_poll_cmds is None
-                assert ps._can_admit_cmd is None
+                assert ps.policy.dit_budget is None or ps.policy.dit_budget.dit_slo_intact is False
+                assert ps.can_poll() is True
+                assert ps.can_admit({"ctx_id": "ar_1", "max_ar_tokens": 32}) is True
         finally:
             ad.close()
 
@@ -5907,36 +5898,36 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
             poll_preempt_cmds=lambda: [],
             emit_preempt_ack=acks.append,
         )
-        assert ps._can_poll_cmds is not None and ps._can_admit_cmd is not None
+        assert ps.policy.dit_budget is not None and ps.policy.dit_budget.dit_slo_intact is True
         # Early in 1024px DiT (`rem ~ 19000 > 5000`): polling open; BOTH intact and non-intact AR admitted!
-        assert ps._can_poll_cmds() is True
-        assert ps._can_admit_cmd({"ctx_id": "ar_ok", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 2800.0}) is True
-        assert ps._can_admit_cmd({"ctx_id": "ar_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is True
+        assert ps.can_poll() is True
+        assert ps.can_admit({"ctx_id": "ar_ok", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 2800.0}) is True
+        assert ps.can_admit({"ctx_id": "ar_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is True
 
         # Late in 1024px DiT (17 of 20 steps done @ 950 ms/step -> `rem = 2850 ms`):
-        # Polling stays open (`2850 > 125`) so `_can_admit` evaluates per-AR bounds:
+        # Polling stays open (`2850 > 125`) so `can_admit` evaluates per-AR bounds:
         # - Intact: `min(3500, 0.5*budget)` -> text (125) & 512px-image (1400) admit; large (3000) defers.
         # - Non-intact: `min(5000, 0.8*budget)` -> text (200) & 512px-image (2240) admit; large (4800) defers.
         ad.sched.step_times_ms = [950.0] * 17
-        assert ps._can_poll_cmds() is True
-        assert ps._can_admit_cmd({"ctx_id": "ar_ok_txt", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is True
-        assert ps._can_admit_cmd({"ctx_id": "ar_ok_img512", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 2800.0}) is True
-        assert ps._can_admit_cmd({"ctx_id": "ar_ok_big", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is False
-        assert ps._can_admit_cmd({"ctx_id": "ar_dead_txt", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is True
-        assert ps._can_admit_cmd({"ctx_id": "ar_dead_img512", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is True
-        assert ps._can_admit_cmd({"ctx_id": "ar_dead_big", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is False
+        assert ps.can_poll() is True
+        assert ps.can_admit({"ctx_id": "ar_ok_txt", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is True
+        assert ps.can_admit({"ctx_id": "ar_ok_img512", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 2800.0}) is True
+        assert ps.can_admit({"ctx_id": "ar_ok_big", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is False
+        assert ps.can_admit({"ctx_id": "ar_dead_txt", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is True
+        assert ps.can_admit({"ctx_id": "ar_dead_img512", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is True
+        assert ps.can_admit({"ctx_id": "ar_dead_big", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is False
 
         # Very late (`19/20` -> `rem = 950 ms`): non-intact 512px (`max_defer=2240`) defers cleanly while text (`200`) admits.
         ad.sched.step_times_ms = [950.0] * 19
-        assert ps._can_admit_cmd({"ctx_id": "ar_dead_img512_late", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is False
-        assert ps._can_admit_cmd({"ctx_id": "ar_dead_txt_late", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is True
+        assert ps.can_admit({"ctx_id": "ar_dead_img512_late", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 2800.0}) is False
+        assert ps.can_admit({"ctx_id": "ar_dead_txt_late", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is True
 
         # Final step completed (`20/20` -> `rem = 0 <= 125`): polling closes and even text-only intact AR defers.
         ad.sched.step_times_ms = [950.0] * 20
-        assert ps._can_poll_cmds() is False
-        assert ps._can_admit_cmd({"ctx_id": "ar_ok_done", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is False
+        assert ps.can_poll() is False
+        assert ps.can_admit({"ctx_id": "ar_ok_done", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is False
 
-        # Fix C Bypass 2 (worker `_rem_dit_wall_ms`): overrunning DiT with remaining steps MUST NOT falsely clamp to 0.0!
+        # Fix C Bypass 2 (worker `remaining_wall_ms`): overrunning DiT with remaining steps MUST NOT falsely clamp to 0.0!
         ad.sched.step_times_ms = [950.0] * 10
         ps_overrun = ad._make_dit_preempt_session(
             "dit_overrun",
@@ -5946,10 +5937,9 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
             emit_preempt_ack=acks.append,
         )
         time.sleep(0.06)
-        assert ps_overrun._can_poll_cmds is not None and ps_overrun._can_admit_cmd is not None
-        assert ps_overrun._can_poll_cmds() is True
-        assert ps_overrun._can_admit_cmd({"ctx_id": "ar_over_intact", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is True
-        assert ps_overrun._can_admit_cmd({"ctx_id": "ar_over_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
+        assert ps_overrun.can_poll() is True
+        assert ps_overrun.can_admit({"ctx_id": "ar_over_intact", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is True
+        assert ps_overrun.can_admit({"ctx_id": "ar_over_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
 
         # Step-0 overrunning DiT (`step_times_ms == []`, 0 of 20 steps completed yet) MUST ALSO return > 5000 ms
         # (not 1000 ms, which would trap intact/non-intact image ARs with max_defer_ms in 1400..4800 ms!).
@@ -5962,12 +5952,11 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
             emit_preempt_ack=acks.append,
         )
         time.sleep(0.06)
-        assert ps_overrun_step0._can_poll_cmds is not None and ps_overrun_step0._can_admit_cmd is not None
-        assert ps_overrun_step0._can_poll_cmds() is True
-        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_intact", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is True
-        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
+        assert ps_overrun_step0.can_poll() is True
+        assert ps_overrun_step0.can_admit({"ctx_id": "ar_over_s0_intact", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 6000.0}) is True
+        assert ps_overrun_step0.can_admit({"ctx_id": "ar_over_s0_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
         # Explicit `_slo_budget_ms=None` degrades gracefully to 6000 ms default instead of crashing with TypeError.
-        assert ps_overrun_step0._can_admit_cmd({"ctx_id": "ar_over_s0_none", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": None}) is True
+        assert ps_overrun_step0.can_admit({"ctx_id": "ar_over_s0_none", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": None}) is True
 
         # Zeroed `step_times_ms` (e.g. AR stall over-subtract) falls back to `rem_steps * (est_dit_ms / total_dit_steps)`.
         ad.sched.step_times_ms = [0.0] * 10
@@ -5978,8 +5967,7 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
             poll_preempt_cmds=lambda: [],
             emit_preempt_ack=acks.append,
         )
-        assert ps_zero_steps._can_admit_cmd is not None
-        assert ps_zero_steps._can_admit_cmd({"ctx_id": "ar_zero_steps", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
+        assert ps_zero_steps.can_admit({"ctx_id": "ar_zero_steps", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 6000.0}) is True
 
         # Malformed empty `est_dit_ms=""` does not crash `_make_dit_preempt_session`.
         ad.sched.step_times_ms = []
@@ -5990,7 +5978,7 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
             poll_preempt_cmds=lambda: [],
             emit_preempt_ack=acks.append,
         )
-        assert ps_empty_est._can_poll_cmds is not None and ps_empty_est._can_poll_cmds() is False
+        assert ps_empty_est.can_poll() is False
 
         # Strict VMM quota headroom check MUST remain FIRST and UNCONDITIONAL even for intact/non-intact AR mid-1024px DiT!
         ad.sched.step_times_ms = []
@@ -6003,12 +5991,10 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
             poll_preempt_cmds=lambda: [],
             emit_preempt_ack=acks.append,
         )
-        assert ps_vmm._can_admit_cmd is not None
-        assert ps_vmm._can_admit_cmd({"ctx_id": "ar_vmm", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is False
-        assert ps_vmm._can_admit_cmd({"ctx_id": "ar_vmm_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is False
+        assert ps_vmm.can_admit({"ctx_id": "ar_vmm", "max_ar_tokens": 32, "_slo_intact": True, "_slo_budget_ms": 250.0}) is False
+        assert ps_vmm.can_admit({"ctx_id": "ar_vmm_dead", "max_ar_tokens": 32, "_slo_intact": False, "_slo_budget_ms": 250.0}) is False
 
-        # Fix 1: `_complete_preempt_task` emits `"ar_compute_ms"` matching `task.dit_stall_charge_ms`.
-        assert ps._on_complete is not None
+        # Fix 1: `BagelArTurnAdmitter.on_complete` emits `"ar_compute_ms"` matching `task.dit_stall_charge_ms`.
         ar_sess = BagelSessionContext({"kv_lens": [4], "ropes": [4], "past_key_values": cache_cls(4)})
         done_task = ArDecodeTask(
             req_id="c_ack1", kv_cache=ar_sess.main_ctx["past_key_values"], curr_tokens=None, pos_ids=None,
@@ -6016,7 +6002,7 @@ def test_bagel_r2_guard_margin_bounded_deferral_and_ar_compute_ack(tmp_path: Pat
             generated_token_ids=[1, 2], token_timestamps_s=[10.0, 10.05], arrival_time_s=9.95,
             max_batch_width=2, dit_stall_charge_ms=137.45,
         )
-        ps._on_complete(done_task, ("c_ack1", "ar_ack1", ar_sess))
+        ps.admitter.on_complete(done_task, ("c_ack1", "ar_ack1", ar_sess))
         assert len(acks) == 1
         assert acks[0]["ar_compute_ms"] == pytest.approx(137.45)
     finally:

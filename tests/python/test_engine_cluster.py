@@ -1195,14 +1195,13 @@ def test_nccl_dual_oom_preserves_src_ctx_and_falls_back_to_in_place_path_b(tmp_p
 def test_bagel_chunked_stream_views_bit_exact_across_odd_chunk_boundaries() -> None:
     """Verify zero-OOM chunked BAGEL KV view scatter/gather matches pack/unpack bit-exactly across small odd chunks."""
     torch = pytest.importorskip("torch")
-    from morphserve.models.bagel_adapter import (
+    from morphserve.models.bagel_context import (
         BagelSessionContext,
         collect_bagel_stream_views,
-        copy_chunk_to_views,
-        copy_views_to_chunk,
         finalize_bagel_stream_recv,
         prealloc_bagel_stream_recv,
     )
+    from morphserve.models.base import copy_chunk_to_views, copy_views_to_chunk
 
     class _SimpleCache:
         def __init__(self, n_layers: int) -> None:

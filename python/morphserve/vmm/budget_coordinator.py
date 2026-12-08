@@ -369,8 +369,12 @@ class AllocatorScopeController:
             except Exception:
                 res_before = 0
             if int(min_unused_bytes) > 0:
-                alloc_before = int(self._probe.memory_allocated())
-                unused_before = max(0, res_before - alloc_before)
+                unused_fn = getattr(self._probe, "unused_reserved_bytes", None)
+                if callable(unused_fn):
+                    unused_before = max(0, int(unused_fn()))
+                else:
+                    alloc_before = int(self._probe.memory_allocated())
+                    unused_before = max(0, res_before - alloc_before)
                 if unused_before < int(min_unused_bytes):
                     return 0
             if record_hwm and callable(self._update_hwm_cb):
@@ -582,6 +586,9 @@ class HbmBudgetCoordinator:
     def unused_reserved_bytes(self) -> int:
         if not self.probe.is_cuda:
             return 0
+        unused_fn = getattr(self.probe, "unused_reserved_bytes", None)
+        if callable(unused_fn):
+            return max(0, int(unused_fn()))
         return max(0, int(self.probe.memory_reserved()) - int(self.probe.memory_allocated()))
 
     def vmm_physical_pool_mib(self) -> float:

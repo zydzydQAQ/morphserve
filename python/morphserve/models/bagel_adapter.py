@@ -5,59 +5,53 @@ from __future__ import annotations
 from collections.abc import Iterable
 from contextlib import contextmanager, nullcontext
 import gc
-import math
 import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
 
-from morphserve._core import bagel_quota_cuda_reserve_mib
 from morphserve.kernels import (
     decode_latent_to_u8_gpu,
     prepare_vae_images_gpu,
     prepare_vit_images_gpu,
 )
 from morphserve.vmm import (
+    BudgetPlanSpec,
+    HbmBudgetCoordinator,
     NumaMemfdMirror,
     TriPoolVMM,
+    VaeShapeInfo,
     VmmNaiveCache,
     VmmOutOfMemoryError,
 )
 from morphserve.worker import (
     ArDecodeTask,
     BagelExecutionInterceptor,
+    BaseArTurnAdmitter,
+    DitSloBudgetTracker,
     PreemptionSession,
+    SessionPolicy,
     UnifiedPreemptiveScheduler,
 )
 
 from .backend_seam import BackendManifest, RuntimeMemoryHooks, TransferViewLease
 from .bagel_context import (
     BagelSessionContext,
-    PendingDitDeferral,
     SpeculativeLoopbackCache,
     _CachedVaeEncodeProxy,
-    _cache_is_swapped,
     _cache_seq_len,
     _close_ctx_vmm_if_any,
-    _collect_kv_context_views,
-    _dedup_pkv_bytes,
     _one_shot_vit_cache,
-    _peek_layer_kv,
-    _tensor_logical_bytes,
-    _truncate_bagel_cache,
-    bagel_ctx_nbytes,
     collect_bagel_stream_views,
     finalize_bagel_stream_recv,
-    pack_bagel_kv_context,
     pack_bagel_multi_context,
     prealloc_bagel_stream_recv,
-    unpack_bagel_kv_context,
     unpack_bagel_multi_context,
 )
 from .bagel_loader import (
+    BAGEL_VAE_SCOPE_POLICY,
     _FallbackNaiveCache,
-    _patch_vllm_omni_bagel_vit,
     build_bagel_expert_partition,
     load_bagel_pipeline,
 )
@@ -66,18 +60,684 @@ from .base import (
     GpuCPTGAdapterMixin,
     NeedsMainThreadRecomputeError,
     PackedTransferState,
-    compute_vmm_available_kv_bytes,
-    copy_chunk_to_views,
-    copy_views_to_chunk,
     is_oom_exception,
 )
-
 from .device_probe import GpuDeviceProbe
 
 MIB = 1024**2
 GIB = 1024**3
 
-_NeedsMainThreadRecomputeError = NeedsMainThreadRecomputeError
+
+class _BagelAdapterDeviceProbe:
+    """Dynamic `GpuDeviceProbe` for `BagelCPTGAdapter` honoring injected probes and test overrides."""
+
+    __slots__ = ("_ad",)
+
+    def __init__(self, adapter: "BagelCPTGAdapter") -> None:
+        self._ad = adapter
+
+    @property
+    def is_cuda(self) -> bool:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return bool(ext.is_cuda)
+        if "_is_cuda_device" in self._ad.__dict__:
+            return bool(self._ad._is_cuda_device())
+        dev = getattr(self._ad, "device", None)
+        if dev is not None and getattr(dev, "type", None) != "cuda":
+            return False
+        if bool(getattr(self._ad, "_bound_as_cuda", False)) and getattr(dev, "type", None) == "cuda":
+            return True
+        return bool(self._ad._is_cuda_device()) if dev is not None else False
+
+    @property
+    def device(self) -> Any:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        return ext.device if ext is not None else getattr(self._ad, "device", None)
+
+    @property
+    def device_index(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.device_index)
+        return int(getattr(self._ad, "cuda_device_index", getattr(self._ad, "rank", 0)))
+
+    def mem_get_info(self) -> tuple[int, int]:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return ext.mem_get_info()
+        if not self.is_cuda:
+            return 0, 0
+        import torch
+
+        free_b, total_b = torch.cuda.mem_get_info(self._ad.device)
+        return int(free_b), int(total_b)
+
+    def memory_allocated(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.memory_allocated())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.memory_allocated(self._ad.device))
+
+    def memory_reserved(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.memory_reserved())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.memory_reserved(self._ad.device))
+
+    def max_memory_reserved(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.max_memory_reserved())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.max_memory_reserved(self._ad.device))
+
+    def unused_reserved_bytes(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return max(0, int(ext.memory_reserved()) - int(ext.memory_allocated()))
+        if not self.is_cuda:
+            return 0
+        return max(0, int(self._ad._cuda_unused_reserved_bytes()))
+
+    def set_memory_fraction(self, fraction: float) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.set_memory_fraction(float(fraction))
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.set_per_process_memory_fraction(float(fraction), self._ad.device)
+
+    def empty_cache(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.empty_cache()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.empty_cache()
+
+    def reset_peak_memory_stats(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.reset_peak_memory_stats()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.reset_peak_memory_stats(self._ad.device)
+
+    def synchronize_device(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.synchronize_device()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.synchronize(self._ad.device)
+
+    def synchronize_current_stream(self) -> None:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            ext.synchronize_current_stream()
+            return
+        if not self.is_cuda:
+            return
+        import torch
+
+        torch.cuda.current_stream(self._ad.device).synchronize()
+
+    def current_stream_ptr(self) -> int:
+        ext = getattr(self._ad, "_cuda_probe", None)
+        if ext is not None:
+            return int(ext.current_stream_ptr())
+        if not self.is_cuda:
+            return 0
+        import torch
+
+        return int(torch.cuda.current_stream(self._ad.device).cuda_stream)
+
+
+class _BagelEvictableStoreAdapter:
+    """Narrow Layer-3 context-store adapter exposing `BagelCPTGAdapter._ctx_store` to Layer-4 `HbmBudgetCoordinator`."""
+
+    __slots__ = ("_ad",)
+
+    def __init__(self, adapter: "BagelCPTGAdapter") -> None:
+        self._ad = adapter
+
+    def context_ids(self) -> list[str]:
+        store = getattr(self._ad, "_ctx_store", None)
+        return list(store.keys()) if store else []
+
+    def has_context(self, ctx_id: str) -> bool:
+        store = getattr(self._ad, "_ctx_store", None)
+        return bool(store and ctx_id in store)
+
+    def context_is_swapped(self, ctx_id: str) -> bool:
+        store = getattr(self._ad, "_ctx_store", None)
+        sess = store.get(ctx_id) if store else None
+        return True if sess is None else (not sess.has_live_main_kv())
+
+    def context_last_used_s(self, ctx_id: str) -> float:
+        used = getattr(self._ad, "_ctx_last_used_s", None)
+        return float(used.get(ctx_id, 0.0)) if used else 0.0
+
+    def context_logical_bytes(self, ctx_id: str) -> int:
+        store = getattr(self._ad, "_ctx_store", None)
+        sess = store.get(ctx_id) if store else None
+        return int(sess.logical_bytes()) if sess is not None else 0
+
+    def evict_context(self, ctx_id: str, *, mode: str) -> tuple[int, bool]:
+        ad = self._ad
+        store = getattr(ad, "_ctx_store", None)
+        sess = store.get(ctx_id) if store else None
+        if sess is None or not sess.has_live_main_kv():
+            return 0, False
+        if mode == "recompute":
+            reclaimed = int(sess.drop_for_recompute(device=ad.device))
+            if reclaimed > 0:
+                ad._kv_recompute_evictions = int(getattr(ad, "_kv_recompute_evictions", 0)) + 1
+            return reclaimed, False
+        reclaimed, used_bundle = sess.swap_out(vmm=getattr(ad, "vmm", None), use_cow=ad._eff_use_cow_cfg())
+        reclaimed_i = int(reclaimed)
+        if used_bundle:
+            ad._kv_host_swap_outs = int(getattr(ad, "_kv_host_swap_outs", 0)) + 1
+            ad._kv_host_pinned_bytes = int(getattr(ad, "_kv_host_pinned_bytes", 0)) + reclaimed_i
+        return reclaimed_i, bool(used_bundle)
+
+    def clear_speculative_caches(self, exclude_ctx_ids: Iterable[str] = ()) -> int:
+        return int(self._ad.clear_all_speculative_loopback_caches(exclude_ctx_ids=exclude_ctx_ids))
+
+    def context_reclaimable_vmm_bytes(self, ctx_id: str, *, auto_swap: bool) -> int:
+        store = getattr(self._ad, "_ctx_store", None)
+        sess = store.get(ctx_id) if store else None
+        if sess is None or not sess.has_live_main_kv():
+            return 0
+        pkv = sess.main_pkv
+        if pkv is None or not (isinstance(pkv, VmmNaiveCache) or bool(getattr(pkv, "uses_vmm_backing", False))):
+            return 0
+        if bool(getattr(pkv, "is_pinned_active", False)) or ((not auto_swap) and (not bool(getattr(pkv, "is_thinking", False)))):
+            return 0
+        mv = getattr(pkv, "mapped_bytes", None)
+        sess_b = int(mv()) if callable(mv) else (int(mv) if isinstance(mv, (int, float)) else int(sess.logical_bytes()))
+        return max(0, sess_b)
+
+    def estimate_preempt_ar_demand_bytes(self, ar_msg: dict[str, Any]) -> int:
+        ad = self._ad
+        ar_cid = str(ar_msg.get("ctx_id", ""))
+        lock = getattr(ad, "_ctx_lock", None)
+        store = getattr(ad, "_ctx_store", None)
+        if lock is not None and store is not None:
+            with lock:
+                ar_sess = store.get(ar_cid)
+        else:
+            ar_sess = store.get(ar_cid) if store else None
+
+        restore_b = 0
+        if ar_sess is not None and (ar_sess.is_swapped or ar_sess.is_dropped_for_recompute):
+            exact_b: int | None = None
+            pkv = ar_sess.main_pkv
+            rids = getattr(pkv, "_region_ids", None) if (ar_sess.is_swapped and pkv is not None) else None
+            vmm = getattr(ad, "vmm", None)
+            if (
+                vmm is not None
+                and isinstance(rids, dict)
+                and rids
+                and callable(getattr(vmm, "kv_region_is_swapped", None))
+                and callable(getattr(vmm, "kv_region_swapped_bytes", None))
+            ):
+                min_gran = max(
+                    1,
+                    int((vmm.stats_dict() if callable(getattr(vmm, "stats_dict", None)) else {}).get("min_granularity_bytes", 2 * MIB)),
+                )
+                tot_exact = sum(
+                    max(min_gran, ((max(0, int(vmm.kv_region_swapped_bytes(rid))) + min_gran - 1) // min_gran) * min_gran)
+                    for rid in set(rids.values())
+                    if vmm.kv_region_is_swapped(rid)
+                )
+                if tot_exact > 0:
+                    exact_b = tot_exact
+            if exact_b is not None:
+                restore_b = exact_b
+            else:
+                raw_b = max(0, int(ar_sess.logical_bytes()))
+                if raw_b > 0:
+                    restore_b = 56 * MIB if raw_b <= 56 * MIB else ((raw_b + 112 * MIB - 1) // (112 * MIB)) * (112 * MIB)
+
+        raw_imgs = ar_msg.get("image_paths")
+        n_explicit = (1 if raw_imgs else 0) if isinstance(raw_imgs, str) else len(raw_imgs or ())
+        n_pending = len(ar_sess.pending_vae_only_paths) if (ar_sess is not None and bool(ar_msg.get("prepare_for_dit", False))) else 0
+        n_imgs = n_explicit + (1 if ar_msg.get("use_prev_image") else 0) + n_pending
+        return restore_b + (max(672 * MIB, n_imgs * 336 * MIB) if n_imgs > 0 else 0) + 112 * MIB
+
+
+class _BagelBudgetCoordinator(HbmBudgetCoordinator):
+    """`HbmBudgetCoordinator` subclass bound to `BagelCPTGAdapter` honoring instance method stubs in unit tests."""
+
+    def __init__(self, adapter: "BagelCPTGAdapter", **kwargs: Any) -> None:
+        self._ad = adapter
+        super().__init__(**kwargs)
+
+    def is_strict_vmm_quota_mode(self) -> bool:
+        if "_is_strict_vmm_quota_mode" in self._ad.__dict__:
+            return bool(self._ad._is_strict_vmm_quota_mode())
+        return super().is_strict_vmm_quota_mode()
+
+    def available_kv_bytes(self, *, for_dit: bool = False) -> int:
+        if "available_kv_bytes" in self._ad.__dict__:
+            return int(self._ad.available_kv_bytes(for_dit=for_dit))
+        return super().available_kv_bytes(for_dit=for_dit)
+
+    def available_mid_dit_vmm_bytes(self, *, enclosing_ctx_id: str, ar_ctx_id: str) -> int:
+        if "_available_mid_dit_vmm_bytes" in self._ad.__dict__:
+            return int(self._ad._available_mid_dit_vmm_bytes(enclosing_ctx_id=enclosing_ctx_id, ar_ctx_id=ar_ctx_id))
+        return super().available_mid_dit_vmm_bytes(enclosing_ctx_id=enclosing_ctx_id, ar_ctx_id=ar_ctx_id)
+
+    def estimate_preempt_ar_demand_bytes(self, ar_msg: dict[str, Any]) -> int:
+        if "_estimate_preempt_ar_vmm_demand_bytes" in self._ad.__dict__:
+            return int(self._ad._estimate_preempt_ar_vmm_demand_bytes(ar_msg))
+        return super().estimate_preempt_ar_demand_bytes(ar_msg)
+
+    def evict_idle_kv_to_host(
+        self,
+        target_free_bytes: int,
+        exclude_ctx_ids: Iterable[str] = (),
+        *,
+        for_dit: bool = False,
+        reclaim_delta_bytes: int | None = None,
+    ) -> int:
+        if "evict_idle_kv_to_host" in self._ad.__dict__:
+            return int(
+                self._ad.evict_idle_kv_to_host(
+                    target_free_bytes,
+                    exclude_ctx_ids=exclude_ctx_ids,
+                    for_dit=for_dit,
+                    reclaim_delta_bytes=reclaim_delta_bytes,
+                )
+            )
+        return super().evict_idle_kv_to_host(
+            target_free_bytes,
+            exclude_ctx_ids=exclude_ctx_ids,
+            for_dit=for_dit,
+            reclaim_delta_bytes=reclaim_delta_bytes,
+        )
+
+    def release_vmm_overflow_to_driver(self, target_bytes: int = 0) -> int:
+        if bool(getattr(self._ad, "_suppress_oom_overflow_trim", False)):
+            return 0
+        if "_release_vmm_overflow_to_driver" in self._ad.__dict__:
+            return int(self._ad._release_vmm_overflow_to_driver(target_bytes))
+        return super().release_vmm_overflow_to_driver(target_bytes)
+
+    def ensure_driver_headroom(self, needed_driver_bytes: int, *, exclude_ctx_ids: Iterable[str] = ()) -> int:
+        if "_ensure_cuda_driver_headroom_for_dit" in self._ad.__dict__:
+            return int(self._ad._ensure_cuda_driver_headroom_for_dit(needed_driver_bytes, exclude_ctx_ids=exclude_ctx_ids))
+        return super().ensure_driver_headroom(needed_driver_bytes, exclude_ctx_ids=exclude_ctx_ids)
+
+    def ensure_scoped_vae_headroom(
+        self,
+        vae_need_bytes: int,
+        *,
+        is_decode: bool,
+        exclude_ctx_ids: Iterable[str] = (),
+        shape: VaeShapeInfo | None = None,
+        growth_cap_bytes: int | None = None,
+    ) -> int:
+        if "_ensure_scoped_vae_vmm_headroom" in self._ad.__dict__:
+            prev_cap = self._scoped_vae_growth_cap_bytes
+            if growth_cap_bytes is not None:
+                self._scoped_vae_growth_cap_bytes = growth_cap_bytes
+            try:
+                return int(
+                    self._ad._ensure_scoped_vae_vmm_headroom(
+                        vae_need_bytes,
+                        is_decode=is_decode,
+                        exclude_ctx_ids=exclude_ctx_ids,
+                    )
+                )
+            finally:
+                self._scoped_vae_growth_cap_bytes = prev_cap
+        return super().ensure_scoped_vae_headroom(
+            vae_need_bytes,
+            is_decode=is_decode,
+            exclude_ctx_ids=exclude_ctx_ids,
+            shape=shape,
+            growth_cap_bytes=growth_cap_bytes,
+        )
+
+    def defrag_pytorch_for_quota(
+        self,
+        *,
+        unused_thresh_bytes: int = 256 * MIB,
+        cap_headroom_bytes: int = 1280 * MIB,
+    ) -> bool:
+        if "_quota_defrag_pytorch" in self._ad.__dict__:
+            return bool(
+                self._ad._quota_defrag_pytorch(
+                    unused_thresh_bytes=unused_thresh_bytes,
+                    cap_headroom_bytes=cap_headroom_bytes,
+                )
+            )
+        return super().defrag_pytorch_for_quota(
+            unused_thresh_bytes=unused_thresh_bytes,
+            cap_headroom_bytes=cap_headroom_bytes,
+        )
+
+    def should_scope_vae(self, shape: VaeShapeInfo) -> bool:
+        custom_fn = getattr(self._ad, "_should_scope_vae_fn", None)
+        if callable(custom_fn) and not getattr(custom_fn, "_is_budget_gate_wrapper", False):
+            if getattr(custom_fn, "_accepts_vae_shape", False):
+                return bool(custom_fn(shape.is_decode, height=shape.height, width=shape.width, batch_size=shape.batch_size))
+            return bool(custom_fn(shape.is_decode))
+        return super().should_scope_vae(shape)
+
+
+class BagelArTurnAdmitter(BaseArTurnAdmitter):
+    """Flat `ArTurnAdmitter` for mid-DiT BAGEL AR preemption (zero nested closures, explicit `has_live_ar`)."""
+
+    def __init__(
+        self,
+        adapter: "BagelCPTGAdapter",
+        *,
+        enclosing_ctx_id: str,
+        poll_cmds: Callable[[], list[dict[str, Any]]] | None = None,
+        emit_preempt_ack: Callable[[dict[str, Any]], None] | None = None,
+        strict_vmm_quota: bool = False,
+    ) -> None:
+        self._adapter = adapter
+        self._enclosing_ctx_id = str(enclosing_ctx_id)
+        self._poll_cmds = poll_cmds
+        self._emit_preempt_ack = emit_preempt_ack
+        self._strict_vmm_quota = bool(strict_vmm_quota)
+
+    def poll_commands(self) -> list[dict[str, Any]]:
+        return list(self._poll_cmds()) if self._poll_cmds is not None else []
+
+    def has_pending_commands(self) -> bool:
+        # Must return False to match `WorkerRuntime._tracked_poll` closure semantics (preserves 1024px sub-layer timing).
+        return False
+
+    def can_poll(self) -> bool:
+        return self._poll_cmds is not None
+
+    def is_heavy(self, cmd: dict[str, Any], *, has_live_ar: bool) -> bool:
+        ar_cid = str(cmd.get("ctx_id", ""))
+        ar_sess = self._adapter._ctx_store.get(ar_cid)
+        if cmd.get("image_paths") or cmd.get("prev_image_path"):
+            return True
+        if cmd.get("use_prev_image"):
+            spec_c = getattr(ar_sess, "speculative_loopback", None) if ar_sess is not None else None
+            if not (
+                spec_c is not None
+                and spec_c.vit_features is not None
+                and spec_c.matches_vit(getattr(ar_sess, "last_img_u8", None))
+            ):
+                return True
+        if ar_sess is None:
+            return False
+        if ar_sess.is_dropped_for_recompute:
+            return True
+        if not ar_sess.is_swapped:
+            return False
+        if has_live_ar:
+            return True
+        if ar_sess._swapped_host_bundle is not None:
+            swapped_b = int(ar_sess._swapped_host_bundle.get("total_bytes", 0))
+        else:
+            pkv_ar = ar_sess.main_pkv
+            raw_sw = int(getattr(pkv_ar, "swapped_bytes", 0)) if pkv_ar is not None else 0
+            swapped_b = raw_sw if raw_sw > 0 else int(ar_sess.logical_bytes())
+        return swapped_b > 128 * MIB
+
+    def can_admit(self, cmd: dict[str, Any], *, has_live_ar: bool) -> bool:
+        del has_live_ar
+        # Strict VMM quota headroom gate ALWAYS runs first and unconditionally (ahead of Guard-5 DiT-SLO checks).
+        if self._strict_vmm_quota and not self._adapter._has_mid_dit_vmm_headroom_for_ar(
+            cmd, enclosing_ctx_id=self._enclosing_ctx_id
+        ):
+            return False
+        return True
+
+    def _snapshot_ctx_state(self, ar_cid: str) -> tuple[bool, bool, int, list[int] | None, list[int] | None, int, list[str], int, str | None, bool]:
+        ad = self._adapter
+        with ad._ctx_lock:
+            ex = ad._ctx_store.get(ar_cid)
+            had_entry = ex is not None
+            was_dropped = bool(ex.is_dropped_for_recompute) if ex is not None else False
+            pre_seq, pre_kv, pre_ropes = 0, None, None
+            if ex is not None:
+                if ex.main_ctx is not None:
+                    pre_seq, pre_kv, pre_ropes = ex.main_seq_len(), list(ex.main_ctx["kv_lens"]), list(ex.main_ctx["ropes"])
+                elif ex._swapped_host_bundle is not None:
+                    mb = (ex._swapped_host_bundle.get("branches") or {}).get("main_ctx")
+                    if mb is not None and isinstance(mb[0], dict):
+                        pre_kv, pre_ropes = list(mb[0].get("kv_lens") or [0]), list(mb[0].get("ropes") or [0])
+                        pre_seq = next((int(ls[0][0]) for ls in (mb[0].get("layers") or ()) if ls is not None and ls[0]), 0)
+            pre_rep_len = len(ex.replay_events) if ex is not None else 0
+            pre_vae_only = list(ex.pending_vae_only_paths) if ex is not None else []
+            pre_split, pre_prompt = (int(ex._last_dit_cfg_split_idx), ex._last_dit_prompt) if ex is not None else (-1, None)
+            pre_had_cfg = bool(ex is not None and (ex.cfg_text_ctx is not None or ex.cfg_img_ctx is not None))
+        return had_entry, was_dropped, pre_seq, pre_kv, pre_ropes, pre_rep_len, pre_vae_only, pre_split, pre_prompt, pre_had_cfg
+
+    def _rollback_partial_prepare(
+        self,
+        ar_cid: str,
+        ar_msg: dict[str, Any],
+        snap: tuple[bool, bool, int, list[int] | None, list[int] | None, int, list[str], int, str | None, bool],
+    ) -> None:
+        ad = self._adapter
+        had_entry, was_dropped, pre_seq, pre_kv, pre_ropes, pre_rep_len, pre_vae_only, pre_split, pre_prompt, pre_had_cfg = snap
+        if not had_entry:
+            with ad._ctx_lock:
+                part = ad._ctx_store.pop(ar_cid, None)
+            if part is not None:
+                part.close()
+            return
+        cur = ad._ctx_store.get(ar_cid)
+        if cur is None:
+            return
+        if cur.main_pkv is not None and callable(getattr(cur.main_pkv, "invalidate_fast_ar", None)):
+            try:
+                cur.main_pkv.invalidate_fast_ar()
+            except Exception:
+                pass
+        if bool(ar_msg.get("prepare_for_dit", False)) and not pre_had_cfg:
+            cur.drop_cfg_branches()
+        del cur.replay_events[pre_rep_len:]
+        cur.pending_vae_only_paths, cur._last_dit_cfg_split_idx, cur._last_dit_prompt = pre_vae_only, pre_split, pre_prompt
+        if pre_kv is not None and pre_ropes is not None and cur.main_ctx is not None:
+            cur.rollback_main_kv(pre_seq)
+            cur.main_ctx["kv_lens"], cur.main_ctx["ropes"] = pre_kv, pre_ropes
+        elif was_dropped and cur.main_ctx is not None:
+            cur.drop_for_recompute(device=ad.device)
+
+    def admit(self, cmd: dict[str, Any], now_s: float, *, has_live_ar: bool) -> tuple[ArDecodeTask, tuple[str, str, BagelSessionContext]]:
+        import torch
+
+        ad = self._adapter
+        is_cuda = ad._is_cuda_device()
+        ar_cid = str(cmd["ctx_id"])
+        snap = self._snapshot_ctx_state(ar_cid)
+        pinned = prepared_ok = False
+        try:
+            if bool(getattr(ad, "_quota_constrained", False)) and is_cuda:
+                ad._quota_defrag_pytorch(
+                    unused_thresh_bytes=(1 << 50) if has_live_ar else (256 * MIB),
+                    cap_headroom_bytes=1280 * MIB,
+                )
+            ad._pin_ctx_id(ar_cid)
+            pinned = True
+            t_pre0 = time.perf_counter()
+            ev_pre0 = torch.cuda.Event(enable_timing=True) if is_cuda else None
+            ev_pre1 = torch.cuda.Event(enable_timing=True) if is_cuda else None
+            if ev_pre0 is not None:
+                ev_pre0.record(torch.cuda.current_stream(ad.device))
+            ad.prepare_turn(ar_cid, cmd)
+            prepared_ok = True
+            ar_session = ad._ctx_store[ar_cid]
+            assert ar_session.main_ctx is not None
+            ar_ctx = ar_session.main_ctx
+            st = ad.pipeline.bagel.prepare_start_tokens(ar_ctx["kv_lens"], ar_ctx["ropes"], ad.pipeline.new_token_ids)
+            max_ar_toks = max(1, int(cmd.get("max_ar_tokens", 32)))
+            pkv_ar = ar_ctx["past_key_values"]
+            ad._try_enable_fast_ar(
+                pkv_ar,
+                reserve_tokens=max_ar_toks + 4,
+                exclude_ctx_ids=(self._enclosing_ctx_id, ar_cid),
+                raise_on_vmm_oom=self._strict_vmm_quota,
+            )
+            if ev_pre1 is not None:
+                ev_pre1.record(torch.cuda.current_stream(ad.device))
+            prefill_wall_ms = max(0.0, (time.perf_counter() - t_pre0) * 1000.0)
+            task = ArDecodeTask(
+                req_id=str(cmd["cmd_id"]),
+                kv_cache=pkv_ar,
+                curr_tokens=st["packed_start_tokens"].to(ad.device),
+                pos_ids=st["packed_query_position_ids"].to(ad.device),
+                max_tokens=max_ar_toks,
+                end_token_id=ad.pipeline.new_token_ids["eos_token_id"],
+                tpot_slo_ms=float(cmd.get("tpot_slo_ms", ad.policy.ar_tpot_slo_ms)),
+                arrival_time_s=ad.normalized_enqueue_time_s(cmd, default_s=now_s),
+                dit_stall_charge_ms=prefill_wall_ms,
+                _curr_tok_int=int(st["packed_start_tokens"].reshape(-1)[0].item()),
+                _prefill_cuda_events=(
+                    (ev_pre0, ev_pre1, prefill_wall_ms) if (ev_pre0 is not None and ev_pre1 is not None) else None
+                ),
+            )
+            task.last_step_time_s = task.arrival_time_s
+            return task, (str(cmd["cmd_id"]), ar_cid, ar_session)
+        except BaseException:
+            if prepared_ok:
+                self._rollback_partial_prepare(ar_cid, cmd, snap)
+            if pinned:
+                ad._unpin_ctx_id(ar_cid)
+            raise
+
+    def on_complete(self, task: ArDecodeTask, handle: tuple[str, str, BagelSessionContext]) -> None:
+        ad = self._adapter
+        c_id, ar_cid, ar_sess = handle
+        ad._unpin_ctx_id(ar_cid)
+        assert ar_sess.main_ctx is not None
+        ar_ctx = ar_sess.main_ctx
+        ar_ctx["past_key_values"] = task.kv_cache
+        n_tok = len(task.generated_token_ids)
+        ar_ctx["kv_lens"], ar_ctx["ropes"] = [kl + n_tok for kl in ar_ctx["kv_lens"]], [r + n_tok for r in ar_ctx["ropes"]]
+        ar_sess.rebind_cow_branches(use_cow=ad._eff_use_cow_cfg())
+        has_other_ar = bool(ad.sched is not None and ad.sched.active_ar_tasks)
+        if (not has_other_ar) and bool(getattr(ad, "_quota_constrained", False)) and ad._is_cuda_device():
+            ad._quota_defrag_pytorch(unused_thresh_bytes=384 * MIB, cap_headroom_bytes=1280 * MIB)
+        if self._emit_preempt_ack is not None:
+            decoded = ad.pipeline.tokenizer.decode(task.generated_token_ids) if task.generated_token_ids else ""
+            clean_txt = decoded.split("<|im_end|>")[0].split("<|im_start|>")[-1]
+            if ad._kv_recompute_enabled() and clean_txt:
+                ar_sess.replay_events.append({"kind": "text", "text": clean_txt})
+            ar_compute_ms = (
+                float(task.resolved_dit_stall_charge_ms())
+                if callable(getattr(task, "resolved_dit_stall_charge_ms", None))
+                else float(getattr(task, "dit_stall_charge_ms", 0.0))
+            )
+            self._emit_preempt_ack({
+                "cmd_id": c_id,
+                "rank": ad.rank,
+                "status": "ok",
+                "ctx_id": ar_cid,
+                "text": clean_txt,
+                "tokens": n_tok,
+                "ttft_ms": round(task.ttft_ms(), 2),
+                "tpots_ms": [round(x, 2) for x in task.inter_token_latencies_ms()],
+                "kv_bytes": ar_sess.logical_bytes(),
+                "resident_alpha": ad.resident_alpha(),
+                "kv_free_bytes": ad.reported_kv_free_bytes(),
+                "preempted_mid_dit": True,
+                "batched_width": max(1, int(getattr(task, "max_batch_width", 1))),
+                "ar_compute_ms": round(ar_compute_ms, 2),
+            })
+
+    def on_abort_handle(self, handle: tuple[str, str, BagelSessionContext], exc: BaseException | None) -> None:
+        self._adapter._unpin_ctx_id(handle[1])
+        self._adapter._emit_preempt_error_ack(self._emit_preempt_ack, handle[0], exc, default_error="aborted mid-dit")
+
+    def on_abort_cmd(self, cmd: dict[str, Any], exc: BaseException | None) -> None:
+        self._adapter._emit_preempt_error_ack(
+            self._emit_preempt_ack, str(cmd["cmd_id"]), exc, default_error="aborted deferred mid-dit"
+        )
+
+    def on_oom_reclaim(self, active_tasks: list[ArDecodeTask]) -> int:
+        del active_tasks
+        ad = self._adapter
+        if not ad._auto_idle_kv_swap_enabled():
+            return 0
+        freed = ad.evict_idle_kv_to_host(ad.available_kv_bytes(for_dit=False) + 2048 * MIB, exclude_ctx_ids=(self._enclosing_ctx_id,))
+        if freed == 0:
+            freed = ad.evict_idle_kv_to_host(1 << 50, exclude_ctx_ids=(self._enclosing_ctx_id,))
+        ad._flush_vmm_kv_swaps()
+        trimmed = 0
+        if ad.vmm is not None and ad._is_cuda_device():
+            import torch
+
+            free_d = int(torch.cuda.mem_get_info(ad.device)[0])
+            eff_d = free_d + ad._cuda_unused_reserved_bytes()
+            if eff_d < 1024 * MIB or free_d < 256 * MIB:
+                trimmed = ad._release_vmm_overflow_to_driver(max(256 * MIB, 1024 * MIB - eff_d, 256 * MIB - free_d))
+        return freed + trimmed
+
+    def should_defer_admit_oom(self, cmd: dict[str, Any], exc: BaseException) -> bool:
+        ad = self._adapter
+        if bool(cmd.get("_oom_failed_outside_dit", False)) or int(cmd.get("_preempt_oom_defer_count", 0)) >= 2:
+            return False
+        if (not isinstance(exc, VmmOutOfMemoryError)) and (not self._strict_vmm_quota):
+            return False
+        cmd["_preempt_oom_defer_count"] = int(cmd.get("_preempt_oom_defer_count", 0)) + 1
+        ar_cid = str(cmd.get("ctx_id", ""))
+        if self._strict_vmm_quota and ad._auto_idle_kv_swap_enabled() and ar_cid and ar_cid != self._enclosing_ctx_id:
+            with ad._ctx_lock:
+                cur, unpinned = ad._ctx_store.get(ar_cid), ad._active_ctx_pins.get(ar_cid, 0) <= 0
+            if cur is not None and unpinned and cur.has_live_main_kv():
+                try:
+                    if ad._kv_recompute_enabled():
+                        cur.drop_for_recompute(device=ad.device)
+                    elif isinstance(cur.main_pkv, VmmNaiveCache):
+                        cur.swap_out(vmm=ad.vmm, use_cow=ad._eff_use_cow_cfg())
+                except Exception:
+                    pass
+        try:
+            ad._flush_vmm_kv_swaps()
+        except Exception:
+            pass
+        if ad._is_cuda_device():
+            ad._sync_budget().release_torch_cache("preempt_admit_oom_defer", allow_inside_pool=True)
+        return True
+
+    def on_dit_step_done(self) -> None:
+        ad = self._adapter
+        ad._drain_pending_releases()
+        if not (bool(getattr(ad, "_quota_constrained", False)) and ad._is_cuda_device()):
+            return
+        has_live_ar = bool(ad.sched is not None and ad.sched.active_ar_tasks)
+        ad._quota_defrag_pytorch(
+            unused_thresh_bytes=(1 << 50) if has_live_ar else (384 * MIB),
+            cap_headroom_bytes=1280 * MIB,
+        )
 
 
 class BagelCPTGAdapter(GpuCPTGAdapterMixin):
@@ -128,6 +788,23 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
         eff_device = cuda_probe.device if (device is None and cuda_probe is not None) else device
         self.device = self._resolve_gpu_device(eff_device, pipeline)
+        self._bound_as_cuda = False
+        self._budget_is_external = False
+        self._should_scope_vae_fn: Any = None
+        self._release_drain_cb: Callable[[], int] | None = None
+        self._suppress_oom_overflow_trim = False
+        self.budget: HbmBudgetCoordinator = _BagelBudgetCoordinator(
+            self,
+            probe=_BagelAdapterDeviceProbe(self),
+            plan_spec=BudgetPlanSpec.from_policy(policy, quota_reserve_kind="bagel"),
+            vae_scope_policy=BAGEL_VAE_SCOPE_POLICY,
+            update_hwm_cb=lambda: self._update_hwm(),
+            store=_BagelEvictableStoreAdapter(self),
+            vmm_factory=lambda **kw: TriPoolVMM(**kw),
+        )
+        self._ctx_lock = self.budget._pin_lock
+        self._active_ctx_pins = self.budget._active_pins
+        self._direct_swapped_stream_pins = self.budget._direct_swapped_pins
 
         if pipeline is not None:
             self.pipeline = pipeline
@@ -136,18 +813,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
             if self._is_cuda_device():
                 torch.cuda.set_device(self.device)
-                raw_frac = getattr(policy, "gpu_memory_fraction", None)
-                load_frac: float | None = float(raw_frac) if raw_frac is not None else None
-                raw_quota = getattr(policy, "gpu_memory_quota_mib", None)
-                if raw_quota is not None and float(raw_quota) > 0.0:
-                    _, total_drv = torch.cuda.mem_get_info(self.device)
-                    total_dev_mib = float(total_drv) / float(MIB)
-                    if total_dev_mib > 0.0:
-                        res_mib = bagel_quota_cuda_reserve_mib(int(getattr(policy, "num_gpus", 1)), use_tripool_vmm=bool(getattr(policy, "use_tripool_vmm", False)))
-                        q_frac = min(1.0, max(0.05, max(256.0, float(raw_quota) - res_mib) / total_dev_mib))
-                        load_frac = q_frac if load_frac is None else min(load_frac, q_frac)
-                if load_frac is not None:
-                    torch.cuda.set_per_process_memory_fraction(float(load_frac), self.device)
+                self.budget.apply_load_quota_fraction()
             self.pipeline = load_bagel_pipeline(self.model_dir, device_index=self.cuda_device_index)
 
         lm_cfg = getattr(getattr(self.pipeline.bagel, "config", None), "llm_config", None)
@@ -165,10 +831,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self.sched: UnifiedPreemptiveScheduler | None = None
 
         self._img_cache: dict[str, Any] = {}
-        self._ctx_lock = threading.RLock()
         self._ctx_store: dict[str, BagelSessionContext] = {}
-        self._active_ctx_pins: dict[str, int] = {}
-        self._direct_swapped_stream_pins: dict[str, int] = {}
         self._ctx_last_used_s: dict[str, float] = {}
         self._kv_host_swap_outs = self._kv_host_swap_ins = self._kv_host_pinned_bytes = 0
         self._kv_recompute_evictions = self._kv_recompute_restores = 0
@@ -184,9 +847,6 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self._pending_vae_encode_ms: dict[str, float] = {}
         self._pending_loaded_layers: dict[str, int] = {}
         self._pending_h2d_weight_bytes: dict[str, int] = {}
-        self._should_scope_vae_fn: Any = None
-        self._release_drain_cb: Callable[[], int] | None = None
-        self._suppress_oom_overflow_trim = False
         self._default_vae_batch_size: int | None = None
 
         if (not _skip_partition_init) and getattr(self.pipeline.bagel, "language_model", None) is not None:
@@ -203,6 +863,116 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self.interceptor.bind_pager(pager)
             if is_static_fission and self.role == "gen":
                 self._drop_unused_gen_rank_modules()
+
+    def _ensure_budget(self) -> HbmBudgetCoordinator:
+        budget = getattr(self, "budget", None)
+        if budget is None:
+            pol = getattr(self, "policy", None)
+            spec = BudgetPlanSpec.from_policy(pol, quota_reserve_kind="bagel") if pol is not None else BudgetPlanSpec()
+            budget = _BagelBudgetCoordinator(
+                self,
+                probe=_BagelAdapterDeviceProbe(self),
+                plan_spec=spec,
+                vae_scope_policy=BAGEL_VAE_SCOPE_POLICY,
+                update_hwm_cb=lambda: self._update_hwm(),
+                store=_BagelEvictableStoreAdapter(self),
+                release_drain_cb=getattr(self, "_release_drain_cb", None),
+                vmm_factory=lambda **kw: TriPoolVMM(**kw),
+            )
+            lock = getattr(self, "_ctx_lock", None)
+            if lock is not None:
+                budget._pin_lock = lock
+                budget._pin_cv = threading.Condition(lock)
+            if isinstance(getattr(self, "_active_ctx_pins", None), dict):
+                budget._active_pins = self._active_ctx_pins
+            if isinstance(getattr(self, "_direct_swapped_stream_pins", None), dict):
+                budget._direct_swapped_pins = self._direct_swapped_stream_pins
+            self.budget = budget
+        return budget
+
+    def _sync_budget(self) -> HbmBudgetCoordinator:
+        budget = self._ensure_budget()
+        if bool(getattr(self, "_budget_is_external", False)):
+            return budget
+        budget.vmm = getattr(self, "vmm", None)
+        budget.pager = getattr(self, "pager", None)
+        budget._quota_constrained = bool(getattr(self, "_quota_constrained", False))
+        mem_plan = getattr(self, "_memory_plan", None)
+        if isinstance(mem_plan, dict):
+            budget._memory_plan_dict = mem_plan
+            budget._arena2_40gb_scoped_vae = bool(mem_plan.get("arena2_40gb_scoped_vae", False))
+        budget._vmm_initial_pool_mib = float(getattr(self, "_vmm_initial_pool_mib", 0.0) or 0.0)
+        pol = getattr(self, "policy", None)
+        if pol is not None:
+            budget.plan_spec = BudgetPlanSpec.from_policy(pol, quota_reserve_kind="bagel")
+        budget.set_release_drain_cb(getattr(self, "_release_drain_cb", None))
+        lock = getattr(self, "_ctx_lock", None)
+        if lock is not None and budget._pin_lock is not lock:
+            budget._pin_lock = lock
+            budget._pin_cv = threading.Condition(lock)
+        if isinstance(getattr(self, "_active_ctx_pins", None), dict) and budget._active_pins is not self._active_ctx_pins:
+            budget._active_pins = self._active_ctx_pins
+        if isinstance(getattr(self, "_direct_swapped_stream_pins", None), dict) and budget._direct_swapped_pins is not self._direct_swapped_stream_pins:
+            budget._direct_swapped_pins = self._direct_swapped_stream_pins
+        return budget
+
+    def _make_scope_vae_callable(self, budget: HbmBudgetCoordinator) -> Callable[..., bool]:
+        def _should_scope_vae(
+            is_decode: bool,
+            *,
+            height: int | None = None,
+            width: int | None = None,
+            batch_size: int | None = None,
+        ) -> bool:
+            return budget.should_scope_vae(
+                VaeShapeInfo(is_decode=bool(is_decode), height=height, width=width, batch_size=batch_size)
+            )
+
+        _should_scope_vae._accepts_vae_shape = True  # type: ignore[attr-defined]
+        _should_scope_vae._is_budget_gate_wrapper = True  # type: ignore[attr-defined]
+        return _should_scope_vae
+
+    @property
+    def _force_scoped_vae_once(self) -> bool:
+        b = getattr(self, "budget", None)
+        return bool(b.force_scoped_vae_once) if b is not None else False
+
+    @_force_scoped_vae_once.setter
+    def _force_scoped_vae_once(self, value: bool) -> None:
+        self._ensure_budget().force_scoped_vae_once = bool(value)
+
+    @property
+    def _active_vae_resolution(self) -> int:
+        b = getattr(self, "budget", None)
+        return int(b._active_vae_resolution) if b is not None else 512
+
+    @_active_vae_resolution.setter
+    def _active_vae_resolution(self, value: int) -> None:
+        self._ensure_budget()._active_vae_resolution = int(value)
+
+    @property
+    def _active_vae_batch_size(self) -> int:
+        b = getattr(self, "budget", None)
+        return int(b._active_vae_batch_size) if b is not None else 1
+
+    @_active_vae_batch_size.setter
+    def _active_vae_batch_size(self, value: int) -> None:
+        self._ensure_budget()._active_vae_batch_size = max(1, int(value))
+
+    @property
+    def _scoped_vae_growth_cap_bytes(self) -> int | None:
+        b = getattr(self, "budget", None)
+        return b._scoped_vae_growth_cap_bytes if b is not None else None
+
+    @_scoped_vae_growth_cap_bytes.setter
+    def _scoped_vae_growth_cap_bytes(self, value: int | None) -> None:
+        self._ensure_budget()._scoped_vae_growth_cap_bytes = None if value is None else int(value)
+
+    def _notify_pin_released_locked(self) -> None:
+        budget = getattr(self, "budget", None)
+        if budget is not None:
+            budget._pin_release_epoch += 1
+            budget._pin_cv.notify_all()
 
     def is_context_pinned(self, ctx_id: str) -> bool:
         lock = getattr(self, "_ctx_lock", None)
@@ -294,14 +1064,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         return bool(getattr(p, "use_module3_cow_loopback", False) if v is None else v)
 
     def reported_pt_free_bytes(self) -> int | None:
-        if not bool(getattr(self, "_quota_constrained", False)) or not self._is_cuda_device():
-            return None
-        pt_cap_mib = float((getattr(self, "_memory_plan", None) or {}).get("pytorch_cap_mib") or 0.0)
-        if pt_cap_mib <= 0.0:
-            return None
-        import torch
-
-        return max(0, int(pt_cap_mib * MIB) - int(torch.cuda.memory_reserved(self.device)))
+        return self._sync_budget().reported_pt_free_bytes()
 
     def _speculative_loopback_enabled(self) -> bool:
         """Gate Innovation 3 strictly to unconstrained MorphServe `dual_path` + GPU loopback (C3 fairness)."""
@@ -488,6 +1251,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             if rem <= 0:
                 self._active_ctx_pins.pop(cid, None)
                 self._sync_ctx_vmm_activity(cid, active=False)
+                self._notify_pin_released_locked()
             else:
                 self._active_ctx_pins[cid] = rem
             if cid in self._ctx_store:
@@ -516,180 +1280,31 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             self.vmm.flush_kv_swaps()
 
     def available_kv_bytes(self, *, for_dit: bool = False) -> int:
-        import torch
-
-        is_cuda = self._is_cuda_device()
-        raw_quota_mib = getattr(self.policy, "gpu_memory_quota_mib", None)
-        raw_frac = getattr(self.policy, "gpu_memory_fraction", None)
-        if self.vmm is not None:
-            extra_drv_free, cap_b = 0, None
-            if self.policy.allow_vmm_overflow and is_cuda:
-                free_drv, total_drv = torch.cuda.mem_get_info(self.device)
-                if raw_quota_mib is not None and float(raw_quota_mib) > 0.0:
-                    cap_b = int(float(raw_quota_mib) * MIB)
-                elif raw_frac is not None:
-                    cap_b = int(total_drv * float(raw_frac))
-                if cap_b is None:
-                    reserve_b = min(1536 * MIB, int(total_drv) // 16) if int(total_drv) > 0 else (1536 * MIB)
-                    extra_drv_free = max(0, int(free_drv) + self._cuda_unused_reserved_bytes() - reserve_b)
-            vmm_avail = compute_vmm_available_kv_bytes(
-                self.vmm, has_pageable_experts=(self.pager is not None), for_dit=for_dit, extra_driver_free_bytes=extra_drv_free
-            )
-            vmm_st = self.vmm.stats_dict()
-            vmm_includes_overflow = callable(getattr(self.vmm, "kv_free_bytes", None)) or ("kv_free_bytes" in vmm_st)
-            if self.policy.allow_vmm_overflow and is_cuda:
-                if cap_b is not None:
-                    cur_used_b = int(torch.cuda.memory_reserved(self.device)) + int(self._vmm_physical_pool_mib() * MIB)
-                    extra_b = max(0, cap_b - cur_used_b - 512 * MIB)
-                    if vmm_includes_overflow:
-                        in_pool = int(vmm_st.get("pool_free_bytes", 0)) + (0 if for_dit else int(vmm_st.get("expert_unpinned_bytes", 0)))
-                        return min(vmm_avail, in_pool + extra_b)
-                    return vmm_avail + extra_b
-                if not vmm_includes_overflow:
-                    return vmm_avail + extra_drv_free
-            return vmm_avail
-
-        if not is_cuda:
-            return max(0, 16 * GIB - sum(s.logical_bytes() for s in self._ctx_store.values() if not s.is_swapped))
-        free_drv, total_drv = torch.cuda.mem_get_info(self.device)
-        if raw_quota_mib is not None and float(raw_quota_mib) > 0.0:
-            res_b = int(bagel_quota_cuda_reserve_mib(int(getattr(self.policy, "num_gpus", 1)), use_tripool_vmm=False) * MIB)
-            return max(0, int(float(raw_quota_mib) * MIB) - int(torch.cuda.memory_allocated(self.device)) - res_b)
-        if raw_frac is not None:
-            return max(0, int(total_drv * float(raw_frac)) - int(torch.cuda.memory_allocated(self.device)) - 512 * MIB)
-        return max(0, int(free_drv) + self._cuda_unused_reserved_bytes() - 1024 * MIB)
+        return self._sync_budget().available_kv_bytes(for_dit=for_dit)
 
     def reported_kv_free_bytes(self) -> int:
         """Return true DiT-usable HBM headroom for `DualPathMorphRouter` and `MemorySlackGpuLock`."""
-        import torch
-
-        if (
-            self.vmm is not None
-            and self.pager is not None
-            and getattr(self.policy, "gpu_memory_fraction", None) is None
-            and getattr(self.policy, "gpu_memory_quota_mib", None) is None
-        ):
-            if not self._is_cuda_device():
-                return self.available_kv_bytes(for_dit=True)
-            st = self.vmm.stats_dict()
-            kv_mapped = int(st.get("kv_mapped_pages_current", 0)) * int(st.get("min_granularity_bytes", 2 * MIB))
-            transient_b = int(st.get("transient_mapped_handles_current", 0)) * int(st.get("super_handle_bytes", 64 * MIB))
-            dit_exp = int(getattr(self.pager, "total_mirror_bytes", 0)) or (
-                int(getattr(self.pager, "num_layers", 0)) * int(getattr(self.pager, "layer_stride_bytes", 0))
-            )
-            free_drv, _ = torch.cuda.mem_get_info(self.device)
-            return max(0, (int(st.get("pool_total_bytes", 0)) - kv_mapped - transient_b - dit_exp) + int(free_drv) + self._cuda_unused_reserved_bytes() - 1024 * MIB)
-        return self.available_kv_bytes()
+        return self._sync_budget().reported_kv_free_bytes()
 
     def _auto_idle_kv_swap_enabled(self) -> bool:
         val = getattr(self.policy, "use_idle_kv_swap", None)
         return bool(val) if val is not None else bool(self.pager is not None or getattr(self.policy, "kv_vmm_only", False))
 
     def _is_strict_vmm_quota_mode(self) -> bool:
-        if self.vmm is None:
-            return False
-        pol = getattr(self, "policy", None)
-        return bool(
-            (not bool(getattr(pol, "allow_vmm_overflow", True)))
-            or bool(getattr(self, "_quota_constrained", False))
-            or (not bool(getattr(self.vmm, "allow_overflow", True)))
-        )
+        return self._sync_budget().is_strict_vmm_quota_mode()
 
     def _missing_expert_handles(self, vmm_st: dict[str, Any], super_b: int) -> int:
-        if self.pager is None or "expert_mapped_handles_current" not in vmm_st:
-            return 0
-        num_layers = int(getattr(self.pager, "num_layers", 0) or 0)
-        stride_b = int(getattr(self.pager, "layer_stride_bytes", 0) or 0)
-        if num_layers > 0 and stride_b > 0:
-            full_h = num_layers * ((stride_b + super_b - 1) // super_b)
-        else:
-            dit_full = int(getattr(self.pager, "total_mirror_bytes", 0) or 0)
-            full_h = (dit_full + super_b - 1) // super_b if dit_full > 0 else 0
-        return max(0, full_h - int(vmm_st["expert_mapped_handles_current"])) if full_h > 0 else 0
+        return self._sync_budget().missing_expert_handles(vmm_st, super_b)
 
     def _estimate_preempt_ar_vmm_demand_bytes(self, ar_msg: dict[str, Any]) -> int:
         """Conservative VMM Arena-1 byte demand for admitting an incoming AR command mid-DiT."""
-        ar_cid = str(ar_msg.get("ctx_id", ""))
-        with self._ctx_lock:
-            ar_sess = self._ctx_store.get(ar_cid)
-
-        restore_b = 0
-        if ar_sess is not None and (ar_sess.is_swapped or ar_sess.is_dropped_for_recompute):
-            exact_b: int | None = None
-            pkv = ar_sess.main_pkv
-            rids = getattr(pkv, "_region_ids", None) if (ar_sess.is_swapped and pkv is not None) else None
-            if (
-                self.vmm is not None
-                and isinstance(rids, dict)
-                and rids
-                and callable(getattr(self.vmm, "kv_region_is_swapped", None))
-                and callable(getattr(self.vmm, "kv_region_swapped_bytes", None))
-            ):
-                min_gran = max(1, int((self.vmm.stats_dict() if callable(getattr(self.vmm, "stats_dict", None)) else {}).get("min_granularity_bytes", 2 * MIB)))
-                tot_exact = sum(
-                    max(min_gran, ((max(0, int(self.vmm.kv_region_swapped_bytes(rid))) + min_gran - 1) // min_gran) * min_gran)
-                    for rid in set(rids.values())
-                    if self.vmm.kv_region_is_swapped(rid)
-                )
-                if tot_exact > 0:
-                    exact_b = tot_exact
-            if exact_b is not None:
-                restore_b = exact_b
-            else:
-                raw_b = max(0, int(ar_sess.logical_bytes()))
-                if raw_b > 0:
-                    restore_b = 56 * MIB if raw_b <= 56 * MIB else ((raw_b + 112 * MIB - 1) // (112 * MIB)) * (112 * MIB)
-
-        raw_imgs = ar_msg.get("image_paths")
-        n_explicit = (1 if raw_imgs else 0) if isinstance(raw_imgs, str) else len(raw_imgs or ())
-        n_pending = len(ar_sess.pending_vae_only_paths) if (ar_sess is not None and bool(ar_msg.get("prepare_for_dit", False))) else 0
-        n_imgs = n_explicit + (1 if ar_msg.get("use_prev_image") else 0) + n_pending
-        return restore_b + (max(672 * MIB, n_imgs * 336 * MIB) if n_imgs > 0 else 0) + 112 * MIB
+        return self._sync_budget().estimate_preempt_ar_demand_bytes(ar_msg)
 
     def _available_mid_dit_vmm_bytes(self, *, enclosing_ctx_id: str, ar_ctx_id: str) -> int:
-        if self.vmm is None:
-            return 0
-        st = self.vmm.stats_dict()
-        if "kv_dit_headroom_bytes" in st:
-            free_vmm_b = max(0, int(st["kv_dit_headroom_bytes"]))
-        elif "fine_pool_free_pages" in st:
-            min_gran = max(1, int(st.get("min_granularity_bytes", 2 * MIB)))
-            super_b = max(1, int(st.get("super_handle_bytes", int(self.policy.super_handle_mib) * MIB)))
-            free_vmm_b = max(0, int(st.get("fine_pool_free_pages", 0))) * min_gran + max(0, int(st.get("super_pool_free_handles", 0)) - self._missing_expert_handles(st, super_b)) * super_b
-        else:
-            free_vmm_b = max(0, int(st.get("pool_free_bytes", 0)))
-
-        reclaimable_b = 0
-        auto_swap = self._auto_idle_kv_swap_enabled()
-        if auto_swap or (not self._kv_recompute_enabled()):
-            with self._ctx_lock:
-                excluded = {enclosing_ctx_id, ar_ctx_id} | {cid for cid, cnt in self._active_ctx_pins.items() if cnt > 0}
-                for cid, sess in self._ctx_store.items():
-                    if cid in excluded or cid.startswith("__warm_") or not sess.has_live_main_kv():
-                        continue
-                    pkv = sess.main_pkv
-                    if pkv is None or not (isinstance(pkv, VmmNaiveCache) or bool(getattr(pkv, "uses_vmm_backing", False))):
-                        continue
-                    if bool(getattr(pkv, "is_pinned_active", False)) or ((not auto_swap) and (not bool(getattr(pkv, "is_thinking", False)))):
-                        continue
-                    mv = getattr(pkv, "mapped_bytes", None)
-                    sess_b = int(mv()) if callable(mv) else (int(mv) if isinstance(mv, (int, float)) else int(sess.logical_bytes()))
-                    reclaimable_b += max(0, sess_b)
-        return free_vmm_b + reclaimable_b
+        return self._sync_budget().available_mid_dit_vmm_bytes(enclosing_ctx_id=enclosing_ctx_id, ar_ctx_id=ar_ctx_id)
 
     def _has_mid_dit_vmm_headroom_for_ar(self, ar_msg: dict[str, Any], *, enclosing_ctx_id: str) -> bool:
-        if not self._is_strict_vmm_quota_mode():
-            return True
-        if self._available_mid_dit_vmm_bytes(enclosing_ctx_id=enclosing_ctx_id, ar_ctx_id=str(ar_msg.get("ctx_id", ""))) < self._estimate_preempt_ar_vmm_demand_bytes(ar_msg):
-            return False
-        if bool(getattr(self, "_quota_constrained", False)) and self._is_cuda_device():
-            pt_free_b = self.reported_pt_free_bytes()
-            if pt_free_b is not None:
-                has_img = bool(ar_msg.get("image_paths") or ar_msg.get("use_prev_image"))
-                req_pt_b = (768 if has_img else 384) * MIB
-                if pt_free_b < req_pt_b:
-                    return False
-        return True
+        return self._sync_budget().has_mid_dit_headroom_for_ar(ar_msg, enclosing_ctx_id=enclosing_ctx_id)
 
     def _release_naive_hold(self, ctx_id: str | None = None, *, force: bool = False) -> None:
         if ctx_id is not None:
@@ -702,6 +1317,9 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
     def set_release_drain_cb(self, cb: Callable[[], int] | None) -> None:
         self._release_drain_cb = cb
+        budget = getattr(self, "budget", None)
+        if budget is not None:
+            budget.set_release_drain_cb(cb)
 
     def _drain_pending_releases(self) -> int:
         cb = getattr(self, "_release_drain_cb", None)
@@ -718,28 +1336,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         unused_thresh_bytes: int = 256 * MIB,
         cap_headroom_bytes: int = 1280 * MIB,
     ) -> bool:
-        """Defragment PyTorch's caching allocator under explicit memory quota (never gated on `free_drv`)."""
-        if not bool(getattr(self, "_quota_constrained", False)) or not self._is_cuda_device():
-            return False
-        import torch
-
-        res_b = int(torch.cuda.memory_reserved(self.device))
-        alloc_b = int(torch.cuda.memory_allocated(self.device))
-        unused_b = max(0, res_b - alloc_b)
-        min_floor = min(256 * MIB, max(0, int(unused_thresh_bytes)))
-        if unused_b < min_floor:
-            return False
-        pt_cap_mib = float((getattr(self, "_memory_plan", None) or {}).get("pytorch_cap_mib") or 0.0)
-        pt_cap_b = int(pt_cap_mib * MIB) if pt_cap_mib > 0.0 else 0
-        low_cap_headroom = pt_cap_b > 0 and (
-            (pt_cap_b - alloc_b) < int(cap_headroom_bytes)
-            or (pt_cap_b - res_b) < int(cap_headroom_bytes)
+        """Defragment PyTorch's caching allocator under explicit memory quota (delegated to `HbmBudgetCoordinator`)."""
+        return self._sync_budget().defrag_pytorch_for_quota(
+            unused_thresh_bytes=unused_thresh_bytes,
+            cap_headroom_bytes=cap_headroom_bytes,
         )
-        if unused_b >= int(unused_thresh_bytes) or low_cap_headroom:
-            self._update_hwm()
-            torch.cuda.empty_cache()
-            return True
-        return False
 
     def evict_idle_kv_to_host(
         self,
@@ -749,54 +1350,13 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         for_dit: bool = False,
         reclaim_delta_bytes: int | None = None,
     ) -> int:
-        """Evict LRU unpinned think-time sessions' KV to Host Pinned DRAM until headroom or `reclaim_delta_bytes` is met."""
-        freed_from_releases = 0
-        if callable(getattr(self, "_release_drain_cb", None)):
-            avail_before_rel = self.available_kv_bytes(for_dit=for_dit)
-            if self._drain_pending_releases() > 0:
-                freed_from_releases = max(0, self.available_kv_bytes(for_dit=for_dit) - avail_before_rel)
-        spec_freed = 0
-        if not (
-            (reclaim_delta_bytes is not None and freed_from_releases >= int(reclaim_delta_bytes))
-            or (reclaim_delta_bytes is None and freed_from_releases > 0 and self.available_kv_bytes(for_dit=for_dit) >= int(target_free_bytes))
-        ):
-            spec_freed = int(self.clear_all_speculative_loopback_caches(exclude_ctx_ids=exclude_ctx_ids))
-        with self._ctx_lock:
-            excluded = set(exclude_ctx_ids) | {cid for cid, cnt in self._active_ctx_pins.items() if cnt > 0}
-            candidates = sorted(
-                (
-                    (self._ctx_last_used_s.get(cid, 0.0), cid, session)
-                    for cid, session in self._ctx_store.items()
-                    if cid not in excluded and not cid.startswith("__warm_") and session.has_live_main_kv()
-                ),
-                key=lambda item: item[0],
-            )
-            evicted_total, use_recompute = freed_from_releases + spec_freed, self._kv_recompute_enabled()
-            for _, cid, session in candidates:
-                if (reclaim_delta_bytes is not None and evicted_total >= int(reclaim_delta_bytes)) or (
-                    reclaim_delta_bytes is None and self.available_kv_bytes(for_dit=for_dit) >= int(target_free_bytes)
-                ):
-                    break
-                if self._active_ctx_pins.get(cid, 0) > 0 or self._ctx_store.get(cid) is not session:
-                    continue
-                if use_recompute:
-                    reclaimed = session.drop_for_recompute(device=self.device)
-                    evicted_total += reclaimed
-                    if reclaimed > 0:
-                        self._kv_recompute_evictions += 1
-                else:
-                    reclaimed, used_bundle = session.swap_out(vmm=self.vmm, use_cow=self._eff_use_cow_cfg())
-                    evicted_total += reclaimed
-                    if used_bundle:
-                        self._kv_host_swap_outs += 1
-                        self._kv_host_pinned_bytes += reclaimed
-        if evicted_total > 0 and self.vmm is None:
-            import torch
-
-            if torch.cuda.is_available():
-                self._update_hwm()
-                torch.cuda.empty_cache()
-        return evicted_total
+        """Evict LRU unpinned think-time sessions' KV to Host Pinned DRAM (delegated to `HbmBudgetCoordinator`)."""
+        return self._sync_budget().evict_idle_kv_to_host(
+            target_free_bytes,
+            exclude_ctx_ids=exclude_ctx_ids,
+            for_dit=for_dit,
+            reclaim_delta_bytes=reclaim_delta_bytes,
+        )
 
     def _resolve_vae_batch_size(self, cmd: dict[str, Any] | None = None) -> int:
         raw = (cmd or {}).get("vae_batch_size")
@@ -815,21 +1375,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         return super()._release_vmm_overflow_to_driver(target_bytes)
 
     def _reclaim_for_oom(self, exclude_ctx_ids: Iterable[str] = (), *, exc: BaseException | None = None) -> bool:
-        spec_freed = self.clear_all_speculative_loopback_caches(exclude_ctx_ids=exclude_ctx_ids)
-        is_vmm_oom = isinstance(exc, VmmOutOfMemoryError)
-        prev_sup = bool(getattr(self, "_suppress_oom_overflow_trim", False))
-        if is_vmm_oom:
-            self._suppress_oom_overflow_trim = True
-        try:
-            reclaimed = self._reclaim_cuda_and_vmm_for_oom(
-                exclude_ctx_ids,
-                exc=exc,
-                allow_kv_swap=self._auto_idle_kv_swap_enabled(),
-                overflow_trim_bytes=(0 if is_vmm_oom else 2048 * MIB),
-            )
-        finally:
-            self._suppress_oom_overflow_trim = prev_sup
-        return bool(spec_freed > 0 or reclaimed)
+        return self._sync_budget().reclaim_for_oom(
+            exclude_ctx_ids=exclude_ctx_ids,
+            exc=exc,
+            allow_kv_swap=self._auto_idle_kv_swap_enabled(),
+        )
 
     def _ensure_expert_reload_vmm_headroom(
         self,
@@ -837,111 +1387,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         exclude_ctx_ids: Iterable[str] = (),
         wait_for_pins_s: float = 0.0,
     ) -> int:
-        """Reclaim & coalesce enough 64 MiB super-slots before `prefetch_all=True` under strict VMM quota (`allow_overflow=0`).
-
-        Prevents `TriPool super-handle pool exhausted (allow_overflow=0)` when evicted expert layers (e.g., layer 27)
-        cannot be reloaded because free fine pages are fragmented below `sub_pages` (32 x 2 MiB) or resident idle KV
-        is temporarily pinned by an overlapping Path-A NCCL stream send on the worker XFER thread.
-        """
-        if self.vmm is None or self.pager is None:
-            return 0
-        st = self.vmm.stats_dict()
-        super_b = max(1, int(st.get("super_handle_bytes", int(self.policy.super_handle_mib) * MIB)))
-        missing_exp = self._missing_expert_handles(st, super_b)
-        if missing_exp <= 0:
-            return 0
-        min_gran = max(1, int(st.get("min_granularity_bytes", 2 * MIB)))
-        sub_pages = max(1, super_b // min_gran)
-        allow_ovf = bool(getattr(self.vmm, "allow_overflow", getattr(self.policy, "allow_vmm_overflow", True)))
-        max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-
-        def _usable_slots(cur_st: dict[str, Any]) -> int:
-            if "super_pool_free_handles" in cur_st and "fine_pool_free_pages" in cur_st:
-                slots = int(cur_st.get("super_pool_free_handles", 0)) + int(cur_st.get("fine_pool_free_pages", 0)) // sub_pages
-            else:
-                slots = int(cur_st.get("pool_free_bytes", 0)) // super_b
-            if allow_ovf and max_p_b > 0:
-                slots += max(0, max_p_b - int(cur_st.get("pool_total_bytes", 0))) // super_b
-            elif allow_ovf:
-                slots += missing_exp
-            return slots
-
-        def _try_coalesce(cur_st: dict[str, Any], cur_missing: int) -> int:
-            if cur_missing <= 0 or int(cur_st.get("super_pool_free_handles", 0)) >= cur_missing:
-                return 0
-            coal_fn = getattr(self.vmm, "coalesce_fine_to_super", None)
-            if not callable(coal_fn):
-                return 0
-            need_more = max(1, cur_missing - int(cur_st.get("super_pool_free_handles", 0)))
-            return int(coal_fn(need_more) or 0)
-
-        reclaimed_total = 0
-        excl_set = set(exclude_ctx_ids)
-        deadline_s = time.perf_counter() + max(0.0, float(wait_for_pins_s))
-        first_pass = True
-        while True:
-            with self._ctx_lock:
-                pinned_before = any(cnt > 0 and cid not in excl_set for cid, cnt in self._active_ctx_pins.items())
-            if self._drain_pending_releases() > 0:
-                reclaimed_total += 1
-            self._flush_vmm_kv_swaps()
-            st = self.vmm.stats_dict()
-            missing_exp = self._missing_expert_handles(st, super_b)
-            if missing_exp <= 0:
-                break
-            if _usable_slots(st) >= missing_exp:
-                if _try_coalesce(st, missing_exp) > 0:
-                    reclaimed_total += 1
-                break
-            free_super = int(st.get("super_pool_free_handles", 0))
-            free_fine = int(st.get("fine_pool_free_pages", 0))
-            need_slots = max(1, missing_exp - free_super)
-            need_fine_pages = max(0, need_slots * sub_pages - free_fine)
-            deficit_b = max(super_b, need_fine_pages * min_gran)
-            if self._auto_idle_kv_swap_enabled() or (not self._kv_recompute_enabled()):
-                ev_b = int(
-                    self.evict_idle_kv_to_host(
-                        self.available_kv_bytes(for_dit=True) + deficit_b,
-                        exclude_ctx_ids=excl_set,
-                        for_dit=True,
-                        reclaim_delta_bytes=deficit_b,
-                    )
-                )
-                if ev_b > 0:
-                    reclaimed_total += ev_b
-                    self._flush_vmm_kv_swaps()
-                    st = self.vmm.stats_dict()
-            cur_missing = self._missing_expert_handles(st, super_b)
-            if _try_coalesce(st, cur_missing) > 0:
-                reclaimed_total += 1
-                st = self.vmm.stats_dict()
-                cur_missing = self._missing_expert_handles(st, super_b)
-            if cur_missing <= 0 or _usable_slots(st) >= cur_missing:
-                break
-            if first_pass:
-                first_pass = False
-                gc.collect()
-                if self._drain_pending_releases() > 0:
-                    reclaimed_total += 1
-                self._flush_vmm_kv_swaps()
-                st = self.vmm.stats_dict()
-                cur_missing = self._missing_expert_handles(st, super_b)
-                if cur_missing <= 0 or _usable_slots(st) >= cur_missing:
-                    if _try_coalesce(st, cur_missing) > 0:
-                        reclaimed_total += 1
-                    break
-            now_s = time.perf_counter()
-            with self._ctx_lock:
-                other_pinned = any(cnt > 0 and cid not in excl_set for cid, cnt in self._active_ctx_pins.items())
-            if pinned_before and not other_pinned:
-                # An overlapping XFER pin dropped during eviction or gc.collect(); retry eviction immediately!
-                continue
-            if now_s >= deadline_s:
-                break
-            if not other_pinned and not callable(getattr(self, "_release_drain_cb", None)):
-                break
-            time.sleep(min(0.01, max(0.001, deadline_s - now_s)))
-        return reclaimed_total
+        """Reclaim & coalesce 64 MiB super-slots before expert reload (delegated to `HbmBudgetCoordinator`)."""
+        return self._sync_budget().ensure_expert_reload_headroom(
+            exclude_ctx_ids=exclude_ctx_ids,
+            wait_for_pins_s=wait_for_pins_s,
+        )
 
     def _try_enable_fast_ar(self, pkv: Any, reserve_tokens: int, *, exclude_ctx_ids: Iterable[str] = (), raise_on_vmm_oom: bool = False) -> None:
         if not callable(getattr(pkv, "set_fast_ar_mode", None)):
@@ -963,99 +1413,18 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
     def _ensure_scoped_vae_vmm_headroom(self, vae_need_bytes: int, *, is_decode: bool, exclude_ctx_ids: Iterable[str] = ()) -> int:
         """Proactively swap only the exact `super_handle_mib`-aligned idle-KV deficit before Scoped VAE."""
-        if (
-            self.vmm is None
-            or self.pager is None
-            or (not self.policy.use_scoped_vae)
-            or (not self._auto_idle_kv_swap_enabled())
-            or (self._should_scope_vae_fn is not None and not bool(self._should_scope_vae_fn(bool(is_decode))))
-        ):
-            return 0
-        st = self.vmm.stats_dict()
-        super_b = max(1, int(st.get("super_handle_bytes", int(self.policy.super_handle_mib) * MIB)))
-        min_gran = max(1, int(st.get("min_granularity_bytes", 2 * MIB)))
-        max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-        allow_ovf = bool(getattr(self.vmm, "allow_overflow", getattr(self.policy, "allow_vmm_overflow", True)))
-        drv_cap_b = getattr(self, "_scoped_vae_growth_cap_bytes", None)
-        if allow_ovf and max_p_b > 0:
-            grow_b = max(0, max_p_b - int(st.get("pool_total_bytes", 0)))
-            if drv_cap_b is not None:
-                grow_b = min(grow_b, max(0, int(drv_cap_b)))
-        elif allow_ovf and drv_cap_b is not None:
-            grow_b = max(0, int(drv_cap_b))
-        else:
-            grow_b = 0
-        missing_exp = self._missing_expert_handles(st, super_b)
-        if "super_pool_free_handles" in st and "fine_pool_free_pages" in st:
-            free_slots = int(st.get("super_pool_free_handles", 0)) + int(st.get("fine_pool_free_pages", 0)) // max(1, super_b // min_gran)
-        else:
-            free_slots = int(st.get("pool_free_bytes", 0)) // super_b
-        usable_free_b = max(0, free_slots + (grow_b // super_b) - missing_exp) * super_b
-        need_b = ((max(0, int(vae_need_bytes)) + super_b - 1) // super_b) * super_b
-        if usable_free_b >= need_b:
-            return 0
-        deficit_b = need_b - usable_free_b
-        reclaimed = int(self.evict_idle_kv_to_host(self.available_kv_bytes(for_dit=True) + deficit_b, exclude_ctx_ids=exclude_ctx_ids, for_dit=True, reclaim_delta_bytes=deficit_b))
-        self._flush_vmm_kv_swaps()
-        return reclaimed
+        return self._sync_budget().ensure_scoped_vae_headroom(
+            vae_need_bytes,
+            is_decode=is_decode,
+            exclude_ctx_ids=exclude_ctx_ids,
+        )
 
     def _ensure_cuda_driver_headroom_for_dit(self, needed_driver_bytes: int, *, exclude_ctx_ids: Iterable[str] = ()) -> int:
-        """Ensure PyTorch + CUDA driver have real headroom before DiT/VAE/NCCL spikes without thrashing warm VMM pools."""
-        import torch
-
-        if self.vmm is None or not self._is_cuda_device():
-            return 0
-        needed, min_raw_drv, deadband = int(needed_driver_bytes), 256 * MIB, 256 * MIB
-        free_drv = int(torch.cuda.mem_get_info(self.device)[0])
-        unused_pt = self._cuda_unused_reserved_bytes()
-        eff_free = free_drv + unused_pt
-        if eff_free >= needed and free_drv >= min_raw_drv:
-            return 0
-
-        # Do NOT call `torch.cuda.empty_cache()` before checking VMM overflow release: dumping PyTorch's
-        # warm 4-5 GiB VAE allocator cache into the driver before DiT causes Arena-1 KV to absorb it via
-        # thousands of 2 MiB `cuMemCreate`s only to dump it back before the next 1024px VAE decode.
-        trimmed = 0
-        deficit = max(max(0, needed - eff_free), max(0, min_raw_drv - free_drv))
-        if deficit >= deadband or free_drv < min_raw_drv:
-            trimmed += self._release_vmm_overflow_to_driver(max(deficit, deadband))
-            free_drv = int(torch.cuda.mem_get_info(self.device)[0])
-            unused_pt = self._cuda_unused_reserved_bytes()
-            eff_free = free_drv + unused_pt
-        if (eff_free < needed or free_drv < min_raw_drv) and self._auto_idle_kv_swap_enabled():
-            vmm_excess = max(0, int(self.vmm.stats_dict().get("pool_total_bytes", 0)) - int(round(float(self._vmm_initial_pool_mib) * MIB)))
-            if vmm_excess > 0:
-                rem_def = min(max(max(0, needed - eff_free), max(0, min_raw_drv - free_drv)), vmm_excess)
-                if rem_def >= deadband or free_drv < min_raw_drv:
-                    if self.evict_idle_kv_to_host(self.available_kv_bytes(for_dit=True) + rem_def, exclude_ctx_ids=exclude_ctx_ids, for_dit=True, reclaim_delta_bytes=rem_def) > 0:
-                        self._flush_vmm_kv_swaps()
-                        trimmed += self._release_vmm_overflow_to_driver(rem_def)
-                        free_drv = int(torch.cuda.mem_get_info(self.device)[0])
-                        unused_pt = self._cuda_unused_reserved_bytes()
-                        eff_free = free_drv + unused_pt
-        if (free_drv < min_raw_drv or eff_free < needed) and unused_pt >= 256 * MIB:
-            self._update_hwm()
-            torch.cuda.empty_cache()
-        return trimmed
+        """Ensure PyTorch + CUDA driver headroom before DiT/VAE/NCCL spikes (delegated to `HbmBudgetCoordinator`)."""
+        return self._sync_budget().ensure_driver_headroom(needed_driver_bytes, exclude_ctx_ids=exclude_ctx_ids)
 
     def reclaim_driver_headroom(self, needed_bytes: int, exclude_ctx_ids: Iterable[str] = ()) -> int:
-        import torch
-
-        needed = max(0, int(needed_bytes))
-        if needed <= 0 or not self._is_cuda_device():
-            return 0
-        reclaimed = 0
-        if self.vmm is not None:
-            reclaimed += self._ensure_cuda_driver_headroom_for_dit(needed, exclude_ctx_ids=exclude_ctx_ids)
-        elif self._auto_idle_kv_swap_enabled():
-            free_drv = int(torch.cuda.mem_get_info(self.device)[0])
-            eff = free_drv + self._cuda_unused_reserved_bytes()
-            if eff < needed:
-                reclaimed += self.evict_idle_kv_to_host(max(needed, self.available_kv_bytes(for_dit=False) + (needed - eff)), exclude_ctx_ids=exclude_ctx_ids, for_dit=False)
-        if int(torch.cuda.mem_get_info(self.device)[0]) < needed:
-            self._update_hwm()
-            torch.cuda.empty_cache()
-        return reclaimed
+        return self._sync_budget().reclaim_driver_headroom(needed_bytes, exclude_ctx_ids=exclude_ctx_ids)
 
     def _recompute_session_kv(self, ctx_id: str, session: BagelSessionContext) -> None:
         """Re-execute saved multi-turn text/image prefill history on GPU to rebuild dropped KV cache atomically."""
@@ -1168,217 +1537,29 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 self.evict_idle_kv_to_host(wm_b, exclude_ctx_ids=(ctx_id,), for_dit=True)
         return session
 
-    def _aligned_pager_mirror_mib(self, handle_mib: int) -> int:
-        if self.pager is None or int(getattr(self.pager, "total_mirror_bytes", 0)) <= 0:
-            return 0
-        mirror_mib = int((int(self.pager.total_mirror_bytes) + MIB - 1) // MIB)
-        return ((mirror_mib + handle_mib - 1) // handle_mib) * handle_mib
-
     def bind_runtime_resources(self, pacer: Any | None = None) -> dict[str, Any]:
-        import torch
-
         self.pacer = pacer
         is_cuda = self._is_cuda_device()
+        self._bound_as_cuda = bool(is_cuda)
         if is_cuda:
             self._ensure_nvml_poller()
-        gc.collect()
-        if is_cuda:
-            self._update_hwm()
-            torch.cuda.empty_cache()
 
-        raw_quota_mib = getattr(self.policy, "gpu_memory_quota_mib", None)
-        raw_frac = getattr(self.policy, "gpu_memory_fraction", None)
-        quota_mib = float(raw_quota_mib) if (raw_quota_mib is not None and float(raw_quota_mib) > 0.0) else None
-        if is_cuda:
-            free_drv, total_drv = torch.cuda.mem_get_info(self.device)
-            total_dev_mib, base_pt_mib = float(total_drv) / MIB, float(torch.cuda.memory_allocated(self.device)) / MIB
-        else:
-            free_drv, total_drv, total_dev_mib, base_pt_mib = 0, 0, 40_960.0, 0.0
-        if quota_mib is None and raw_frac is not None and float(raw_frac) < 0.999:
-            quota_mib = total_dev_mib * float(raw_frac)
-        self._quota_constrained = quota_mib is not None
-
-        if self.policy.use_tripool_vmm:
-            eff_super_mib, eff_fine_mib = int(self.policy.super_pool_mib), int(self.policy.fine_kv_pool_mib)
-            eff_allow_overflow, max_pool_b = bool(self.policy.allow_vmm_overflow), 0
-            eff_pt_frac: float | None = None
-            eff_kv_high_wm, eff_kv_low_wm, eff_kv_min_idle_s, eff_prefer_kv_swap = 0.85, 0.65, 1.0, False
-            enable_40gb_arena2_vae = False
-            handle_mib = max(2, int(self.policy.super_handle_mib))
-
-            lazy_d2d = bool(
-                self.pager is not None
-                and callable(getattr(self.pager, "needs_lazy_d2d_migration", None))
-                and self.pager.needs_lazy_d2d_migration()
-            )
-            unfreed_exp_b = (
-                int(self.pager.unfreed_param_bytes())
-                if (lazy_d2d and callable(getattr(self.pager, "unfreed_param_bytes", None)))
-                else 0
-            )
-
-            if quota_mib is not None:
-                eff_allow_overflow = False
-                cuda_reserve_mib = bagel_quota_cuda_reserve_mib(int(self.policy.num_gpus), use_tripool_vmm=True)
-                if self.pager is not None:
-                    aligned_m = self._aligned_pager_mirror_mib(handle_mib)
-                    if aligned_m > 0:
-                        eff_super_mib = aligned_m
-                    min_pt_act = 2048.0 if int(self.policy.num_gpus) < 2 else 2560.0
-                    rem_fine = max(256.0, quota_mib - base_pt_mib - min_pt_act - float(eff_super_mib) - cuda_reserve_mib)
-                    eff_fine_mib = min(max(256, min(2048, eff_fine_mib)) if eff_fine_mib > 0 else 512, max(256, (int(rem_fine) // 64) * 64))
-                    init_pool_mib = eff_super_mib + eff_fine_mib
-                else:
-                    eff_super_mib = 0
-                    rem_fine = max(64.0, quota_mib - base_pt_mib - 1536.0 - cuda_reserve_mib)
-                    eff_fine_mib = min(max(256, min(2048, eff_fine_mib)) if eff_fine_mib > 0 else 1024, max(64, (int(rem_fine) // 64) * 64))
-                    init_pool_mib = eff_fine_mib
-                pt_cap_mib = max(256.0, quota_mib - float(init_pool_mib) - cuda_reserve_mib)
-                max_pool_b = int(init_pool_mib) * MIB
-                if is_cuda and total_dev_mib > 0.0:
-                    eff_pt_frac = min(1.0, max(0.05, pt_cap_mib / total_dev_mib))
-                    torch.cuda.set_per_process_memory_fraction(eff_pt_frac, self.device)
-                self._memory_plan = {
-                    "quota_constrained": True, "quota_mib": round(quota_mib, 2), "super_pool_mib": int(eff_super_mib),
-                    "fine_kv_pool_mib": int(eff_fine_mib), "vmm_physical_pool_mib": int(init_pool_mib),
-                    "cuda_nccl_reserve_mib": round(cuda_reserve_mib, 2), "pytorch_cap_mib": round(pt_cap_mib, 2),
-                    "allow_overflow": False, "prefer_kv_swap_over_expert_evict": False,
-                }
-            elif (self.pager is not None or bool(getattr(self.policy, "kv_vmm_only", False))) and eff_allow_overflow and is_cuda and int(total_drv) > 0:
-                nccl_res = (768 + 64 * max(0, int(self.policy.num_gpus) - 8)) if (int(self.policy.num_gpus) >= 2 and str(self.policy.routing_mode) in ("dual_path", "static_nccl_fission")) else 0
-                aligned_m = self._aligned_pager_mirror_mib(handle_mib)
-                if aligned_m > 0:
-                    eff_super_mib = min(eff_super_mib, aligned_m)
-                enable_40gb_arena2_vae = (
-                    ((os.environ.get("MORPHSERVE_40GB_ARENA2_VAE") or "").strip() or "0").lower() in ("1", "true", "yes")
-                    and self.pager is not None
-                    and bool(self.policy.use_scoped_vae)
-                )
-                if enable_40gb_arena2_vae:
-                    pt_reserve_mib = max(2048, int(((os.environ.get("MORPHSERVE_40GB_PT_RESERVE_MIB") or "").strip() or "4608")))
-                else:
-                    pt_reserve_mib = (6912 if nccl_res > 0 else 7168) if self.pager is not None else 6656
-                headroom_b = (nccl_res + pt_reserve_mib) * MIB
-                avail_drv_b = int(free_drv) + self._cuda_unused_reserved_bytes() + unfreed_exp_b
-                rem_safe = max(256, max(eff_super_mib + 256, int(max(0, avail_drv_b - headroom_b) // MIB)) - eff_super_mib)
-                if self.pager is not None:
-                    eff_fine_mib = min(rem_safe, min(8192, max(eff_fine_mib, max(256, (rem_safe // handle_mib) * handle_mib))))
-                    init_pool_mib = eff_super_mib + eff_fine_mib
-                    if enable_40gb_arena2_vae:
-                        elastic_floor_mib = int(nccl_res + pt_reserve_mib)
-                        max_pool_b = (init_pool_mib * MIB) if rem_safe <= 8192 else max(init_pool_mib * MIB, avail_drv_b - headroom_b)
-                    else:
-                        # Elastic 40 GB sharing: borrow idle PyTorch headroom for Arena-1 KV during AR/DiT
-                        # (keeping a 2,816 MiB non-VAE PyTorch floor + NCCL) and release overflow before 1024px VAE decode.
-                        elastic_floor_mib = int(nccl_res + 2816)
-                        elastic_floor_b = elastic_floor_mib * MIB
-                        max_pool_b = max(init_pool_mib * MIB, avail_drv_b - elastic_floor_b)
-                else:
-                    # Equalize `kv_vmm_only` (`Prism-WT` / `Prism+CoW`) with Crossfade's exact `2,816 MiB` elastic
-                    # non-VAE PyTorch floor so both policies share identical elastic KV capacity on native 40 GB
-                    # while releasing deficit overflow cleanly before 1024px VAE decode.
-                    eff_fine_mib = min(max(eff_fine_mib, 1024), rem_safe)
-                    init_pool_mib = eff_super_mib + eff_fine_mib
-                    elastic_floor_mib = int(nccl_res + 2816)
-                    elastic_floor_b = elastic_floor_mib * MIB
-                    max_pool_b = max(init_pool_mib * MIB, avail_drv_b - elastic_floor_b)
-                eff_kv_high_wm, eff_kv_low_wm, eff_kv_min_idle_s, eff_prefer_kv_swap = 1.0, 0.99, 2.0, bool(self.pager is not None)
-                self._memory_plan = {
-                    "quota_constrained": False, "super_pool_mib": int(eff_super_mib), "fine_kv_pool_mib": int(eff_fine_mib),
-                    "vmm_physical_pool_mib": int(init_pool_mib), "pt_reserve_mib": int(pt_reserve_mib), "nccl_reserve_mib": int(nccl_res),
-                    "elastic_floor_mib": int(elastic_floor_mib),
-                    "max_pool_mib": round(float(max_pool_b) / MIB, 2), "allow_overflow": True,
-                    "kv_swap_high_watermark": eff_kv_high_wm, "kv_swap_low_watermark": eff_kv_low_wm,
-                    "kv_swap_min_idle_s": eff_kv_min_idle_s, "prefer_kv_swap_over_expert_evict": eff_prefer_kv_swap,
-                    "arena2_40gb_scoped_vae": enable_40gb_arena2_vae, "lazy_host_mirror": bool(lazy_d2d),
-                }
-            else:
-                init_pool_mib = eff_super_mib + eff_fine_mib
-
-            self._vmm_initial_pool_mib = float(init_pool_mib)
-            init_super_for_vmm = 0 if (lazy_d2d and eff_allow_overflow) else eff_super_mib
-            self.vmm = TriPoolVMM(
-                device=int(getattr(self, "cuda_device_index", self.rank)),
-                super_pool_mib=init_super_for_vmm, fine_kv_pool_mib=eff_fine_mib, super_handle_mib=self.policy.super_handle_mib,
-                transient_va_gib=self.policy.transient_va_gib, kv_va_gib=self.policy.kv_va_gib,
-                allow_overflow=eff_allow_overflow, kv_swap_high_watermark=eff_kv_high_wm, kv_swap_low_watermark=eff_kv_low_wm,
-                kv_swap_min_idle_s=eff_kv_min_idle_s, max_pool_bytes=max_pool_b, prefer_kv_swap_over_expert_evict=eff_prefer_kv_swap,
-                kv_vmm_only=bool(getattr(self.policy, "kv_vmm_only", False)),
-            )
-            if hasattr(self.vmm, "set_scoped_torch_hooks"):
-                self.vmm.set_scoped_torch_hooks(pt_quota_fraction=eff_pt_frac, pre_scope_hwm_cb=self._update_hwm)
-            if self.pager is not None:
-                self._initial_bound_alpha = float(self.policy.initial_alphas.get(self.rank, 1.0))
-                self.pager.bind_vmm(self.vmm, initial_alpha=self._initial_bound_alpha)
-                if lazy_d2d and callable(getattr(self.vmm, "reset_suite_stats", None)):
-                    self.vmm.reset_suite_stats()
-                if self.policy.use_scoped_vae and hasattr(self.pager, "set_scope_vae_gate"):
-                    self._active_vae_resolution = 512
-                    self._active_vae_batch_size = 1
-
-                    def _should_scope_vae(
-                        is_decode: bool,
-                        *,
-                        height: int | None = None,
-                        width: int | None = None,
-                        batch_size: int | None = None,
-                    ) -> bool:
-                        if enable_40gb_arena2_vae or not is_cuda or getattr(self, "_force_scoped_vae_once", False):
-                            return True
-                        eff_res = (
-                            max(int(height or 0), int(width or 0))
-                            if (height is not None or width is not None)
-                            else int(getattr(self, "_active_vae_resolution", 512) or 512)
-                        )
-                        eff_batch = max(
-                            1,
-                            int(batch_size)
-                            if batch_size is not None
-                            else int(getattr(self, "_active_vae_batch_size", 1) or 1),
-                        )
-                        if self._quota_constrained:
-                            if eff_batch >= 2:
-                                return True
-                            pt_cap_mib = float((getattr(self, "_memory_plan", None) or {}).get("pytorch_cap_mib") or 0.0)
-                            if pt_cap_mib <= 0.0:
-                                return True
-                            pt_cap_b = int(pt_cap_mib * MIB)
-                            if is_decode:
-                                thresh_b = (4480 * MIB) if eff_res >= 1024 else (3584 * MIB)
-                            else:
-                                thresh_b = (3072 * MIB) if eff_res >= 1024 else (2304 * MIB)
-                            res_b = int(torch.cuda.memory_reserved(self.device))
-                            if (pt_cap_b - res_b) >= thresh_b:
-                                return False
-                            alloc_b = int(torch.cuda.memory_allocated(self.device))
-                            if (pt_cap_b - alloc_b) >= thresh_b:
-                                if (res_b - alloc_b) >= 128 * MIB:
-                                    self._update_hwm()
-                                    torch.cuda.empty_cache()
-                                return (pt_cap_b - int(torch.cuda.memory_reserved(self.device))) < thresh_b
-                            return True
-                        if not is_decode:
-                            thresh_b = 3072 * MIB
-                        elif eff_batch >= 2:
-                            thresh_b = 7680 * MIB
-                        elif eff_res >= 1024:
-                            thresh_b = 5632 * MIB
-                        else:
-                            thresh_b = 3584 * MIB
-                        free_d = int(torch.cuda.mem_get_info(self.device)[0])
-                        return (free_d + self._cuda_unused_reserved_bytes()) < thresh_b
-
-                    _should_scope_vae._accepts_vae_shape = True  # type: ignore[attr-defined]
-                    self._should_scope_vae_fn = _should_scope_vae
-                    self.pager.set_scope_vae_gate(_should_scope_vae)
-        elif quota_mib is not None and is_cuda and total_dev_mib > 0.0:
-            cuda_reserve_mib = bagel_quota_cuda_reserve_mib(int(self.policy.num_gpus), use_tripool_vmm=False)
-            pt_cap_mib = max(256.0, quota_mib - cuda_reserve_mib)
-            torch.cuda.set_per_process_memory_fraction(min(1.0, max(0.05, pt_cap_mib / total_dev_mib)), self.device)
-            self._memory_plan = {
-                "quota_constrained": True, "quota_mib": round(quota_mib, 2), "super_pool_mib": 0, "fine_kv_pool_mib": 0,
-                "vmm_physical_pool_mib": 0, "cuda_nccl_reserve_mib": round(cuda_reserve_mib, 2), "pytorch_cap_mib": round(pt_cap_mib, 2), "allow_overflow": False,
-            }
+        budget = self._sync_budget()
+        spec = BudgetPlanSpec.from_policy(self.policy, quota_reserve_kind="bagel")
+        _, vmm = budget.plan_and_bind_vmm(
+            spec,
+            pager=self.pager,
+            rank=self.rank,
+            initial_alphas=getattr(self.policy, "initial_alphas", None),
+            vmm_factory=lambda **kw: TriPoolVMM(**kw),
+        )
+        self.vmm = vmm
+        self._memory_plan = budget.memory_plan_dict
+        self._quota_constrained = budget.quota_constrained
+        self._vmm_initial_pool_mib = budget.vmm_initial_pool_mib
+        self._initial_bound_alpha = budget.initial_bound_alpha
+        if self.pager is not None and self.vmm is not None and self.policy.use_scoped_vae:
+            self._should_scope_vae_fn = self._make_scope_vae_callable(budget)
 
         if self._eff_use_cow_cfg():
             self.interceptor.enable_shared_prefix_cfg(min_shared_tokens=32, allow_cascade_split=bool(self.policy.allow_cascade_cfg_split))
@@ -1946,49 +2127,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         use_idle_kv_swap: bool,
         vae_batch_size: int = 1,
     ) -> None:
-        import torch
-
-        is_1024 = height >= 1024 or width >= 1024
-        eff_vae_bs = max(1, int(vae_batch_size))
-        est_dit_vae = (2048 * MIB if is_1024 else 1536 * MIB) if self.policy.use_scoped_vae else (5120 * MIB if is_1024 else 3072 * MIB)
-        self._drain_pending_releases()
-        if self.pager is not None and self.vmm is not None:
-            if self._quota_constrained:
-                extra_kv = ((640 * MIB if is_1024 else 256 * MIB) if has_pending else (64 * MIB))
-                if self.available_kv_bytes(for_dit=True) < extra_kv:
-                    self.evict_idle_kv_to_host(extra_kv, exclude_ctx_ids=(ctx_id,), for_dit=True)
-                    self._flush_vmm_kv_swaps()
-                self._ensure_expert_reload_vmm_headroom(exclude_ctx_ids=(ctx_id,), wait_for_pins_s=0.5)
-            self._ensure_cuda_driver_headroom_for_dit(est_dit_vae, exclude_ctx_ids=(ctx_id,))
-        elif use_idle_kv_swap:
-            if self.vmm is not None:
-                # For `kv_vmm_only` (`Prism-WT` / `Prism+CoW`), pre-DiT only needs DiT activation headroom
-                # (~2 GiB for 1024px, since pre-1024px VAE headroom is reclaimed right before decode after
-                # CFG branches drop); avoiding a premature 5.5 GiB flush eliminates overflow thrashing.
-                est_base = (2048 * MIB) if is_1024 else ((4096 * MIB) if eff_vae_bs >= 2 else (3072 * MIB))
-            elif eff_vae_bs >= 2:
-                est_base = int(10.0 * GIB) if is_1024 else int(4.0 * GIB)
-            else:
-                est_base = int(5.5 * GIB) if is_1024 else int(3.5 * GIB)
-            is_cuda = self._is_cuda_device()
-            free_est = (int(torch.cuda.mem_get_info(self.device)[0]) + self._cuda_unused_reserved_bytes()) if is_cuda else self.available_kv_bytes(for_dit=False)
-            if free_est < est_base:
-                deficit = est_base - free_est
-                if self.vmm is not None and self._release_vmm_overflow_to_driver(deficit) > 0 and is_cuda:
-                    free_est = int(torch.cuda.mem_get_info(self.device)[0]) + self._cuda_unused_reserved_bytes()
-                if free_est < est_base:
-                    rem = est_base - free_est
-                    reclaimed = self.evict_idle_kv_to_host(self.available_kv_bytes(for_dit=False) + rem, exclude_ctx_ids=(ctx_id,), for_dit=False)
-                    if reclaimed > 0:
-                        self._flush_vmm_kv_swaps()
-                        if self.vmm is not None:
-                            self._release_vmm_overflow_to_driver(rem)
-                            if is_cuda and int(torch.cuda.mem_get_info(self.device)[0]) < 256 * MIB:
-                                self._update_hwm()
-                                torch.cuda.empty_cache()
-                        elif is_cuda:
-                            self._update_hwm()
-                            torch.cuda.empty_cache()
+        self._sync_budget().prepare_dit_headroom(
+            ctx_id,
+            height,
+            width,
+            has_pending=has_pending,
+            use_idle_kv_swap=use_idle_kv_swap,
+            vae_batch_size=vae_batch_size,
+        )
 
     def _make_dit_preempt_session(
         self,
@@ -2002,340 +2148,29 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
 
         dev_type, is_cuda = getattr(self.device, "type", "cuda"), self._is_cuda_device()
         strict_vmm_quota = self._is_strict_vmm_quota_mode()
-        dit_slo_guard_on = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False))
-        dit_slo_intact = dit_slo_guard_on and bool(cmd.get("dit_slo_intact", False))
-        dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0))) if dit_slo_intact else 0.0
-        raw_live_slack = cmd.get("live_dit_slack_ms")
-        live_dit_slack_init_ms: float | None = None
-        if raw_live_slack is not None and not isinstance(raw_live_slack, bool):
-            try:
-                parsed_live_slack = float(raw_live_slack)
-                if math.isfinite(parsed_live_slack):
-                    live_dit_slack_init_ms = parsed_live_slack
-            except (TypeError, ValueError):
-                live_dit_slack_init_ms = None
-        elif dit_slo_intact:
-            live_dit_slack_init_ms = dit_slo_slack_ms
-        dit_start_ms = time.perf_counter() * 1000.0
-        raw_est_dit_ms = cmd.get("est_dit_ms")
-        parsed_est_dit_ms = 0.0
-        if raw_est_dit_ms not in (None, ""):
-            try:
-                parsed_est_dit_ms = float(raw_est_dit_ms)
-            except (TypeError, ValueError):
-                parsed_est_dit_ms = 0.0
-        if parsed_est_dit_ms > 0.0:
-            est_dit_ms = parsed_est_dit_ms
-        elif max(int(hw_key[0]), int(hw_key[1])) >= 1024:
-            est_dit_ms = 19000.0
-        elif int(cmd.get("dit_steps", 0) or 0) > 0:
-            est_dit_ms = max(0.0, float(int(cmd["dit_steps"])) * 245.0)
-        else:
-            est_dit_ms = 0.0
-        total_dit_steps = max(0, int(cmd.get("dit_steps", 0) or 0))
-
-        def _admit_preempt_cmd(ar_msg: dict[str, Any], now_s: float) -> tuple[ArDecodeTask, tuple[str, str, BagelSessionContext]]:
-            ar_cid = str(ar_msg["ctx_id"])
-            with self._ctx_lock:
-                ex = self._ctx_store.get(ar_cid)
-                had_entry = ex is not None
-                was_dropped = bool(ex.is_dropped_for_recompute) if ex is not None else False
-                pre_seq, pre_kv, pre_ropes = 0, None, None
-                if ex is not None:
-                    if ex.main_ctx is not None:
-                        pre_seq, pre_kv, pre_ropes = ex.main_seq_len(), list(ex.main_ctx["kv_lens"]), list(ex.main_ctx["ropes"])
-                    elif ex._swapped_host_bundle is not None:
-                        mb = (ex._swapped_host_bundle.get("branches") or {}).get("main_ctx")
-                        if mb is not None and isinstance(mb[0], dict):
-                            pre_kv, pre_ropes = list(mb[0].get("kv_lens") or [0]), list(mb[0].get("ropes") or [0])
-                            pre_seq = next((int(ls[0][0]) for ls in (mb[0].get("layers") or ()) if ls is not None and ls[0]), 0)
-                pre_rep_len = len(ex.replay_events) if ex is not None else 0
-                pre_vae_only = list(ex.pending_vae_only_paths) if ex is not None else []
-                pre_split, pre_prompt = (int(ex._last_dit_cfg_split_idx), ex._last_dit_prompt) if ex is not None else (-1, None)
-                pre_had_cfg = bool(ex is not None and (ex.cfg_text_ctx is not None or ex.cfg_img_ctx is not None))
-            pinned = prepared_ok = False
-            try:
-                if bool(getattr(self, "_quota_constrained", False)) and is_cuda:
-                    has_live_ar_adm = bool(
-                        self.sched is not None and (self.sched.active_ar_tasks or getattr(self.sched, "_poll_has_live_ar", False))
-                    )
-                    self._quota_defrag_pytorch(
-                        unused_thresh_bytes=(1 << 50) if has_live_ar_adm else (256 * MIB),
-                        cap_headroom_bytes=1280 * MIB,
-                    )
-                self._pin_ctx_id(ar_cid)
-                pinned = True
-                t_pre0 = time.perf_counter()
-                ev_pre0 = torch.cuda.Event(enable_timing=True) if is_cuda else None
-                ev_pre1 = torch.cuda.Event(enable_timing=True) if is_cuda else None
-                if ev_pre0 is not None:
-                    ev_pre0.record(torch.cuda.current_stream(self.device))
-                self.prepare_turn(ar_cid, ar_msg)
-                prepared_ok = True
-                ar_session = self._ctx_store[ar_cid]
-                assert ar_session.main_ctx is not None
-                ar_ctx = ar_session.main_ctx
-                st = self.pipeline.bagel.prepare_start_tokens(ar_ctx["kv_lens"], ar_ctx["ropes"], self.pipeline.new_token_ids)
-                max_ar_toks = max(1, int(ar_msg.get("max_ar_tokens", 32)))
-                pkv_ar = ar_ctx["past_key_values"]
-                self._try_enable_fast_ar(pkv_ar, reserve_tokens=max_ar_toks + 4, exclude_ctx_ids=(ctx_id, ar_cid), raise_on_vmm_oom=strict_vmm_quota)
-                if ev_pre1 is not None:
-                    ev_pre1.record(torch.cuda.current_stream(self.device))
-                prefill_wall_ms = max(0.0, (time.perf_counter() - t_pre0) * 1000.0)
-                task = ArDecodeTask(
-                    req_id=str(ar_msg["cmd_id"]), kv_cache=pkv_ar,
-                    curr_tokens=st["packed_start_tokens"].to(self.device), pos_ids=st["packed_query_position_ids"].to(self.device),
-                    max_tokens=max_ar_toks, end_token_id=self.pipeline.new_token_ids["eos_token_id"],
-                    tpot_slo_ms=float(ar_msg.get("tpot_slo_ms", self.policy.ar_tpot_slo_ms)),
-                    arrival_time_s=self.normalized_enqueue_time_s(ar_msg, default_s=now_s),
-                    dit_stall_charge_ms=prefill_wall_ms,
-                    _curr_tok_int=int(st["packed_start_tokens"].reshape(-1)[0].item()),
-                    _prefill_cuda_events=(
-                        (ev_pre0, ev_pre1, prefill_wall_ms) if (ev_pre0 is not None and ev_pre1 is not None) else None
-                    ),
-                )
-                task.last_step_time_s = task.arrival_time_s
-                return task, (str(ar_msg["cmd_id"]), ar_cid, ar_session)
-            except BaseException:
-                if prepared_ok:
-                    if not had_entry:
-                        with self._ctx_lock:
-                            part = self._ctx_store.pop(ar_cid, None)
-                        if part is not None:
-                            part.close()
-                    else:
-                        cur = self._ctx_store.get(ar_cid)
-                        if cur is not None:
-                            if cur.main_pkv is not None and callable(getattr(cur.main_pkv, "invalidate_fast_ar", None)):
-                                try:
-                                    cur.main_pkv.invalidate_fast_ar()
-                                except Exception:
-                                    pass
-                            if bool(ar_msg.get("prepare_for_dit", False)) and not pre_had_cfg:
-                                cur.drop_cfg_branches()
-                            del cur.replay_events[pre_rep_len:]
-                            cur.pending_vae_only_paths, cur._last_dit_cfg_split_idx, cur._last_dit_prompt = pre_vae_only, pre_split, pre_prompt
-                            if pre_kv is not None and pre_ropes is not None and cur.main_ctx is not None:
-                                cur.rollback_main_kv(pre_seq)
-                                cur.main_ctx["kv_lens"], cur.main_ctx["ropes"] = pre_kv, pre_ropes
-                            elif was_dropped and cur.main_ctx is not None:
-                                cur.drop_for_recompute(device=self.device)
-                if pinned:
-                    self._unpin_ctx_id(ar_cid)
-                raise
-
-        def _complete_preempt_task(task: ArDecodeTask, handle: tuple[str, str, BagelSessionContext]) -> None:
-            c_id, ar_cid, ar_sess = handle
-            self._unpin_ctx_id(ar_cid)
-            assert ar_sess.main_ctx is not None
-            ar_ctx = ar_sess.main_ctx
-            ar_ctx["past_key_values"] = task.kv_cache
-            n_tok = len(task.generated_token_ids)
-            ar_ctx["kv_lens"], ar_ctx["ropes"] = [kl + n_tok for kl in ar_ctx["kv_lens"]], [r + n_tok for r in ar_ctx["ropes"]]
-            ar_sess.rebind_cow_branches(use_cow=self._eff_use_cow_cfg())
-            has_other_ar = bool(self.sched is not None and self.sched.active_ar_tasks)
-            if (not has_other_ar) and bool(getattr(self, "_quota_constrained", False)) and is_cuda:
-                self._quota_defrag_pytorch(unused_thresh_bytes=384 * MIB, cap_headroom_bytes=1280 * MIB)
-            if emit_preempt_ack is not None:
-                decoded = self.pipeline.tokenizer.decode(task.generated_token_ids) if task.generated_token_ids else ""
-                clean_txt = decoded.split("<|im_end|>")[0].split("<|im_start|>")[-1]
-                if self._kv_recompute_enabled() and clean_txt:
-                    ar_sess.replay_events.append({"kind": "text", "text": clean_txt})
-                ar_compute_ms = (
-                    float(task.resolved_dit_stall_charge_ms())
-                    if callable(getattr(task, "resolved_dit_stall_charge_ms", None))
-                    else float(getattr(task, "dit_stall_charge_ms", 0.0))
-                )
-                emit_preempt_ack({
-                    "cmd_id": c_id, "rank": self.rank, "status": "ok", "ctx_id": ar_cid, "text": clean_txt, "tokens": n_tok,
-                    "ttft_ms": round(task.ttft_ms(), 2), "tpots_ms": [round(x, 2) for x in task.inter_token_latencies_ms()],
-                    "kv_bytes": ar_sess.logical_bytes(), "resident_alpha": self.resident_alpha(), "kv_free_bytes": self.reported_kv_free_bytes(),
-                    "preempted_mid_dit": True, "batched_width": max(1, int(getattr(task, "max_batch_width", 1))),
-                    "ar_compute_ms": round(ar_compute_ms, 2),
-                })
-
-        def _abort_handle(handle: tuple[str, str, BagelSessionContext], exc: BaseException | None) -> None:
-            self._unpin_ctx_id(handle[1])
-            self._emit_preempt_error_ack(emit_preempt_ack, handle[0], exc, default_error="aborted mid-dit")
-
-        def _abort_cmd(d_msg: dict[str, Any], exc: BaseException | None = None) -> None:
-            self._emit_preempt_error_ack(emit_preempt_ack, str(d_msg["cmd_id"]), exc, default_error="aborted deferred mid-dit")
-
-        def _is_heavy(ar_msg: dict[str, Any]) -> bool:
-            ar_cid = str(ar_msg.get("ctx_id", ""))
-            ar_sess = self._ctx_store.get(ar_cid)
-            if ar_msg.get("image_paths") or ar_msg.get("prev_image_path"):
-                return True
-            if ar_msg.get("use_prev_image"):
-                spec_c = getattr(ar_sess, "speculative_loopback", None) if ar_sess is not None else None
-                if not (
-                    spec_c is not None
-                    and spec_c.vit_features is not None
-                    and spec_c.matches_vit(getattr(ar_sess, "last_img_u8", None))
-                ):
-                    return True
-            if ar_sess is None:
-                return False
-            if ar_sess.is_dropped_for_recompute:
-                return True
-            if not ar_sess.is_swapped:
-                return False
-            has_live_ar = bool(
-                self.sched is not None and (self.sched.active_ar_tasks or getattr(self.sched, "_poll_has_live_ar", False))
-            )
-            if has_live_ar:
-                return True
-            if ar_sess._swapped_host_bundle is not None:
-                swapped_b = int(ar_sess._swapped_host_bundle.get("total_bytes", 0))
-            else:
-                pkv_ar = ar_sess.main_pkv
-                raw_sw = int(getattr(pkv_ar, "swapped_bytes", 0)) if pkv_ar is not None else 0
-                swapped_b = raw_sw if raw_sw > 0 else int(ar_sess.logical_bytes())
-            return swapped_b > 128 * MIB
-
-        def _reclaim_for_preempt(_tasks: list[ArDecodeTask]) -> int:
-            freed = self.evict_idle_kv_to_host(self.available_kv_bytes(for_dit=False) + 2048 * MIB, exclude_ctx_ids=(ctx_id,))
-            if freed == 0:
-                freed = self.evict_idle_kv_to_host(1 << 50, exclude_ctx_ids=(ctx_id,))
-            self._flush_vmm_kv_swaps()
-            trimmed = 0
-            if self.vmm is not None and is_cuda:
-                free_d = int(torch.cuda.mem_get_info(self.device)[0])
-                eff_d = free_d + self._cuda_unused_reserved_bytes()
-                if eff_d < 1024 * MIB or free_d < 256 * MIB:
-                    trimmed = self._release_vmm_overflow_to_driver(max(256 * MIB, 1024 * MIB - eff_d, 256 * MIB - free_d))
-            return freed + trimmed
-
-        def _rem_dit_wall_ms() -> float:
-            if self.sched is not None and total_dit_steps > 0 and self.sched.step_times_ms:
-                done = len(self.sched.step_times_ms)
-                rem_steps = max(0, total_dit_steps - done)
-                if rem_steps == 0:
-                    return 0.0
-                avg_step_ms = sum(max(0.0, float(x)) for x in self.sched.step_times_ms) / float(done)
-                if avg_step_ms > 0.0:
-                    return max(0.0, float(rem_steps) * avg_step_ms)
-                if est_dit_ms > 0.0:
-                    return max(0.0, float(rem_steps) * (est_dit_ms / float(total_dit_steps)))
-            if est_dit_ms <= 0.0:
-                return 0.0
-            ar_stall_ms = float(self.sched.ar_compute_total_ms) if self.sched is not None else 0.0
-            dit_elapsed_ms = max(0.0, (time.perf_counter() * 1000.0 - dit_start_ms) - ar_stall_ms)
-            rem_ms = est_dit_ms - dit_elapsed_ms
-            if total_dit_steps > 0:
-                per_step_est = est_dit_ms / float(total_dit_steps)
-                unstarted_floor = float(max(0, total_dit_steps - 1)) * per_step_est if self.sched is not None else 0.0
-                if rem_ms <= 0.0:
-                    return max(5001.0, float(max(1, total_dit_steps - 1)) * max(per_step_est, dit_elapsed_ms))
-                return max(rem_ms, unstarted_floor)
-            return max(0.0, rem_ms)
-
-        def _rem_dit_slack() -> float:
-            if self.sched is None:
-                return dit_slo_slack_ms
-            rem_toks = max((max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in self.sched.active_ar_tasks), default=0)
-            return dit_slo_slack_ms - float(self.sched.ar_compute_total_ms) - float(rem_toks) * float(self.sched.ema_ar_step_ms)
-
-        def _live_rem_dit_slack() -> float | None:
-            if live_dit_slack_init_ms is None:
-                return None
-            if self.sched is None:
-                return live_dit_slack_init_ms
-            rem_toks = max((max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in self.sched.active_ar_tasks), default=0)
-            return float(live_dit_slack_init_ms) - float(self.sched.ar_compute_total_ms) - float(rem_toks) * float(self.sched.ema_ar_step_ms)
-
-        def _can_admit(ar_msg: dict[str, Any]) -> bool:
-            if strict_vmm_quota and not self._has_mid_dit_vmm_headroom_for_ar(ar_msg, enclosing_ctx_id=ctx_id):
-                return False
-            if not dit_slo_intact:
-                return True
-            req_toks = max(1, int(ar_msg.get("max_ar_tokens", 32)))
-            prefill_ms = 140.0 if _is_heavy(ar_msg) else 45.0
-            ema_ar = float(self.sched.ema_ar_step_ms) if self.sched is not None else 51.0
-            if self.sched is not None and self.sched.active_ar_tasks:
-                rem_act = max(max(0, int(t.max_tokens) - len(t.generated_token_ids)) for t in self.sched.active_ar_tasks)
-                est_ms = prefill_ms + min(req_toks, rem_act) * 14.0 + max(0, req_toks - rem_act) * ema_ar
-            else:
-                est_ms = prefill_ms + req_toks * ema_ar
-            intact = bool(ar_msg.get("_slo_intact", True))
-            if _rem_dit_slack() >= est_ms + (800.0 if intact else 2000.0):
-                return True
-            raw_budget = ar_msg.get("_slo_budget_ms", 6000.0)
-            try:
-                ar_budget_ms = max(0.0, float(6000.0 if raw_budget in (None, "") else raw_budget))
-            except (TypeError, ValueError):
-                ar_budget_ms = 6000.0
-            max_defer_ms = min(3500.0, 0.50 * ar_budget_ms) if intact else min(5000.0, 0.80 * ar_budget_ms)
-            if _rem_dit_wall_ms() > max_defer_ms:
-                return True
-            return False
-
-        def _should_defer_oom(ar_msg: dict[str, Any], exc: BaseException) -> bool:
-            if bool(ar_msg.get("_oom_failed_outside_dit", False)) or int(ar_msg.get("_preempt_oom_defer_count", 0)) >= 2:
-                return False
-            if (not isinstance(exc, VmmOutOfMemoryError)) and (not strict_vmm_quota):
-                return False
-            ar_msg["_preempt_oom_defer_count"] = int(ar_msg.get("_preempt_oom_defer_count", 0)) + 1
-            ar_cid = str(ar_msg.get("ctx_id", ""))
-            if strict_vmm_quota and self._auto_idle_kv_swap_enabled() and ar_cid and ar_cid != ctx_id:
-                with self._ctx_lock:
-                    cur, unpinned = self._ctx_store.get(ar_cid), self._active_ctx_pins.get(ar_cid, 0) <= 0
-                if cur is not None and unpinned and cur.has_live_main_kv():
-                    try:
-                        if self._kv_recompute_enabled():
-                            cur.drop_for_recompute(device=self.device)
-                        elif isinstance(cur.main_pkv, VmmNaiveCache):
-                            cur.swap_out(vmm=self.vmm, use_cow=self._eff_use_cow_cfg())
-                    except Exception:
-                        pass
-            try:
-                self._flush_vmm_kv_swaps()
-            except Exception:
-                pass
-            if is_cuda:
-                self._update_hwm()
-                torch.cuda.empty_cache()
-            return True
-
-        def _on_dit_step_done() -> None:
-            self._drain_pending_releases()
-            if not (bool(getattr(self, "_quota_constrained", False)) and is_cuda):
-                return
-            has_live_ar = bool(self.sched is not None and self.sched.active_ar_tasks)
-            self._quota_defrag_pytorch(
-                unused_thresh_bytes=(1 << 50) if has_live_ar else (384 * MIB),
-                cap_headroom_bytes=1280 * MIB,
-            )
-
-        return PreemptionSession(
-            self.sched,
+        tracker = DitSloBudgetTracker.from_dit_cmd(
+            cmd,
+            guard_enabled=bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False)),
+            hw_key=hw_key,
+        )
+        if self.sched is None or self.sched.mode != "layer_chunk":
+            tracker.live_dit_slack_init_ms = None
+        admitter = BagelArTurnAdmitter(
+            self,
+            enclosing_ctx_id=ctx_id,
             poll_cmds=poll_preempt_cmds,
-            admit_cmd=_admit_preempt_cmd if poll_preempt_cmds is not None else None,
-            on_complete=_complete_preempt_task if emit_preempt_ack is not None else None,
-            on_abort=_abort_handle,
-            on_abort_deferred=_abort_cmd,
-            on_abort_cmd=_abort_cmd,
-            on_oom_reclaim=_reclaim_for_preempt if self._auto_idle_kv_swap_enabled() else None,
-            on_dit_step_done=_on_dit_step_done,
-            is_heavy_cmd=_is_heavy,
-            can_poll_cmds=(
-                (lambda: (not dit_slo_intact) or _rem_dit_slack() >= 900.0 or _rem_dit_wall_ms() > 125.0)
-                if (dit_slo_intact or strict_vmm_quota)
-                else None
-            ),
-            can_admit_cmd=_can_admit if (dit_slo_intact or strict_vmm_quota) else None,
+            emit_preempt_ack=emit_preempt_ack,
+            strict_vmm_quota=strict_vmm_quota,
+        )
+        policy = SessionPolicy(
+            dit_budget=tracker,
             enforce_admit_gate_on_drain=strict_vmm_quota,
-            should_defer_admit_oom=_should_defer_oom,
             drain_context_factory=lambda: torch.autocast(device_type=dev_type, enabled=is_cuda, dtype=torch.bfloat16),
             init_layer_ms=self._calibrated_layer_ms_by_hw.get(hw_key, 37.0 if hw_key[0] >= 1024 else 10.5),
             preserve_layer_calibration=(hw_key in self._calibrated_layer_ms_by_hw),
             init_ar_step_ms=self._calibrated_ar_step_ms,
-            rem_dit_slack_fn=(
-                _live_rem_dit_slack
-                if (self.sched is not None and self.sched.mode == "layer_chunk" and live_dit_slack_init_ms is not None)
-                else None
-            ),
         )
+        return PreemptionSession(self.sched, admitter=admitter, policy=policy)
 
     def _decode_dit_latents(
         self,
@@ -2682,18 +2517,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             prep = gp = latents = None
                             if dit_attempt < 2 and is_oom_exception(exc):
                                 is_vmm_oom = isinstance(exc, VmmOutOfMemoryError)
-                                prev_sup = bool(getattr(self, "_suppress_oom_overflow_trim", False))
-                                if is_vmm_oom:
-                                    self._suppress_oom_overflow_trim = True
-                                try:
-                                    reclaimed = self._reclaim_cuda_and_vmm_for_oom(
-                                        (ctx_id,), exc=exc, allow_kv_swap=use_idle_kv_swap,
-                                        kv_target_bytes=(self.available_kv_bytes(for_dit=False) + 2048 * MIB) if dit_attempt == 0 else (1 << 50),
-                                        kv_fallback_full=(dit_attempt == 0),
-                                        overflow_trim_bytes=(0 if is_vmm_oom else (2048 * MIB if dit_attempt == 0 else 0)),
-                                    )
-                                finally:
-                                    self._suppress_oom_overflow_trim = prev_sup
+                                reclaimed = self._sync_budget().reclaim_for_oom(
+                                    (ctx_id,),
+                                    exc=exc,
+                                    allow_kv_swap=use_idle_kv_swap,
+                                    kv_target_bytes=(self.available_kv_bytes(for_dit=False) + 2048 * MIB) if dit_attempt == 0 else (1 << 50),
+                                    kv_fallback_full=(dit_attempt == 0),
+                                    overflow_trim_bytes=(0 if is_vmm_oom else (2048 * MIB if dit_attempt == 0 else 0)),
+                                )
                                 if self._is_strict_vmm_quota_mode():
                                     exp_reclaimed = self._ensure_expert_reload_vmm_headroom(
                                         exclude_ctx_ids=(ctx_id,), wait_for_pins_s=2.0
@@ -2704,156 +2535,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                             raise
 
                     session.drop_cfg_branches()
-                    is_1024_img = int(img_shape[0]) >= 1024 or int(img_shape[1]) >= 1024
-                    prev_force_scoped = bool(getattr(self, "_force_scoped_vae_once", False))
-                    try:
-                        if self.vmm is not None and is_cuda and (is_1024_img or vae_bs >= 2):
-                            is_quota = bool(getattr(self, "_quota_constrained", False))
-                            b2_native_40gb_scope = False
-                            if (not is_quota) and vae_bs >= 2 and self.policy.use_scoped_vae and self.pager is not None:
-                                free_d_b2 = int(torch.cuda.mem_get_info(self.device)[0])
-                                eff_pt_b2 = free_d_b2 + self._cuda_unused_reserved_bytes()
-                                b2_pt_thresh = (10240 * MIB) if is_1024_img else (4096 * MIB)
-                                if eff_pt_b2 < b2_pt_thresh:
-                                    b2_native_40gb_scope = True
-                                elif callable(getattr(self, "_should_scope_vae_fn", None)):
-                                    pred_fn = self._should_scope_vae_fn
-                                    if getattr(pred_fn, "_accepts_vae_shape", False):
-                                        b2_native_40gb_scope = bool(
-                                            pred_fn(True, height=int(img_shape[0]), width=int(img_shape[1]), batch_size=vae_bs)
-                                        )
-                                    else:
-                                        b2_native_40gb_scope = bool(pred_fn(True))
-                            use_arena2_direct = bool(
-                                self.policy.use_scoped_vae
-                                and (
-                                    is_quota
-                                    or bool(self._memory_plan.get("arena2_40gb_scoped_vae", False))
-                                    or b2_native_40gb_scope
-                                )
-                            )
-                            if use_arena2_direct:
-                                if b2_native_40gb_scope:
-                                    self._force_scoped_vae_once = True
-                                prev_res_1024 = int(getattr(self, "_active_vae_resolution", 512) or 512)
-                                prev_bs_1024 = int(getattr(self, "_active_vae_batch_size", 1) or 1)
-                                self._active_vae_resolution = max(int(img_shape[0]), int(img_shape[1]))
-                                self._active_vae_batch_size = vae_bs
-                                try:
-                                    if b2_native_40gb_scope and (not is_quota) and (not bool(self._memory_plan.get("arena2_40gb_scoped_vae", False))):
-                                        # Native 40 GB `b>=2` Arena-2 Scoped-VAE: lazily materialize host mirror once if
-                                        # still None so Arena-3 (`12,544 MiB` clean DiT experts) can be Drop-Clean evicted
-                                        # with 0 D2H copy instead of swapping dirty Arena-1 KV to CPU.
-                                        arena2_need_b = (9216 * MIB) if is_1024_img else (3584 * MIB)
-                                        st_b2 = self.vmm.stats_dict()
-                                        vmm_free_b2 = int(st_b2.get("pool_free_bytes", 0))
-                                        drv_free_b2 = int(torch.cuda.mem_get_info(self.device)[0])
-                                        max_p_b2 = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-                                        allow_ovf_b2 = bool(getattr(self.vmm, "allow_overflow", getattr(self.policy, "allow_vmm_overflow", True)))
-                                        if not allow_ovf_b2:
-                                            avail_b2 = vmm_free_b2
-                                        elif max_p_b2 > 0:
-                                            avail_b2 = vmm_free_b2 + min(max(0, max_p_b2 - int(st_b2.get("pool_total_bytes", 0))), drv_free_b2)
-                                        else:
-                                            avail_b2 = vmm_free_b2 + drv_free_b2
-                                        if (
-                                            getattr(self.pager, "mirror", None) is None
-                                            and avail_b2 < arena2_need_b
-                                            and callable(getattr(self.pager, "materialize_host_mirror_from_vmm", None))
-                                        ):
-                                            self.pager.materialize_host_mirror_from_vmm()
-                                            st_b2 = self.vmm.stats_dict()
-                                        evictable_exp_b = int(st_b2.get("expert_unpinned_bytes", 0)) if getattr(self.pager, "mirror", None) is not None else 0
-                                        if (avail_b2 + evictable_exp_b) < arena2_need_b:
-                                            self._ensure_scoped_vae_vmm_headroom(
-                                                max(0, arena2_need_b - evictable_exp_b),
-                                                is_decode=True,
-                                                exclude_ctx_ids=(ctx_id,),
-                                            )
-                                    else:
-                                        self._ensure_scoped_vae_vmm_headroom(6144 * MIB, is_decode=True, exclude_ctx_ids=(ctx_id,))
-                                finally:
-                                    self._active_vae_resolution = prev_res_1024
-                                    self._active_vae_batch_size = prev_bs_1024
-                                if is_quota:
-                                    self._quota_defrag_pytorch(unused_thresh_bytes=256 * MIB)
-                                else:
-                                    free_drv_a2 = int(torch.cuda.mem_get_info(self.device)[0])
-                                    unused_pt_a2 = self._cuda_unused_reserved_bytes()
-                                    if (free_drv_a2 < 256 * MIB or (free_drv_a2 + unused_pt_a2) < 512 * MIB) and unused_pt_a2 >= 384 * MIB:
-                                        self._update_hwm()
-                                        torch.cuda.empty_cache()
-                            else:
-                                is_elastic_unconstrained = (not is_quota) and (
-                                    bool(getattr(self.policy, "kv_vmm_only", False)) or (self.pager is not None)
-                                )
-                                if vae_bs >= 2:
-                                    need_drv = (10240 * MIB) if is_1024_img else (4096 * MIB)
-                                else:
-                                    need_drv = (6144 * MIB) if (self.pager is not None and is_elastic_unconstrained) else ((5632 * MIB) if is_elastic_unconstrained else (5120 * MIB))
-                                self._ensure_cuda_driver_headroom_for_dit(need_drv, exclude_ctx_ids=(ctx_id,))
-                                if is_elastic_unconstrained:
-                                    free_drv_now = int(torch.cuda.mem_get_info(self.device)[0])
-                                    unused_pt_now = self._cuda_unused_reserved_bytes()
-                                    if (need_drv - (free_drv_now + unused_pt_now)) >= 256 * MIB or free_drv_now < 256 * MIB:
-                                        self._release_vmm_overflow_to_driver(max(0, need_drv - free_drv_now))
-                                free_drv_post = int(torch.cuda.mem_get_info(self.device)[0])
-                                unused_pt_post = self._cuda_unused_reserved_bytes()
-                                if ((need_drv - (free_drv_post + unused_pt_post)) >= 256 * MIB or free_drv_post < 256 * MIB) and unused_pt_post >= 384 * MIB:
-                                    self._update_hwm()
-                                    torch.cuda.empty_cache()
-                                # Under native 40 GB lazy host-mirror mode (`pager.mirror is None`), ONLY call
-                                # `_ensure_scoped_vae_vmm_headroom` when `_should_scope_vae(True)` actually routes
-                                # 1024px batch-1 decode into Arena-2 AND free VMM+driver headroom is genuinely below
-                                # the 4,096 MiB batch-1 decode need (avoids spurious idle-KV swaps on 40 GB q=0.40).
-                                if (
-                                    self.policy.use_scoped_vae
-                                    and self.pager is not None
-                                    and getattr(self.pager, "mirror", None) is None
-                                    and callable(getattr(self, "_should_scope_vae_fn", None))
-                                ):
-                                    prev_res_1024 = int(getattr(self, "_active_vae_resolution", 512) or 512)
-                                    prev_bs_1024 = int(getattr(self, "_active_vae_batch_size", 1) or 1)
-                                    self._active_vae_resolution = max(int(img_shape[0]), int(img_shape[1]))
-                                    self._active_vae_batch_size = vae_bs
-                                    try:
-                                        if bool(self._should_scope_vae_fn(True)):
-                                            lazy_1024_need_b = 4096 * MIB
-                                            st_lazy = self.vmm.stats_dict() if self.vmm is not None else {}
-                                            vmm_free_b = int(st_lazy.get("pool_free_bytes", 0))
-                                            drv_free_b = int(torch.cuda.mem_get_info(self.device)[0])
-                                            allow_ovf_lazy = bool(
-                                                getattr(self.vmm, "allow_overflow", getattr(self.policy, "allow_vmm_overflow", True))
-                                            )
-                                            max_p_b = int(getattr(self.vmm, "max_pool_bytes", 0) or 0)
-                                            if not allow_ovf_lazy:
-                                                avail_vmm_drv_b = vmm_free_b
-                                            elif max_p_b > 0:
-                                                grow_b = max(0, max_p_b - int(st_lazy.get("pool_total_bytes", 0)))
-                                                avail_vmm_drv_b = vmm_free_b + min(grow_b, drv_free_b)
-                                            else:
-                                                avail_vmm_drv_b = vmm_free_b + drv_free_b
-                                            if avail_vmm_drv_b < lazy_1024_need_b:
-                                                prev_cap = getattr(self, "_scoped_vae_growth_cap_bytes", None)
-                                                self._scoped_vae_growth_cap_bytes = drv_free_b
-                                                try:
-                                                    self._ensure_scoped_vae_vmm_headroom(
-                                                        lazy_1024_need_b, is_decode=True, exclude_ctx_ids=(ctx_id,)
-                                                    )
-                                                finally:
-                                                    self._scoped_vae_growth_cap_bytes = prev_cap
-                                    finally:
-                                        self._active_vae_resolution = prev_res_1024
-                                        self._active_vae_batch_size = prev_bs_1024
-                        elif self.vmm is None and is_cuda and use_idle_kv_swap and vae_bs >= 2:
-                            need_non_vmm = (10240 * MIB) if is_1024_img else (4096 * MIB)
-                            eff_non_vmm = int(torch.cuda.mem_get_info(self.device)[0]) + self._cuda_unused_reserved_bytes()
-                            if eff_non_vmm < need_non_vmm:
-                                rem_non_vmm = need_non_vmm - eff_non_vmm
-                                if self.evict_idle_kv_to_host(self.available_kv_bytes(for_dit=False) + rem_non_vmm, exclude_ctx_ids=(ctx_id,), for_dit=False) > 0:
-                                    self._update_hwm()
-                                    torch.cuda.empty_cache()
-
+                    decode_budget = self._sync_budget()
+                    with decode_budget.vae_decode_scope(
+                        ctx_id,
+                        height=int(img_shape[0]),
+                        width=int(img_shape[1]),
+                        vae_batch_size=vae_bs,
+                        use_idle_kv_swap=use_idle_kv_swap,
+                    ):
                         for vae_attempt in range(3):
                             try:
                                 vae_decode_ev_pair, vae_decode_wall_ms = self._decode_dit_latents(
@@ -2861,31 +2550,14 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                                 )
                                 break
                             except BaseException as exc:
-                                if vae_attempt < 2 and is_oom_exception(exc):
-                                    self._clear_exc_traceback(exc)
-                                    gc.collect()
-                                    self._drain_pending_releases()
-                                    if (
-                                        (bool(getattr(self, "_quota_constrained", False)) or vae_bs >= 2)
-                                        and self.policy.use_scoped_vae
-                                        and self.vmm is not None
-                                        and self.pager is not None
-                                        and not bool(getattr(self, "_force_scoped_vae_once", False))
-                                    ):
-                                        self._force_scoped_vae_once = True
-                                        if is_cuda and self._cuda_unused_reserved_bytes() >= 128 * MIB:
-                                            self._update_hwm()
-                                            torch.cuda.empty_cache()
-                                        if bool(getattr(self, "_quota_constrained", False)):
-                                            self._ensure_scoped_vae_vmm_headroom(4096 * MIB, is_decode=True, exclude_ctx_ids=(ctx_id,))
-                                        elif getattr(self.pager, "mirror", None) is None and callable(getattr(self.pager, "materialize_host_mirror_from_vmm", None)):
-                                            self.pager.materialize_host_mirror_from_vmm()
-                                        continue
-                                    if self._reclaim_cuda_and_vmm_for_oom((ctx_id,), exc=exc, allow_kv_swap=use_idle_kv_swap):
-                                        continue
+                                if vae_attempt < 2 and is_oom_exception(exc) and decode_budget.handle_vae_decode_oom(
+                                    ctx_id,
+                                    exc,
+                                    vae_batch_size=vae_bs,
+                                    use_idle_kv_swap=use_idle_kv_swap,
+                                ):
+                                    continue
                                 raise
-                    finally:
-                        self._force_scoped_vae_once = prev_force_scoped
             finally:
                 if is_cuda:
                     try:
@@ -3007,6 +2679,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                         sess = self._ctx_store.get(ctx_id)
                         if sess is not None and sess.main_pkv is not None and callable(getattr(sess.main_pkv, "pin_without_swap_in", None)):
                             sess.main_pkv.pin_without_swap_in(False)
+                    self._notify_pin_released_locked()
                 else:
                     self._active_ctx_pins[ctx_id] = rem
                 if ctx_id in self._ctx_store:
@@ -3014,9 +2687,11 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
             else:
                 self._unpin_ctx_id(ctx_id)
             if release_ctx:
-                self._active_ctx_pins.pop(ctx_id, None)
+                had_pin = self._active_ctx_pins.pop(ctx_id, 0) > 0
                 if direct_pins is not None:
-                    direct_pins.pop(ctx_id, None)
+                    had_pin = (direct_pins.pop(ctx_id, 0) > 0) or had_pin
+                if had_pin:
+                    self._notify_pin_released_locked()
                 self._ctx_last_used_s.pop(ctx_id, None)
                 self._clear_pending_for_ctx(ctx_id)
                 if ctx_id in self._naive_offload_held_ctx_ids:
@@ -3113,10 +2788,12 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         import torch
 
         with self._ctx_lock:
-            self._active_ctx_pins.pop(ctx_id, None)
+            had_pin = self._active_ctx_pins.pop(ctx_id, 0) > 0
             direct_pins = getattr(self, "_direct_swapped_stream_pins", None)
             if direct_pins is not None:
-                direct_pins.pop(ctx_id, None)
+                had_pin = (direct_pins.pop(ctx_id, 0) > 0) or had_pin
+            if had_pin:
+                self._notify_pin_released_locked()
             self._ctx_last_used_s.pop(ctx_id, None)
             self._clear_pending_for_ctx(ctx_id)
             if ctx_id in self._naive_offload_held_ctx_ids:
@@ -3305,56 +2982,22 @@ class VllmOmniBagelAdapter:
                 max_microbatch_cap=max(1, int(getattr(policy, "max_ar_batch_size", 8))),
             )
 
-        if hooks.pager is not None and hooks.vmm is not None and bool(getattr(policy, "use_scoped_vae", False)) and hasattr(hooks.pager, "set_scope_vae_gate"):
-            inner._active_vae_resolution = 512
-            inner._active_vae_batch_size = 1
-            enable_40gb_arena2_vae = bool(hooks.memory_plan.get("arena2_40gb_scoped_vae", False))
-            probe = hooks.device_probe
-
-            def _should_scope_vae(
-                is_decode: bool,
-                *,
-                height: int | None = None,
-                width: int | None = None,
-                batch_size: int | None = None,
-            ) -> bool:
-                if enable_40gb_arena2_vae or not probe.is_cuda or getattr(inner, "_force_scoped_vae_once", False):
-                    return True
-                eff_res = (
-                    max(int(height or 0), int(width or 0))
-                    if (height is not None or width is not None)
-                    else int(getattr(inner, "_active_vae_resolution", 512) or 512)
-                )
-                eff_batch = max(
-                    1,
-                    int(batch_size) if batch_size is not None else int(getattr(inner, "_active_vae_batch_size", 1) or 1),
-                )
-                if inner._quota_constrained:
-                    if eff_batch >= 2:
-                        return True
-                    pt_cap_mib = float(inner._memory_plan.get("pytorch_cap_mib") or 0.0)
-                    if pt_cap_mib <= 0.0:
-                        return True
-                    pt_cap_b = int(pt_cap_mib * MIB)
-                    thresh_b = ((4480 if eff_res >= 1024 else 3584) if is_decode else (3072 if eff_res >= 1024 else 2304)) * MIB
-                    res_b = int(probe.memory_reserved())
-                    if (pt_cap_b - res_b) >= thresh_b:
-                        return False
-                    alloc_b = int(probe.memory_allocated())
-                    if (pt_cap_b - alloc_b) >= thresh_b:
-                        if (res_b - alloc_b) >= 128 * MIB:
-                            hooks.update_hwm()
-                            probe.empty_cache()
-                        return (pt_cap_b - int(probe.memory_reserved())) < thresh_b
-                    return True
-                thresh_b = (3072 if not is_decode else (7680 if eff_batch >= 2 else (5632 if eff_res >= 1024 else 3584))) * MIB
-                free_d = int(probe.mem_get_info()[0])
-                unused_b = max(0, int(probe.memory_reserved()) - int(probe.memory_allocated()))
-                return (free_d + unused_b) < thresh_b
-
-            _should_scope_vae._accepts_vae_shape = True  # type: ignore[attr-defined]
-            inner._should_scope_vae_fn = _should_scope_vae
-            hooks.pager.set_scope_vae_gate(_should_scope_vae)
+        if hooks.budget_coordinator is not None:
+            coord = hooks.budget_coordinator
+            inner.budget = coord
+            inner._budget_is_external = True
+            inner._ctx_lock = coord._pin_lock
+            inner._active_ctx_pins = coord._active_pins
+            inner._direct_swapped_stream_pins = coord._direct_swapped_pins
+            if hooks.pager is not None and hooks.vmm is not None and bool(getattr(policy, "use_scoped_vae", False)):
+                inner._should_scope_vae_fn = inner._make_scope_vae_callable(coord)
+                if hasattr(hooks.pager, "set_scope_vae_gate"):
+                    hooks.pager.set_scope_vae_gate(coord)
+        elif hooks.pager is not None and hooks.vmm is not None and bool(getattr(policy, "use_scoped_vae", False)):
+            coord = inner._sync_budget()
+            inner._should_scope_vae_fn = inner._make_scope_vae_callable(coord)
+            if hasattr(hooks.pager, "set_scope_vae_gate"):
+                hooks.pager.set_scope_vae_gate(coord)
 
     def warmup(self) -> None:
         self._inner.warmup()

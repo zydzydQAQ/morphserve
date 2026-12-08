@@ -9,7 +9,7 @@ from .backend_seam import (
     SyntheticModelAdapter,
     TransferViewLease,
 )
-from .bagel_adapter import BagelCPTGAdapter, VllmOmniBagelAdapter
+from .bagel_adapter import BagelArTurnAdmitter, BagelCPTGAdapter, VllmOmniBagelAdapter
 from .bagel_context import (
     BagelSessionContext,
     PendingDitDeferral,
@@ -67,6 +67,7 @@ from .runtime import UnifiedModelRuntime
 
 __all__ = [
     "BackendManifest",
+    "BagelArTurnAdmitter",
     "BagelCPTGAdapter",
     "BagelSessionContext",
     "CPTGModelAdapter",

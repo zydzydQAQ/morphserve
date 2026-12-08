@@ -2205,6 +2205,10 @@ class PreemptionSession:
         return self._policy
 
     @property
+    def admitter(self) -> ArTurnAdmitter:
+        return self._admitter
+
+    @property
     def _deferred_cmds(self) -> _DeferredCmdListView:
         return _DeferredCmdListView(self)
 

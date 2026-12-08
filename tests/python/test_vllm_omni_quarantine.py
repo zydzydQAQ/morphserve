@@ -72,6 +72,26 @@ def test_ast_firewall_forbids_models_to_engine_reverse_imports() -> None:
     assert not violations, "Layer 3 -> Layer 1/2 reverse import detected:\n" + "\n".join(violations)
 
 
+def test_ast_firewall_forbids_vmm_to_upper_layer_imports() -> None:
+    """Layer 4 (`vmm/`) must never import upper layers (`models/`, `engine/`, or `worker/`)."""
+    forbidden = ("morphserve.models", "morphserve.engine", "morphserve.worker")
+    violations: list[str] = []
+    for path in sorted((PKG_ROOT / "vmm").rglob("*.py")):
+        rel = path.relative_to(REPO_ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if any(alias.name == p or alias.name.startswith(f"{p}.") for p in forbidden):
+                        violations.append(f"{rel}:{node.lineno}: import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                mod = node.module or ""
+                if any(mod == p or mod.startswith(f"{p}.") for p in forbidden):
+                    violations.append(f"{rel}:{node.lineno}: from {mod} import ...")
+
+    assert not violations, "Layer 4 (`vmm/`) -> upper layer reverse import detected:\n" + "\n".join(violations)
+
+
 def test_vllm_omni_quarantine_offline_types_and_idempotent_vit_patch() -> None:
     from morphserve.models.vllm_omni_quarantine import (
         build_bagel_compat_hooks,
@@ -199,3 +219,26 @@ def test_dead_policy_serialization_pass_throughs_deleted() -> None:
     assert not hasattr(mn_mod, "deserialize_policy_config")
     assert not hasattr(eng_pkg, "serialize_policy_config")
     assert not hasattr(eng_pkg, "deserialize_policy_config")
+
+
+def test_dead_bagel_adapter_reexports_deleted() -> None:
+    import morphserve.models.bagel_adapter as ba_mod
+
+    removed = (
+        "PendingDitDeferral",
+        "_cache_is_swapped",
+        "_collect_kv_context_views",
+        "_dedup_pkv_bytes",
+        "_peek_layer_kv",
+        "_tensor_logical_bytes",
+        "_truncate_bagel_cache",
+        "bagel_ctx_nbytes",
+        "pack_bagel_kv_context",
+        "unpack_bagel_kv_context",
+        "_patch_vllm_omni_bagel_vit",
+        "copy_chunk_to_views",
+        "copy_views_to_chunk",
+        "_NeedsMainThreadRecomputeError",
+    )
+    for name in removed:
+        assert not hasattr(ba_mod, name), f"dead re-export {name!r} still present on bagel_adapter"

@@ -365,7 +365,7 @@ def test_gpu_loopback_bicubic_vae_norm_and_context_update_parity() -> None:
 
     # 5. `_patchify_gpu` uses official BAGEL `nhwpqc` layout and `_patch_vllm_omni_bagel_vit` applies `post_layernorm` idempotently
     from morphserve.kernels.gpu_loopback import _patchify_gpu
-    from morphserve.models.bagel_adapter import _patch_vllm_omni_bagel_vit
+    from morphserve.models.bagel_loader import _patch_vllm_omni_bagel_vit
 
     tiny = torch.arange(3 * 2 * 2, dtype=torch.float32, device=device).reshape(3, 2, 2)
     patched = _patchify_gpu(tiny, patch_size=2)

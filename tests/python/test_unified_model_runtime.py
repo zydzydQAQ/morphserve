@@ -629,6 +629,8 @@ def test_vllm_omni_bagel_adapter_manifest_and_unified_runtime_roundtrip(tmp_path
     rt = UnifiedModelRuntime(rank=0, policy=pol, backend=backend, cuda_probe=probe)
     try:
         rt.bind_runtime_resources()
+        assert backend._inner.budget is rt.budget
+        assert backend._inner._ctx_lock is rt.budget._pin_lock
         kv_b = rt.prepare_turn("b1", {"prompt": "describe a cat"})
         assert kv_b > 0
         ar = rt.decode_ar("b1", max_tokens=2)

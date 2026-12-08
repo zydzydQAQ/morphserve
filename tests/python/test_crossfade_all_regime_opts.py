@@ -600,21 +600,30 @@ def test_python_fallback_queue_overload_causal_completed_turns_tie_break() -> No
 def test_bagel_adapter_make_dit_preempt_session_wires_live_dit_slack() -> None:
     """`BagelCPTGAdapter._make_dit_preempt_session` parses signed `live_dit_slack_ms` and wires live slack cleanly under `Guard=OFF`."""
     try:
-        import torch  # noqa: F401
+        import torch
     except ImportError:
         return
-    from morphserve.models.bagel_adapter import BagelCPTGAdapter
+    from morphserve.models.bagel_adapter import BagelArTurnAdmitter, BagelCPTGAdapter
 
-    adapter = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
-    adapter.device = SimpleNamespace(type="cpu")
-    adapter.policy = SimpleNamespace(enable_dit_slo_preempt_guard=False, ar_tpot_slo_ms=101.4)
+    pol = SimpleNamespace(
+        role_of=lambda _r: "hybrid",
+        enable_dit_slo_preempt_guard=False,
+        ar_tpot_slo_ms=101.4,
+        allow_vmm_overflow=True,
+        use_idle_kv_swap=False,
+    )
+    stub_pipe = SimpleNamespace(bagel=SimpleNamespace(config=None, language_model=None), device=torch.device("cpu"))
+    adapter = BagelCPTGAdapter(
+        rank=0,
+        policy=pol,
+        pipeline=stub_pipe,
+        device=torch.device("cpu"),
+        _skip_partition_init=True,
+    )
     sched = _make_controller(ema_layer_ms=40.0, ema_ar_step_ms=51.0)
     adapter.sched = sched  # type: ignore[assignment]
     adapter._calibrated_layer_ms_by_hw = {(1024, 1024): 40.0}
     adapter._calibrated_ar_step_ms = 51.0
-    adapter._is_cuda_device = lambda: False  # type: ignore[method-assign]
-    adapter._is_strict_vmm_quota_mode = lambda: False  # type: ignore[method-assign]
-    adapter._auto_idle_kv_swap_enabled = lambda: False  # type: ignore[method-assign]
 
     sess = adapter._make_dit_preempt_session(
         "ctx_dit",
@@ -623,8 +632,12 @@ def test_bagel_adapter_make_dit_preempt_session_wires_live_dit_slack() -> None:
         poll_preempt_cmds=lambda: [],
         emit_preempt_ack=lambda _: None,
     )
+    assert isinstance(sess.admitter, BagelArTurnAdmitter)
+    assert sess.admitter.has_pending_commands() is False
     with sess:
+        assert sched.active_session is sess
         sched.ar_compute_total_ms = 250.0
         assert callable(sched.rem_dit_slack_fn)
         assert sched.rem_dit_slack_fn() == -12750.0
         assert sess.live_rem_dit_slack_ms() == -12750.0
+    assert sched.active_session is None

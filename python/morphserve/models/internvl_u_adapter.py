@@ -16,6 +16,7 @@ from morphserve.vmm import (
     NumaMemfdMirror,
     TriPoolVMM,
 )
+from morphserve.worker import DitSloBudgetTracker
 
 from .backend_seam import BackendManifest, RuntimeMemoryHooks, TransferViewLease
 from .base import GpuCPTGAdapterMixin, PackedTransferState, compute_vmm_available_kv_bytes, is_oom_exception
@@ -953,33 +954,20 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             return
 
         is_cuda = self._is_cuda_device()
-        dit_slo_guard_on = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False))
-        dit_slo_intact = dit_slo_guard_on and bool(cmd.get("dit_slo_intact", False))
-        dit_slo_slack_ms = max(0.0, float(cmd.get("dit_slo_slack_ms", 0.0))) if dit_slo_intact else 0.0
         need_vmm_handoff = bool(self._quota_constrained and self.pager is not None and self.vlm_pager is not None and self.vmm is not None)
         est_wave_ms = 2400.0 if need_vmm_handoff else 1600.0
-        generous_aged_slack_ms = est_wave_ms + 2400.0
+        dit_budget = DitSloBudgetTracker.from_dit_cmd(
+            cmd,
+            guard_enabled=bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False)),
+            hw_key=(gh, gw),
+            est_wave_ms=est_wave_ms,
+            generous_aged_slack_ms=est_wave_ms + 2400.0,
+        )
+        dit_slo_intact = dit_budget.dit_slo_intact
         step_counter = 0
         last_vmm_yield_t = 0.0
         pace_pending_ev: Any = None
         layer_hook_handles: list[Any] = []
-
-        def _can_preempt() -> bool:
-            return (not dit_slo_intact) or (dit_slo_slack_ms - state["preempt_yield_ms"]) >= est_wave_ms
-
-        def _wave_eligible(wave: list[dict[str, Any]], now_s: float, rem_slack_ms: float) -> bool:
-            if rem_slack_ms < est_wave_ms:
-                return False
-            has_intact = False
-            for c in wave:
-                if "_slo_budget_ms" not in c:
-                    return True
-                recv_s = self.normalized_enqueue_time_s(c, default_s=now_s)
-                if float(c.get("_slo_budget_ms", 0.0)) - max(0.0, (now_s - recv_s) * 1000.0) >= 0.0:
-                    return True
-                if bool(c.get("_slo_intact", False)):
-                    has_intact = True
-            return bool(has_intact and rem_slack_ms >= generous_aged_slack_ms)
 
         def _serve_bounded(polled: list[dict[str, Any]]) -> int:
             if not polled:
@@ -991,10 +979,14 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 return n
             now_s, served_tot = time.perf_counter(), 0
             for wave in self._partition_preempt_waves(polled):
-                rem = dit_slo_slack_ms - state["preempt_yield_ms"]
-                if rem < est_wave_ms:
+                if not dit_budget.can_preempt_wave(preempt_yield_ms=state["preempt_yield_ms"]):
                     break
-                if not _wave_eligible(wave, now_s, rem):
+                if not dit_budget.wave_eligible(
+                    wave,
+                    now_s=now_s,
+                    preempt_yield_ms=state["preempt_yield_ms"],
+                    enqueue_time_fn=self.normalized_enqueue_time_s,
+                ):
                     continue
                 t0 = time.perf_counter()
                 served_tot += self._serve_preempted_wave(wave, emit_preempt_ack)
@@ -1012,7 +1004,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
 
             def _block_hook(_m: Any, _i: Any, _o: Any) -> None:
                 nonlocal pace_pending_ev
-                if not _can_preempt():
+                if not dit_budget.can_preempt_wave(preempt_yield_ms=state["preempt_yield_ms"]):
                     return
                 if is_cuda:
                     ev = torch.cuda.current_stream(self.device).record_event()
@@ -1037,7 +1029,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             if use_layer_chunk and is_cuda and pace_pending_ev is not None:
                 pace_pending_ev.synchronize()
                 pace_pending_ev = None
-            if (steps >= 2 and step_counter >= steps) or not _can_preempt():
+            if (steps >= 2 and step_counter >= steps) or not dit_budget.can_preempt_wave(preempt_yield_ms=state["preempt_yield_ms"]):
                 pace_pending_ev = None
                 return step_out
             if (not use_layer_chunk) and is_cuda:
@@ -1050,7 +1042,12 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
             polled = poll_preempt_cmds()
             if not polled:
                 return step_out
-            if dit_slo_intact and not _wave_eligible(polled, time.perf_counter(), dit_slo_slack_ms - state["preempt_yield_ms"]):
+            if dit_slo_intact and not dit_budget.wave_eligible(
+                polled,
+                now_s=time.perf_counter(),
+                preempt_yield_ms=state["preempt_yield_ms"],
+                enqueue_time_fn=self.normalized_enqueue_time_s,
+            ):
                 return step_out
             pace_pending_ev = None
             t_ar0 = time.perf_counter()

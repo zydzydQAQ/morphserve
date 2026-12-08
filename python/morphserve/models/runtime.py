@@ -9,6 +9,7 @@ import os
 import time
 from typing import Any, Callable
 
+from morphserve.telemetry import _GpuNvmlPoller
 from morphserve.vmm import (
     BudgetPlanSpec,
     CudaGpuDeviceProbe,
@@ -32,7 +33,6 @@ from .base import (
     CPTGModelAdapter,
     PackedTransferState,
     _FallbackHostMirror,
-    _GpuNvmlPoller,
     copy_chunk_to_views,
     copy_views_to_chunk,
     is_oom_exception,

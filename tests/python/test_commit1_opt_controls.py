@@ -12,13 +12,9 @@ from typing import Any
 import pytest
 
 from morphserve.engine.worker_runtime import WorkerRuntime
-from morphserve.models import bagel_adapter as bagel_mod
-from morphserve.models.bagel_adapter import (
-    BagelCPTGAdapter,
-    BagelSessionContext,
-    _collect_kv_context_views,
-    copy_views_to_chunk,
-)
+from morphserve.models.bagel_adapter import BagelCPTGAdapter
+from morphserve.models.bagel_context import BagelSessionContext, _collect_kv_context_views
+from morphserve.models.base import NeedsMainThreadRecomputeError, copy_views_to_chunk
 from morphserve.vmm import kv_cache as kv_cache_mod
 from morphserve.vmm.kv_cache import VmmNaiveCache
 from morphserve.vmm.pager import ExpertPartitionSpec, LayerExpertPager, LayerPackPlan
@@ -462,9 +458,9 @@ def test_adopt3_direct_swapped_kv_split_half_and_dedicated_regions(monkeypatch: 
         assert vmm.pinned_calls[-1] == (7, False)
         assert "s1" not in adapter._direct_swapped_stream_pins
 
-    # Without VMM (`vmm is None`), swapped session must fall back to `_NeedsMainThreadRecomputeError`.
+    # Without VMM (`vmm is None`), swapped session must fall back to `NeedsMainThreadRecomputeError`.
     adapter.vmm = None
-    with pytest.raises(bagel_mod._NeedsMainThreadRecomputeError):
+    with pytest.raises(NeedsMainThreadRecomputeError):
         adapter.prepare_stream_send("s1", include_cfg_dup=False)
 
 

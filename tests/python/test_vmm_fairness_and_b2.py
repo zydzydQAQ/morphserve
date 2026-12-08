@@ -590,43 +590,21 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
     # 3) `BagelCPTGAdapter` real `[2, 16, 128, 128]` decode + native 40 GB Arena-2 lazy mirror materialization
     pipe, rec = _make_stub_bagel_pipeline(torch, res=1024)
     pol1 = EnginePolicyConfig.from_preset("morphserve", num_gpus=1)
-    ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
-    ad.rank = 0
-    ad.cuda_device_index = 0
-    ad.policy = pol1
-    ad.role = "unified"
-    ad._init_gpu_lifecycle_state()
-    ad._nvml_poller = None
+    ad = BagelCPTGAdapter(
+        rank=0,
+        policy=pol1,
+        bench_root=tmp_path,
+        pipeline=pipe,
+        device=torch.device("cpu"),
+        _skip_partition_init=True,
+    )
     ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
-    ad._naive_offload_held_ctx_ids = set()
-    ad._direct_swapped_stream_pins = {}
-    ad._img_cache = {}
-    ad.pipeline = pipe
-    ad.device = torch.device("cpu")
-    ad.naive_offloader = None
-    ad.sched = None
-    ad.pacer = None
-    ad.interceptor = SimpleNamespace(generation_session=lambda **_kw: nullcontext())
+    ad.interceptor = SimpleNamespace(generation_session=lambda **_kw: nullcontext())  # type: ignore[assignment]
     ad._quota_constrained = False
     ad._memory_plan = {"quota_constrained": False, "arena2_40gb_scoped_vae": False}
-    ad._ctx_lock = threading.RLock()
-    ad._active_ctx_pins = {}
-    ad._ctx_last_used_s = {}
-    ad._pending_h2d_weight_ms = {}
-    ad._pending_vae_encode_ms = {}
-    ad._pending_loaded_layers = {}
-    ad._pending_h2d_weight_bytes = {}
-    ad._calibrated_layer_ms_by_hw = {}
     ad._calibrated_ar_step_ms = 55.0
-    ad._transient_expert_reloads = 0
-    ad._transient_expert_reload_layers = 0
-    ad._active_vae_resolution = 512
-    ad._active_vae_batch_size = 1
-    ad._force_scoped_vae_once = False
-    ad._suppress_oom_overflow_trim = False
     ad._default_vae_batch_size = 2
     ad._should_scope_vae_fn = lambda is_decode, **_kw: bool(is_decode)
-    ad._release_drain_cb = None
 
     mirror_materialized = {"n": 0}
     scope_seen_during_decode: list[bool] = []

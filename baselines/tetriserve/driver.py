@@ -589,7 +589,9 @@ async def _run_tetriserve_async(
                         tm.status = res.status
                         res.turns.append(tm)
                         break
-                    tm.dit_ms = round(dit_q_ms + float(dit_res.get("dit_ms", 0.0)), 2)
+                    tm.dit_ms = round(
+                        max(dit_q_ms + float(dit_res.get("dit_ms", 0.0)), (time.perf_counter() - t_q0) * 1000.0), 2
+                    )
                     tm.vae_ms = float(dit_res.get("vae_ms", 0.0))
                     tm.kv_bytes = int(dit_res.get("kv_bytes", tm.kv_bytes))
 

@@ -213,6 +213,9 @@ def test_prism_driver_offline_kvpr_placement() -> None:
     assert rep.policy_name == "prism"
     assert rep.oom_sessions == 0 and rep.error_sessions == 0
     assert rep.completed_sessions == 4 and rep.total_sessions == 4
+    w_stats = rep.meta.get("worker_stats") or []
+    assert w_stats and all(float(w.get("kvcached_slot_va_mib", 0.0)) >= 2048.0 for w in w_stats)
+    assert all(int(w.get("kvcached_num_slots", 0)) >= 64 for w in w_stats)
 
 
 def test_tetriserve_real_dyn_step_scheduler_and_step_yield_offline() -> None:

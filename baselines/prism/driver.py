@@ -440,8 +440,8 @@ def run_prism_baseline(
             "pipeline_factory": pipeline_factory,
             "simulated_vmm": sim,
             "watermark_free_mib": float(cfg.extra.get("watermark_free_mib", 4096.0)),
-            "kvcached_va_gib": float(cfg.extra.get("kvcached_va_gib", 12.0)),
-            "kvcached_slot_va_mib": int(cfg.extra.get("kvcached_slot_va_mib", 512)),
+            "kvcached_va_gib": float(cfg.extra.get("kvcached_va_gib", 128.0)),
+            "kvcached_slot_va_mib": int(cfg.extra.get("kvcached_slot_va_mib", 2048)),
         },
         in_memory=sim,
     )

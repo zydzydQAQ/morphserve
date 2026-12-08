@@ -534,6 +534,8 @@ class KvcachedBalloonPool:
             "kvcached_balloon_outs": self.balloon_out_count,
             "kvcached_balloon_ins": self.balloon_in_count,
             "kvcached_pressure_evictions": self.evictions_pressure,
+            "kvcached_slot_va_mib": round((self.slot_pages * self.page_bytes) / MIB, 2),
+            "kvcached_num_slots": self.num_slots,
             "kvcached_simulated": self.simulated,
         }
 

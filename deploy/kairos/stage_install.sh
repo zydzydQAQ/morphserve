@@ -9,7 +9,7 @@ set -euo pipefail
 mkdir -p "${INSTALL_TMP}"
 for item in python cpp tests eval tools deploy docs pyproject.toml CMakeLists.txt README.md; do
   if [ -e "${SRC_DIR}/${item}" ]; then
-    cp -a "${SRC_DIR}/${item}" "${INSTALL_TMP}/${item}"
+    cp -r --no-preserve=all "${SRC_DIR}/${item}" "${INSTALL_TMP}/${item}"
   fi
 done
 

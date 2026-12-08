@@ -140,7 +140,7 @@ class TriPoolVmm:
         self._allocator_ctrl = controller
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", True):
             return
         self._closed = True
         self._pluggable = None
@@ -894,11 +894,12 @@ class VmmKvCache:
         *,
         max_va_bytes_per_tensor: int = 32 * MIB,
     ) -> None:
-        self.num_layers = int(num_layers)
+        self._closed = False
+        self._num_layers = int(num_layers)
         self.vmm = vmm
         self.max_va_bytes = max(2 * MIB, int(max_va_bytes_per_tensor))
-        self.key_cache: dict[int, Any] = _AutoResidentLayerMap(self, "k", self.num_layers)
-        self.value_cache: dict[int, Any] = _AutoResidentLayerMap(self, "v", self.num_layers)
+        self.key_cache: dict[int, Any] = _AutoResidentLayerMap(self, "k", self._num_layers)
+        self.value_cache: dict[int, Any] = _AutoResidentLayerMap(self, "v", self._num_layers)
         self.key_values_lens: list[int] | None = None
         self.cow_shared_prefix_len = 0
         self._session_id = vmm.kv_session_create() if vmm is not None else 0
@@ -912,7 +913,10 @@ class VmmKvCache:
         self._trailing_shapes: dict[tuple[str, int], tuple[int, ...]] = {}
         self._valid_bytes: dict[tuple[str, int], int] = {}
         self._swapped = False
-        self._closed = False
+
+    @property
+    def num_layers(self) -> int:
+        return self._num_layers
 
     @property
     def session_id(self) -> int:
@@ -1332,7 +1336,7 @@ class VmmKvCache:
         return layers_meta, views, int(total_bytes)
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", True):
             return
         self._closed = True
         self._capacity_views.clear()

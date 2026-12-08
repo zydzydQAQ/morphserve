@@ -1,4 +1,4 @@
-"""Torch-free `WorkerRuntime` command state machine (batched AR + preemption), `WorkerFleet` ABC, and `InProcessWorkerFleet`."""
+"""Torch-free `WorkerRuntime` command state machine (batched AR + preemption) and `WorkerFleet` ABC."""
 
 from __future__ import annotations
 
@@ -20,7 +20,6 @@ from morphserve.models.base import (
     copy_views_to_chunk,
     is_oom_exception,
 )
-from morphserve.router.topology import ClusterTopologyProfile, default_topology_for
 from morphserve.runtime.peer_transport import InMemoryByteBus, InMemoryPeerMesh
 
 _XFER_OPS = frozenset({
@@ -61,6 +60,23 @@ def _record_current_stream_if_cuda_tensor(payload: Any) -> None:
 
 def _payload_nbytes(payload: Any) -> int:
     return int(payload.numel()) if hasattr(payload, "numel") else len(payload)
+
+
+def adapter_kv_free_bytes(adapter: Any) -> int:
+    """Query free/reclaimable KV bytes on `adapter` preferring `reported_kv_free_bytes()`."""
+    fn = getattr(adapter, "reported_kv_free_bytes", None)
+    if not callable(fn):
+        fn = adapter.available_kv_bytes
+    return max(0, int(fn()))
+
+
+def adapter_pt_free_bytes(adapter: Any) -> int | None:
+    """Query optional PyTorch allocator headroom bytes on `adapter` (`None` when unconstrained)."""
+    fn = getattr(adapter, "reported_pt_free_bytes", None)
+    if not callable(fn):
+        return None
+    val = fn()
+    return max(0, int(val)) if val is not None else None
 
 
 class WorkerRuntime:
@@ -215,10 +231,7 @@ class WorkerRuntime:
         return self._has_live_main_work() or (not self.spec_cmd_q.empty())
 
     def _current_kv_free_bytes(self) -> int:
-        fn = getattr(self.adapter, "reported_kv_free_bytes", None)
-        if not callable(fn):
-            fn = self.adapter.available_kv_bytes
-        return max(0, int(fn()))
+        return adapter_kv_free_bytes(self.adapter)
 
     def _telemetry_snapshot(self, *, resident_alpha: float | None = None) -> dict[str, Any]:
         with self._telemetry_lock:
@@ -228,14 +241,12 @@ class WorkerRuntime:
                 "kv_free_bytes": self._current_kv_free_bytes(),
                 "telemetry_seq": self._telemetry_seq,
             }
-            pt_fn = getattr(self.adapter, "reported_pt_free_bytes", None)
-            if callable(pt_fn):
-                try:
-                    pt_free = pt_fn()
-                    if pt_free is not None:
-                        snap["pt_free_bytes"] = max(0, int(pt_free))
-                except Exception:
-                    pass
+            try:
+                pt_free = adapter_pt_free_bytes(self.adapter)
+                if pt_free is not None:
+                    snap["pt_free_bytes"] = pt_free
+            except Exception:
+                pass
             return snap
 
     def enqueue_command(self, msg: dict[str, Any]) -> None:
@@ -1200,49 +1211,11 @@ class WorkerFleet(ABC):
     def shutdown(self) -> None: ...
 
 
-class InProcessWorkerFleet(WorkerFleet):
-    """Thin 1-node in-process `WorkerFleet` built atop `LocalNodeWorkerHost(backend='inproc_mem')`."""
-
-    def __init__(self, policy: Any, adapter_factory: Callable[[int, Any], CPTGModelAdapter] | None = None, topology: ClusterTopologyProfile | None = None) -> None:
-        self.policy = policy
-        self.topology = topology or default_topology_for(int(policy.num_gpus), gpus_per_node=min(8, max(1, int(policy.num_gpus))))
-        self.adapter_factory = adapter_factory
-        self._host: Any = None
-
-    def start(self, on_ack: Callable[[dict[str, Any]], None], on_worker_fault: Callable[[list[int], str], None] | None = None) -> dict[str, Any]:
-        from pathlib import Path
-        from .worker_proc import LocalNodeWorkerHost
-
-        n = int(self.policy.num_gpus)
-        self._host = LocalNodeWorkerHost(
-            node_rank=0, gpus_per_node=n, policy=self.policy, model_dir=Path("."), bench_root=Path("."),
-            backend="inproc_mem", on_ack=on_ack, on_worker_fault=on_worker_fault,
-            topology=self.topology, adapter_factory=self.adapter_factory,
-        )
-        self._host.prepare_until_mesh()
-        ready = self._host.finalize_mesh_and_start()
-        runtimes = getattr(self._host, "_runtimes", None) or {}
-        workers: dict[int, dict[str, Any]] = {}
-        for r, info in (ready.get("workers") or {}).items():
-            rk = int(r)
-            w_info = dict(info) if isinstance(info, dict) else {"rank": rk}
-            if "supports_stream_transfer" not in w_info and rk in runtimes:
-                w_info["supports_stream_transfer"] = runtimes[rk].supports_stream_transfer()
-            workers[rk] = w_info
-        return {
-            "num_gpus": n, "policy": self.policy.policy_name,
-            "host_shmem_delta_gib": float(ready.get("host_shmem_delta_gib", 0.0)),
-            "workers": workers,
-        }
-
-    def send(self, rank: int, payload: dict[str, Any]) -> None:
-        assert self._host is not None, "InProcessWorkerFleet has not been started"
-        self._host.send(rank, payload)
-
-    def shutdown(self) -> None:
-        if self._host is not None:
-            self._host.shutdown()
-            self._host = None
-
-
-__all__ = ["InMemoryByteBus", "InMemoryPeerMesh", "InProcessWorkerFleet", "WorkerFleet", "WorkerRuntime"]
+__all__ = [
+    "InMemoryByteBus",
+    "InMemoryPeerMesh",
+    "WorkerFleet",
+    "WorkerRuntime",
+    "adapter_kv_free_bytes",
+    "adapter_pt_free_bytes",
+]

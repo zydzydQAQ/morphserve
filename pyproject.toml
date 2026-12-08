@@ -8,6 +8,9 @@ version = "0.2.0"
 description = "MorphServe: C++17 Control & VMM Engine with Python Tensor Data Engine for Interleaved Multimodal Serving"
 requires-python = ">=3.10"
 
+[project.scripts]
+crossfade-serve = "morphserve.serve:main"
+
 [tool.setuptools.packages.find]
 where = ["python"]
 

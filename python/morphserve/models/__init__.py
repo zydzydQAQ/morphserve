@@ -56,6 +56,13 @@ from .internvl_u_loader import (
     build_internvlu_vlm_partition,
     load_internvlu_pipeline,
 )
+from .registry import (
+    DEFAULT_MODEL_REGISTRY,
+    ModelBackendRegistry,
+    ModelBuildRequest,
+    build_worker_adapter,
+    resolve_use_unified_runtime,
+)
 from .runtime import UnifiedModelRuntime
 
 __all__ = [
@@ -64,12 +71,15 @@ __all__ = [
     "BagelSessionContext",
     "CPTGModelAdapter",
     "CudaGpuDeviceProbe",
+    "DEFAULT_MODEL_REGISTRY",
     "FakeGpuDeviceProbe",
     "GpuCPTGAdapterMixin",
     "GpuDeviceProbe",
     "InternVLUAdapter",
     "InternVLUCPTGAdapter",
     "ModelBackendAdapter",
+    "ModelBackendRegistry",
+    "ModelBuildRequest",
     "NeedsMainThreadRecomputeError",
     "PackedTransferState",
     "PendingDitDeferral",
@@ -87,6 +97,7 @@ __all__ = [
     "build_bagel_expert_partition",
     "build_internvlu_decoder_partition",
     "build_internvlu_vlm_partition",
+    "build_worker_adapter",
     "collect_bagel_stream_views",
     "compute_internvlu_memory_plan",
     "compute_vmm_available_kv_bytes",
@@ -100,6 +111,7 @@ __all__ = [
     "pack_bagel_multi_context",
     "pack_internvlu_bridge_state",
     "prealloc_bagel_stream_recv",
+    "resolve_use_unified_runtime",
     "unpack_bagel_kv_context",
     "unpack_bagel_multi_context",
     "unpack_internvlu_bridge_state",

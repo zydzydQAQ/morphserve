@@ -1,12 +1,16 @@
-"""Protocol-typed vLLM-Omni unified backend adapter sitting above `CrossfadeServingEngine` (zero vllm imports)."""
+"""Protocol-typed vLLM-Omni unified backend, `CrossfadeAsyncOmni`, `CrossfadeOmni`, and deploy YAML parser (zero vllm imports)."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterable, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+import re
+from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal, Protocol, runtime_checkable
+
+from morphserve.models.registry import resolve_use_unified_runtime
 
 from .config import EnginePolicyConfig
 from .serving_engine import ClusterSnapshot, CrossfadeServingEngine, TurnRequest, TurnResult
@@ -14,6 +18,8 @@ from .worker_runtime import WorkerFleet
 
 _MODALITY_TEXT_TOKENS = frozenset({"text", "ar", "cot", "understand", "vqa"})
 _MODALITY_IMAGE_TOKENS = frozenset({"image", "img", "dit", "diffusion", "generate", "edit"})
+_INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)$")
+_FLOAT_RE = re.compile(r"^[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+|[0-9]+(?:[eE][+-]?[0-9]+)|[0-9]+\.[0-9]*[eE][+-]?[0-9]+)$")
 
 
 @runtime_checkable
@@ -36,6 +42,18 @@ class OmniSamplingParamsLike(Protocol):
 
 
 @dataclass(frozen=True, slots=True)
+class _MergedSamplingParams:
+    """Immutable structural `OmniSamplingParamsLike` folded from 1..N stage sampling param objects."""
+
+    height: int | None = None
+    width: int | None = None
+    num_inference_steps: int | None = None
+    max_tokens: int | None = None
+    seed: int | None = None
+    extra_args: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class UnifiedGenerationOutput:
     """Unified multimodal generation response returned by `VllmOmniUnifiedBackend.generate`."""
 
@@ -46,6 +64,393 @@ class UnifiedGenerationOutput:
     images: tuple[Any, ...]
     image_paths: tuple[str, ...]
     turn: TurnResult
+
+    @property
+    def finished(self) -> bool:
+        return True
+
+    @property
+    def final_output_type(self) -> Literal["image", "text"]:
+        return "image" if (self.images or self.image_paths) else "text"
+
+    @property
+    def outputs(self) -> tuple[Any, ...]:
+        return (SimpleNamespace(text=self.text),) if self.text else ()
+
+
+def _extract_sp_field(item: Any, field_name: str) -> Any:
+    if isinstance(item, Mapping):
+        return item.get(field_name)
+    return getattr(item, field_name, None)
+
+
+def merge_sampling_params_list(sampling_params_list: Any) -> OmniSamplingParamsLike | None:
+    """Fold 1 or `[ar_sp, dit_sp, ...]` sampling-param objects into one structural `OmniSamplingParamsLike`."""
+    if sampling_params_list is None:
+        return None
+    if isinstance(sampling_params_list, (Mapping, str, bytes)) or not isinstance(sampling_params_list, Iterable):
+        items = [sampling_params_list]
+    else:
+        items = list(sampling_params_list)
+
+    filtered = [it for it in items if it is not None]
+    if not filtered:
+        return None
+
+    height: int | None = None
+    width: int | None = None
+    num_inference_steps: int | None = None
+    max_tokens: int | None = None
+    seed: int | None = None
+    merged_extra: dict[str, Any] = {}
+
+    for item in filtered:
+        v_h = _extract_sp_field(item, "height")
+        if v_h is not None:
+            height = int(v_h)
+        v_w = _extract_sp_field(item, "width")
+        if v_w is not None:
+            width = int(v_w)
+        v_steps = _extract_sp_field(item, "num_inference_steps")
+        if v_steps is None:
+            v_steps = _extract_sp_field(item, "dit_steps")
+        if v_steps is not None:
+            num_inference_steps = int(v_steps)
+        v_max = _extract_sp_field(item, "max_tokens")
+        if v_max is None:
+            v_max = _extract_sp_field(item, "max_ar_tokens")
+        if v_max is not None:
+            max_tokens = int(v_max)
+        v_seed = _extract_sp_field(item, "seed")
+        if v_seed is not None:
+            seed = int(v_seed)
+        raw_extra = _extract_sp_field(item, "extra_args")
+        if isinstance(raw_extra, Mapping):
+            merged_extra.update(dict(raw_extra))
+
+    return _MergedSamplingParams(
+        height=height,
+        width=width,
+        num_inference_steps=num_inference_steps,
+        max_tokens=max_tokens,
+        seed=seed,
+        extra_args=MappingProxyType(merged_extra) if merged_extra else None,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pure-stdlib YAML subset parser + vLLM-Omni deploy YAML extractor
+# ---------------------------------------------------------------------------
+
+
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx]
+    return line
+
+
+def _split_yaml_key_val(text: str) -> tuple[str, str] | None:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(text):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            if idx + 1 == len(text) or text[idx + 1].isspace():
+                key = text[:idx].strip()
+                val = text[idx + 1 :].strip()
+                if len(key) >= 2 and ((key[0] == key[-1] == '"') or (key[0] == key[-1] == "'")):
+                    key = key[1:-1]
+                return (key, val) if key else None
+    return None
+
+
+def _split_flow_items(inner: str) -> list[str]:
+    parts: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in inner:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            cur.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            cur.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            cur.append(ch)
+        elif not in_single and not in_double and ch in "[{":
+            depth += 1
+            cur.append(ch)
+        elif not in_single and not in_double and ch in "]}":
+            depth = max(0, depth - 1)
+            cur.append(ch)
+        elif ch == "," and depth == 0 and not in_single and not in_double:
+            tok = "".join(cur).strip()
+            if tok:
+                parts.append(tok)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_yaml_scalar_or_flow(raw: str) -> Any:
+    s = raw.strip()
+    if not s:
+        return None
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        return bytes(s[1:-1], "utf-8").decode("unicode_escape")
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if s.startswith("[") and s.endswith("]"):
+        inner = s[1:-1].strip()
+        return [_parse_yaml_scalar_or_flow(tok) for tok in _split_flow_items(inner)] if inner else []
+    if s.startswith("{") and s.endswith("}"):
+        inner = s[1:-1].strip()
+        out: dict[str, Any] = {}
+        if inner:
+            for tok in _split_flow_items(inner):
+                kv = _split_yaml_key_val(tok)
+                if kv is not None:
+                    out[kv[0]] = _parse_yaml_scalar_or_flow(kv[1])
+        return out
+    low = s.lower()
+    if low in ("null", "~", "none"):
+        return None
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if _INT_RE.match(s):
+        return int(s)
+    if _FLOAT_RE.match(s):
+        return float(s)
+    return s
+
+
+def _parse_yaml_stdlib(text: str) -> Any:
+    """Minimal pure-stdlib YAML subset parser supporting mappings, sequences, flow literals, and comments."""
+    lines: list[tuple[int, str]] = []
+    for raw_line in text.splitlines():
+        cleaned = _strip_yaml_comment(raw_line).rstrip()
+        stripped = cleaned.lstrip(" ")
+        if not stripped or stripped in ("---", "..."):
+            continue
+        indent = len(cleaned) - len(stripped)
+        lines.append((indent, stripped))
+    if not lines:
+        return {}
+
+    def _is_seq_line(content: str) -> bool:
+        return content == "-" or content.startswith("- ")
+
+    def _parse_block(idx: int, base_indent: int) -> tuple[Any, int]:
+        _, content = lines[idx]
+        if _is_seq_line(content):
+            return _parse_seq(idx, base_indent)
+        if _split_yaml_key_val(content) is not None:
+            return _parse_map(idx, base_indent)
+        return _parse_yaml_scalar_or_flow(content), idx + 1
+
+    def _parse_seq(idx: int, base_indent: int) -> tuple[list[Any], int]:
+        out: list[Any] = []
+        while idx < len(lines):
+            indent, content = lines[idx]
+            if indent != base_indent or not _is_seq_line(content):
+                break
+            rest = content[1:].strip()
+            idx += 1
+            if not rest:
+                if idx < len(lines) and lines[idx][0] > base_indent:
+                    item, idx = _parse_block(idx, lines[idx][0])
+                else:
+                    item = None
+            else:
+                kv = _split_yaml_key_val(rest)
+                if kv is not None:
+                    k, v_str = kv
+                    if v_str:
+                        first_val = _parse_yaml_scalar_or_flow(v_str)
+                    elif idx < len(lines) and lines[idx][0] > base_indent:
+                        first_val, idx = _parse_block(idx, lines[idx][0])
+                    else:
+                        first_val = None
+                    item_dict: dict[str, Any] = {k: first_val}
+                    while idx < len(lines) and lines[idx][0] > base_indent:
+                        sub_map, idx = _parse_map(idx, lines[idx][0])
+                        if not sub_map:
+                            break
+                        item_dict.update(sub_map)
+                    item = item_dict
+                else:
+                    item = _parse_yaml_scalar_or_flow(rest)
+            out.append(item)
+        return out, idx
+
+    def _parse_map(idx: int, base_indent: int) -> tuple[dict[str, Any], int]:
+        out: dict[str, Any] = {}
+        while idx < len(lines):
+            indent, content = lines[idx]
+            if indent != base_indent or _is_seq_line(content):
+                break
+            kv = _split_yaml_key_val(content)
+            if kv is None:
+                break
+            k, v_str = kv
+            idx += 1
+            if v_str:
+                val = _parse_yaml_scalar_or_flow(v_str)
+            elif idx < len(lines) and (
+                lines[idx][0] > base_indent
+                or (lines[idx][0] == base_indent and _is_seq_line(lines[idx][1]))
+            ):
+                val, idx = _parse_block(idx, lines[idx][0])
+            else:
+                val = None
+            out[k] = val
+        return out, idx
+
+    parsed, _ = _parse_block(0, lines[0][0])
+    return parsed
+
+
+def _parse_device_ids(raw_devices: Any) -> set[str]:
+    ids: set[str] = set()
+    if raw_devices is None:
+        return ids
+    if isinstance(raw_devices, int):
+        ids.add(str(raw_devices))
+        return ids
+    if isinstance(raw_devices, str):
+        for tok in raw_devices.split(","):
+            t = tok.strip()
+            if not t:
+                continue
+            if t.lower().startswith("cuda:"):
+                t = t.split(":", 1)[1].strip()
+            if "-" in t:
+                lo_s, hi_s = t.split("-", 1)
+                if lo_s.strip().isdigit() and hi_s.strip().isdigit():
+                    lo, hi = int(lo_s.strip()), int(hi_s.strip())
+                    if lo <= hi:
+                        ids.update(str(i) for i in range(lo, hi + 1))
+                        continue
+            ids.add(t)
+        return ids
+    if isinstance(raw_devices, Iterable):
+        for entry in raw_devices:
+            ids.update(_parse_device_ids(entry))
+    return ids
+
+
+def parse_omni_deploy_config(path: Path | str) -> dict[str, Any]:
+    """Parse a vLLM-Omni deploy YAML (`bagel.yaml`, `bagel_single_stage.yaml`, `bagel_think.yaml`)."""
+    cfg_path = Path(path)
+    if not cfg_path.is_file():
+        raise FileNotFoundError(f"Omni deploy config not found: {cfg_path}")
+    raw_text = cfg_path.read_text(encoding="utf-8")
+
+    try:
+        import yaml  # type: ignore
+
+        doc = yaml.safe_load(raw_text)
+    except ImportError:
+        doc = _parse_yaml_stdlib(raw_text)
+
+    if doc is None:
+        doc = {}
+    if not isinstance(doc, Mapping):
+        raise ValueError(f"Expected YAML mapping in {cfg_path}, got {type(doc).__name__}")
+
+    pipeline = str(doc.get("pipeline") or cfg_path.stem).strip()
+    raw_stages = doc.get("stages")
+    if raw_stages is None:
+        raw_stages = doc.get("stage_args")
+    stages: list[dict[str, Any]] = [dict(s) for s in raw_stages if isinstance(s, Mapping)] if isinstance(raw_stages, Sequence) else []
+
+    device_ids: set[str] = set()
+    merged_default_sp: dict[str, Any] = {}
+    if isinstance(doc.get("default_sampling_params"), Mapping):
+        merged_default_sp.update(dict(doc["default_sampling_params"]))
+
+    for stage in stages:
+        device_ids.update(_parse_device_ids(stage.get("devices")))
+        runtime_cfg = stage.get("runtime")
+        if isinstance(runtime_cfg, Mapping):
+            device_ids.update(_parse_device_ids(runtime_cfg.get("devices")))
+        stage_sp = stage.get("default_sampling_params")
+        if isinstance(stage_sp, Mapping):
+            merged_default_sp.update(dict(stage_sp))
+
+    if not device_ids and doc.get("devices") is not None:
+        device_ids.update(_parse_device_ids(doc.get("devices")))
+
+    if device_ids:
+        num_gpus = len(device_ids)
+    elif doc.get("num_gpus") is not None:
+        num_gpus = max(1, int(doc["num_gpus"]))
+    else:
+        num_gpus = 1
+
+    extra_args: dict[str, Any] = {}
+    if isinstance(doc.get("extra_args"), Mapping):
+        extra_args.update(dict(doc["extra_args"]))
+    if isinstance(merged_default_sp.get("extra_args"), Mapping):
+        extra_args.update(dict(merged_default_sp["extra_args"]))
+    if "think" in pipeline.lower() or bool(doc.get("think") or doc.get("enable_think")):
+        extra_args["think"] = True
+
+    if extra_args:
+        merged_default_sp["extra_args"] = dict(extra_args)
+
+    result: dict[str, Any] = {
+        "pipeline": pipeline,
+        "num_gpus": int(num_gpus),
+        "default_sampling_params": merged_default_sp,
+        "extra_args": extra_args,
+        "stages": stages,
+        "config_path": str(cfg_path),
+    }
+    for passthrough_key in ("model", "model_class_name", "policy"):
+        if doc.get(passthrough_key) is not None:
+            result[passthrough_key] = doc[passthrough_key]
+    return result
 
 
 def _infer_model_family(model_str: str, model_class_name: str | None) -> str:
@@ -136,6 +541,7 @@ class VllmOmniUnifiedBackend:
         bench_root: Path = Path("."),
         tmp_root: Path | None = None,
         staging_dir: Path | None = None,
+        use_unified_runtime: bool | None = None,
         **policy_overrides: Any,
     ) -> "VllmOmniUnifiedBackend":
         model_str = str(od_config.model)
@@ -148,13 +554,24 @@ class VllmOmniUnifiedBackend:
             overrides = {"model_family": inferred_family, **policy_overrides}
             eff_policy = EnginePolicyConfig.from_preset(str(policy), num_gpus=num_gpus, **overrides)
 
+        eff_fleet = fleet
+        if eff_fleet is None and use_unified_runtime is not None:
+            from .worker_proc import MpSpawnGpuWorkerFleet
+
+            eff_fleet = MpSpawnGpuWorkerFleet(
+                eff_policy,
+                Path(model_str),
+                Path(bench_root),
+                use_unified_runtime=bool(use_unified_runtime),
+            )
+
         eff_tmp_root = Path(tmp_root) if tmp_root is not None else Path("/tmp/morphserve_engine_tmp")
         engine = CrossfadeServingEngine(
             eff_policy,
             model_dir=Path(model_str),
             bench_root=Path(bench_root),
             tmp_root=eff_tmp_root,
-            fleet=fleet,
+            fleet=eff_fleet,
         )
         return cls(engine, staging_dir=staging_dir)
 
@@ -368,9 +785,263 @@ class VllmOmniUnifiedBackend:
         return await self.engine.health(include_workers=include_workers)
 
 
+class CrossfadeAsyncOmni:
+    """Async drop-in facade over `VllmOmniUnifiedBackend` matching multi-stage `AsyncOmni` call shapes."""
+
+    def __init__(
+        self,
+        model: str | Path,
+        *,
+        deploy_config: Path | str | None = None,
+        policy: EnginePolicyConfig | str = "morphserve",
+        num_gpus: int | None = None,
+        fleet: WorkerFleet | None = None,
+        use_unified_runtime: bool | None = None,
+        model_class_name: str | None = None,
+        bench_root: Path = Path("."),
+        tmp_root: Path | None = None,
+        staging_dir: Path | None = None,
+        backend: VllmOmniUnifiedBackend | None = None,
+        **policy_overrides: Any,
+    ) -> None:
+        self.model = str(model)
+        self.deploy_config: dict[str, Any] = (
+            parse_omni_deploy_config(Path(deploy_config)) if deploy_config is not None else {}
+        )
+        self._default_sampling_params: dict[str, Any] = dict(self.deploy_config.get("default_sampling_params") or {})
+        self._default_extra_args: dict[str, Any] = dict(self.deploy_config.get("extra_args") or {})
+        self.use_unified_runtime: bool = resolve_use_unified_runtime(use_unified_runtime)
+
+        if backend is not None:
+            self.backend = backend
+        else:
+            eff_num_gpus = max(
+                1,
+                int(
+                    num_gpus
+                    if num_gpus is not None
+                    else (
+                        policy.num_gpus
+                        if isinstance(policy, EnginePolicyConfig)
+                        else self.deploy_config.get("num_gpus", 1)
+                    )
+                ),
+            )
+            eff_cls = model_class_name or self.deploy_config.get("model_class_name")
+            od_cfg = SimpleNamespace(model=self.model, num_gpus=eff_num_gpus, model_class_name=eff_cls)
+            self.backend = VllmOmniUnifiedBackend.from_omni_config(
+                od_cfg,
+                policy=policy,
+                fleet=fleet,
+                bench_root=bench_root,
+                tmp_root=tmp_root,
+                staging_dir=staging_dir,
+                use_unified_runtime=use_unified_runtime,
+                **policy_overrides,
+            )
+
+    @property
+    def engine(self) -> CrossfadeServingEngine:
+        return self.backend.engine
+
+    def start(self) -> dict[str, Any]:
+        return self.backend.start()
+
+    def shutdown(self) -> None:
+        self.backend.shutdown()
+
+    close = shutdown
+
+    def __enter__(self) -> "CrossfadeAsyncOmni":
+        self.backend.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.backend.__exit__(exc_type, exc, tb)
+
+    async def __aenter__(self) -> "CrossfadeAsyncOmni":
+        await self.backend.__aenter__()
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.backend.__aexit__(exc_type, exc, tb)
+
+    def _resolve_sampling_params(self, sampling_params_list: Any) -> OmniSamplingParamsLike | None:
+        caller_sp = merge_sampling_params_list(sampling_params_list)
+        if caller_sp is None:
+            if not self._default_sampling_params and not self._default_extra_args:
+                return None
+            base = dict(self._default_sampling_params)
+            if self._default_extra_args:
+                base["extra_args"] = {**self._default_extra_args, **dict(base.get("extra_args") or {})}
+            return merge_sampling_params_list(base)
+
+        if not self._default_extra_args and self._default_sampling_params.get("seed") is None:
+            return caller_sp
+
+        ambient = _MergedSamplingParams(
+            seed=self._default_sampling_params.get("seed"),
+            extra_args=self._default_extra_args or None,
+        )
+        return merge_sampling_params_list([ambient, caller_sp])
+
+    async def generate(
+        self,
+        prompt: str | Mapping[str, Any],
+        request_id: str | None = None,
+        sampling_params_list: Any = None,
+        *,
+        session_id: str | None = None,
+        close_session: bool | None = None,
+    ) -> AsyncIterator[UnifiedGenerationOutput]:
+        merged_sp = self._resolve_sampling_params(sampling_params_list)
+        out = await self.backend.generate(
+            prompt,
+            merged_sp,
+            request_id=request_id,
+            session_id=session_id,
+            close_session=close_session,
+        )
+        yield out
+
+    async def abort(self, session_id: str) -> None:
+        await self.backend.abort(session_id)
+
+    async def close_session(self, session_id: str) -> None:
+        await self.backend.close_session(session_id)
+
+    async def health(self, *, include_workers: bool = False) -> ClusterSnapshot:
+        return await self.backend.health(include_workers=include_workers)
+
+
+class CrossfadeOmni:
+    """Synchronous drop-in facade over `CrossfadeAsyncOmni` returning `list[UnifiedGenerationOutput]`."""
+
+    def __init__(
+        self,
+        model: str | Path,
+        *,
+        deploy_config: Path | str | None = None,
+        policy: EnginePolicyConfig | str = "morphserve",
+        num_gpus: int | None = None,
+        fleet: WorkerFleet | None = None,
+        use_unified_runtime: bool | None = None,
+        model_class_name: str | None = None,
+        bench_root: Path = Path("."),
+        tmp_root: Path | None = None,
+        staging_dir: Path | None = None,
+        backend: VllmOmniUnifiedBackend | None = None,
+        **policy_overrides: Any,
+    ) -> None:
+        self._async_omni = CrossfadeAsyncOmni(
+            model,
+            deploy_config=deploy_config,
+            policy=policy,
+            num_gpus=num_gpus,
+            fleet=fleet,
+            use_unified_runtime=use_unified_runtime,
+            model_class_name=model_class_name,
+            bench_root=bench_root,
+            tmp_root=tmp_root,
+            staging_dir=staging_dir,
+            backend=backend,
+            **policy_overrides,
+        )
+
+    @property
+    def backend(self) -> VllmOmniUnifiedBackend:
+        return self._async_omni.backend
+
+    @property
+    def engine(self) -> CrossfadeServingEngine:
+        return self._async_omni.engine
+
+    @property
+    def deploy_config(self) -> dict[str, Any]:
+        return self._async_omni.deploy_config
+
+    def start(self) -> dict[str, Any]:
+        return self._async_omni.start()
+
+    def shutdown(self) -> None:
+        self._async_omni.shutdown()
+
+    close = shutdown
+
+    def __enter__(self) -> "CrossfadeOmni":
+        self._async_omni.__enter__()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._async_omni.__exit__(exc_type, exc, tb)
+
+    async def health(self, *, include_workers: bool = False) -> ClusterSnapshot:
+        return await self._async_omni.health(include_workers=include_workers)
+
+    def generate(
+        self,
+        prompts: str | Mapping[str, Any] | Sequence[str | Mapping[str, Any]],
+        sampling_params_list: Any = None,
+        *,
+        session_id: str | None = None,
+        close_session: bool | None = None,
+    ) -> list[UnifiedGenerationOutput]:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError("CrossfadeOmni.generate() cannot be called inside an active event loop; use CrossfadeAsyncOmni")
+
+        prompt_list: list[str | Mapping[str, Any]] = (
+            [prompts] if isinstance(prompts, (str, Mapping)) else list(prompts)
+        )
+        if not prompt_list:
+            return []
+
+        async def _one(
+            p: str | Mapping[str, Any],
+            *,
+            sid: str | None,
+            close_flag: bool | None,
+        ) -> UnifiedGenerationOutput:
+            last: UnifiedGenerationOutput | None = None
+            async for out in self._async_omni.generate(
+                p,
+                sampling_params_list=sampling_params_list,
+                session_id=sid,
+                close_session=close_flag,
+            ):
+                last = out
+            assert last is not None
+            return last
+
+        async def _run() -> list[UnifiedGenerationOutput]:
+            results: list[UnifiedGenerationOutput] = []
+            if session_id is not None:
+                n = len(prompt_list)
+                for idx, p in enumerate(prompt_list):
+                    eff_close = close_session if idx == (n - 1) else False
+                    results.append(await _one(p, sid=session_id, close_flag=eff_close))
+            else:
+                results = list(
+                    await asyncio.gather(
+                        *(_one(p, sid=None, close_flag=close_session) for p in prompt_list)
+                    )
+                )
+            await self._async_omni.engine._drain_bg_releases()
+            return results
+
+        return asyncio.run(_run())
+
+
 __all__ = [
+    "CrossfadeAsyncOmni",
+    "CrossfadeOmni",
     "OmniConfigLike",
     "OmniSamplingParamsLike",
     "UnifiedGenerationOutput",
     "VllmOmniUnifiedBackend",
+    "merge_sampling_params_list",
+    "parse_omni_deploy_config",
 ]

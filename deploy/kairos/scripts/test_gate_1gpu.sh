@@ -8,6 +8,7 @@ export KAIROS_BUILD="${KAIROS_BUILD:?set KAIROS_BUILD}"
 export KAIROS_REQUIRE_BUILD=1
 export KAIROS_MAX_USED_GIB="${KAIROS_MAX_USED_GIB:-850}"
 export KAIROS_MAX_PERCENT="${KAIROS_MAX_PERCENT:-85}"
+export KAIROS_BUILD_CMD="${KAIROS_BUILD_CMD:-bash \"\$SRC_DIR/deploy/kairos/stage_install.sh\"}"
 
 source /shared/data/MORPHSERVE/scripts/kairos_common.sh
 

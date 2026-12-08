@@ -7,6 +7,7 @@ from morphserve.runtime.peer_transport import (
     TcpPeerEndpoint,
 )
 
+from .benchmark_driver import BenchmarkSuiteDriver
 from .cluster_engine import ClusterRunReport, MorphServeClusterEngine, SessionOutcome
 from .config import (
     EnginePolicyConfig,
@@ -24,7 +25,14 @@ from .multinode_fleet import (
     TcpMultinodeWorkerFleet,
     run_multinode_worker_daemon,
 )
+from .serving_engine import ClusterSnapshot, CrossfadeServingEngine, TurnRequest, TurnResult
 from .state_transfer import ClusterStateShipper
+from .vllm_omni_backend import (
+    OmniConfigLike,
+    OmniSamplingParamsLike,
+    UnifiedGenerationOutput,
+    VllmOmniUnifiedBackend,
+)
 from .worker_proc import LocalNodeWorkerHost, MpSpawnGpuWorkerFleet
 from .worker_runtime import InProcessWorkerFleet, WorkerFleet, WorkerRuntime
 from .workload import (
@@ -38,9 +46,12 @@ from .workload import (
 )
 
 __all__ = [
+    "BenchmarkSuiteDriver",
     "ClusterRunReport",
+    "ClusterSnapshot",
     "ClusterStateShipper",
     "ClusterWorkStealPool",
+    "CrossfadeServingEngine",
     "EnginePolicyConfig",
     "InMemoryByteBus",
     "InMemoryPeerMesh",
@@ -53,13 +64,19 @@ __all__ = [
     "MorphServeClusterEngine",
     "MpSpawnGpuWorkerFleet",
     "MultinodeCoordinatorHub",
+    "OmniConfigLike",
+    "OmniSamplingParamsLike",
     "RunWindowOptions",
     "STATIC_SPLIT_POLICIES",
     "SessionOutcome",
     "TcpByteMesh",
     "TcpMultinodeWorkerFleet",
     "TcpPeerEndpoint",
+    "TurnRequest",
+    "TurnResult",
+    "UnifiedGenerationOutput",
     "VALID_POLICIES",
+    "VllmOmniUnifiedBackend",
     "WorkerBudgetPlanner",
     "WorkerFleet",
     "WorkerRuntime",

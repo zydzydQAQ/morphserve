@@ -394,6 +394,82 @@ class ClusterRunReport:
         return cls(**{k: v for k, v in data.items() if k in known})
 
 
+@dataclass
+class _SessionExecState:
+    """Mutable per-session CPTG execution residency shared by online turns and offline benchmark runs."""
+
+    session_id: str
+    turn_idx: int = 0
+    resident_gpu: int | None = None
+    ctx_id: str = ""
+    src_ctx_alive: bool = False
+    kv_bytes: int = 0
+    prev_tmp_img: str | None = None
+    owned_tmp_imgs: list[str] = field(default_factory=list)
+    last_generated_res: int = 0
+    has_prior_dit: bool = False
+    session_slo_intact: bool = True
+    sunk_compute_ms: float = 0.0
+    bridge_history: list[list[str]] = field(default_factory=list)
+    known_ctx_ids: set[str] = field(default_factory=set)
+    created_s: float = field(default_factory=time.perf_counter)
+
+    def __post_init__(self) -> None:
+        if not self.ctx_id:
+            self.ctx_id = f"ctx_{self.session_id}"
+        self.known_ctx_ids.add(self.ctx_id)
+
+
+@dataclass
+class _TurnExecOutcome:
+    """Structured single-turn execution result bridging `_execute_single_turn`, `TurnResult`, and `SessionOutcome`."""
+
+    session_id: str
+    turn_idx: int
+    modality_plan: str
+    status: str
+    text: str = ""
+    tokens: int = 0
+    image_path: str | None = None
+    image_pil: Any | None = None
+    ar_ttft_ms: float | None = None
+    ar_tpots_ms: list[float] = field(default_factory=list)
+    ar_batch_width: int = 1
+    dit_ms: float | None = None
+    height: int = 0
+    dit_steps: int = 0
+    kv_bytes: int = 0
+    resident_alpha_mean: float = 1.0
+    path_a_ships: int = 0
+    path_b_morphs: int = 0
+    path_b_weight_morphs: int = 0
+    path_b_local_hot: int = 0
+    cross_node_ships: int = 0
+    cross_node_ship_bytes_list: list[int] = field(default_factory=list)
+    ship_bytes_list: list[int] = field(default_factory=list)
+    ship_ms_list: list[float] = field(default_factory=list)
+    preempted_ar_count: int = 0
+    yield_count: int = 0
+    oom_retries: int = 0
+    transient_expert_reloads: int = 0
+    loaded_layers: int = 0
+    h2d_weight_bytes: int = 0
+    queue_ms: float = 0.0
+    h2d_weight_ms: float = 0.0
+    kv_transfer_ms: float = 0.0
+    vae_ms: float = 0.0
+    preempt_yield_ms: float = 0.0
+    has_image: bool = False
+    num_images: int = 0
+    image_res: int = 0
+    slo_met: bool = True
+    error: str = ""
+    turn_record: dict[str, Any] = field(default_factory=dict)
+    ar_observations: list[dict[str, Any]] = field(default_factory=list)
+    committed_ar_text: str | None = None
+    add_to_session_breakdown: bool = True
+
+
 class MorphServeClusterEngine:
     """Central async coordinator driving `WorkerFleet` + C++17 `MorphControlEngine` + `DualPathMorphRouter`."""
 
@@ -480,6 +556,21 @@ class MorphServeClusterEngine:
         if h == 0:
             raise RuntimeError(f"ms_ctrl_create failed: {last_error(self._lib)}")
         return h
+
+    def _replace_ctrl_handle(self, eff_policy: EnginePolicyConfig) -> int:
+        new_h = self._create_ctrl_handle(eff_policy)
+        old_h = getattr(self, "_ctrl_handle", 0)
+        self._ctrl_handle = new_h
+        if old_h:
+            try:
+                self._lib.ms_ctrl_destroy(ctypes.c_void_p(old_h))
+            except Exception:
+                pass
+        return new_h
+
+    def _mean_resident_alpha(self) -> float:
+        ws = self.router.worker_states_snapshot()
+        return round(sum(float(w.expert_alpha) for w in ws.values()) / float(len(ws)), 4) if ws else 1.0
 
     @contextmanager
     def _scoped_ctrl_handle(self, eff_policy: EnginePolicyConfig) -> Iterator[int]:
@@ -872,10 +963,11 @@ class MorphServeClusterEngine:
         self._active_dit_gen = {g: 0 for g in range(n_gpus)}
         self._active_preemptions = {g: 0 for g in range(n_gpus)}
 
-    def _ensure_async_primitives(self) -> None:
-        n = self.policy.num_gpus
+    def _ensure_async_primitives(self, eff_policy: EnginePolicyConfig | None = None) -> None:
+        pol = eff_policy or self.policy
+        n = pol.num_gpus
         if len(self._gpu_locks) != n:
-            self._gpu_locks = self._build_gpu_locks(self.policy)
+            self._gpu_locks = self._build_gpu_locks(pol)
         if len(self._xfer_locks) != n:
             self._xfer_locks = [asyncio.Lock() for _ in range(n)]
         if len(self._dst_staging_sems) != n:
@@ -929,9 +1021,20 @@ class MorphServeClusterEngine:
         while self._pending_bg_releases:
             await asyncio.gather(*list(self._pending_bg_releases.values()), return_exceptions=True)
 
+    async def _drain_bg_releases_for_ctxs(self, ctx_ids: set[str]) -> None:
+        if not ctx_ids:
+            return
+        while True:
+            matching = [t for (_, cid), t in list(self._pending_bg_releases.items()) if cid in ctx_ids and not t.done()]
+            if not matching:
+                break
+            await asyncio.gather(*matching, return_exceptions=True)
+
     def start(self) -> dict[str, Any]:
         if self._started:
             return {}
+        if not getattr(self, "_ctrl_handle", 0):
+            self._ctrl_handle = self._create_ctrl_handle(self.policy)
         self.tmp_root.mkdir(parents=True, exist_ok=True)
         with self._fut_lock:
             self._faulted_ranks.clear()
@@ -1583,6 +1686,7 @@ class MorphServeClusterEngine:
         est_dit_ms: float = 0.0,
         guard_enabled: bool | None = None,
         live_dit_slack_ms: float | None = None,
+        seed: int | None = None,
     ) -> dict[str, Any]:
         eff_guard = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False)) if guard_enabled is None else bool(guard_enabled)
         if not eff_guard:
@@ -1625,7 +1729,7 @@ class MorphServeClusterEngine:
                 self.router.set_active_dit(dst_gpu, dit_height, eff_est_dit_ms)
             dit_cmd: dict[str, Any] = {
                 "op": "EXEC_DIT", "ctx_id": dit_ctx_id, "prompt": turn.prompt, "height": turn.height, "width": turn.width,
-                "dit_steps": turn.dit_steps, "seed": 52 + turn_idx, "save_tmp_image_path": save_tmp,
+                "dit_steps": turn.dit_steps, "seed": (int(seed) if seed is not None else (52 + turn_idx)), "save_tmp_image_path": save_tmp,
                 "release_after_dit": ephemeral_gen_ctx and (not needs_return_ship),
             }
             eff_vae_bs = max(1, int(getattr(self, "vae_batch_size", 1) or 1))
@@ -1704,6 +1808,1009 @@ class MorphServeClusterEngine:
         )
         return False, attempt, oom_retries, failed_gpu, ""
 
+    async def _release_session_resources(self, state: _SessionExecState, ctrl_handle: int) -> None:
+        """Release live worker KV, notify C++ control engine, and unlink owned scratch images."""
+        if ctrl_handle:
+            try:
+                ctrl_op(ctrl_handle, "observe_session_end", {"session_id": state.session_id}, lib=self._lib)
+            except Exception:
+                pass
+        if state.resident_gpu is not None and state.src_ctx_alive:
+            gpu_to_rel, cid_to_rel = state.resident_gpu, state.ctx_id
+            state.src_ctx_alive = False
+            try:
+                await self._rpc(gpu_to_rel, {"op": "RELEASE_CTX", "ctx_id": cid_to_rel})
+            except Exception:
+                pass
+        for p_img in list(state.owned_tmp_imgs):
+            Path(p_img).unlink(missing_ok=True)
+        state.owned_tmp_imgs.clear()
+        state.prev_tmp_img = None
+
+    @staticmethod
+    def _load_pil_rgb_detached(path: str) -> Any | None:
+        p = Path(path)
+        if not p.is_file():
+            return None
+        try:
+            from PIL import Image
+
+            with Image.open(p) as raw_im:
+                im = raw_im.convert("RGB")
+                im.load()
+                return im
+        except Exception:
+            return None
+
+    async def _execute_single_turn(
+        self,
+        state: _SessionExecState,
+        turn: InterleavedTurn,
+        *,
+        eff_policy: EnginePolicyConfig,
+        ctrl_handle: int,
+        epoch_t0: float,
+        save_image_path: Path | None = None,
+        return_pil: bool = False,
+        seed: int | None = None,
+        on_turn_complete: Callable[[], Any] | None = None,
+    ) -> _TurnExecOutcome:
+        """Execute one CPTG turn against `state`, updating persistent residency in place."""
+        self._ensure_async_primitives(eff_policy)
+        ti = int(state.turn_idx)
+        plan = str(turn.modality_plan)
+        is_tight_mot = eff_policy.cptg_architecture == "tight_mot"
+        is_quota_constrained = self._is_quota_constrained(eff_policy)
+
+        resident_gpu = state.resident_gpu
+        ctx_id = state.ctx_id
+        src_ctx_alive = state.src_ctx_alive
+        kv_bytes = state.kv_bytes
+        prev_tmp_img = state.prev_tmp_img
+        owned_tmp_imgs = state.owned_tmp_imgs
+        last_generated_res = state.last_generated_res
+        session_slo_intact = state.session_slo_intact
+        sess_sunk_compute_ms = state.sunk_compute_ms
+        bridge_history = state.bridge_history
+        state.known_ctx_ids.add(ctx_id)
+
+        turn_use_prev_image = (ti > 0) and (bool(turn.use_prev_image) or (plan == "dit_edit" and state.has_prior_dit))
+        eff_prep_img_paths = [] if (plan == "dit_edit" and ti > 0 and turn_use_prev_image) else list(turn.image_paths)
+        eff_turn_img_paths = list(turn.image_paths) if plan in ("ar_only", "cot_then_dit") else eff_prep_img_paths
+        turn_num_images = len(eff_turn_img_paths) + (1 if turn_use_prev_image else 0)
+        turn_has_image = turn_num_images > 0
+        turn_image_res = 0
+        if turn_has_image:
+            fb = max(int(turn.height), int(turn.width), 512)
+            cands = ([last_generated_res if last_generated_res > 0 else fb] if turn_use_prev_image else []) + [
+                self._probe_image_max_edge(rp, fallback=fb) for rp in eff_turn_img_paths
+            ]
+            turn_image_res = max(cands) if cands else fb
+
+        turn_path_a_ships = turn_path_b_morphs = turn_path_b_weight_morphs = turn_path_b_local_hot = 0
+        turn_cross_node_ships = turn_preempted_ar = turn_yield_count = turn_oom_retries = 0
+        cross_node_ship_bytes_list: list[int] = []
+        ship_bytes_list: list[int] = []
+        ship_ms_list: list[float] = []
+        ar_observations: list[dict[str, Any]] = []
+        local_turn_records: list[dict[str, Any]] = []
+
+        def _sync_state() -> None:
+            state.resident_gpu = resident_gpu
+            state.ctx_id = ctx_id
+            state.src_ctx_alive = src_ctx_alive
+            state.kv_bytes = kv_bytes
+            state.prev_tmp_img = prev_tmp_img
+            state.last_generated_res = last_generated_res
+            state.session_slo_intact = session_slo_intact
+            state.sunk_compute_ms = sess_sunk_compute_ms
+
+        try:
+            attempt = 0
+            while True:
+                if (not is_tight_mot) and eff_policy.routing_mode == "dual_path" and resident_gpu is not None:
+                    if is_quota_constrained and self.router.get_worker_state(resident_gpu).expert_alpha > 0.01:
+                        if src_ctx_alive:
+                            self._schedule_bg_release_ctx(resident_gpu, ctx_id)
+                            src_ctx_alive = False
+                        resident_gpu = self._pick_initial_gpu(eff_policy, plan, session_slo_intact=session_slo_intact)
+                    elif ((not turn_use_prev_image) or (prev_tmp_img is not None)) and (
+                        self._gpu_locks[resident_gpu].locked()
+                        or self._inflight_ar_on_gpu.get(resident_gpu, 0) > 0
+                        or self.router.get_worker_state(resident_gpu).queue_wait_ms > 1.0
+                    ):
+                        cand_gpu = self._pick_initial_gpu(eff_policy, plan, session_slo_intact=session_slo_intact)
+                        if cand_gpu != resident_gpu and ((not turn_use_prev_image) or self.topo.same_node(resident_gpu, cand_gpu)):
+                            if src_ctx_alive:
+                                self._schedule_bg_release_ctx(resident_gpu, ctx_id)
+                                src_ctx_alive = False
+                            resident_gpu = cand_gpu
+                ar_esc_shipped = False
+                ar_esc_kv_xfer_ms = 0.0
+                ar_esc_q_ms = 0.0
+                if (
+                    is_tight_mot
+                    and eff_policy.routing_mode == "dual_path"
+                    and resident_gpu is not None
+                    and src_ctx_alive
+                    and ti > 0
+                    and plan in ("ar_only", "cot_then_dit")
+                    and kv_bytes > 0
+                ):
+                    src_before_ar_esc = resident_gpu
+                    (
+                        resident_gpu,
+                        ctx_id,
+                        ar_esc_shipped,
+                        ar_esc_kv_xfer_ms,
+                        ar_esc_q_ms,
+                        esc_b,
+                    ) = await self._maybe_escape_tight_mot_ar(
+                        eff_policy=eff_policy,
+                        sess_id=state.session_id,
+                        turn_idx=ti,
+                        attempt=attempt,
+                        resident_gpu=resident_gpu,
+                        ctx_id=ctx_id,
+                        kv_bytes=kv_bytes,
+                        turn=turn,
+                        ar_has_img=turn_has_image,
+                        ar_num_img=turn_num_images,
+                        ar_image_res=(turn_image_res or 512),
+                        session_slo_intact=session_slo_intact,
+                        sunk_compute_ms=sess_sunk_compute_ms,
+                        ar_use_prev_img=turn_use_prev_image,
+                    )
+                    if ar_esc_shipped:
+                        state.known_ctx_ids.add(ctx_id)
+                        turn_path_a_ships += 1
+                        kv_bytes = max(kv_bytes, int(esc_b))
+                        if not self.topo.same_node(src_before_ar_esc, resident_gpu):
+                            turn_cross_node_ships += 1
+                            cross_node_ship_bytes_list.append(int(esc_b))
+                        ship_bytes_list.append(int(esc_b))
+                        ship_ms_list.append(float(ar_esc_kv_xfer_ms))
+                if resident_gpu is None:
+                    resident_gpu = self._pick_initial_gpu(eff_policy, plan, session_slo_intact=session_slo_intact)
+                if bool(getattr(eff_policy, "enable_graceful_admission_control", False)):
+                    est_kv_adm_b, est_pt_adm_b = self._estimate_admission_peak_vram_split(
+                        eff_policy, turn, kv_bytes=kv_bytes, has_image=turn_has_image
+                    )
+                    admitted, adm_gpu, avail_adm_b = self._check_graceful_admission_gpu(
+                        eff_policy,
+                        resident_gpu,
+                        est_kv_adm_b,
+                        can_reroute=(ti == 0 and not src_ctx_alive),
+                        est_pt_b=est_pt_adm_b,
+                    )
+                    if not admitted:
+                        is_ar_only = plan == "ar_only"
+                        rec = _build_turn_record(
+                            turn_idx=ti, modality_plan=plan, status="rejected",
+                            height=(0 if is_ar_only else turn.height),
+                            dit_steps=(0 if is_ar_only else turn.dit_steps),
+                            kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            extra={"slo_met": False, "admission_rejected": True},
+                        )
+                        return _TurnExecOutcome(
+                            session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="rejected",
+                            height=(0 if is_ar_only else int(turn.height)), dit_steps=(0 if is_ar_only else int(turn.dit_steps)),
+                            kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                            path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                            cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                            preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            slo_met=False,
+                            error=f"admission_rejected_vram_quota: est_kv={est_kv_adm_b // MIB}MiB est_pt={est_pt_adm_b // MIB}MiB avail={avail_adm_b // MIB}MiB on gpu={adm_gpu}",
+                            turn_record=rec, ar_observations=ar_observations, add_to_session_breakdown=False,
+                        )
+                    resident_gpu = adm_gpu
+                await self._await_bg_release_ctx(resident_gpu, ctx_id)
+                eff_prev_img = (None if (is_tight_mot and src_ctx_alive) else prev_tmp_img) if turn_use_prev_image else None
+                eff_vlm_hist = list(bridge_history) if ((not is_tight_mot) and bridge_history) else None
+
+                if plan == "ar_only":
+                    ar_res, did_preempt = await self._execute_ar_phase(
+                        eff_policy,
+                        resident_gpu,
+                        ctx_id,
+                        turn,
+                        prepare_for_dit=False,
+                        use_prev_image=turn_use_prev_image,
+                        prev_image_path=eff_prev_img,
+                        vlm_history=eff_vlm_hist,
+                        session_slo_intact=session_slo_intact,
+                        completed_turns=ti,
+                        sunk_compute_ms=sess_sunk_compute_ms,
+                    )
+                    if ar_res["status"] == "rejected":
+                        rec = _build_turn_record(
+                            turn_idx=ti, modality_plan=plan, status="rejected", height=0, dit_steps=0,
+                            kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            extra={"slo_met": False, "admission_rejected": True},
+                        )
+                        return _TurnExecOutcome(
+                            session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="rejected",
+                            kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                            path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                            cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                            preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            slo_met=False, error=str(ar_res.get("error", "admission_rejected")),
+                            turn_record=rec, ar_observations=ar_observations, add_to_session_breakdown=False,
+                        )
+                    if ar_res["status"] == "oom":
+                        src_ctx_alive = False
+                        ok_retry, attempt, turn_oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
+                            eff_policy=eff_policy, sess_id=state.session_id, turn_idx=ti, turn=turn, attempt=attempt, oom_retries=turn_oom_retries,
+                            failed_gpu=resident_gpu, cleanup_targets={(resident_gpu, ctx_id)}, kv_bytes=kv_bytes, turn_records=local_turn_records,
+                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                        )
+                        if ok_retry:
+                            ctx_id = next_cid
+                            state.known_ctx_ids.add(ctx_id)
+                            continue
+                        return _TurnExecOutcome(
+                            session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="oom",
+                            kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                            path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                            cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                            preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            slo_met=False, error=str(ar_res.get("error", "oom")),
+                            turn_record=local_turn_records[-1], ar_observations=ar_observations, add_to_session_breakdown=False,
+                        )
+
+                    src_ctx_alive = True
+                    turn_preempted_ar += int(did_preempt)
+                    kv_bytes = int(ar_res.get("kv_bytes", kv_bytes))
+                    turn_ttft, turn_tpots = float(ar_res.get("ttft_ms", 0.0)), [float(x) for x in ar_res.get("tpots_ms", [])]
+                    tq, th2d, tkvx, tvae = (
+                        float(ar_res.get("queue_ms", 0.0)) + ar_esc_q_ms,
+                        float(ar_res.get("h2d_weight_ms", 0.0)),
+                        float(ar_res.get("kv_transfer_ms", 0.0)) + ar_esc_kv_xfer_ms,
+                        float(ar_res.get("vae_ms", 0.0)),
+                    )
+                    if ar_esc_shipped:
+                        turn_ttft = round(turn_ttft + ar_esc_kv_xfer_ms + ar_esc_q_ms, 2)
+                    ar_text_out = str(ar_res.get("text", ""))
+                    raw_tok = ar_res.get("tokens")
+                    turn_tokens = int(raw_tok) if raw_tok is not None else ((len(turn_tpots) + 1) if (turn_tpots or ar_text_out) else 0)
+                    bw = max(1, int(ar_res.get("batched_width", 1)))
+                    ar_observations.append({
+                        "ttft_ms": turn_ttft, "tpots_ms": list(turn_tpots), "has_image": turn_has_image,
+                        "num_images": turn_num_images, "image_res": turn_image_res, "batch_width": bw,
+                    })
+                    if not is_tight_mot:
+                        bridge_history.append([str(turn.prompt), ar_text_out])
+                    ar_turn_slo_ok = bool(
+                        turn_ttft <= eff_policy.ar_ttft_slo_for(has_image=turn_has_image, num_images=turn_num_images, image_res=(turn_image_res or 512))
+                        and _ar_tpot_meets_slo(turn_tpots, float(eff_policy.ar_tpot_slo_ms), str(eff_policy.ar_tpot_slo_mode))
+                    )
+                    if session_slo_intact and not ar_turn_slo_ok:
+                        session_slo_intact = False
+                    rec = _build_turn_record(
+                        turn_idx=ti, modality_plan=plan, status="ok", ar_ttft_ms=turn_ttft, ar_tpots_ms=turn_tpots,
+                        kv_bytes=kv_bytes, shipped=ar_esc_shipped, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                        queue_ms=tq, h2d_weight_ms=th2d, kv_transfer_ms=tkvx, vae_ms=tvae,
+                        extra={"use_prev_image": bool(turn_use_prev_image), "slo_met": ar_turn_slo_ok},
+                    )
+                    ar_comp_ms = max(0.0, turn_ttft - tq) + sum(turn_tpots)
+                    sess_sunk_compute_ms += ar_comp_ms
+                    self._record_soft_role_demand("ar", ar_comp_ms)
+                    state.turn_idx = ti + 1
+                    _sync_state()
+                    if on_turn_complete is not None:
+                        on_turn_complete()
+                    return _TurnExecOutcome(
+                        session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="ok",
+                        text=ar_text_out, tokens=turn_tokens,
+                        ar_ttft_ms=turn_ttft, ar_tpots_ms=turn_tpots, ar_batch_width=bw,
+                        kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                        path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                        cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                        preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                        queue_ms=tq, h2d_weight_ms=th2d, kv_transfer_ms=tkvx, vae_ms=tvae,
+                        has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                        slo_met=ar_turn_slo_ok, turn_record=rec, ar_observations=ar_observations,
+                        committed_ar_text=ar_text_out, add_to_session_breakdown=True,
+                    )
+
+                t_dit0 = time.perf_counter()
+                cot_text_pending: str | None = None
+                cot_tokens = 0
+                cot_batch_width = 1
+                cot_ar_slo_ok = True
+                turn_ar_ttft: float | None = None
+                turn_ar_tpots: list[float] = []
+                turn_shipped = ar_esc_shipped
+                turn_morphed = turn_local_hot = turn_is_dual_local = False
+                turn_loaded_layers = turn_h2d_bytes = 0
+                turn_q_ms = ar_esc_q_ms
+                turn_h2d_ms = turn_vae_ms = turn_yield_ms = 0.0
+                turn_kv_xfer_ms = ar_esc_kv_xfer_ms
+                holding_src_lock, held_src_gpu = False, resident_gpu
+
+                if plan == "cot_then_dit":
+                    cot_res, did_preempt = await self._execute_ar_phase(
+                        eff_policy,
+                        resident_gpu,
+                        ctx_id,
+                        turn,
+                        prepare_for_dit=True,
+                        use_prev_image=turn_use_prev_image,
+                        prev_image_path=eff_prev_img,
+                        vlm_history=eff_vlm_hist,
+                        session_slo_intact=session_slo_intact,
+                        completed_turns=ti,
+                        sunk_compute_ms=sess_sunk_compute_ms,
+                    )
+                    if cot_res["status"] == "rejected":
+                        rec = _build_turn_record(
+                            turn_idx=ti, modality_plan=plan, status="rejected", height=turn.height, dit_steps=turn.dit_steps,
+                            kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            extra={"slo_met": False, "admission_rejected": True},
+                        )
+                        return _TurnExecOutcome(
+                            session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="rejected",
+                            height=int(turn.height), dit_steps=int(turn.dit_steps),
+                            kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                            path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                            cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                            preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            slo_met=False, error=str(cot_res.get("error", "admission_rejected")),
+                            turn_record=rec, ar_observations=ar_observations, add_to_session_breakdown=False,
+                        )
+                    if cot_res["status"] == "oom":
+                        src_ctx_alive = False
+                        ok_retry, attempt, turn_oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
+                            eff_policy=eff_policy, sess_id=state.session_id, turn_idx=ti, turn=turn, attempt=attempt, oom_retries=turn_oom_retries,
+                            failed_gpu=resident_gpu, cleanup_targets={(resident_gpu, ctx_id)}, kv_bytes=kv_bytes, turn_records=local_turn_records,
+                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                        )
+                        if ok_retry:
+                            ctx_id = next_cid
+                            state.known_ctx_ids.add(ctx_id)
+                            continue
+                        return _TurnExecOutcome(
+                            session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="oom",
+                            height=int(turn.height), dit_steps=int(turn.dit_steps),
+                            kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                            path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                            cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                            preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            slo_met=False, error=str(cot_res.get("error", "oom")),
+                            turn_record=local_turn_records[-1], ar_observations=ar_observations, add_to_session_breakdown=False,
+                        )
+                    src_ctx_alive = True
+                    turn_preempted_ar += int(did_preempt)
+                    kv_bytes = int(cot_res.get("kv_bytes", kv_bytes))
+                    turn_ar_ttft, turn_ar_tpots = float(cot_res.get("ttft_ms", 0.0)), [float(x) for x in cot_res.get("tpots_ms", [])]
+                    if ar_esc_shipped:
+                        turn_ar_ttft = round(turn_ar_ttft + ar_esc_kv_xfer_ms + ar_esc_q_ms, 2)
+                    turn_q_ms += float(cot_res.get("queue_ms", 0.0))
+                    turn_h2d_ms += float(cot_res.get("h2d_weight_ms", 0.0))
+                    turn_kv_xfer_ms += float(cot_res.get("kv_transfer_ms", 0.0))
+                    turn_vae_ms += float(cot_res.get("vae_ms", 0.0))
+                    cot_batch_width = max(1, int(cot_res.get("batched_width", 1)))
+                    cot_text_pending = str(cot_res.get("text", ""))
+                    raw_cot_tok = cot_res.get("tokens")
+                    cot_tokens = int(raw_cot_tok) if raw_cot_tok is not None else ((len(turn_ar_tpots) + 1) if (turn_ar_tpots or cot_text_pending) else 0)
+                    ar_observations.append({
+                        "ttft_ms": turn_ar_ttft, "tpots_ms": list(turn_ar_tpots), "has_image": turn_has_image,
+                        "num_images": turn_num_images, "image_res": turn_image_res, "batch_width": cot_batch_width,
+                    })
+                    cot_ar_slo_ok = bool(
+                        turn_ar_ttft <= eff_policy.ar_ttft_slo_for(has_image=turn_has_image, num_images=turn_num_images, image_res=(turn_image_res or 512))
+                        and _ar_tpot_meets_slo(turn_ar_tpots, float(eff_policy.ar_tpot_slo_ms), str(eff_policy.ar_tpot_slo_mode))
+                    )
+                    if session_slo_intact and not cot_ar_slo_ok:
+                        session_slo_intact = False
+                    t_dit0 = time.perf_counter()
+                else:
+                    est_prep_ms = default_operator_profile().prep_overhead_ms
+                    self.router.reserve_ar_queue(resident_gpu, est_prep_ms)
+                    try:
+                        t_pq0 = time.perf_counter()
+                        await self._acquire_exclusive_gpu(
+                            resident_gpu,
+                            est_mem_bytes=(512 if turn.height >= 1024 else 256) * MIB if is_tight_mot else 0,
+                            est_exec_ms=est_prep_ms, slo_deadline_ms=t_dit0 * 1000.0 + eff_policy.dit_turn_slo_for(turn.height, turn.dit_steps),
+                            op_priority=0 if ((not is_tight_mot) and is_quota_constrained and self.router.get_worker_state(resident_gpu).expert_alpha <= 0.01) else 1,
+                            session_slo_intact=session_slo_intact,
+                            completed_turns=ti,
+                            sunk_compute_ms=sess_sunk_compute_ms,
+                            op_kind=("ar" if not is_tight_mot else "dit"),
+                        )
+                        holding_src_lock, held_src_gpu = True, resident_gpu
+                        turn_q_ms += max(0.0, (time.perf_counter() - t_pq0) * 1000.0)
+                        try:
+                            prep_cmd: dict[str, Any] = {
+                                "op": "PREP_DIT", "ctx_id": ctx_id, "prompt": turn.prompt, "height": turn.height, "width": turn.width,
+                                "image_paths": eff_prep_img_paths, "use_prev_image": turn_use_prev_image, "prev_image_path": eff_prev_img,
+                                "prepare_for_dit": True, **({"vlm_history": eff_vlm_hist} if eff_vlm_hist else {}),
+                            }
+                            prep_res = await self._rpc(resident_gpu, prep_cmd)
+                        except BaseException:
+                            holding_src_lock = False
+                            self._gpu_locks[held_src_gpu].release()
+                            raise
+                    finally:
+                        self.router.release_ar_queue(resident_gpu, est_prep_ms)
+                    if prep_res["status"] == "rejected":
+                        if holding_src_lock:
+                            holding_src_lock = False
+                            self._gpu_locks[held_src_gpu].release()
+                        rec = _build_turn_record(
+                            turn_idx=ti, modality_plan=plan, status="rejected", height=turn.height, dit_steps=turn.dit_steps,
+                            kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            queue_ms=turn_q_ms, extra={"slo_met": False, "admission_rejected": True},
+                        )
+                        return _TurnExecOutcome(
+                            session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="rejected",
+                            height=int(turn.height), dit_steps=int(turn.dit_steps),
+                            kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                            path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                            cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                            preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                            queue_ms=turn_q_ms, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            slo_met=False, error=str(prep_res.get("error", "admission_rejected")),
+                            turn_record=rec, ar_observations=ar_observations, add_to_session_breakdown=False,
+                        )
+                    if prep_res["status"] == "oom":
+                        if holding_src_lock:
+                            holding_src_lock = False
+                            self._gpu_locks[held_src_gpu].release()
+                        src_ctx_alive = False
+                        ok_retry, attempt, turn_oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
+                            eff_policy=eff_policy, sess_id=state.session_id, turn_idx=ti, turn=turn, attempt=attempt, oom_retries=turn_oom_retries,
+                            failed_gpu=resident_gpu, cleanup_targets={(resident_gpu, ctx_id)}, kv_bytes=kv_bytes, turn_records=local_turn_records,
+                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res, queue_ms=turn_q_ms,
+                        )
+                        if ok_retry:
+                            ctx_id = next_cid
+                            state.known_ctx_ids.add(ctx_id)
+                            continue
+                        return _TurnExecOutcome(
+                            session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="oom",
+                            height=int(turn.height), dit_steps=int(turn.dit_steps),
+                            kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                            path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                            cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                            preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                            queue_ms=turn_q_ms, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                            slo_met=False, error=str(prep_res.get("error", "oom")),
+                            turn_record=local_turn_records[-1], ar_observations=ar_observations, add_to_session_breakdown=False,
+                        )
+                    src_ctx_alive = True
+                    kv_bytes = int(prep_res.get("kv_bytes", kv_bytes))
+                    turn_h2d_ms += float(prep_res.get("h2d_weight_ms", 0.0))
+                    turn_vae_ms += float(prep_res.get("vae_ms", 0.0))
+
+                dit_dl_ms = t_dit0 * 1000.0 + eff_policy.dit_turn_slo_for(turn.height, turn.dit_steps)
+                if is_tight_mot:
+                    est_dit_mem_b = int(kv_bytes) + ((4096 if turn.height >= 1024 else 1024) * MIB)
+                elif eff_policy.routing_mode == "dual_path":
+                    ivlu_act_mib = (1024 if turn.height >= 1024 else 256) if is_quota_constrained else (2048 if turn.height >= 1024 else 512)
+                    est_dit_mem_b = int(kv_bytes) + ivlu_act_mib * MIB
+                else:
+                    est_dit_mem_b = int(kv_bytes)
+                try:
+                    now_abs_ms = time.perf_counter() * 1000.0
+                    will_yield = eff_policy.gpu_queue_mode in ("memory_slack", "session_utility") and self._gpu_locks[resident_gpu].has_waiters() and (
+                        turn.height >= 1024 or (dit_dl_ms - now_abs_ms) < 0.0 or (not session_slo_intact) or est_dit_mem_b > self._free_mem_bytes_for_gpu(resident_gpu)
+                    )
+                    is_copaged_vlm_hot = bool((not is_tight_mot) and is_quota_constrained and self.router.get_worker_state(resident_gpu).expert_alpha <= 0.01)
+                    eff_src_lock = bool(holding_src_lock and held_src_gpu == resident_gpu and (not will_yield) and (not is_copaged_vlm_hot))
+                    feas_map = self._feasible_wait_map(eff_policy, session_slo_intact=session_slo_intact)
+                    if eff_src_lock and feas_map and not self._gpu_locks[resident_gpu].has_waiters():
+                        feas_map = {**feas_map, resident_gpu: 0.0}
+                    trans = self._plan_turn_transition(
+                        ctrl_handle, session_id=state.session_id, base_ctx_id=ctx_id, turn_idx=ti, attempt=attempt,
+                        src_gpu=resident_gpu, state_bytes=kv_bytes, modality_plan=plan, height=turn.height, dit_steps=turn.dit_steps,
+                        now_ms=(time.perf_counter() - epoch_t0) * 1000.0, src_lock_held=eff_src_lock, feasible_queue_wait_ms=feas_map,
+                    )
+                except BaseException:
+                    if holding_src_lock:
+                        holding_src_lock = False
+                        self._gpu_locks[held_src_gpu].release()
+                    raise
+
+                ship_mode, dst_gpu, est_dit_ms = str(trans["ship_mode"]), int(trans["dst_gpu"]), float(trans["est_dit_ms"])
+                reserved_kv_b, ephemeral_gen_ctx, needs_return_ship = int(trans["reserved_kv_bytes"]), bool(trans["ephemeral_gen_ctx"]), bool(trans["needs_return_ship"])
+                release_src_on_fwd, include_cfg_dup, dit_ctx_id = bool(trans["release_src_on_fwd"]), bool(trans["include_cfg_dup_on_wire"]), str(trans["dit_ctx_id"])
+                state.known_ctx_ids.add(dit_ctx_id)
+                src_gpu_before_ship, kv_res_released = resident_gpu, reserved_kv_b == 0
+                save_tmp: str | None = None
+                is_caller_saved = False
+                if save_image_path is not None:
+                    save_image_path.parent.mkdir(parents=True, exist_ok=True)
+                    save_tmp = str(save_image_path)
+                    is_caller_saved = True
+                elif return_pil or ((not is_tight_mot) and eff_policy.routing_mode in ("twostage_shm", "static_nccl_fission", "dual_path")):
+                    self.tmp_root.mkdir(parents=True, exist_ok=True)
+                    save_tmp = str(self.tmp_root / f"{state.session_id}_t{ti}.png")
+                    owned_tmp_imgs.append(save_tmp)
+
+                dit_res: dict[str, Any] = {"status": "error", "error": "not_run"}
+                reserved_dit_gpu, fallback_in_place = dst_gpu, False
+                try:
+                    if ship_mode in ("nccl_dual", "nccl_static"):
+                        pass_src_lock = holding_src_lock and (held_src_gpu == resident_gpu)
+                        if pass_src_lock:
+                            holding_src_lock = False
+                        pre_held_dst_lock = False
+                        if (
+                            ship_mode == "nccl_dual"
+                            and (not is_tight_mot)
+                            and self._work_stealing_enabled(eff_policy)
+                            and self._gpu_locks[dst_gpu].locked()
+                        ):
+                            if pass_src_lock:
+                                pass_src_lock = False
+                                self._gpu_locks[resident_gpu].release()
+                            t_lb0 = time.perf_counter()
+                            granted_gpu = await self._acquire_exclusive_gpu_stealable(
+                                dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms,
+                                slo_deadline_ms=dit_dl_ms, op_priority=1, session_slo_intact=session_slo_intact,
+                                completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
+                                state_bytes=kv_bytes, src_gpu=resident_gpu, stealable=True, op_kind="dit",
+                            )
+                            turn_q_ms += max(0.0, (time.perf_counter() - t_lb0) * 1000.0)
+                            pre_held_dst_lock = True
+                            if granted_gpu != dst_gpu:
+                                move_kv = reserved_kv_b if (not kv_res_released and reserved_kv_b > 0) else 0
+                                release_kv_on_new = bool(move_kv > 0 and granted_gpu == resident_gpu)
+                                self.router.reassign_dit_reservation(
+                                    reserved_dit_gpu,
+                                    granted_gpu,
+                                    est_dit_ms,
+                                    kv_bytes_to_move=move_kv,
+                                    release_kv_on_new=release_kv_on_new,
+                                )
+                                if release_kv_on_new:
+                                    kv_res_released = True
+                                dst_gpu = reserved_dit_gpu = granted_gpu
+                        if pre_held_dst_lock and dst_gpu == resident_gpu:
+                            turn_is_dual_local = True
+                            try:
+                                guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
+                                raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                sl, in_now, crit = _compute_dit_slo_flags(
+                                    dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                    guard_enabled=guard_on,
+                                )
+                                dit_res = await self._exec_dit_on_locked_gpu(
+                                    dst_gpu, ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
+                                    needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
+                                    dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
+                                    live_dit_slack_ms=raw_live_sl, seed=seed,
+                                )
+                            finally:
+                                self._gpu_locks[dst_gpu].release()
+                        else:
+                            async with self._nccl_transfer_guard(
+                                resident_gpu, dst_gpu, ctx_id, dit_ctx_id, include_cfg_dup=include_cfg_dup,
+                                release_src_ctx=release_src_on_fwd, defer_src_release=(ship_mode == "nccl_dual"),
+                                src_lock_held=pass_src_lock, dst_lock_held=pre_held_dst_lock, est_state_bytes=kv_bytes,
+                                dst_est_mem_bytes=est_dit_mem_b, dst_est_exec_ms=est_dit_ms, dst_slo_deadline_ms=dit_dl_ms,
+                                dst_op_priority=1, dst_session_slo_intact=session_slo_intact,
+                                dst_completed_turns=ti, dst_sunk_compute_ms=sess_sunk_compute_ms,
+                            ) as ship:
+                                if release_src_on_fwd and ship.get("src_ctx_released", ship.get("packed_ok")):
+                                    src_ctx_alive = False
+                                self.router.release_kv_reservation(dst_gpu, reserved_kv_b, latest_kv_free_bytes=ship.get("kv_free_bytes"), telemetry_seq=ship.get("telemetry_seq"))
+                                kv_res_released = True
+                                if ship.get("status") != "ok":
+                                    if ship_mode == "nccl_dual" and ship.get("src_ctx_preserved") and attempt < eff_policy.max_oom_retries and ti == 0:
+                                        attempt += 1
+                                        turn_oom_retries += 1
+                                        fallback_in_place = True
+                                    else:
+                                        dit_res = {"status": "oom", "error": ship.get("error", f"{ship_mode}_oom")}
+                                else:
+                                    if ship_mode == "nccl_dual":
+                                        resident_gpu, src_ctx_alive = dst_gpu, True
+                                    turn_path_a_ships += 1
+                                    turn_shipped = True
+                                    fwd_b = int(ship.get("bytes", kv_bytes))
+                                    if not self.topo.same_node(src_gpu_before_ship, dst_gpu):
+                                        turn_cross_node_ships += 1
+                                        cross_node_ship_bytes_list.append(fwd_b)
+                                    ship_bytes_list.append(fwd_b)
+                                    ship_ms_list.append(float(ship.get("ship_ms", 0.0)))
+                                    turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", ship.get("ship_ms", 0.0)))
+                                    turn_q_ms += float(ship.get("queue_ms", 0.0))
+                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
+                                    raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                    sl, in_now, crit = _compute_dit_slo_flags(
+                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                        guard_enabled=guard_on,
+                                    )
+                                    dit_res = await self._exec_dit_on_locked_gpu(
+                                        dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
+                                        needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
+                                        dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
+                                        live_dit_slack_ms=raw_live_sl, seed=seed,
+                                    )
+                        if fallback_in_place:
+                            self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
+                            dst_gpu = reserved_dit_gpu = resident_gpu
+                            dit_ctx_id, ephemeral_gen_ctx, needs_return_ship, turn_is_dual_local = ctx_id, False, False, True
+                            t_dq_fb = time.perf_counter()
+                            await self._acquire_exclusive_gpu(
+                                dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms, slo_deadline_ms=dit_dl_ms,
+                                op_priority=1, session_slo_intact=session_slo_intact, completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
+                            )
+                            turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
+                            try:
+                                guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
+                                raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                sl, in_now, crit = _compute_dit_slo_flags(
+                                    dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                    guard_enabled=guard_on,
+                                )
+                                dit_res = await self._exec_dit_on_locked_gpu(
+                                    dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
+                                    needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
+                                    dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
+                                    live_dit_slack_ms=raw_live_sl, seed=seed,
+                                )
+                            finally:
+                                self._gpu_locks[dst_gpu].release()
+                    else:
+                        if ship_mode == "shm_static":
+                            pass_src_lock = holding_src_lock and (held_src_gpu == resident_gpu)
+                            if pass_src_lock:
+                                holding_src_lock = False
+                            ship = await self._ship_shm(resident_gpu, dst_gpu, ctx_id, dit_ctx_id, include_cfg_dup=include_cfg_dup, release_src_ctx=release_src_on_fwd, src_lock_held=pass_src_lock, dst_est_mem_bytes=est_dit_mem_b, dst_est_exec_ms=est_dit_ms, dst_slo_deadline_ms=dit_dl_ms, dst_op_priority=1)
+                            if release_src_on_fwd and ship.get("sent_ok"):
+                                src_ctx_alive = False
+                            self.router.release_kv_reservation(dst_gpu, reserved_kv_b, latest_kv_free_bytes=ship.get("kv_free_bytes"), telemetry_seq=ship.get("telemetry_seq"))
+                            kv_res_released = True
+                            if ship.get("status") != "ok":
+                                dit_res = {"status": "oom", "error": ship.get("error", "shm_ship_oom")}
+                            else:
+                                turn_path_a_ships += 1
+                                turn_shipped = True
+                                fwd_b = int(ship.get("bytes", kv_bytes))
+                                if not self.topo.same_node(src_gpu_before_ship, dst_gpu):
+                                    turn_cross_node_ships += 1
+                                    cross_node_ship_bytes_list.append(fwd_b)
+                                ship_bytes_list.append(fwd_b)
+                                turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", 0.0))
+                                turn_q_ms += float(ship.get("queue_ms", 0.0))
+                        elif eff_policy.routing_mode == "dual_path":
+                            turn_is_dual_local = True
+
+                        if dit_res.get("status") != "oom":
+                            reuse_held = holding_src_lock and (held_src_gpu == dst_gpu)
+                            if reuse_held and eff_policy.gpu_queue_mode in ("memory_slack", "session_utility") and self._gpu_locks[dst_gpu].has_waiters() and (
+                                turn.height >= 1024 or (dit_dl_ms - time.perf_counter() * 1000.0 - est_dit_ms) < 0.0 or (not session_slo_intact) or est_dit_mem_b > self._free_mem_bytes_for_gpu(dst_gpu)
+                            ):
+                                holding_src_lock = reuse_held = False
+                                self._gpu_locks[held_src_gpu].release()
+                            if holding_src_lock and not reuse_held:
+                                holding_src_lock = False
+                                self._gpu_locks[held_src_gpu].release()
+                            granted_dit_gpu = dst_gpu
+                            if reuse_held:
+                                holding_src_lock = False
+                                self._gpu_locks[dst_gpu].update_holder_exec_ms(est_dit_ms)
+                            else:
+                                src_stream_ok = bool(
+                                    getattr(self, "_force_chunked_stream_for_test", False)
+                                    or getattr(self, "_rank_supports_stream_transfer", {}).get(resident_gpu, False)
+                                )
+                                allow_local_steal = bool(
+                                    eff_policy.routing_mode == "dual_path"
+                                    and self._work_stealing_enabled(eff_policy)
+                                    and ship_mode != "shm_static"
+                                    and src_ctx_alive
+                                    and eff_policy.cptg_architecture == "tight_mot"
+                                    and int(kv_bytes) > int(self._nccl_stream_threshold_bytes)
+                                    and src_stream_ok
+                                )
+                                t_dq_dit = time.perf_counter()
+                                granted_dit_gpu = await self._acquire_exclusive_gpu_stealable(
+                                    dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms,
+                                    slo_deadline_ms=dit_dl_ms, op_priority=1, session_slo_intact=session_slo_intact,
+                                    completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
+                                    state_bytes=kv_bytes, src_gpu=resident_gpu, stealable=allow_local_steal, op_kind="dit",
+                                )
+                                turn_q_ms += max(0.0, (time.perf_counter() - t_dq_dit) * 1000.0)
+                            if granted_dit_gpu != dst_gpu:
+                                self.router.reassign_dit_reservation(reserved_dit_gpu, granted_dit_gpu, est_dit_ms)
+                                if kv_bytes > 0:
+                                    self.router.reserve_kv_bytes(granted_dit_gpu, kv_bytes)
+                                    reserved_kv_b = int(kv_bytes)
+                                    kv_res_released = False
+                                dst_gpu = reserved_dit_gpu = granted_dit_gpu
+                                turn_is_dual_local = False
+                                stolen_ctx_id = f"{ctx_id}_stl_t{ti}_a{attempt}_g{granted_dit_gpu}"
+                                state.known_ctx_ids.add(stolen_ctx_id)
+                                dit_ctx_id = stolen_ctx_id
+                                steal_fallback_in_place = False
+                                async with self._nccl_transfer_guard(
+                                    resident_gpu, granted_dit_gpu, ctx_id, stolen_ctx_id, include_cfg_dup=False,
+                                    release_src_ctx=True, defer_src_release=True, src_lock_held=False, dst_lock_held=True,
+                                    est_state_bytes=kv_bytes, dst_est_mem_bytes=est_dit_mem_b, dst_est_exec_ms=est_dit_ms,
+                                    dst_slo_deadline_ms=dit_dl_ms, dst_op_priority=1, dst_session_slo_intact=session_slo_intact,
+                                    dst_completed_turns=ti, dst_sunk_compute_ms=sess_sunk_compute_ms,
+                                ) as steal_ship:
+                                    if not kv_res_released:
+                                        self.router.release_kv_reservation(
+                                            granted_dit_gpu,
+                                            reserved_kv_b,
+                                            latest_kv_free_bytes=steal_ship.get("kv_free_bytes"),
+                                            telemetry_seq=steal_ship.get("telemetry_seq"),
+                                        )
+                                        kv_res_released = True
+                                    if steal_ship.get("src_ctx_released", steal_ship.get("packed_ok")):
+                                        src_ctx_alive = False
+                                    if steal_ship.get("status") != "ok":
+                                        if (
+                                            steal_ship.get("status") == "oom"
+                                            and bool(steal_ship.get("src_ctx_preserved", False))
+                                            and src_ctx_alive
+                                        ):
+                                            turn_oom_retries += 1
+                                            steal_fallback_in_place = True
+                                        else:
+                                            dit_res = {"status": "oom", "error": steal_ship.get("error", "steal_ship_oom")}
+                                    else:
+                                        if is_tight_mot:
+                                            ctx_id, resident_gpu, src_ctx_alive = stolen_ctx_id, granted_dit_gpu, True
+                                        turn_path_a_ships += 1
+                                        turn_shipped = True
+                                        fwd_b = int(steal_ship.get("bytes", kv_bytes))
+                                        if not self.topo.same_node(src_gpu_before_ship, granted_dit_gpu):
+                                            turn_cross_node_ships += 1
+                                            cross_node_ship_bytes_list.append(fwd_b)
+                                        ship_bytes_list.append(fwd_b)
+                                        ship_ms_list.append(float(steal_ship.get("ship_ms", 0.0)))
+                                        turn_kv_xfer_ms += float(steal_ship.get("kv_transfer_ms", steal_ship.get("ship_ms", 0.0)))
+                                        turn_q_ms += float(steal_ship.get("queue_ms", 0.0))
+                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
+                                        raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                        sl, in_now, crit = _compute_dit_slo_flags(
+                                            dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                            guard_enabled=guard_on,
+                                        )
+                                        dit_res = await self._exec_dit_on_locked_gpu(
+                                            granted_dit_gpu, stolen_ctx_id, turn, ti, save_tmp=save_tmp,
+                                            ephemeral_gen_ctx=(not is_tight_mot), needs_return_ship=False,
+                                            slo_critical=crit, dit_slo_intact=in_now, dit_slo_slack_ms=sl,
+                                            est_dit_ms=est_dit_ms, guard_enabled=guard_on,
+                                            live_dit_slack_ms=raw_live_sl, seed=seed,
+                                        )
+                                if steal_fallback_in_place:
+                                    self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
+                                    dst_gpu = reserved_dit_gpu = resident_gpu
+                                    dit_ctx_id, ephemeral_gen_ctx, needs_return_ship, turn_is_dual_local = ctx_id, False, False, True
+                                    t_dq_fb = time.perf_counter()
+                                    await self._acquire_exclusive_gpu(
+                                        dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms, slo_deadline_ms=dit_dl_ms,
+                                        op_priority=1, session_slo_intact=session_slo_intact, completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
+                                    )
+                                    turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
+                                    try:
+                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
+                                        raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                        sl, in_now, crit = _compute_dit_slo_flags(
+                                            dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                            guard_enabled=guard_on,
+                                        )
+                                        dit_res = await self._exec_dit_on_locked_gpu(
+                                            dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
+                                            needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
+                                            dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
+                                            live_dit_slack_ms=raw_live_sl, seed=seed,
+                                        )
+                                    finally:
+                                        self._gpu_locks[dst_gpu].release()
+                            else:
+                                try:
+                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
+                                    raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
+                                    sl, in_now, crit = _compute_dit_slo_flags(
+                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
+                                        guard_enabled=guard_on,
+                                    )
+                                    dit_res = await self._exec_dit_on_locked_gpu(
+                                        dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
+                                        needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
+                                        dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
+                                        live_dit_slack_ms=raw_live_sl, seed=seed,
+                                    )
+                                finally:
+                                    self._gpu_locks[dst_gpu].release()
+                finally:
+                    if holding_src_lock:
+                        self._gpu_locks[held_src_gpu].release()
+                    if not kv_res_released:
+                        self.router.release_kv_reservation(reserved_dit_gpu, reserved_kv_b)
+                    self.router.release_dit_reservation(reserved_dit_gpu, est_dit_ms)
+
+                if dit_res.get("status") == "ok" and needs_return_ship:
+                    ret_kv_b = max(0, int(dit_res.get("kv_bytes", kv_bytes)))
+                    self.router.reserve_kv_bytes(resident_gpu, ret_kv_b)
+                    ret_ship: dict[str, Any] = {}
+                    try:
+                        if ship_mode == "nccl_static":
+                            async with self._nccl_transfer_guard(dst_gpu, resident_gpu, dit_ctx_id, ctx_id, include_cfg_dup=False, release_src_ctx=True, est_state_bytes=ret_kv_b) as rs:
+                                ret_ship = dict(rs)
+                        else:
+                            ret_ship = await self._ship_shm(dst_gpu, resident_gpu, dit_ctx_id, ctx_id, include_cfg_dup=False, release_src_ctx=True)
+                    finally:
+                        self.router.release_kv_reservation(resident_gpu, ret_kv_b, latest_kv_free_bytes=ret_ship.get("kv_free_bytes"), telemetry_seq=ret_ship.get("telemetry_seq"))
+                    if ret_ship.get("status") != "ok":
+                        if not ret_ship.get("packed_ok") and not ret_ship.get("sent_ok"):
+                            try:
+                                await self._rpc(dst_gpu, {"op": "RELEASE_CTX", "ctx_id": dit_ctx_id})
+                            except Exception:
+                                pass
+                        dit_res = {"status": "oom", "error": ret_ship.get("error", "return_ship_oom")}
+                    else:
+                        src_ctx_alive = True
+                        kv_bytes = int(ret_ship.get("bytes", ret_kv_b))
+                        turn_kv_xfer_ms += float(ret_ship.get("kv_transfer_ms", ret_ship.get("ship_ms", 0.0)))
+                        turn_q_ms += float(ret_ship.get("queue_ms", 0.0))
+                        if not self.topo.same_node(dst_gpu, resident_gpu):
+                            turn_cross_node_ships += 1
+                            cross_node_ship_bytes_list.append(kv_bytes)
+                        if ship_ms_list and ship_mode == "nccl_static":
+                            ship_ms_list[-1] = round(ship_ms_list[-1] + float(ret_ship.get("ship_ms", 0.0)), 3)
+
+                if dit_res["status"] == "rejected":
+                    rec = _build_turn_record(
+                        turn_idx=ti, modality_plan=plan, status="rejected",
+                        ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots, dit_ms=None,
+                        height=turn.height, dit_steps=turn.dit_steps, kv_bytes=kv_bytes,
+                        shipped=turn_shipped, morphed=turn_morphed, has_image=turn_has_image,
+                        num_images=turn_num_images, image_res=turn_image_res,
+                        queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms,
+                        vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
+                        extra={"slo_met": False, "admission_rejected": True},
+                    )
+                    return _TurnExecOutcome(
+                        session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="rejected",
+                        ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots, ar_batch_width=cot_batch_width,
+                        height=int(turn.height), dit_steps=int(turn.dit_steps),
+                        kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                        path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                        cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                        preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                        queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms, vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
+                        has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                        slo_met=False, error=str(dit_res.get("error", "admission_rejected")),
+                        turn_record=rec, ar_observations=ar_observations, add_to_session_breakdown=False,
+                    )
+
+                if dit_res["status"] == "oom":
+                    src_ctx_alive = False
+                    ok_retry, attempt, turn_oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
+                        eff_policy=eff_policy, sess_id=state.session_id, turn_idx=ti, turn=turn, attempt=attempt, oom_retries=turn_oom_retries,
+                        failed_gpu=dst_gpu, cleanup_targets={(resident_gpu, ctx_id), (dst_gpu, dit_ctx_id)}, kv_bytes=kv_bytes, turn_records=local_turn_records,
+                        ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots, shipped=turn_shipped, morphed=turn_morphed,
+                        has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                        queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms, vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
+                    )
+                    if ok_retry:
+                        ctx_id = next_cid
+                        state.known_ctx_ids.add(ctx_id)
+                        continue
+                    return _TurnExecOutcome(
+                        session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="oom",
+                        ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots, ar_batch_width=cot_batch_width,
+                        height=int(turn.height), dit_steps=int(turn.dit_steps),
+                        kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                        path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                        cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                        preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                        queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms, vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
+                        has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                        slo_met=False, error=str(dit_res.get("error", "oom")),
+                        turn_record=local_turn_records[-1], ar_observations=ar_observations, add_to_session_breakdown=False,
+                    )
+
+                if cot_text_pending is not None and not is_tight_mot:
+                    bridge_history.append([str(turn.prompt), cot_text_pending])
+                self._sync_worker_telemetry(dst_gpu, dit_res)
+                turn_yield_count += int(dit_res.get("yield_count", 0))
+                if not needs_return_ship:
+                    kv_bytes = int(dit_res.get("kv_bytes", kv_bytes))
+
+                loaded_pil = self._load_pil_rgb_detached(save_tmp) if (return_pil and save_tmp is not None) else None
+                if save_tmp is not None:
+                    if prev_tmp_img is not None and prev_tmp_img != save_tmp and prev_tmp_img in owned_tmp_imgs:
+                        Path(prev_tmp_img).unlink(missing_ok=True)
+                        owned_tmp_imgs.remove(prev_tmp_img)
+                    prev_tmp_img = save_tmp
+
+                turn_q_ms += float(dit_res.get("queue_ms", 0.0))
+                turn_h2d_ms += float(dit_res.get("h2d_weight_ms", 0.0))
+                turn_loaded_layers, turn_h2d_bytes = max(0, int(dit_res.get("loaded_layers", 0))), max(0, int(dit_res.get("h2d_weight_bytes", 0)))
+                turn_reloads = max(0, int(dit_res.get("transient_expert_reloads", 0)))
+                if turn_is_dual_local:
+                    if turn_loaded_layers > 0 or turn_h2d_bytes > 0:
+                        turn_path_b_weight_morphs += 1
+                        turn_path_b_morphs += 1
+                        turn_morphed = True
+                    else:
+                        turn_path_b_local_hot += 1
+                        turn_local_hot = True
+                turn_kv_xfer_ms += float(dit_res.get("kv_transfer_ms", 0.0))
+                turn_vae_ms += float(dit_res.get("vae_ms", 0.0))
+                turn_yield_ms += float(dit_res.get("preempt_yield_ms", 0.0))
+
+                last_generated_res = max(int(turn.height), int(turn.width))
+                dit_ms = (time.perf_counter() - t_dit0) * 1000.0
+                dit_comp_ms = max(0.0, dit_ms - turn_q_ms)
+                sess_sunk_compute_ms += dit_comp_ms
+                self._record_soft_role_demand("dit", dit_comp_ms)
+                dit_turn_slo_ok = bool(dit_ms <= eff_policy.dit_turn_slo_for(turn.height, turn.dit_steps))
+                if session_slo_intact and not dit_turn_slo_ok:
+                    session_slo_intact = False
+                turn_slo_ok = bool(cot_ar_slo_ok and dit_turn_slo_ok)
+                rec = _build_turn_record(
+                    turn_idx=ti, modality_plan=plan, status="ok", ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots,
+                    dit_ms=dit_ms, height=turn.height, dit_steps=turn.dit_steps, kv_bytes=kv_bytes,
+                    shipped=turn_shipped, morphed=turn_morphed, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                    queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms, vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
+                    extra={
+                        "local_hot": turn_local_hot, "loaded_layers": turn_loaded_layers,
+                        "h2d_weight_bytes": turn_h2d_bytes, "transient_expert_reloads": turn_reloads,
+                        "use_prev_image": bool(turn_use_prev_image),
+                        "slo_met": turn_slo_ok,
+                    },
+                )
+                state.has_prior_dit = True
+                state.turn_idx = ti + 1
+                _sync_state()
+                if is_tight_mot and src_ctx_alive and resident_gpu is not None and self._speculative_loopback_enabled(eff_policy):
+                    self._schedule_speculative_loopback(resident_gpu, ctx_id)
+                if on_turn_complete is not None:
+                    on_turn_complete()
+                return _TurnExecOutcome(
+                    session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="ok",
+                    text=(cot_text_pending or ""), tokens=cot_tokens,
+                    image_path=(save_tmp if is_caller_saved else None), image_pil=loaded_pil,
+                    ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots, ar_batch_width=cot_batch_width,
+                    dit_ms=dit_ms, height=int(turn.height), dit_steps=int(turn.dit_steps),
+                    kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                    path_a_ships=turn_path_a_ships, path_b_morphs=turn_path_b_morphs,
+                    path_b_weight_morphs=turn_path_b_weight_morphs, path_b_local_hot=turn_path_b_local_hot,
+                    cross_node_ships=turn_cross_node_ships, cross_node_ship_bytes_list=cross_node_ship_bytes_list,
+                    ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                    preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                    transient_expert_reloads=turn_reloads, loaded_layers=turn_loaded_layers, h2d_weight_bytes=turn_h2d_bytes,
+                    queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms, vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
+                    has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                    slo_met=turn_slo_ok, turn_record=rec, ar_observations=ar_observations,
+                    committed_ar_text=cot_text_pending, add_to_session_breakdown=True,
+                )
+        except Exception as exc:
+            err_rec = _build_turn_record(
+                turn_idx=ti, modality_plan=plan, status="error",
+                height=(0 if plan == "ar_only" else int(turn.height)), dit_steps=None,
+                kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+            )
+            return _TurnExecOutcome(
+                session_id=state.session_id, turn_idx=ti, modality_plan=plan, status="error",
+                kv_bytes=kv_bytes, resident_alpha_mean=self._mean_resident_alpha(),
+                path_a_ships=turn_path_a_ships, cross_node_ships=turn_cross_node_ships,
+                cross_node_ship_bytes_list=cross_node_ship_bytes_list, ship_bytes_list=ship_bytes_list, ship_ms_list=ship_ms_list,
+                preempted_ar_count=turn_preempted_ar, yield_count=turn_yield_count, oom_retries=turn_oom_retries,
+                has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
+                slo_met=False, error=f"{type(exc).__name__}: {exc}",
+                turn_record=err_rec, ar_observations=ar_observations, add_to_session_breakdown=False,
+            )
+        finally:
+            _sync_state()
+
     async def _run_session_coro(
         self,
         sess: InterleavedSession,
@@ -1718,11 +2825,7 @@ class MorphServeClusterEngine:
             await asyncio.sleep(delay)
 
         t_sess0 = time.perf_counter()
-        resident_gpu: int | None = None
-        ctx_id, src_ctx_alive, kv_bytes = f"ctx_{sess.session_id}", False, 0
-        prev_tmp_img: str | None = None
-        owned_tmp_imgs: list[str] = []
-        last_generated_res = 0
+        state = _SessionExecState(session_id=sess.session_id, created_s=t_sess0)
 
         ar_ttfts: list[float] = []
         ar_tpots: list[float] = []
@@ -1741,12 +2844,7 @@ class MorphServeClusterEngine:
         ship_bytes_list: list[int] = []
         ship_ms_list: list[float] = []
         path_a_ships = path_b_morphs = path_b_weight_morphs = path_b_local_hot = transient_expert_reloads = cross_node_ships = preempted_ar_turns = total_yields = oom_retries = 0
-        think_time_ms = sess_queue_ms = sess_h2d_weight_ms = sess_kv_transfer_ms = sess_vae_ms = sess_preempt_yield_ms = sess_sunk_compute_ms = 0.0
-        is_tight_mot = eff_policy.cptg_architecture == "tight_mot"
-        is_quota_constrained = self._is_quota_constrained(eff_policy)
-        session_slo_intact = True
-        bridge_history: list[list[str]] = []
-        cur_meta = [0, "", 0, False, 0, 0]  # ti, plan, height, has_img, num_img, img_res
+        think_time_ms = sess_queue_ms = sess_h2d_weight_ms = sess_kv_transfer_ms = sess_vae_ms = sess_preempt_yield_ms = 0.0
         planned_turns = len(sess.turns)
         planned_ar_turns = sum(1 for t in sess.turns if t.modality_plan in ("ar_only", "cot_then_dit"))
         planned_dit_turns = sum(1 for t in sess.turns if t.modality_plan != "ar_only")
@@ -1754,8 +2852,6 @@ class MorphServeClusterEngine:
         def _make_outcome(status: str, *, slo: Mapping[str, Any] | None = None, error: str = "") -> SessionOutcome:
             now_pc = time.perf_counter()
             e2e_ms = round((now_pc - t_sess0) * 1000.0, 2)
-            ws = self.router.worker_states_snapshot()
-            alpha_sample = round(sum(float(w.expert_alpha) for w in ws.values()) / float(len(ws)), 4) if ws else 1.0
             s = slo or {}
             return SessionOutcome(
                 session_id=sess.session_id, quadrant=sess.quadrant, status=status, e2e_ms=e2e_ms,
@@ -1774,7 +2870,7 @@ class MorphServeClusterEngine:
                 ar_turn_tpots_ms=ar_turn_tpots, ar_slo_p95_tpot_met=bool(s.get("ar_slo_p95_tpot_met", False)),
                 ar_slo_mean_tpot_met=bool(s.get("ar_slo_mean_tpot_met", False)), ar_slo_strict_max_tpot_met=bool(s.get("ar_slo_strict_max_tpot_met", False)),
                 turn_records=turn_records, planned_turns=planned_turns, planned_ar_turns=planned_ar_turns, planned_dit_turns=planned_dit_turns,
-                completed_offset_s=round(max(0.0, now_pc - suite_t0), 3), resident_alpha_sample=alpha_sample,
+                completed_offset_s=round(max(0.0, now_pc - suite_t0), 3), resident_alpha_sample=self._mean_resident_alpha(),
                 ar_turn_has_image=ar_turn_has_image, ar_turn_num_images=ar_turn_num_images, ar_turn_image_res=ar_turn_image_res,
                 queue_ms=round(sess_queue_ms, 2), h2d_weight_ms=round(sess_h2d_weight_ms, 2),
                 kv_transfer_ms=round(sess_kv_transfer_ms, 2), vae_ms=round(sess_vae_ms, 2), preempt_yield_ms=round(sess_preempt_yield_ms, 2),
@@ -1782,7 +2878,6 @@ class MorphServeClusterEngine:
 
         try:
             for ti, turn in enumerate(sess.turns):
-                plan = str(turn.modality_plan)
                 if ti > 0:
                     think_s = _deterministic_think_s(sess.session_id, ti, eff_policy)
                     if think_s > 0.0:
@@ -1790,789 +2885,56 @@ class MorphServeClusterEngine:
                         await asyncio.sleep(think_s)
                         think_time_ms += (time.perf_counter() - t_th0) * 1000.0
 
-                has_prior_dit = any(t.modality_plan != "ar_only" for t in sess.turns[:ti])
-                turn_use_prev_image = (ti > 0) and (bool(turn.use_prev_image) or (plan == "dit_edit" and has_prior_dit))
-                eff_prep_img_paths = [] if (plan == "dit_edit" and ti > 0 and turn_use_prev_image) else list(turn.image_paths)
-                eff_turn_img_paths = list(turn.image_paths) if plan in ("ar_only", "cot_then_dit") else eff_prep_img_paths
-                turn_num_images = len(eff_turn_img_paths) + (1 if turn_use_prev_image else 0)
-                turn_has_image = turn_num_images > 0
-                turn_image_res = 0
-                if turn_has_image:
-                    fb = max(int(turn.height), int(turn.width), 512)
-                    cands = ([last_generated_res if last_generated_res > 0 else fb] if turn_use_prev_image else []) + [self._probe_image_max_edge(rp, fallback=fb) for rp in eff_turn_img_paths]
-                    turn_image_res = max(cands) if cands else fb
-                cur_meta = [ti, plan, 0 if plan == "ar_only" else int(turn.height), turn_has_image, turn_num_images, turn_image_res]
-
-                attempt = 0
-                while True:
-                    if (not is_tight_mot) and eff_policy.routing_mode == "dual_path" and resident_gpu is not None:
-                        if is_quota_constrained and self.router.get_worker_state(resident_gpu).expert_alpha > 0.01:
-                            if src_ctx_alive:
-                                self._schedule_bg_release_ctx(resident_gpu, ctx_id)
-                                src_ctx_alive = False
-                            resident_gpu = self._pick_initial_gpu(eff_policy, plan, session_slo_intact=session_slo_intact)
-                        elif ((not turn_use_prev_image) or (prev_tmp_img is not None)) and (self._gpu_locks[resident_gpu].locked() or self._inflight_ar_on_gpu.get(resident_gpu, 0) > 0 or self.router.get_worker_state(resident_gpu).queue_wait_ms > 1.0):
-                            cand_gpu = self._pick_initial_gpu(eff_policy, plan, session_slo_intact=session_slo_intact)
-                            if cand_gpu != resident_gpu and ((not turn_use_prev_image) or self.topo.same_node(resident_gpu, cand_gpu)):
-                                if src_ctx_alive:
-                                    self._schedule_bg_release_ctx(resident_gpu, ctx_id)
-                                    src_ctx_alive = False
-                                resident_gpu = cand_gpu
-                    ar_esc_shipped = False
-                    ar_esc_kv_xfer_ms = 0.0
-                    ar_esc_q_ms = 0.0
-                    if (
-                        is_tight_mot
-                        and eff_policy.routing_mode == "dual_path"
-                        and resident_gpu is not None
-                        and src_ctx_alive
-                        and ti > 0
-                        and plan in ("ar_only", "cot_then_dit")
-                        and kv_bytes > 0
-                    ):
-                        src_before_ar_esc = resident_gpu
-                        (
-                            resident_gpu,
-                            ctx_id,
-                            ar_esc_shipped,
-                            ar_esc_kv_xfer_ms,
-                            ar_esc_q_ms,
-                            esc_b,
-                        ) = await self._maybe_escape_tight_mot_ar(
-                            eff_policy=eff_policy,
-                            sess_id=sess.session_id,
-                            turn_idx=ti,
-                            attempt=attempt,
-                            resident_gpu=resident_gpu,
-                            ctx_id=ctx_id,
-                            kv_bytes=kv_bytes,
-                            turn=turn,
-                            ar_has_img=turn_has_image,
-                            ar_num_img=turn_num_images,
-                            ar_image_res=(turn_image_res or 512),
-                            session_slo_intact=session_slo_intact,
-                            sunk_compute_ms=sess_sunk_compute_ms,
-                            ar_use_prev_img=turn_use_prev_image,
-                        )
-                        if ar_esc_shipped:
-                            path_a_ships += 1
-                            kv_bytes = max(kv_bytes, int(esc_b))
-                            if not self.topo.same_node(src_before_ar_esc, resident_gpu):
-                                cross_node_ships += 1
-                                cross_node_ship_bytes_list.append(int(esc_b))
-                            ship_bytes_list.append(int(esc_b))
-                            ship_ms_list.append(float(ar_esc_kv_xfer_ms))
-                    if resident_gpu is None:
-                        resident_gpu = self._pick_initial_gpu(eff_policy, plan, session_slo_intact=session_slo_intact)
-                    if bool(getattr(eff_policy, "enable_graceful_admission_control", False)):
-                        est_kv_adm_b, est_pt_adm_b = self._estimate_admission_peak_vram_split(
-                            eff_policy, turn, kv_bytes=kv_bytes, has_image=turn_has_image
-                        )
-                        admitted, adm_gpu, avail_adm_b = self._check_graceful_admission_gpu(
-                            eff_policy,
-                            resident_gpu,
-                            est_kv_adm_b,
-                            can_reroute=(ti == 0 and not src_ctx_alive),
-                            est_pt_b=est_pt_adm_b,
-                        )
-                        if not admitted:
-                            is_ar_only = plan == "ar_only"
-                            turn_records.append(
-                                _build_turn_record(
-                                    turn_idx=ti, modality_plan=plan, status="rejected",
-                                    height=(0 if is_ar_only else turn.height),
-                                    dit_steps=(0 if is_ar_only else turn.dit_steps),
-                                    kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                                    extra={"slo_met": False, "admission_rejected": True},
-                                )
-                            )
-                            return _make_outcome(
-                                "rejected",
-                                error=f"admission_rejected_vram_quota: est_kv={est_kv_adm_b // MIB}MiB est_pt={est_pt_adm_b // MIB}MiB avail={avail_adm_b // MIB}MiB on gpu={adm_gpu}",
-                            )
-                        resident_gpu = adm_gpu
-                    await self._await_bg_release_ctx(resident_gpu, ctx_id)
-                    eff_prev_img = (None if (is_tight_mot and src_ctx_alive) else prev_tmp_img) if turn_use_prev_image else None
-                    eff_vlm_hist = list(bridge_history) if ((not is_tight_mot) and bridge_history) else None
-
-                    if plan == "ar_only":
-                        ar_res, did_preempt = await self._execute_ar_phase(
-                            eff_policy,
-                            resident_gpu,
-                            ctx_id,
-                            turn,
-                            prepare_for_dit=False,
-                            use_prev_image=turn_use_prev_image,
-                            prev_image_path=eff_prev_img,
-                            vlm_history=eff_vlm_hist,
-                            session_slo_intact=session_slo_intact,
-                            completed_turns=ti,
-                            sunk_compute_ms=sess_sunk_compute_ms,
-                        )
-                        if ar_res["status"] == "rejected":
-                            turn_records.append(
-                                _build_turn_record(
-                                    turn_idx=ti, modality_plan=plan, status="rejected", height=0, dit_steps=0,
-                                    kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                                    extra={"slo_met": False, "admission_rejected": True},
-                                )
-                            )
-                            return _make_outcome("rejected", error=ar_res.get("error", "admission_rejected"))
-                        if ar_res["status"] == "oom":
-                            src_ctx_alive = False
-                            ok_retry, attempt, oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
-                                eff_policy=eff_policy, sess_id=sess.session_id, turn_idx=ti, turn=turn, attempt=attempt, oom_retries=oom_retries,
-                                failed_gpu=resident_gpu, cleanup_targets={(resident_gpu, ctx_id)}, kv_bytes=kv_bytes, turn_records=turn_records,
-                                has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                            )
-                            if ok_retry:
-                                ctx_id = next_cid
-                                continue
-                            return _make_outcome("oom", error=ar_res.get("error", "oom"))
-
-                        src_ctx_alive = True
-                        preempted_ar_turns += int(did_preempt)
-                        kv_bytes = int(ar_res.get("kv_bytes", kv_bytes))
-                        turn_ttft, turn_tpots = float(ar_res.get("ttft_ms", 0.0)), [float(x) for x in ar_res.get("tpots_ms", [])]
-                        tq, th2d, tkvx, tvae = (
-                            float(ar_res.get("queue_ms", 0.0)) + ar_esc_q_ms,
-                            float(ar_res.get("h2d_weight_ms", 0.0)),
-                            float(ar_res.get("kv_transfer_ms", 0.0)) + ar_esc_kv_xfer_ms,
-                            float(ar_res.get("vae_ms", 0.0)),
-                        )
-                        if ar_esc_shipped:
-                            turn_ttft = round(turn_ttft + ar_esc_kv_xfer_ms + ar_esc_q_ms, 2)
-                        sess_queue_ms += tq
-                        sess_h2d_weight_ms += th2d
-                        sess_kv_transfer_ms += tkvx
-                        sess_vae_ms += tvae
-                        ar_ttfts.append(turn_ttft)
-                        ar_tpots.extend(turn_tpots)
-                        ar_turn_tpots.append(turn_tpots)
-                        ar_turn_has_image.append(turn_has_image)
-                        ar_turn_num_images.append(turn_num_images)
-                        ar_turn_image_res.append(turn_image_res)
-                        ar_text_out = str(ar_res.get("text", ""))
-                        ar_texts.append(ar_text_out)
-                        ar_batch_widths.append(max(1, int(ar_res.get("batched_width", 1))))
-                        if not is_tight_mot:
-                            bridge_history.append([str(turn.prompt), ar_text_out])
-                        ar_turn_slo_ok = bool(
-                            turn_ttft <= eff_policy.ar_ttft_slo_for(has_image=turn_has_image, num_images=turn_num_images, image_res=(turn_image_res or 512))
-                            and _ar_tpot_meets_slo(turn_tpots, float(eff_policy.ar_tpot_slo_ms), str(eff_policy.ar_tpot_slo_mode))
-                        )
-                        if session_slo_intact and not ar_turn_slo_ok:
-                            session_slo_intact = False
-                        turn_records.append(_build_turn_record(
-                            turn_idx=ti, modality_plan=plan, status="ok", ar_ttft_ms=turn_ttft, ar_tpots_ms=turn_tpots,
-                            kv_bytes=kv_bytes, shipped=ar_esc_shipped, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                            queue_ms=tq, h2d_weight_ms=th2d, kv_transfer_ms=tkvx, vae_ms=tvae,
-                            extra={"use_prev_image": bool(turn_use_prev_image), "slo_met": ar_turn_slo_ok},
-                        ))
-                        if on_turn_complete is not None:
-                            on_turn_complete()
-                        ar_comp_ms = max(0.0, turn_ttft - tq) + sum(turn_tpots)
-                        sess_sunk_compute_ms += ar_comp_ms
-                        self._record_soft_role_demand("ar", ar_comp_ms)
-                        break
-
-                    t_dit0 = time.perf_counter()
-                    cot_text_pending: str | None = None
-                    cot_ar_slo_ok = True
-                    turn_ar_ttft: float | None = None
-                    turn_ar_tpots: list[float] = []
-                    turn_shipped = ar_esc_shipped
-                    turn_morphed = turn_local_hot = turn_is_dual_local = False
-                    turn_loaded_layers = turn_h2d_bytes = 0
-                    turn_q_ms = ar_esc_q_ms
-                    turn_h2d_ms = turn_vae_ms = turn_yield_ms = 0.0
-                    turn_kv_xfer_ms = ar_esc_kv_xfer_ms
-                    holding_src_lock, held_src_gpu = False, resident_gpu
-
-                    if plan == "cot_then_dit":
-                        cot_res, did_preempt = await self._execute_ar_phase(
-                            eff_policy,
-                            resident_gpu,
-                            ctx_id,
-                            turn,
-                            prepare_for_dit=True,
-                            use_prev_image=turn_use_prev_image,
-                            prev_image_path=eff_prev_img,
-                            vlm_history=eff_vlm_hist,
-                            session_slo_intact=session_slo_intact,
-                            completed_turns=ti,
-                            sunk_compute_ms=sess_sunk_compute_ms,
-                        )
-                        if cot_res["status"] == "rejected":
-                            turn_records.append(
-                                _build_turn_record(
-                                    turn_idx=ti, modality_plan=plan, status="rejected", height=turn.height, dit_steps=turn.dit_steps,
-                                    kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                                    extra={"slo_met": False, "admission_rejected": True},
-                                )
-                            )
-                            return _make_outcome("rejected", error=cot_res.get("error", "admission_rejected"))
-                        if cot_res["status"] == "oom":
-                            src_ctx_alive = False
-                            ok_retry, attempt, oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
-                                eff_policy=eff_policy, sess_id=sess.session_id, turn_idx=ti, turn=turn, attempt=attempt, oom_retries=oom_retries,
-                                failed_gpu=resident_gpu, cleanup_targets={(resident_gpu, ctx_id)}, kv_bytes=kv_bytes, turn_records=turn_records,
-                                has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                            )
-                            if ok_retry:
-                                ctx_id = next_cid
-                                continue
-                            return _make_outcome("oom", error=cot_res.get("error", "oom"))
-                        src_ctx_alive = True
-                        preempted_ar_turns += int(did_preempt)
-                        kv_bytes = int(cot_res.get("kv_bytes", kv_bytes))
-                        turn_ar_ttft, turn_ar_tpots = float(cot_res.get("ttft_ms", 0.0)), [float(x) for x in cot_res.get("tpots_ms", [])]
-                        if ar_esc_shipped:
-                            turn_ar_ttft = round(turn_ar_ttft + ar_esc_kv_xfer_ms + ar_esc_q_ms, 2)
-                        turn_q_ms += float(cot_res.get("queue_ms", 0.0))
-                        turn_h2d_ms += float(cot_res.get("h2d_weight_ms", 0.0))
-                        turn_kv_xfer_ms += float(cot_res.get("kv_transfer_ms", 0.0))
-                        turn_vae_ms += float(cot_res.get("vae_ms", 0.0))
-                        ar_ttfts.append(turn_ar_ttft)
-                        ar_tpots.extend(turn_ar_tpots)
-                        ar_turn_tpots.append(turn_ar_tpots)
-                        ar_turn_has_image.append(turn_has_image)
-                        ar_turn_num_images.append(turn_num_images)
-                        ar_turn_image_res.append(turn_image_res)
-                        ar_batch_widths.append(max(1, int(cot_res.get("batched_width", 1))))
-                        cot_text_pending = str(cot_res.get("text", ""))
-                        cot_ar_slo_ok = bool(
-                            turn_ar_ttft <= eff_policy.ar_ttft_slo_for(has_image=turn_has_image, num_images=turn_num_images, image_res=(turn_image_res or 512))
-                            and _ar_tpot_meets_slo(turn_ar_tpots, float(eff_policy.ar_tpot_slo_ms), str(eff_policy.ar_tpot_slo_mode))
-                        )
-                        if session_slo_intact and not cot_ar_slo_ok:
-                            session_slo_intact = False
-                        t_dit0 = time.perf_counter()
-                    else:
-                        est_prep_ms = default_operator_profile().prep_overhead_ms
-                        self.router.reserve_ar_queue(resident_gpu, est_prep_ms)
-                        try:
-                            t_pq0 = time.perf_counter()
-                            await self._acquire_exclusive_gpu(
-                                resident_gpu,
-                                est_mem_bytes=(512 if turn.height >= 1024 else 256) * MIB if is_tight_mot else 0,
-                                est_exec_ms=est_prep_ms, slo_deadline_ms=t_dit0 * 1000.0 + eff_policy.dit_turn_slo_for(turn.height, turn.dit_steps),
-                                op_priority=0 if ((not is_tight_mot) and is_quota_constrained and self.router.get_worker_state(resident_gpu).expert_alpha <= 0.01) else 1,
-                                session_slo_intact=session_slo_intact,
-                                completed_turns=ti,
-                                sunk_compute_ms=sess_sunk_compute_ms,
-                                op_kind=("ar" if not is_tight_mot else "dit"),
-                            )
-                            holding_src_lock, held_src_gpu = True, resident_gpu
-                            turn_q_ms += max(0.0, (time.perf_counter() - t_pq0) * 1000.0)
-                            try:
-                                prep_cmd: dict[str, Any] = {
-                                    "op": "PREP_DIT", "ctx_id": ctx_id, "prompt": turn.prompt, "height": turn.height, "width": turn.width,
-                                    "image_paths": eff_prep_img_paths, "use_prev_image": turn_use_prev_image, "prev_image_path": eff_prev_img,
-                                    "prepare_for_dit": True, **({"vlm_history": eff_vlm_hist} if eff_vlm_hist else {}),
-                                }
-                                prep_res = await self._rpc(resident_gpu, prep_cmd)
-                            except BaseException:
-                                holding_src_lock = False
-                                self._gpu_locks[held_src_gpu].release()
-                                raise
-                        finally:
-                            self.router.release_ar_queue(resident_gpu, est_prep_ms)
-                        if prep_res["status"] == "rejected":
-                            if holding_src_lock:
-                                holding_src_lock = False
-                                self._gpu_locks[held_src_gpu].release()
-                            turn_records.append(
-                                _build_turn_record(
-                                    turn_idx=ti, modality_plan=plan, status="rejected", height=turn.height, dit_steps=turn.dit_steps,
-                                    kv_bytes=kv_bytes, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                                    queue_ms=turn_q_ms, extra={"slo_met": False, "admission_rejected": True},
-                                )
-                            )
-                            return _make_outcome("rejected", error=prep_res.get("error", "admission_rejected"))
-                        if prep_res["status"] == "oom":
-                            if holding_src_lock:
-                                holding_src_lock = False
-                                self._gpu_locks[held_src_gpu].release()
-                            src_ctx_alive = False
-                            ok_retry, attempt, oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
-                                eff_policy=eff_policy, sess_id=sess.session_id, turn_idx=ti, turn=turn, attempt=attempt, oom_retries=oom_retries,
-                                failed_gpu=resident_gpu, cleanup_targets={(resident_gpu, ctx_id)}, kv_bytes=kv_bytes, turn_records=turn_records,
-                                has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res, queue_ms=turn_q_ms,
-                            )
-                            if ok_retry:
-                                ctx_id = next_cid
-                                continue
-                            return _make_outcome("oom", error=prep_res.get("error", "oom"))
-                        src_ctx_alive = True
-                        kv_bytes = int(prep_res.get("kv_bytes", kv_bytes))
-                        turn_h2d_ms += float(prep_res.get("h2d_weight_ms", 0.0))
-                        turn_vae_ms += float(prep_res.get("vae_ms", 0.0))
-
-                    dit_dl_ms = t_dit0 * 1000.0 + eff_policy.dit_turn_slo_for(turn.height, turn.dit_steps)
-                    if is_tight_mot:
-                        est_dit_mem_b = int(kv_bytes) + ((4096 if turn.height >= 1024 else 1024) * MIB)
-                    elif eff_policy.routing_mode == "dual_path":
-                        ivlu_act_mib = (1024 if turn.height >= 1024 else 256) if is_quota_constrained else (2048 if turn.height >= 1024 else 512)
-                        est_dit_mem_b = int(kv_bytes) + ivlu_act_mib * MIB
-                    else:
-                        est_dit_mem_b = int(kv_bytes)
-                    try:
-                        now_abs_ms = time.perf_counter() * 1000.0
-                        will_yield = eff_policy.gpu_queue_mode in ("memory_slack", "session_utility") and self._gpu_locks[resident_gpu].has_waiters() and (
-                            turn.height >= 1024 or (dit_dl_ms - now_abs_ms) < 0.0 or (not session_slo_intact) or est_dit_mem_b > self._free_mem_bytes_for_gpu(resident_gpu)
-                        )
-                        is_copaged_vlm_hot = bool((not is_tight_mot) and is_quota_constrained and self.router.get_worker_state(resident_gpu).expert_alpha <= 0.01)
-                        eff_src_lock = bool(holding_src_lock and held_src_gpu == resident_gpu and (not will_yield) and (not is_copaged_vlm_hot))
-                        feas_map = self._feasible_wait_map(eff_policy, session_slo_intact=session_slo_intact)
-                        if eff_src_lock and feas_map and not self._gpu_locks[resident_gpu].has_waiters():
-                            feas_map = {**feas_map, resident_gpu: 0.0}
-                        trans = self._plan_turn_transition(
-                            ctrl_handle, session_id=sess.session_id, base_ctx_id=ctx_id, turn_idx=ti, attempt=attempt,
-                            src_gpu=resident_gpu, state_bytes=kv_bytes, modality_plan=plan, height=turn.height, dit_steps=turn.dit_steps,
-                            now_ms=(time.perf_counter() - suite_t0) * 1000.0, src_lock_held=eff_src_lock, feasible_queue_wait_ms=feas_map,
-                        )
-                    except BaseException:
-                        if holding_src_lock:
-                            holding_src_lock = False
-                            self._gpu_locks[held_src_gpu].release()
-                        raise
-
-                    ship_mode, dst_gpu, est_dit_ms = str(trans["ship_mode"]), int(trans["dst_gpu"]), float(trans["est_dit_ms"])
-                    reserved_kv_b, ephemeral_gen_ctx, needs_return_ship = int(trans["reserved_kv_bytes"]), bool(trans["ephemeral_gen_ctx"]), bool(trans["needs_return_ship"])
-                    release_src_on_fwd, include_cfg_dup, dit_ctx_id = bool(trans["release_src_on_fwd"]), bool(trans["include_cfg_dup_on_wire"]), str(trans["dit_ctx_id"])
-                    src_gpu_before_ship, kv_res_released = resident_gpu, reserved_kv_b == 0
-                    save_tmp: str | None = None
-                    if save_outputs_dir is not None:
-                        save_tmp = str(save_outputs_dir / f"{sess.session_id}_t{ti}.png")
-                    elif (not is_tight_mot) and eff_policy.routing_mode in ("twostage_shm", "static_nccl_fission", "dual_path"):
-                        save_tmp = str(self.tmp_root / f"{sess.session_id}_t{ti}.png")
-                        owned_tmp_imgs.append(save_tmp)
-
-                    dit_res: dict[str, Any] = {"status": "error", "error": "not_run"}
-                    reserved_dit_gpu, fallback_in_place = dst_gpu, False
-                    try:
-                        if ship_mode in ("nccl_dual", "nccl_static"):
-                            pass_src_lock = holding_src_lock and (held_src_gpu == resident_gpu)
-                            if pass_src_lock:
-                                holding_src_lock = False
-                            pre_held_dst_lock = False
-                            if (
-                                ship_mode == "nccl_dual"
-                                and (not is_tight_mot)
-                                and self._work_stealing_enabled(eff_policy)
-                                and self._gpu_locks[dst_gpu].locked()
-                            ):
-                                if pass_src_lock:
-                                    pass_src_lock = False
-                                    self._gpu_locks[resident_gpu].release()
-                                t_lb0 = time.perf_counter()
-                                granted_gpu = await self._acquire_exclusive_gpu_stealable(
-                                    dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms,
-                                    slo_deadline_ms=dit_dl_ms, op_priority=1, session_slo_intact=session_slo_intact,
-                                    completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
-                                    state_bytes=kv_bytes, src_gpu=resident_gpu, stealable=True, op_kind="dit",
-                                )
-                                turn_q_ms += max(0.0, (time.perf_counter() - t_lb0) * 1000.0)
-                                pre_held_dst_lock = True
-                                if granted_gpu != dst_gpu:
-                                    move_kv = reserved_kv_b if (not kv_res_released and reserved_kv_b > 0) else 0
-                                    release_kv_on_new = bool(move_kv > 0 and granted_gpu == resident_gpu)
-                                    self.router.reassign_dit_reservation(
-                                        reserved_dit_gpu,
-                                        granted_gpu,
-                                        est_dit_ms,
-                                        kv_bytes_to_move=move_kv,
-                                        release_kv_on_new=release_kv_on_new,
-                                    )
-                                    if release_kv_on_new:
-                                        kv_res_released = True
-                                    dst_gpu = reserved_dit_gpu = granted_gpu
-                            if pre_held_dst_lock and dst_gpu == resident_gpu:
-                                turn_is_dual_local = True
-                                try:
-                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
-                                    raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
-                                    sl, in_now, crit = _compute_dit_slo_flags(
-                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                        guard_enabled=guard_on,
-                                    )
-                                    dit_res = await self._exec_dit_on_locked_gpu(
-                                        dst_gpu, ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
-                                        needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
-                                        dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                        live_dit_slack_ms=raw_live_sl,
-                                    )
-                                finally:
-                                    self._gpu_locks[dst_gpu].release()
-                            else:
-                                async with self._nccl_transfer_guard(
-                                    resident_gpu, dst_gpu, ctx_id, dit_ctx_id, include_cfg_dup=include_cfg_dup,
-                                    release_src_ctx=release_src_on_fwd, defer_src_release=(ship_mode == "nccl_dual"),
-                                    src_lock_held=pass_src_lock, dst_lock_held=pre_held_dst_lock, est_state_bytes=kv_bytes,
-                                    dst_est_mem_bytes=est_dit_mem_b, dst_est_exec_ms=est_dit_ms, dst_slo_deadline_ms=dit_dl_ms,
-                                    dst_op_priority=1, dst_session_slo_intact=session_slo_intact,
-                                    dst_completed_turns=ti, dst_sunk_compute_ms=sess_sunk_compute_ms,
-                                ) as ship:
-                                    if release_src_on_fwd and ship.get("src_ctx_released", ship.get("packed_ok")):
-                                        src_ctx_alive = False
-                                    self.router.release_kv_reservation(dst_gpu, reserved_kv_b, latest_kv_free_bytes=ship.get("kv_free_bytes"), telemetry_seq=ship.get("telemetry_seq"))
-                                    kv_res_released = True
-                                    if ship.get("status") != "ok":
-                                        if ship_mode == "nccl_dual" and ship.get("src_ctx_preserved") and attempt < eff_policy.max_oom_retries and ti == 0:
-                                            attempt += 1
-                                            oom_retries += 1
-                                            fallback_in_place = True
-                                        else:
-                                            dit_res = {"status": "oom", "error": ship.get("error", f"{ship_mode}_oom")}
-                                    else:
-                                        if ship_mode == "nccl_dual":
-                                            resident_gpu, src_ctx_alive = dst_gpu, True
-                                        path_a_ships += 1
-                                        turn_shipped = True
-                                        fwd_b = int(ship.get("bytes", kv_bytes))
-                                        if not self.topo.same_node(src_gpu_before_ship, dst_gpu):
-                                            cross_node_ships += 1
-                                            cross_node_ship_bytes_list.append(fwd_b)
-                                        ship_bytes_list.append(fwd_b)
-                                        ship_ms_list.append(float(ship.get("ship_ms", 0.0)))
-                                        turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", ship.get("ship_ms", 0.0)))
-                                        turn_q_ms += float(ship.get("queue_ms", 0.0))
-                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
-                                        raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
-                                        sl, in_now, crit = _compute_dit_slo_flags(
-                                            dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                            guard_enabled=guard_on,
-                                        )
-                                        dit_res = await self._exec_dit_on_locked_gpu(
-                                            dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
-                                            needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
-                                            dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                            live_dit_slack_ms=raw_live_sl,
-                                        )
-                            if fallback_in_place:
-                                self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
-                                dst_gpu = reserved_dit_gpu = resident_gpu
-                                dit_ctx_id, ephemeral_gen_ctx, needs_return_ship, turn_is_dual_local = ctx_id, False, False, True
-                                t_dq_fb = time.perf_counter()
-                                await self._acquire_exclusive_gpu(
-                                    dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms, slo_deadline_ms=dit_dl_ms,
-                                    op_priority=1, session_slo_intact=session_slo_intact, completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
-                                )
-                                turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
-                                try:
-                                    guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
-                                    raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
-                                    sl, in_now, crit = _compute_dit_slo_flags(
-                                        dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                        guard_enabled=guard_on,
-                                    )
-                                    dit_res = await self._exec_dit_on_locked_gpu(
-                                        dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
-                                        needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
-                                        dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                        live_dit_slack_ms=raw_live_sl,
-                                    )
-                                finally:
-                                    self._gpu_locks[dst_gpu].release()
-                        else:
-                            if ship_mode == "shm_static":
-                                pass_src_lock = holding_src_lock and (held_src_gpu == resident_gpu)
-                                if pass_src_lock:
-                                    holding_src_lock = False
-                                ship = await self._ship_shm(resident_gpu, dst_gpu, ctx_id, dit_ctx_id, include_cfg_dup=include_cfg_dup, release_src_ctx=release_src_on_fwd, src_lock_held=pass_src_lock, dst_est_mem_bytes=est_dit_mem_b, dst_est_exec_ms=est_dit_ms, dst_slo_deadline_ms=dit_dl_ms, dst_op_priority=1)
-                                if release_src_on_fwd and ship.get("sent_ok"):
-                                    src_ctx_alive = False
-                                self.router.release_kv_reservation(dst_gpu, reserved_kv_b, latest_kv_free_bytes=ship.get("kv_free_bytes"), telemetry_seq=ship.get("telemetry_seq"))
-                                kv_res_released = True
-                                if ship.get("status") != "ok":
-                                    dit_res = {"status": "oom", "error": ship.get("error", "shm_ship_oom")}
-                                else:
-                                    path_a_ships += 1
-                                    turn_shipped = True
-                                    fwd_b = int(ship.get("bytes", kv_bytes))
-                                    if not self.topo.same_node(src_gpu_before_ship, dst_gpu):
-                                        cross_node_ships += 1
-                                        cross_node_ship_bytes_list.append(fwd_b)
-                                    ship_bytes_list.append(fwd_b)
-                                    turn_kv_xfer_ms += float(ship.get("kv_transfer_ms", 0.0))
-                                    turn_q_ms += float(ship.get("queue_ms", 0.0))
-                            elif eff_policy.routing_mode == "dual_path":
-                                turn_is_dual_local = True
-
-                            if dit_res.get("status") != "oom":
-                                reuse_held = holding_src_lock and (held_src_gpu == dst_gpu)
-                                if reuse_held and eff_policy.gpu_queue_mode in ("memory_slack", "session_utility") and self._gpu_locks[dst_gpu].has_waiters() and (
-                                    turn.height >= 1024 or (dit_dl_ms - time.perf_counter() * 1000.0 - est_dit_ms) < 0.0 or (not session_slo_intact) or est_dit_mem_b > self._free_mem_bytes_for_gpu(dst_gpu)
-                                ):
-                                    holding_src_lock = reuse_held = False
-                                    self._gpu_locks[held_src_gpu].release()
-                                if holding_src_lock and not reuse_held:
-                                    holding_src_lock = False
-                                    self._gpu_locks[held_src_gpu].release()
-                                granted_dit_gpu = dst_gpu
-                                if reuse_held:
-                                    holding_src_lock = False
-                                    self._gpu_locks[dst_gpu].update_holder_exec_ms(est_dit_ms)
-                                else:
-                                    src_stream_ok = bool(
-                                        getattr(self, "_force_chunked_stream_for_test", False)
-                                        or getattr(self, "_rank_supports_stream_transfer", {}).get(resident_gpu, False)
-                                    )
-                                    allow_local_steal = bool(
-                                        eff_policy.routing_mode == "dual_path"
-                                        and self._work_stealing_enabled(eff_policy)
-                                        and ship_mode != "shm_static"
-                                        and src_ctx_alive
-                                        and eff_policy.cptg_architecture == "tight_mot"
-                                        and int(kv_bytes) > int(self._nccl_stream_threshold_bytes)
-                                        and src_stream_ok
-                                    )
-                                    t_dq_dit = time.perf_counter()
-                                    granted_dit_gpu = await self._acquire_exclusive_gpu_stealable(
-                                        dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms,
-                                        slo_deadline_ms=dit_dl_ms, op_priority=1, session_slo_intact=session_slo_intact,
-                                        completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
-                                        state_bytes=kv_bytes, src_gpu=resident_gpu, stealable=allow_local_steal, op_kind="dit",
-                                    )
-                                    turn_q_ms += max(0.0, (time.perf_counter() - t_dq_dit) * 1000.0)
-                                if granted_dit_gpu != dst_gpu:
-                                    self.router.reassign_dit_reservation(reserved_dit_gpu, granted_dit_gpu, est_dit_ms)
-                                    if kv_bytes > 0:
-                                        self.router.reserve_kv_bytes(granted_dit_gpu, kv_bytes)
-                                        reserved_kv_b = int(kv_bytes)
-                                        kv_res_released = False
-                                    dst_gpu = reserved_dit_gpu = granted_dit_gpu
-                                    turn_is_dual_local = False
-                                    stolen_ctx_id = f"{ctx_id}_stl_t{ti}_a{attempt}_g{granted_dit_gpu}"
-                                    dit_ctx_id = stolen_ctx_id
-                                    steal_fallback_in_place = False
-                                    async with self._nccl_transfer_guard(
-                                        resident_gpu, granted_dit_gpu, ctx_id, stolen_ctx_id, include_cfg_dup=False,
-                                        release_src_ctx=True, defer_src_release=True, src_lock_held=False, dst_lock_held=True,
-                                        est_state_bytes=kv_bytes, dst_est_mem_bytes=est_dit_mem_b, dst_est_exec_ms=est_dit_ms,
-                                        dst_slo_deadline_ms=dit_dl_ms, dst_op_priority=1, dst_session_slo_intact=session_slo_intact,
-                                        dst_completed_turns=ti, dst_sunk_compute_ms=sess_sunk_compute_ms,
-                                    ) as steal_ship:
-                                        if not kv_res_released:
-                                            self.router.release_kv_reservation(
-                                                granted_dit_gpu,
-                                                reserved_kv_b,
-                                                latest_kv_free_bytes=steal_ship.get("kv_free_bytes"),
-                                                telemetry_seq=steal_ship.get("telemetry_seq"),
-                                            )
-                                            kv_res_released = True
-                                        if steal_ship.get("src_ctx_released", steal_ship.get("packed_ok")):
-                                            src_ctx_alive = False
-                                        if steal_ship.get("status") != "ok":
-                                            if (
-                                                steal_ship.get("status") == "oom"
-                                                and bool(steal_ship.get("src_ctx_preserved", False))
-                                                and src_ctx_alive
-                                            ):
-                                                oom_retries += 1
-                                                steal_fallback_in_place = True
-                                            else:
-                                                dit_res = {"status": "oom", "error": steal_ship.get("error", "steal_ship_oom")}
-                                        else:
-                                            if is_tight_mot:
-                                                ctx_id, resident_gpu, src_ctx_alive = stolen_ctx_id, granted_dit_gpu, True
-                                            path_a_ships += 1
-                                            turn_shipped = True
-                                            fwd_b = int(steal_ship.get("bytes", kv_bytes))
-                                            if not self.topo.same_node(src_gpu_before_ship, granted_dit_gpu):
-                                                cross_node_ships += 1
-                                                cross_node_ship_bytes_list.append(fwd_b)
-                                            ship_bytes_list.append(fwd_b)
-                                            ship_ms_list.append(float(steal_ship.get("ship_ms", 0.0)))
-                                            turn_kv_xfer_ms += float(steal_ship.get("kv_transfer_ms", steal_ship.get("ship_ms", 0.0)))
-                                            turn_q_ms += float(steal_ship.get("queue_ms", 0.0))
-                                            guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
-                                            raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
-                                            sl, in_now, crit = _compute_dit_slo_flags(
-                                                dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                                guard_enabled=guard_on,
-                                            )
-                                            dit_res = await self._exec_dit_on_locked_gpu(
-                                                granted_dit_gpu, stolen_ctx_id, turn, ti, save_tmp=save_tmp,
-                                                ephemeral_gen_ctx=(not is_tight_mot), needs_return_ship=False,
-                                                slo_critical=crit, dit_slo_intact=in_now, dit_slo_slack_ms=sl,
-                                                est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                                live_dit_slack_ms=raw_live_sl,
-                                            )
-                                    if steal_fallback_in_place:
-                                        self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
-                                        dst_gpu = reserved_dit_gpu = resident_gpu
-                                        dit_ctx_id, ephemeral_gen_ctx, needs_return_ship, turn_is_dual_local = ctx_id, False, False, True
-                                        t_dq_fb = time.perf_counter()
-                                        await self._acquire_exclusive_gpu(
-                                            dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms, slo_deadline_ms=dit_dl_ms,
-                                            op_priority=1, session_slo_intact=session_slo_intact, completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
-                                        )
-                                        turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
-                                        try:
-                                            guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
-                                            raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
-                                            sl, in_now, crit = _compute_dit_slo_flags(
-                                                dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                                guard_enabled=guard_on,
-                                            )
-                                            dit_res = await self._exec_dit_on_locked_gpu(
-                                                dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
-                                                needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
-                                                dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                                live_dit_slack_ms=raw_live_sl,
-                                            )
-                                        finally:
-                                            self._gpu_locks[dst_gpu].release()
-                                else:
-                                    try:
-                                        guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
-                                        raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
-                                        sl, in_now, crit = _compute_dit_slo_flags(
-                                            dit_dl_ms, est_dit_ms, turn.height, session_slo_intact,
-                                            guard_enabled=guard_on,
-                                        )
-                                        dit_res = await self._exec_dit_on_locked_gpu(
-                                            dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
-                                            needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
-                                            dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                            live_dit_slack_ms=raw_live_sl,
-                                        )
-                                    finally:
-                                        self._gpu_locks[dst_gpu].release()
-                    finally:
-                        if holding_src_lock:
-                            self._gpu_locks[held_src_gpu].release()
-                        if not kv_res_released:
-                            self.router.release_kv_reservation(reserved_dit_gpu, reserved_kv_b)
-                        self.router.release_dit_reservation(reserved_dit_gpu, est_dit_ms)
-
-                    if dit_res.get("status") == "ok" and needs_return_ship:
-                        ret_kv_b = max(0, int(dit_res.get("kv_bytes", kv_bytes)))
-                        self.router.reserve_kv_bytes(resident_gpu, ret_kv_b)
-                        ret_ship: dict[str, Any] = {}
-                        try:
-                            if ship_mode == "nccl_static":
-                                async with self._nccl_transfer_guard(dst_gpu, resident_gpu, dit_ctx_id, ctx_id, include_cfg_dup=False, release_src_ctx=True, est_state_bytes=ret_kv_b) as rs:
-                                    ret_ship = dict(rs)
-                            else:
-                                ret_ship = await self._ship_shm(dst_gpu, resident_gpu, dit_ctx_id, ctx_id, include_cfg_dup=False, release_src_ctx=True)
-                        finally:
-                            self.router.release_kv_reservation(resident_gpu, ret_kv_b, latest_kv_free_bytes=ret_ship.get("kv_free_bytes"), telemetry_seq=ret_ship.get("telemetry_seq"))
-                        if ret_ship.get("status") != "ok":
-                            if not ret_ship.get("packed_ok") and not ret_ship.get("sent_ok"):
-                                try:
-                                    await self._rpc(dst_gpu, {"op": "RELEASE_CTX", "ctx_id": dit_ctx_id})
-                                except Exception:
-                                    pass
-                            dit_res = {"status": "oom", "error": ret_ship.get("error", "return_ship_oom")}
-                        else:
-                            src_ctx_alive = True
-                            kv_bytes = int(ret_ship.get("bytes", ret_kv_b))
-                            turn_kv_xfer_ms += float(ret_ship.get("kv_transfer_ms", ret_ship.get("ship_ms", 0.0)))
-                            turn_q_ms += float(ret_ship.get("queue_ms", 0.0))
-                            if not self.topo.same_node(dst_gpu, resident_gpu):
-                                cross_node_ships += 1
-                                cross_node_ship_bytes_list.append(kv_bytes)
-                            if ship_ms_list and ship_mode == "nccl_static":
-                                ship_ms_list[-1] = round(ship_ms_list[-1] + float(ret_ship.get("ship_ms", 0.0)), 3)
-
-                    if dit_res["status"] == "rejected":
-                        turn_records.append(
-                            _build_turn_record(
-                                turn_idx=ti, modality_plan=plan, status="rejected",
-                                ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots, dit_ms=None,
-                                height=turn.height, dit_steps=turn.dit_steps, kv_bytes=kv_bytes,
-                                shipped=turn_shipped, morphed=turn_morphed, has_image=turn_has_image,
-                                num_images=turn_num_images, image_res=turn_image_res,
-                                queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms,
-                                vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
-                                extra={"slo_met": False, "admission_rejected": True},
-                            )
-                        )
-                        return _make_outcome("rejected", error=dit_res.get("error", "admission_rejected"))
-
-                    if dit_res["status"] == "oom":
-                        src_ctx_alive = False
-                        ok_retry, attempt, oom_retries, resident_gpu, next_cid = await self._retry_or_fail_oom(
-                            eff_policy=eff_policy, sess_id=sess.session_id, turn_idx=ti, turn=turn, attempt=attempt, oom_retries=oom_retries,
-                            failed_gpu=dst_gpu, cleanup_targets={(resident_gpu, ctx_id), (dst_gpu, dit_ctx_id)}, kv_bytes=kv_bytes, turn_records=turn_records,
-                            ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots, shipped=turn_shipped, morphed=turn_morphed,
-                            has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                            queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms, vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
-                        )
-                        if ok_retry:
-                            ctx_id = next_cid
-                            continue
-                        return _make_outcome("oom", error=dit_res.get("error", "oom"))
-
-                    if cot_text_pending is not None:
-                        ar_texts.append(cot_text_pending)
-                        if not is_tight_mot:
-                            bridge_history.append([str(turn.prompt), cot_text_pending])
-                    self._sync_worker_telemetry(dst_gpu, dit_res)
-                    total_yields += int(dit_res.get("yield_count", 0))
-                    if not needs_return_ship:
-                        kv_bytes = int(dit_res.get("kv_bytes", kv_bytes))
-                    if save_tmp is not None:
-                        if prev_tmp_img is not None and prev_tmp_img != save_tmp and prev_tmp_img in owned_tmp_imgs:
-                            Path(prev_tmp_img).unlink(missing_ok=True)
-                            owned_tmp_imgs.remove(prev_tmp_img)
-                        prev_tmp_img = save_tmp
-                        if save_outputs_dir is not None:
-                            image_paths_out.append(save_tmp)
-
-                    turn_q_ms += float(dit_res.get("queue_ms", 0.0))
-                    turn_h2d_ms += float(dit_res.get("h2d_weight_ms", 0.0))
-                    turn_loaded_layers, turn_h2d_bytes = max(0, int(dit_res.get("loaded_layers", 0))), max(0, int(dit_res.get("h2d_weight_bytes", 0)))
-                    turn_reloads = max(0, int(dit_res.get("transient_expert_reloads", 0)))
-                    transient_expert_reloads += turn_reloads
-                    if turn_is_dual_local:
-                        if turn_loaded_layers > 0 or turn_h2d_bytes > 0:
-                            path_b_weight_morphs += 1
-                            path_b_morphs += 1
-                            turn_morphed = True
-                        else:
-                            path_b_local_hot += 1
-                            turn_local_hot = True
-                    turn_kv_xfer_ms += float(dit_res.get("kv_transfer_ms", 0.0))
-                    turn_vae_ms += float(dit_res.get("vae_ms", 0.0))
-                    turn_yield_ms += float(dit_res.get("preempt_yield_ms", 0.0))
-                    sess_queue_ms += turn_q_ms
-                    sess_h2d_weight_ms += turn_h2d_ms
-                    sess_kv_transfer_ms += turn_kv_xfer_ms
-                    sess_vae_ms += turn_vae_ms
-                    sess_preempt_yield_ms += turn_yield_ms
-
-                    last_generated_res = max(int(turn.height), int(turn.width))
-                    dit_ms = (time.perf_counter() - t_dit0) * 1000.0
-                    dit_comp_ms = max(0.0, dit_ms - turn_q_ms)
-                    sess_sunk_compute_ms += dit_comp_ms
-                    self._record_soft_role_demand("dit", dit_comp_ms)
-                    dit_turn_slo_ok = bool(dit_ms <= eff_policy.dit_turn_slo_for(turn.height, turn.dit_steps))
-                    if session_slo_intact and not dit_turn_slo_ok:
-                        session_slo_intact = False
-                    dit_turns.append(dit_ms)
-                    dit_heights.append(int(turn.height))
-                    dit_steps_list.append(int(turn.dit_steps))
-                    turn_records.append(_build_turn_record(
-                        turn_idx=ti, modality_plan=plan, status="ok", ar_ttft_ms=turn_ar_ttft, ar_tpots_ms=turn_ar_tpots,
-                        dit_ms=dit_ms, height=turn.height, dit_steps=turn.dit_steps, kv_bytes=kv_bytes,
-                        shipped=turn_shipped, morphed=turn_morphed, has_image=turn_has_image, num_images=turn_num_images, image_res=turn_image_res,
-                        queue_ms=turn_q_ms, h2d_weight_ms=turn_h2d_ms, kv_transfer_ms=turn_kv_xfer_ms, vae_ms=turn_vae_ms, preempt_yield_ms=turn_yield_ms,
-                        extra={
-                            "local_hot": turn_local_hot, "loaded_layers": turn_loaded_layers,
-                            "h2d_weight_bytes": turn_h2d_bytes, "transient_expert_reloads": turn_reloads,
-                            "use_prev_image": bool(turn_use_prev_image),
-                            "slo_met": bool(cot_ar_slo_ok and dit_turn_slo_ok),
-                        },
-                    ))
-                    if is_tight_mot and src_ctx_alive and resident_gpu is not None and self._speculative_loopback_enabled(eff_policy):
-                        self._schedule_speculative_loopback(resident_gpu, ctx_id)
-                    if on_turn_complete is not None:
-                        on_turn_complete()
-                    break
+                save_img_path = (save_outputs_dir / f"{sess.session_id}_t{ti}.png") if (save_outputs_dir is not None and str(turn.modality_plan) != "ar_only") else None
+                res = await self._execute_single_turn(
+                    state,
+                    turn,
+                    eff_policy=eff_policy,
+                    ctrl_handle=ctrl_handle,
+                    epoch_t0=suite_t0,
+                    save_image_path=save_img_path,
+                    return_pil=False,
+                    on_turn_complete=on_turn_complete,
+                )
+                for obs in res.ar_observations:
+                    ar_ttfts.append(float(obs["ttft_ms"]))
+                    tp_list = list(obs["tpots_ms"])
+                    ar_tpots.extend(tp_list)
+                    ar_turn_tpots.append(tp_list)
+                    ar_turn_has_image.append(bool(obs["has_image"]))
+                    ar_turn_num_images.append(int(obs["num_images"]))
+                    ar_turn_image_res.append(int(obs["image_res"]))
+                    ar_batch_widths.append(int(obs["batch_width"]))
+                path_a_ships += res.path_a_ships
+                path_b_morphs += res.path_b_morphs
+                path_b_weight_morphs += res.path_b_weight_morphs
+                path_b_local_hot += res.path_b_local_hot
+                transient_expert_reloads += res.transient_expert_reloads
+                cross_node_ships += res.cross_node_ships
+                cross_node_ship_bytes_list.extend(res.cross_node_ship_bytes_list)
+                ship_bytes_list.extend(res.ship_bytes_list)
+                ship_ms_list.extend(res.ship_ms_list)
+                preempted_ar_turns += res.preempted_ar_count
+                total_yields += res.yield_count
+                oom_retries += res.oom_retries
+                if res.turn_record:
+                    turn_records.append(res.turn_record)
+                if res.status != "ok":
+                    return _make_outcome(res.status, error=res.error)
+                if res.committed_ar_text is not None:
+                    ar_texts.append(res.committed_ar_text)
+                if res.image_path is not None and save_outputs_dir is not None:
+                    image_paths_out.append(res.image_path)
+                if res.dit_ms is not None:
+                    dit_turns.append(res.dit_ms)
+                    dit_heights.append(res.height)
+                    dit_steps_list.append(res.dit_steps)
+                if res.add_to_session_breakdown:
+                    sess_queue_ms += res.queue_ms
+                    sess_h2d_weight_ms += res.h2d_weight_ms
+                    sess_kv_transfer_ms += res.kv_transfer_ms
+                    sess_vae_ms += res.vae_ms
+                    sess_preempt_yield_ms += res.preempt_yield_ms
 
             slo_eval = self._evaluate_session_slos(
                 eff_policy, ar_ttfts_ms=ar_ttfts, ar_tpots_ms=ar_tpots, ar_turn_tpots_ms=ar_turn_tpots,
@@ -2582,22 +2944,12 @@ class MorphServeClusterEngine:
             return _make_outcome("ok", slo=slo_eval)
         except Exception as exc:
             turn_records.append(_build_turn_record(
-                turn_idx=cur_meta[0], modality_plan=cur_meta[1], status="error", height=cur_meta[2], dit_steps=None,
-                kv_bytes=kv_bytes, has_image=cur_meta[3], num_images=cur_meta[4], image_res=cur_meta[5],
+                turn_idx=state.turn_idx, modality_plan="", status="error", height=0, dit_steps=None,
+                kv_bytes=state.kv_bytes, has_image=False, num_images=0, image_res=0,
             ))
             return _make_outcome("error", error=f"{type(exc).__name__}: {exc}")
         finally:
-            try:
-                ctrl_op(ctrl_handle, "observe_session_end", {"session_id": sess.session_id}, lib=self._lib)
-            except Exception:
-                pass
-            if resident_gpu is not None and src_ctx_alive:
-                try:
-                    await self._rpc(resident_gpu, {"op": "RELEASE_CTX", "ctx_id": ctx_id})
-                except Exception:
-                    pass
-            for p_img in owned_tmp_imgs:
-                Path(p_img).unlink(missing_ok=True)
+            await self._release_session_resources(state, ctrl_handle)
 
     async def _collect_and_aggregate_report(
         self,

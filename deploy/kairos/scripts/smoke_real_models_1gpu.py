@@ -165,11 +165,6 @@ def _smoke_bagel(model_dir: Path, out_dir: Path) -> dict[str, Any]:
         backend.close()
         preempt.close()
         vmm.close()
-        try:
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
-                torch.distributed.destroy_process_group()
-        except Exception:
-            pass
 
 
 def _smoke_internvlu(model_dir: Path, vendor_dir: Path, out_dir: Path) -> dict[str, Any]:
@@ -267,11 +262,6 @@ def _smoke_internvlu(model_dir: Path, vendor_dir: Path, out_dir: Path) -> dict[s
         backend.close()
         preempt.close()
         vmm.close()
-        try:
-            if torch.distributed.is_available() and torch.distributed.is_initialized():
-                torch.distributed.destroy_process_group()
-        except Exception:
-            pass
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -302,7 +292,9 @@ def main(argv: list[str] | None = None) -> int:
             args.summary_json.parent.mkdir(parents=True, exist_ok=True)
             args.summary_json.write_text(json.dumps(res, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(res, indent=2), flush=True)
-        return 0
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
     summary: dict[str, Any] = {}
     for target in ("bagel", "internvl_u"):

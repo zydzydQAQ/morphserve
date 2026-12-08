@@ -6,6 +6,7 @@ Sole module inside `python/crossfade/` permitted to import `vllm` or `vllm_omni`
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+import atexit
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -222,29 +223,28 @@ def load_bagel_pipeline(model_dir: Path, device_index: int = 0) -> Any:
     current_omni_platform.init_diffusion_worker_vllm_config(vllm_cfg)
     loader = DiffusersPipelineLoader(LoadConfig(), od_cfg)
     init_file = Path(tempfile.gettempdir()) / f"cf-bagel-{os.getpid()}-{time.time_ns()}"
-    try:
-        with set_forward_context(vllm_config=vllm_cfg, omni_diffusion_config=od_cfg), set_current_vllm_config(vllm_cfg):
-            init_distributed_environment(
-                world_size=1, rank=0, distributed_init_method=f"file://{init_file.as_posix()}", local_rank=device_index
-            )
-            current_omni_platform.set_device(device)
-            pc = od_cfg.parallel_config
-            initialize_model_parallel(
-                data_parallel_size=pc.data_parallel_size,
-                cfg_parallel_size=pc.cfg_parallel_size,
-                sequence_parallel_size=pc.sequence_parallel_size,
-                ulysses_degree=pc.ulysses_degree,
-                ring_degree=pc.ring_degree,
-                allgather_degree=pc.allgather_degree,
-                tensor_parallel_size=pc.tensor_parallel_size,
-                pipeline_parallel_size=pc.pipeline_parallel_size,
-                fully_shard_degree=pc.hsdp_shard_size if pc.use_hsdp else 1,
-                enable_expert_parallel=pc.enable_expert_parallel,
-                use_hsdp=pc.use_hsdp,
-            )
-            pipe = loader.load_model(load_device=f"cuda:{device_index}")
-    finally:
-        init_file.unlink(missing_ok=True)
+    # Keep `init_file` intact for the lifetime of the `FileStore` ProcessGroup; unlink only at process exit.
+    atexit.register(lambda p=init_file: p.unlink(missing_ok=True))
+    with set_forward_context(vllm_config=vllm_cfg, omni_diffusion_config=od_cfg), set_current_vllm_config(vllm_cfg):
+        init_distributed_environment(
+            world_size=1, rank=0, distributed_init_method=f"file://{init_file.as_posix()}", local_rank=device_index
+        )
+        current_omni_platform.set_device(device)
+        pc = od_cfg.parallel_config
+        initialize_model_parallel(
+            data_parallel_size=pc.data_parallel_size,
+            cfg_parallel_size=pc.cfg_parallel_size,
+            sequence_parallel_size=pc.sequence_parallel_size,
+            ulysses_degree=pc.ulysses_degree,
+            ring_degree=pc.ring_degree,
+            allgather_degree=pc.allgather_degree,
+            tensor_parallel_size=pc.tensor_parallel_size,
+            pipeline_parallel_size=pc.pipeline_parallel_size,
+            fully_shard_degree=pc.hsdp_shard_size if pc.use_hsdp else 1,
+            enable_expert_parallel=pc.enable_expert_parallel,
+            use_hsdp=pc.use_hsdp,
+        )
+        pipe = loader.load_model(load_device=f"cuda:{device_index}")
     patch_bagel_vit(pipe)
     ensure_cfg_attn_providers_registered()
     pipe.eval()

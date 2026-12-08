@@ -116,6 +116,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-think", action="store_true")
     ap.add_argument("--use-suite-as-is", action="store_true")
     ap.add_argument("--tag", type=str, default="")
+    ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument("--synthetic", action="store_true")
     args = ap.parse_args(argv)
 
@@ -156,6 +157,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         for pname in policies:
+            indiv = args.out_dir / f"{pname}_qps{qps:.2f}.json"
+            if args.skip_existing and indiv.is_file():
+                print(f"[eval.run_bagel] SKIP  existing {indiv}", flush=True)
+                continue
             cfg = build_policy(
                 pname,
                 num_gpus=args.num_gpus,
@@ -184,7 +189,6 @@ def main(argv: list[str] | None = None) -> int:
                 profile=prof,
             )
             reports.append(rep)
-            indiv = args.out_dir / f"{pname}_qps{qps:.2f}.json"
             rep.save_json(indiv)
             print(
                 f"[eval.run_bagel] DONE  policy={pname} qps={qps:.2f} "

@@ -383,11 +383,22 @@ class VllmOmniServerCluster:
             except Exception:
                 pass
 
+        used_ports: set[int] = set()
+
+        def _alloc_port() -> int:
+            for _ in range(32):
+                p = _find_free_port()
+                if p not in used_ports:
+                    used_ports.add(p)
+                    return p
+            raise RuntimeError("failed to allocate unique local port")
+
         for idx in range(num_inst):
             slots = tuple(range(idx * self.gpus_per_instance, (idx + 1) * self.gpus_per_instance))
             vis_str = ",".join(resolve_cuda_visible_slot(parent_vis, s) for s in slots)
-            port = _find_free_port()
-            mport = _find_free_port()
+            port = _alloc_port()
+            mport = _alloc_port()
+            dist_port = _alloc_port()
             log_path = self.log_dir / f"vllm_omni_inst{idx}.log"
             log_fh = log_path.open("w", encoding="utf-8", buffering=1)
 
@@ -406,10 +417,14 @@ class VllmOmniServerCluster:
                 str(mport),
             ]
             env = os.environ.copy()
+            for k in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "LOCAL_WORLD_SIZE"):
+                env.pop(k, None)
             prev_pp = env.get("PYTHONPATH", "")
             env.update({
                 "CUDA_VISIBLE_DEVICES": vis_str,
                 "PYTHONPATH": f"{hook_dir}:{prev_pp}" if prev_pp else str(hook_dir),
+                "MASTER_ADDR": "127.0.0.1",
+                "MASTER_PORT": str(dist_port),
                 "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
                 "HF_HUB_OFFLINE": "1",
                 "TRANSFORMERS_OFFLINE": "1",

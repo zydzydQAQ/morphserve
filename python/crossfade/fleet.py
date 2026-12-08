@@ -646,6 +646,7 @@ class LocalMpFleet:
         self._host: LocalNodeHost | None = None
 
     def start(self, on_ack: AckCallback, on_fault: FaultCallback | None = None) -> dict[str, Any]:
+        uid = _generate_nccl_uid() if self.config.num_gpus >= 2 else None
         self._host = LocalNodeHost(
             node_rank=0,
             gpus_per_node=self.config.num_gpus,
@@ -657,9 +658,12 @@ class LocalMpFleet:
             on_ack=on_ack,
             on_fault=on_fault,
         )
-        self._host.prepare_until_mesh()
-        uid = _generate_nccl_uid() if self.config.num_gpus >= 2 else None
-        ready = self._host.finalize_mesh_and_start(uid_bytes=uid)
+        try:
+            self._host.prepare_until_mesh()
+            ready = self._host.finalize_mesh_and_start(uid_bytes=uid)
+        except BaseException:
+            self.shutdown()
+            raise
         return {
             "num_gpus": self.config.num_gpus,
             "num_nodes": 1,

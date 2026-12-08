@@ -74,43 +74,80 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Crossfade InternVL-U dual-regime evaluation runner")
     ap.add_argument("--model-dir", type=Path, default=Path("."))
     ap.add_argument("--vendor-dir", type=Path, default=None)
+    ap.add_argument("--suite-json", type=Path, default=None)
+    ap.add_argument("--export-suite-json", type=Path, default=None)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--policies", type=str, default="crossfade")
     ap.add_argument("--qps", type=float, default=1.6)
+    ap.add_argument("--qps-list", type=str, default="")
     ap.add_argument("--num-sessions", type=int, default=48)
     ap.add_argument("--num-gpus", type=int, default=8)
     ap.add_argument("--constrained-gib", type=float, default=None)
+    ap.add_argument("--quota-gib", type=float, default=None)
+    ap.add_argument("--think-lo", type=float, default=1.0)
+    ap.add_argument("--think-hi", type=float, default=8.0)
+    ap.add_argument("--think-median", type=float, default=3.0)
+    ap.add_argument("--think-sigma", type=float, default=0.75)
+    ap.add_argument("--no-think", action="store_true")
+    ap.add_argument("--tag", type=str, default="internvl_u")
+    ap.add_argument("--skip-existing", action="store_true")
     ap.add_argument("--synthetic", action="store_true")
     args = ap.parse_args(argv)
 
-    suite = build_internvlu_suite(args.num_sessions, args.qps)
-    reports = []
-    quota_checks: list[dict[str, Any]] = []
-    for pname in (p.strip() for p in args.policies.split(",") if p.strip()):
-        cfg = build_policy(
-            pname,
-            num_gpus=args.num_gpus,
-            model_family="synthetic" if args.synthetic else "internvl_u",
-            vendor_dir=str(args.vendor_dir) if args.vendor_dir else None,
-        )
-        budget = None
-        if args.constrained_gib is not None:
-            cfg, budget = compute_internvlu_quota_config(cfg, constrained_gib=args.constrained_gib)
-        rep = run_single_experiment(
-            cfg,
-            suite,
-            model_dir=args.model_dir,
-            bench_root=args.model_dir,
-            use_in_memory=args.synthetic,
-            think_range=(0.0, 0.0) if args.synthetic else (1.0, 8.0),
-            think_median_s=3.0,
-        )
-        reports.append(rep)
-        if budget is not None:
-            quota_checks.append({"policy": pname, **verify_quota_budget(rep.to_dict(), budget)})
+    eff_quota = args.quota_gib if args.quota_gib is not None else args.constrained_gib
+    qps_list = [float(x) for x in args.qps_list.split(",") if x.strip()] if args.qps_list else [float(args.qps)]
+    think_range = (0.0, 0.0) if (args.synthetic or args.no_think) else (args.think_lo, args.think_hi)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
-    out = args.out_dir / "internvl_u_report.json"
+    reports = []
+    quota_checks: list[dict[str, Any]] = []
+    for qps in qps_list:
+        if args.suite_json is not None and args.suite_json.is_file():
+            suite = WorkloadSuite.load_json(args.suite_json)
+        else:
+            suite = build_internvlu_suite(args.num_sessions, qps)
+        if args.export_suite_json is not None:
+            args.export_suite_json.parent.mkdir(parents=True, exist_ok=True)
+            suite.save_json(args.export_suite_json)
+        for pname in (p.strip() for p in args.policies.split(",") if p.strip()):
+            indiv = args.out_dir / f"{pname}_qps{qps:.2f}.json"
+            if args.skip_existing and indiv.is_file():
+                print(f"[eval.run_internvl_u] SKIP  existing {indiv}", flush=True)
+                continue
+            cfg = build_policy(
+                pname,
+                num_gpus=args.num_gpus,
+                model_family="synthetic" if args.synthetic else "internvl_u",
+                vendor_dir=str(args.vendor_dir) if args.vendor_dir else None,
+            )
+            budget = None
+            if eff_quota is not None:
+                cfg, budget = compute_internvlu_quota_config(cfg, constrained_gib=eff_quota)
+            print(
+                f"[eval.run_internvl_u] START policy={pname} qps={qps:.2f} gpus={args.num_gpus} quota_gib={eff_quota}",
+                flush=True,
+            )
+            rep = run_single_experiment(
+                cfg,
+                suite,
+                model_dir=args.model_dir,
+                bench_root=args.model_dir,
+                use_in_memory=args.synthetic,
+                think_range=think_range,
+                think_median_s=args.think_median,
+                think_sigma=args.think_sigma,
+            )
+            reports.append(rep)
+            rep.save_json(indiv)
+            print(
+                f"[eval.run_internvl_u] DONE  policy={pname} qps={qps:.2f} "
+                f"joint_slo={rep.joint_slo_attainment_pct:.1f}% oom={rep.oom_sessions} -> {indiv}",
+                flush=True,
+            )
+            if budget is not None:
+                quota_checks.append({"policy": pname, "qps": qps, **verify_quota_budget(rep.to_dict(), budget)})
+
+    out = args.out_dir / f"{args.tag}_report.json"
     out.write_text(
         json.dumps(
             {

@@ -474,6 +474,33 @@ def control_lib() -> ctypes.CDLL:
     return _CONTROL_LIB
 
 
+def _preload_pip_nccl() -> None:
+    """Preload pip-packaged `nvidia/nccl/lib/libnccl.so.2` with RTLD_GLOBAL so C++ dlopen finds it."""
+    import importlib.util
+
+    cands: list[Path] = []
+    try:
+        spec = importlib.util.find_spec("nvidia.nccl")
+        if spec is not None and spec.submodule_search_locations:
+            for loc in spec.submodule_search_locations:
+                cands.append(Path(loc) / "lib" / "libnccl.so.2")
+    except Exception:
+        pass
+    for base in (
+        Path("/usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2"),
+        Path("/usr/lib/x86_64-linux-gnu/libnccl.so.2"),
+    ):
+        cands.append(base)
+    for cand in cands:
+        if cand.is_file():
+            try:
+                ctypes.CDLL(str(cand), mode=ctypes.RTLD_GLOBAL)
+                os.environ.setdefault("CROSSFADE_NCCL_LIB", str(cand))
+                return
+            except OSError:
+                continue
+
+
 def runtime_lib() -> ctypes.CDLL:
     """Return cached handle to `libcrossfade_runtime.so`."""
     global _RUNTIME_LIB, _RUNTIME_PATH
@@ -481,6 +508,7 @@ def runtime_lib() -> ctypes.CDLL:
         return _RUNTIME_LIB
     with _LIB_LOCK:
         if _RUNTIME_LIB is None:
+            _preload_pip_nccl()
             path = find_library("runtime")
             lib = ctypes.CDLL(str(path))
             _bind_runtime_signatures(lib)

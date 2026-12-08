@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <netinet/in.h>
@@ -39,7 +40,21 @@ Status OpenLibNccl(const char* hint_path, void** out_handle) {
       return Status::Ok();
     }
   }
-  for (const char* cand : {"libnccl.so.2", "libnccl.so"}) {
+  if (const char* env_path = std::getenv("CROSSFADE_NCCL_LIB");
+      env_path && env_path[0] != '\0') {
+    if (void* h = dlopen(env_path, RTLD_LAZY | RTLD_LOCAL)) {
+      cached = h;
+      *out_handle = h;
+      return Status::Ok();
+    }
+  }
+  for (const char* cand : {
+           "libnccl.so.2",
+           "libnccl.so",
+           "/usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2",
+           "/usr/local/lib/python3.11/dist-packages/nvidia/nccl/lib/libnccl.so.2",
+           "/usr/local/lib/python3.10/dist-packages/nvidia/nccl/lib/libnccl.so.2",
+       }) {
     if (void* h = dlopen(cand, RTLD_LAZY | RTLD_LOCAL)) {
       cached = h;
       *out_handle = h;

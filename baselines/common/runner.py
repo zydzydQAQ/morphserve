@@ -133,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scaling-json", type=Path, default=None, help="TetriServe empirical e2e_scaling_efficiency.json")
     ap.add_argument("--vllm-deploy-config", type=Path, default=None, help="Override deploy YAML for vllm_omni")
     ap.add_argument("--tag", type=str, default="baselines")
+    ap.add_argument("--skip-existing", action="store_true")
     args = ap.parse_args(argv)
 
     policies = [canonical_baseline_name(p) for p in args.policies.split(",") if p.strip()]
@@ -172,6 +173,10 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         for pname in policies:
+            indiv = args.out_dir / f"{pname}_qps{qps:.2f}.json"
+            if args.skip_existing and indiv.is_file():
+                print(f"[baselines.runner] SKIP  existing {indiv}", flush=True)
+                continue
             run_extra = dict(extra)
             run_extra["vllm_log_dir"] = str(args.out_dir / f"vllm_logs_{pname}_qps{qps:.2f}")
             cfg = BaselineRunConfig(
@@ -197,7 +202,6 @@ def main(argv: list[str] | None = None) -> int:
             )
             rep = run_isolated_baseline(cfg, suite, in_memory=(args.model_family == "synthetic"))
             reports.append(rep)
-            indiv = args.out_dir / f"{pname}_qps{qps:.2f}.json"
             rep.save_json(indiv)
             print(
                 f"[baselines.runner] DONE  policy={pname} qps={qps:.2f} "

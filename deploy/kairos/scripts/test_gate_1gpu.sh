@@ -83,10 +83,12 @@ python3 - <<'PY'
 import kvcached
 import kvcached._C as kc
 import kvcached.vmm_ops as kvops
-from tetriserve.scheduler.dyn_step_scheduler import DynStepScheduler
+from baselines.tetriserve.scheduler_bridge import TetriServeGlobalPlanner
+planner = TetriServeGlobalPlanner(num_gpus=2)
 print("PASS: kvcached._C loaded from", kc.__file__)
 print("PASS: kvcached.vmm_ops ops present:", hasattr(kvops, "map_to_kv_tensors_with_result"))
-print("PASS: TetriServe DynStepScheduler loaded:", DynStepScheduler)
+print("PASS: TetriServe DynStepScheduler initialized:", type(planner.scheduler).__name__)
+planner.close()
 PY
 
 echo "== Run Python test suite (including baseline AST isolation & offline tests) =="

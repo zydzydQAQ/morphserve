@@ -97,6 +97,9 @@ constexpr std::array<uint32_t, 64> kMd5S = {
 }  // namespace
 
 std::string sha256_hex_bytes(const uint8_t* data, size_t len) {
+    if (len > 0 && data == nullptr) {
+        throw std::invalid_argument("sha256_hex_bytes: null data pointer with non-zero len");
+    }
     std::array<uint32_t, 8> h = {
         0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
         0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U};
@@ -266,10 +269,21 @@ double percentile_raw(const std::vector<double>& vals, double p) {
     if (vals.empty()) {
         return 0.0;
     }
-    std::vector<double> s = vals;
+    std::vector<double> s;
+    s.reserve(vals.size());
+    for (double v : vals) {
+        if (!std::isnan(v)) {
+            s.push_back(v);
+        }
+    }
+    if (s.empty()) {
+        return 0.0;
+    }
     std::sort(s.begin(), s.end());
-    const double idx = static_cast<double>(s.size() - 1) * (p / 100.0);
-    const size_t lo = static_cast<size_t>(std::floor(idx));
+    const double p_clamped = std::isfinite(p) ? std::clamp(p, 0.0, 100.0) : 0.0;
+    const double max_idx = static_cast<double>(s.size() - 1);
+    const double idx = std::clamp(max_idx * (p_clamped / 100.0), 0.0, max_idx);
+    const size_t lo = std::min(s.size() - 1, static_cast<size_t>(std::floor(idx)));
     const size_t hi = std::min(s.size() - 1, static_cast<size_t>(std::ceil(idx)));
     if (lo == hi) {
         return s[lo];

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace morphserve::control {
@@ -57,10 +58,13 @@ public:
     const std::string& hardware_tag() const noexcept { return hardware_tag_; }
     double ref_solo_h2d_gbps() const noexcept { return ref_solo_h2d_gbps_; }
     int64_t ref_bagel_expert_bytes() const noexcept { return ref_bagel_expert_bytes_; }
+    int64_t ref_expert_bytes_for(const std::string& model_family) const noexcept;
+    void set_family_ref_expert_bytes(const std::string& model_family, int64_t bytes);
     int ref_num_layers() const noexcept { return ref_num_layers_; }
 
     void add_morph_entry(AtlasMorphEntry entry);
     void add_coloc_entry(AtlasColocStretchEntry entry);
+    void rebuild_index();
 
     // Query calibrated 3D Atlas; falls back to corrected per-layer pipeline analytical model
     // when hardware/expert/resolution lies outside the calibrated envelope.
@@ -107,19 +111,45 @@ public:
     static PerformanceAtlas from_json(const nlohmann::json& j);
 
 private:
+    struct MorphResSlice {
+        int resolution = 0;
+        std::vector<AtlasMorphEntry> entries;  // sorted ascending by alpha_g
+    };
+    struct MorphGroup {
+        std::string model_family;
+        bool is_post_evict = false;
+        std::vector<MorphResSlice> by_res;  // sorted ascending by resolution
+    };
+    struct ColocResSlice {
+        int resolution = 0;
+        std::vector<AtlasColocStretchEntry> entries;  // sorted ascending by colocated_ar_b
+    };
+    struct ColocGroup {
+        std::string model_family;
+        std::vector<ColocResSlice> by_res;  // sorted ascending by resolution
+    };
+
     std::string hardware_tag_ = "A100_40GB_PCIe_Stage1";
     double ref_solo_h2d_gbps_ = 12.34;
     int64_t ref_bagel_expert_bytes_ = 12446LL * kMiB;
     int ref_num_layers_ = 28;
+    std::unordered_map<std::string, int64_t> ref_family_expert_bytes_;
     std::vector<AtlasMorphEntry> morph_entries_;
     std::vector<AtlasColocStretchEntry> coloc_entries_;
+    std::vector<MorphGroup> morph_index_;
+    std::vector<ColocGroup> coloc_index_;
 
-    bool interpolate_alpha_at_res(
-        const std::string& model_family,
-        int resolution,
-        bool is_post_evict,
+    void rebuild_morph_index();
+    void rebuild_coloc_index();
+    const MorphGroup* find_morph_group(const std::string& model_family, bool is_post_evict) const noexcept;
+    const ColocGroup* find_coloc_group(const std::string& model_family) const noexcept;
+    static bool interpolate_alpha_in_slice(
+        const MorphResSlice& slice,
         double alpha_g,
-        MorphStallEstimate* out) const;
+        MorphStallEstimate* out) noexcept;
+    static double interpolate_coloc_in_slice(
+        const ColocResSlice& slice,
+        int colocated_ar_b) noexcept;
 };
 
 }  // namespace morphserve::control

@@ -25,6 +25,12 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// Thread-local error state populated on TriPoolVMM error-sentinel returns.
+// Error codes match MsErrorCode (0=OK, 1=RUNTIME, 2=OOM, 3=INVALID_ARG).
+void clear_vmm_tls_error() noexcept;
+int vmm_tls_error_code() noexcept;
+const std::string& vmm_tls_error_msg() noexcept;
+
 struct UnifiedVmmStatsPod {
     uint64_t min_granularity_bytes;
     uint64_t super_handle_bytes;
@@ -121,6 +127,7 @@ public:
     int shutdown();
     void notify_atexit_teardown() noexcept;
     void get_stats(UnifiedVmmStatsPod* out);
+    int quick_pool_bytes(uint64_t* pool_total, uint64_t* pool_free, uint64_t* kv_free);
     void reset_suite_stats();
     uint64_t kv_free_bytes(bool for_dit, uint64_t extra_driver_free_bytes = 0);
     uint64_t sync_kv_free_bytes(bool for_dit, uint64_t extra_driver_free_bytes = 0);
@@ -168,6 +175,7 @@ public:
     int kv_region_swap_out_async(int32_t region_id, size_t valid_bytes, void* compute_stream);
     int kv_region_swap_in_async(int32_t region_id, void* target_stream);
     int kv_region_is_swapped(int32_t region_id);
+    int kv_session_any_swapped(uint64_t session_id);
     size_t kv_region_swapped_bytes(int32_t region_id);
     int kv_region_host_swap_view(int32_t region_id, uint64_t* out_host_ptr, size_t* out_valid_bytes);
     int kv_flush_swaps();
@@ -262,6 +270,7 @@ private:
         size_t swapped_pages = 0;
         void* swap_event = nullptr;
         uint64_t generation = 0;
+        uint64_t alloc_seq = 0;
         KvRegionState state = KvRegionState::RESIDENT;
         bool evictable = false;
         size_t evictable_valid_bytes = 0;
@@ -275,6 +284,7 @@ private:
         bool pinned_active = false;
         bool thinking = false;
         uint64_t last_access_ns = 0;
+        size_t swapped_region_count = 0;
         std::unordered_set<int32_t> region_ids;
     };
 
@@ -369,10 +379,10 @@ private:
     bool has_finishing_swap_locked() const;
     bool drain_one_queued_swap_out_locked(bool allow_online_coalesce = true);
     void cancel_queued_swap_out_locked(KvRegion& reg, void* target_stream);
+    void set_region_state_locked(KvRegion& reg, KvRegionState new_state) noexcept;
     int submit_region_swap_out_locked(int32_t region_id, KvRegion& reg, size_t valid_bytes, void* compute_stream);
     void swap_in_region_locked(
         int32_t region_id,
-        KvRegion& reg,
         void* target_stream,
         std::unique_lock<std::mutex>* opt_lock,
         bool defer_event_sync = false,
@@ -387,7 +397,7 @@ private:
     size_t evict_tail_expert_layers_batch_locked(
         size_t deficit_handles, void* stream, bool for_kv, int exclude_expert_id = -1);
     bool evict_one_tail_expert_layer_locked(void* stream, bool for_kv, int exclude_expert_id = -1);
-    void map_and_submit_contiguous_locked(ExpertBank& bank, int start_layer, int end_layer, std::unique_lock<std::mutex>* opt_lock = nullptr);
+    void map_and_submit_contiguous_locked(int expert_id, int start_layer, int end_layer, std::unique_lock<std::mutex>* opt_lock = nullptr);
     void* alloc_transient_from_iter_locked(std::map<size_t, size_t>::iterator it, size_t aligned);
     void extend_transient_mapped_locked(size_t add_handles, void* stream, std::unique_lock<std::mutex>* opt_lock = nullptr);
     void insert_coalesce_transient_locked(size_t off, size_t sz);
@@ -438,6 +448,8 @@ private:
     std::deque<SwapReapJob> swap_reap_queue_;
     std::unordered_map<uint64_t, KvSession> kv_sessions_;
     uint64_t next_session_id_ = 1;
+    uint64_t next_region_alloc_seq_ = 1;
+    std::atomic<uint64_t> kv_swapped_regions_total_{0};
     std::map<size_t, std::vector<void*>> free_host_blocks_;
     uint64_t free_host_pinned_bytes_ = 0;
     uint64_t evictable_clock_ = 0;

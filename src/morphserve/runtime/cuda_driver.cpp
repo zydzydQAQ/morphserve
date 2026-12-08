@@ -151,7 +151,7 @@ bool HostCudaPinner::ensure_ctx_locked(CudaDriver& drv, int device) {
 }
 
 void HostCudaPinner::release_ctx_if_idle_locked(CudaDriver& drv) noexcept {
-    if (active_pins_ == 0 && retained_ctx_) {
+    if (pinned_.empty() && retained_ctx_) {
         CUcontext cur = nullptr;
         if (drv.cuCtxGetCurrent(&cur) == CUDA_SUCCESS && cur == retained_ctx_) {
             drv.cuCtxSetCurrent(nullptr);
@@ -166,17 +166,15 @@ int HostCudaPinner::register_host(void* ptr, size_t nbytes, int device) {
     std::lock_guard<std::mutex> lock(mu_);
     try {
         auto& drv = CudaDriver::instance();
-        const bool used_retained = ensure_ctx_locked(drv, device);
+        (void)ensure_ctx_locked(drv, device);
         try {
             drv.check(drv.cuMemHostRegister(ptr, nbytes, CU_MEMHOSTREGISTER_PORTABLE), "cuMemHostRegister");
         } catch (...) {
             release_ctx_if_idle_locked(drv);
             throw;
         }
-        pin_used_retained_ctx_[ptr] = used_retained;
-        if (used_retained) {
-            ++active_pins_;
-        }
+        pinned_.insert(ptr);
+        active_pins_ = pinned_.size();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "[morphserve] register_host error: %s\n", e.what());
@@ -194,14 +192,9 @@ int HostCudaPinner::unregister_host(void* ptr) noexcept {
             drv.cuCtxSetCurrent(retained_ctx_);
         }
         const CUresult rc = drv.cuMemHostUnregister(ptr);
-        auto it = pin_used_retained_ctx_.find(ptr);
-        if (it != pin_used_retained_ctx_.end()) {
-            const bool used_retained = it->second;
-            pin_used_retained_ctx_.erase(it);
-            if (used_retained && active_pins_ > 0) {
-                --active_pins_;
-                release_ctx_if_idle_locked(drv);
-            }
+        if (pinned_.erase(ptr) > 0) {
+            active_pins_ = pinned_.size();
+            release_ctx_if_idle_locked(drv);
         }
         return (rc == CUDA_SUCCESS) ? 0 : -1;
     } catch (...) {

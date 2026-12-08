@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -93,9 +94,9 @@ public:
     const ClusterTopologyProfile& topology() const noexcept { return topology_; }
     std::shared_ptr<runtime::HalfNodeH2DPacer> pacer() const noexcept { return pacer_; }
     const OperatorLatencyProfile& operator_profile() const noexcept { return operator_profile_; }
-    const std::string& cost_model_mode() const noexcept { return cost_model_mode_; }
+    std::string cost_model_mode() const;
     void set_cost_model_mode(std::string mode);
-    const PerformanceAtlas& performance_atlas() const noexcept { return atlas_; }
+    PerformanceAtlas performance_atlas() const;
     void set_performance_atlas(PerformanceAtlas atlas);
 
     std::map<int, WorkerState> init_workers(
@@ -233,6 +234,44 @@ public:
         double now_ms = 0.0);
 
 private:
+    struct KvLedger {
+        std::map<int, int64_t> raw_kv_free_bytes;
+        std::map<int, int64_t> inflight_kv_reserved_bytes;
+        std::map<int, int64_t> last_telemetry_seq;
+    };
+
+    std::pair<double, double> evaluate_path_b_morph_ms_with_model(
+        const CPTGRequestSpec& req,
+        const WorkerState& src_worker,
+        double now_ms,
+        const std::string& mode,
+        const PerformanceAtlas& atlas) const;
+
+    std::pair<double, double> evaluate_path_a_ship_ms_with_model(
+        const CPTGRequestSpec& req,
+        const WorkerState& src_worker,
+        const WorkerState& dst_worker,
+        double now_ms,
+        const std::string& mode,
+        const PerformanceAtlas& atlas) const;
+
+    RouteDecision decide_with_model(
+        const CPTGRequestSpec& req,
+        const std::map<int, WorkerState>& w_map,
+        double now_ms,
+        const std::string& mode,
+        const PerformanceAtlas& atlas) const;
+
+    std::pair<RouteDecision, std::string> plan_transition_with_model(
+        const std::string& routing_mode,
+        const std::vector<int>& static_gen_ranks,
+        const CPTGRequestSpec& req,
+        const std::map<int, WorkerState>& w_map,
+        const std::map<int, bool>& gpu_busy,
+        double now_ms,
+        const std::string& mode,
+        const PerformanceAtlas& atlas) const;
+
     ClusterTopologyProfile topology_;
     std::shared_ptr<runtime::HalfNodeH2DPacer> pacer_;
     OperatorLatencyProfile operator_profile_;
@@ -250,6 +289,7 @@ private:
     std::map<int, int64_t> raw_kv_free_bytes_;
     std::map<int, int64_t> inflight_kv_reserved_bytes_;
     std::map<int, int64_t> last_telemetry_seq_;
+    std::unordered_map<const void*, KvLedger> ext_ledgers_;
     int rr_cursor_ = 0;
 };
 

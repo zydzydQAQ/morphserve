@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <stdexcept>
 #include <sys/socket.h>
 #include <system_error>
@@ -154,6 +155,9 @@ NcclPeerAdapter::NcclPeerAdapter(
     int device_index,
     const char* hint_lib_path)
     : rank_(rank), world_size_(world_size), device_index_(device_index) {
+    if (world_size_ <= 0 || rank_ < 0 || rank_ >= world_size_) {
+        throw std::invalid_argument("NcclPeerAdapter invalid rank/world_size");
+    }
     if (!uid_128) {
         throw std::invalid_argument("NcclPeerAdapter requires 128-byte unique ID");
     }
@@ -206,6 +210,9 @@ double NcclPeerAdapter::send_bytes(
     int dst_rank,
     void* cuda_stream,
     bool sync_stream) {
+    if (dst_rank < 0 || dst_rank >= world_size_ || dst_rank == rank_) {
+        throw std::invalid_argument("NcclPeerAdapter invalid dst_rank=" + std::to_string(dst_rank));
+    }
     auto t0 = std::chrono::steady_clock::now();
     if (nbytes > 0) {
         if (!src_ptr) {
@@ -259,6 +266,9 @@ std::pair<size_t, double> NcclPeerAdapter::recv_bytes(
     int src_rank,
     void* cuda_stream,
     bool sync_stream) {
+    if (src_rank < 0 || src_rank >= world_size_ || src_rank == rank_) {
+        throw std::invalid_argument("NcclPeerAdapter invalid src_rank=" + std::to_string(src_rank));
+    }
     auto t0 = std::chrono::steady_clock::now();
     if (nbytes > 0) {
         if (!dst_ptr) {
@@ -365,18 +375,37 @@ void NcclPeerAdapter::close() noexcept {
     closed_ = true;
     close_cv_.wait(lock, [&] { return active_syncs_ == 0; });
     try {
+        auto& drv = CudaDriver::instance();
+        CUcontext prev_ctx = nullptr;
+        const bool got_prev = (drv.cuCtxGetCurrent(&prev_ctx) == CUDA_SUCCESS);
+        bool switched = false;
+        if (primary_ctx_) {
+            const auto target_ctx = reinterpret_cast<CUcontext>(primary_ctx_);
+            if (!got_prev || prev_ctx != target_ctx) {
+                if (drv.cuCtxSetCurrent(target_ctx) == CUDA_SUCCESS) {
+                    switched = true;
+                }
+            }
+        }
+        if (transfer_stream_) {
+            drv.cuStreamSynchronize(reinterpret_cast<CUstream>(transfer_stream_));
+        }
         if (comm_ && nccl_comm_destroy_) {
             nccl_comm_destroy_(comm_);
             comm_ = nullptr;
         }
         if (transfer_stream_) {
-            CudaDriver::instance().cuStreamDestroy(reinterpret_cast<CUstream>(transfer_stream_));
+            drv.cuStreamDestroy(reinterpret_cast<CUstream>(transfer_stream_));
             transfer_stream_ = nullptr;
+        }
+        if (got_prev && (switched || prev_ctx == reinterpret_cast<CUcontext>(primary_ctx_))) {
+            const CUcontext restore_ctx = (prev_ctx == reinterpret_cast<CUcontext>(primary_ctx_)) ? nullptr : prev_ctx;
+            drv.cuCtxSetCurrent(restore_ctx);
         }
         if (primary_ctx_) {
             CUdevice dev = 0;
-            if (CudaDriver::instance().cuDeviceGet(&dev, device_index_) == CUDA_SUCCESS) {
-                CudaDriver::instance().cuDevicePrimaryCtxRelease(dev);
+            if (drv.cuDeviceGet(&dev, device_index_) == CUDA_SUCCESS) {
+                drv.cuDevicePrimaryCtxRelease(dev);
             }
             primary_ctx_ = nullptr;
         }
@@ -389,6 +418,9 @@ void NcclPeerAdapter::close() noexcept {
 
 TcpPeerAdapter::TcpPeerAdapter(int rank, int world_size, std::string bind_host)
     : rank_(rank), world_size_(world_size), bind_host_(std::move(bind_host)) {
+    if (world_size_ <= 0 || rank_ < 0 || rank_ >= world_size_) {
+        throw std::invalid_argument("TcpPeerAdapter invalid rank/world_size");
+    }
     for (int r = 0; r < world_size_; ++r) {
         if (r != rank_) {
             out_locks_[r] = std::make_unique<std::mutex>();
@@ -457,24 +489,30 @@ void TcpPeerAdapter::accept_loop() {
 }
 
 void TcpPeerAdapter::peer_reader_loop(int conn_fd) {
-    uint32_t net_src = 0;
-    if (!recv_all_exact(conn_fd, &net_src, sizeof(net_src))) return;
-    const int src_rank = static_cast<int>(ntohl(net_src));
-    auto it = inboxes_.find(src_rank);
-    if (it == inboxes_.end()) return;
-    InboxQueue& inbox = *it->second;
+    try {
+        constexpr uint64_t kMaxFrameBytes = 4ULL << 30;  // 4 GiB hard safety cap
+        uint32_t net_src = 0;
+        if (!recv_all_exact(conn_fd, &net_src, sizeof(net_src))) return;
+        const int src_rank = static_cast<int>(ntohl(net_src));
+        auto it = inboxes_.find(src_rank);
+        if (it == inboxes_.end()) return;
+        InboxQueue& inbox = *it->second;
 
-    while (!closed_.load(std::memory_order_acquire)) {
-        uint64_t net_len = 0;
-        if (!recv_all_exact(conn_fd, &net_len, sizeof(net_len))) break;
-        const size_t nbytes = static_cast<size_t>(be64_to_host(net_len));
-        std::vector<uint8_t> buf(nbytes);
-        if (nbytes > 0 && !recv_all_exact(conn_fd, buf.data(), nbytes)) break;
-        {
-            std::lock_guard<std::mutex> lock(inbox.mu);
-            inbox.msgs.push_back(std::move(buf));
+        while (!closed_.load(std::memory_order_acquire)) {
+            uint64_t net_len = 0;
+            if (!recv_all_exact(conn_fd, &net_len, sizeof(net_len))) break;
+            const uint64_t raw_len = be64_to_host(net_len);
+            if (raw_len > kMaxFrameBytes) break;
+            const size_t nbytes = static_cast<size_t>(raw_len);
+            std::vector<uint8_t> buf(nbytes);
+            if (nbytes > 0 && !recv_all_exact(conn_fd, buf.data(), nbytes)) break;
+            {
+                std::lock_guard<std::mutex> lock(inbox.mu);
+                inbox.msgs.push_back(std::move(buf));
+            }
+            inbox.cv.notify_one();
         }
-        inbox.cv.notify_one();
+    } catch (...) {
     }
 }
 
@@ -484,17 +522,30 @@ double TcpPeerAdapter::send_bytes(
     int dst_rank,
     void* /*cuda_stream*/,
     bool /*sync_stream*/) {
+    if (nbytes > 0 && !src_ptr) {
+        throw std::invalid_argument("TcpPeerAdapter::send_bytes requires non-null src_ptr");
+    }
+    if (closed_.load(std::memory_order_acquire)) {
+        throw std::runtime_error("TcpPeerAdapter is closed");
+    }
     auto lock_it = out_locks_.find(dst_rank);
     if (lock_it == out_locks_.end()) {
         throw std::invalid_argument("invalid dst_rank=" + std::to_string(dst_rank));
     }
     const auto t0 = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(*lock_it->second);
+    if (closed_.load(std::memory_order_acquire)) {
+        throw std::runtime_error("TcpPeerAdapter is closed");
+    }
     int sock = -1;
-    auto sit = out_socks_.find(dst_rank);
-    if (sit != out_socks_.end()) {
-        sock = sit->second;
-    } else {
+    {
+        std::lock_guard<std::mutex> sm(out_socks_mu_);
+        auto sit = out_socks_.find(dst_rank);
+        if (sit != out_socks_.end()) {
+            sock = sit->second;
+        }
+    }
+    if (sock < 0) {
         std::pair<std::string, int> target;
         {
             std::lock_guard<std::mutex> dlock(dir_mu_);
@@ -517,17 +568,52 @@ double TcpPeerAdapter::send_bytes(
             throw std::invalid_argument("invalid IPv4 host: " + target.first);
         }
         addr.sin_port = htons(static_cast<uint16_t>(target.second));
+        int connect_err = 0;
         if (::connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
-            const int err = errno;
+            connect_err = errno;
+            while (connect_err == EINTR || connect_err == EINPROGRESS || connect_err == EALREADY) {
+                if (closed_.load(std::memory_order_acquire)) {
+                    ::close(sock);
+                    throw std::runtime_error("TcpPeerAdapter closed during connect()");
+                }
+                pollfd pfd{};
+                pfd.fd = sock;
+                pfd.events = POLLOUT;
+                const int prc = ::poll(&pfd, 1, 100);
+                if (prc < 0) {
+                    if (errno == EINTR) continue;
+                    connect_err = errno;
+                    break;
+                }
+                if (prc == 0) continue;
+                int so_err = 0;
+                socklen_t so_len = sizeof(so_err);
+                if (::getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0) {
+                    connect_err = errno;
+                } else {
+                    connect_err = so_err;
+                }
+                break;
+            }
+        }
+        if (connect_err != 0 && connect_err != EISCONN) {
             ::close(sock);
-            throw std::system_error(err, std::generic_category(), "TcpPeerAdapter connect() failed");
+            throw std::system_error(connect_err, std::generic_category(), "TcpPeerAdapter connect() failed");
         }
         const uint32_t net_rank = htonl(static_cast<uint32_t>(rank_));
         if (!send_all_exact(sock, &net_rank, sizeof(net_rank))) {
             ::close(sock);
             throw std::runtime_error("TcpPeerAdapter handshake send failed");
         }
-        out_socks_[dst_rank] = sock;
+        if (closed_.load(std::memory_order_acquire)) {
+            ::shutdown(sock, SHUT_RDWR);
+            ::close(sock);
+            throw std::runtime_error("TcpPeerAdapter is closed");
+        }
+        {
+            std::lock_guard<std::mutex> sm(out_socks_mu_);
+            out_socks_[dst_rank] = sock;
+        }
     }
 
     const uint64_t net_len = host_to_be64(static_cast<uint64_t>(nbytes));
@@ -535,7 +621,10 @@ double TcpPeerAdapter::send_bytes(
         (nbytes > 0 && !send_all_exact(sock, src_ptr, nbytes))) {
         ::shutdown(sock, SHUT_RDWR);
         ::close(sock);
-        out_socks_.erase(dst_rank);
+        {
+            std::lock_guard<std::mutex> sm(out_socks_mu_);
+            out_socks_.erase(dst_rank);
+        }
         throw std::runtime_error("TcpPeerAdapter frame send failed");
     }
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -577,29 +666,16 @@ std::pair<size_t, double> TcpPeerAdapter::recv_bytes(
 
 void TcpPeerAdapter::close() noexcept {
     if (closed_.exchange(true, std::memory_order_acq_rel)) return;
+    // Step 1: shutdown listening and accepted sockets BEFORE joining background threads so
+    // blocked accept()/recv() calls unblock immediately without exposing closed FDs to reuse.
     if (srv_fd_ >= 0) {
         ::shutdown(srv_fd_, SHUT_RDWR);
-        ::close(srv_fd_);
-        srv_fd_ = -1;
     }
-    for (auto& kv : out_locks_) {
-        std::lock_guard<std::mutex> lock(*kv.second);
-        auto sit = out_socks_.find(kv.first);
-        if (sit != out_socks_.end() && sit->second >= 0) {
-            ::shutdown(sit->second, SHUT_RDWR);
-            ::close(sit->second);
-        }
-    }
-    out_socks_.clear();
     {
         std::lock_guard<std::mutex> lock(in_mu_);
         for (int fd : in_socks_) {
-            if (fd >= 0) {
-                ::shutdown(fd, SHUT_RDWR);
-                ::close(fd);
-            }
+            if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
         }
-        in_socks_.clear();
     }
     for (auto& kv : inboxes_) {
         {
@@ -607,13 +683,59 @@ void TcpPeerAdapter::close() noexcept {
         }
         kv.second->cv.notify_all();
     }
+    // Step 2: join accept_thread_ first (no new reader threads can be spawned afterward),
+    // then join every peer reader thread.
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
-    for (auto& t : reader_threads_) {
+    std::vector<std::thread> readers;
+    std::vector<int> fds_to_close;
+    {
+        std::lock_guard<std::mutex> lock(in_mu_);
+        // Shutdown any socket accepted right before accept_thread_ observed closed_.
+        for (int fd : in_socks_) {
+            if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+        }
+        readers.swap(reader_threads_);
+        fds_to_close.swap(in_socks_);
+    }
+    for (auto& t : readers) {
         if (t.joinable()) t.join();
     }
-    reader_threads_.clear();
+    // Step 3: now that no thread references srv_fd_ or in_socks_, close all FDs safely.
+    if (srv_fd_ >= 0) {
+        ::close(srv_fd_);
+        srv_fd_ = -1;
+    }
+    for (int fd : fds_to_close) {
+        if (fd >= 0) ::close(fd);
+    }
+    for (auto& kv : out_locks_) {
+        std::lock_guard<std::mutex> lock(*kv.second);
+        int fd = -1;
+        {
+            std::lock_guard<std::mutex> sm(out_socks_mu_);
+            auto sit = out_socks_.find(kv.first);
+            if (sit != out_socks_.end()) {
+                fd = sit->second;
+                out_socks_.erase(sit);
+            }
+        }
+        if (fd >= 0) {
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> sm(out_socks_mu_);
+        for (auto& kv : out_socks_) {
+            if (kv.second >= 0) {
+                ::shutdown(kv.second, SHUT_RDWR);
+                ::close(kv.second);
+            }
+        }
+        out_socks_.clear();
+    }
 }
 
 // ==================== InMemoryTransportBus & InMemoryPeerAdapter ====================

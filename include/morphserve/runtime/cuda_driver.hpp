@@ -5,6 +5,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #if __has_include(<cuda.h>)
 #include <cuda.h>
@@ -181,7 +182,7 @@ private:
     CUdevice retained_dev_ = 0;
     CUcontext retained_ctx_ = nullptr;
     size_t active_pins_ = 0;
-    std::unordered_map<void*, bool> pin_used_retained_ctx_;
+    std::unordered_set<void*> pinned_;
 
     bool ensure_ctx_locked(CudaDriver& drv, int device);
     void release_ctx_if_idle_locked(CudaDriver& drv) noexcept;

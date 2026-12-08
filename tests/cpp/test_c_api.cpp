@@ -741,6 +741,147 @@ void test_wp1_bagel_budget_and_dit_reassign_c_api() {
     ms_router_destroy(r);
 }
 
+void test_additive_vmm_apis_tls_errors_and_rpc_forwarding() {
+    // 1. Null-handle guards & clean error reporting on additive & hardened C ABI symbols.
+    uint64_t pt = 1, pf = 1, kf = 1;
+    MS_CHECK(ms_vmm_quick_pool_bytes(nullptr, &pt, &pf, &kf) < 0);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+    MS_CHECK(pt == 0 && pf == 0 && kf == 0);
+
+    MS_CHECK(ms_vmm_kv_session_any_swapped(nullptr, 1) == 0);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+
+    MS_CHECK(ms_vmm_kv_free_bytes(nullptr, 0, 0) == 0);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+
+    MS_CHECK(ms_vmm_sync_kv_free_bytes(nullptr, 0, 0) == 0);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+
+    MS_CHECK(ms_pacer_predicted_wait_ms(nullptr, 0, 0.0) < 0.0);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+
+    MS_CHECK(ms_cuda_memcpy_htod(0, 0x1000, nullptr, 16) < 0);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+    MS_CHECK(ms_cuda_memcpy_dtoh(0, nullptr, 0x1000, 16) < 0);
+    MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+
+    ms_edf_t* edf = ms_edf_create(28, 100.0, 10.0, 10.0, 50.0, 4);
+    MS_CHECK(edf != nullptr);
+    if (edf) {
+        MS_CHECK(ms_edf_select_microbatch(edf, 1.0, nullptr, 2, 0, nullptr, nullptr, nullptr, nullptr) < 0);
+        MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+        ms_edf_destroy(edf);
+    }
+
+    // 2. Additive fast VMM APIs (`ms_vmm_quick_pool_bytes`, `ms_vmm_kv_session_any_swapped`) & TLS error propagation.
+    MsVmmConfigC cfg = make_sim_vmm_cfg(32, 8, 8);
+    cfg.materialize_sim_va = 1;
+    ms_vmm_t* h = ms_vmm_create(&cfg);
+    MS_CHECK(h != nullptr);
+    if (h) {
+        MS_CHECK(ms_vmm_quick_pool_bytes(h, &pt, &pf, &kf) == 0);
+        MS_CHECK(ms_last_error_code() == MS_OK);
+        MS_CHECK(pt == 40 * kMiB && pf == 40 * kMiB && kf == 40 * kMiB);
+
+        // Non-OOM TriPoolVMM error-sentinel returns now propagate structured TLS errors!
+        MS_CHECK(ms_vmm_kv_region_ensure(h, 9999, 2 * kMiB, nullptr) == 0);
+        MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+        MS_CHECK(std::strlen(ms_last_error()) > 0);
+
+        MS_CHECK(ms_vmm_kv_free_page(h, -5, nullptr) < 0);
+        MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+
+        MS_CHECK(ms_vmm_expert_register(h, 0, 8, nullptr, 0) < 0);
+        MS_CHECK(ms_last_error_code() == MS_ERR_INVALID_ARG);
+
+        const uint64_t sid = ms_vmm_kv_session_create(h);
+        const int32_t rid = ms_vmm_kv_region_alloc(h, 4 * kMiB, sid);
+        MS_CHECK(rid >= 0);
+        MS_CHECK(ms_vmm_kv_region_ensure(h, rid, 2 * kMiB, nullptr) != 0);
+        MS_CHECK(ms_last_error_code() == MS_OK);
+
+        // Resident host_swap_view returns 1 (not an error -> MS_OK).
+        uint64_t hptr = 0;
+        size_t hlen = 0;
+        MS_CHECK(ms_vmm_kv_region_host_swap_view(h, rid, &hptr, &hlen) == 1);
+        MS_CHECK(ms_last_error_code() == MS_OK);
+
+        MS_CHECK(ms_vmm_kv_session_any_swapped(h, sid) == 0);
+        MS_CHECK(ms_vmm_kv_region_swap_out_async(h, rid, 2 * kMiB, nullptr) == 1);
+        MS_CHECK(ms_vmm_kv_session_any_swapped(h, sid) == 1);
+        MS_CHECK(ms_vmm_kv_flush_swaps(h) == 0);
+        MS_CHECK(ms_vmm_kv_session_any_swapped(h, sid) == 1);
+        MS_CHECK(ms_vmm_kv_session_mark_active(h, sid, nullptr) == 0);
+        MS_CHECK(ms_vmm_kv_session_any_swapped(h, sid) == 0);
+
+        MS_CHECK(ms_vmm_kv_region_free(h, rid, nullptr) == 0);
+        ms_vmm_kv_session_destroy(h, sid);
+        MS_CHECK(ms_vmm_shutdown(h) == 0);
+        ms_vmm_destroy(h);
+    }
+
+    // 3. `ctrl.evaluate_session_slos` forwarding `ar_tpot_time_scale` & `ctrl.aggregate_report` forwarding
+    //    `slo_time_scale`, `sim_extra_fields`, `include_sessions`, `ar_tpot_time_scale` + `"rejected"` status.
+    const auto pol_j = take_json(ms_control_rpc_json("policy.from_preset", R"({"policy_name":"morphserve","num_gpus":8})"));
+    const nlohmann::json slo_tpot_loose = {
+        {"policy", pol_j},
+        {"ar_ttfts_ms", nlohmann::json::array({150.0})},
+        {"ar_tpots_ms", nlohmann::json::array({120.0, 120.0})},
+        {"ar_tpot_time_scale", 2.0},
+    };
+    const nlohmann::json slo_tpot_tight = {
+        {"policy", pol_j},
+        {"ar_ttfts_ms", nlohmann::json::array({150.0})},
+        {"ar_tpots_ms", nlohmann::json::array({120.0, 120.0})},
+        {"ar_tpot_time_scale", 0.5},
+    };
+    MS_CHECK(take_json(ms_control_rpc_json("ctrl.evaluate_session_slos", slo_tpot_loose.dump().c_str()))
+                 .at("ar_slo_met")
+                 .get<bool>() == true);
+    MS_CHECK(take_json(ms_control_rpc_json("ctrl.evaluate_session_slos", slo_tpot_tight.dump().c_str()))
+                 .at("ar_slo_met")
+                 .get<bool>() == false);
+
+    const nlohmann::json outcomes_rej = nlohmann::json::array({
+        {{"status", "ok"},
+         {"phase_label", "steady"},
+         {"arrival_offset_s", 1.0},
+         {"e2e_ms", 6500.0},
+         {"active_jct_ms", 6500.0},
+         {"planned_turns", 1},
+         {"ar_ttfts_ms", nlohmann::json::array({150.0})},
+         {"ar_tpots_ms", nlohmann::json::array({120.0})},
+         {"dit_turns_ms", nlohmann::json::array({6000.0})},
+         {"dit_turn_heights", nlohmann::json::array({512})},
+         {"dit_turn_steps", nlohmann::json::array({20})}},
+        {{"status", "rejected"},
+         {"phase_label", "steady"},
+         {"arrival_offset_s", 2.0},
+         {"planned_turns", 1}},
+    });
+    const nlohmann::json agg_fwd = {
+        {"policy", pol_j},
+        {"suite_name", "unit_fwd_rej"},
+        {"offered_qps", 1.0},
+        {"wall_seconds", 10.0},
+        {"host_shmem_delta_gib", 0.0},
+        {"outcomes", outcomes_rej},
+        {"worker_stats", nlohmann::json::array()},
+        {"slo_time_scale", 2.0},
+        {"ar_tpot_time_scale", 2.0},
+        {"include_sessions", false},
+        {"sim_extra_fields", {{"custom_tag", "ws1_check"}}},
+    };
+    const auto rep_fwd = take_json(ms_control_rpc_json("ctrl.aggregate_report", agg_fwd.dump().c_str()));
+    MS_CHECK(rep_fwd.at("custom_tag").get<std::string>() == "ws1_check");
+    MS_CHECK(!rep_fwd.contains("sessions"));
+    MS_CHECK(rep_fwd.at("rejected_sessions").get<int>() == 1);
+    MS_CHECK(rep_fwd.at("steady_rejected_sessions").get<int>() == 1);
+    MS_CHECK(rep_fwd.at("error_sessions").get<int>() == 0);
+    MS_CHECK(rep_fwd.at("oom_sessions").get<int>() == 0);
+    MS_CHECK(rep_fwd.at("status").get<std::string>() == "ok");
+}
+
 }  // namespace
 
 int main() {
@@ -750,6 +891,7 @@ int main() {
     test_router_and_control_engine_c_api();
     test_c_api_gpu_queue_and_atlas();
     test_wp1_bagel_budget_and_dit_reassign_c_api();
+    test_additive_vmm_apis_tls_errors_and_rpc_forwarding();
 
     if (g_failures != 0) {
         std::cerr << "[FAIL] test_c_api (" << g_failures << " failures)\n";

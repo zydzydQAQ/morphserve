@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <mutex>
 #include <vector>
 
 namespace morphserve::control {
@@ -15,21 +16,25 @@ public:
         double init_layer_ms = 10.5,
         double init_ar_step_ms = 51.0,
         int max_microbatch_cap = 8) noexcept;
+    PreemptEdfController(const PreemptEdfController& other) noexcept;
+    PreemptEdfController& operator=(const PreemptEdfController& other) noexcept;
+    PreemptEdfController(PreemptEdfController&& other) noexcept;
+    PreemptEdfController& operator=(PreemptEdfController&& other) noexcept;
 
-    int num_layers() const noexcept { return num_layers_; }
-    double tpot_slo_ms() const noexcept { return tpot_slo_ms_; }
-    double guard_ms() const noexcept { return guard_ms_; }
-    double ema_layer_ms() const noexcept { return ema_layer_ms_; }
-    double ema_ar_step_ms() const noexcept { return ema_ar_base_ms_; }
-    double ema_ar_per_extra_ms() const noexcept { return ema_ar_per_extra_ms_; }
+    int num_layers() const noexcept;
+    double tpot_slo_ms() const noexcept;
+    double guard_ms() const noexcept;
+    double ema_layer_ms() const noexcept;
+    double ema_ar_step_ms() const noexcept;
+    double ema_ar_per_extra_ms() const noexcept;
     double predicted_ar_step_ms(int batch_width = 1) const noexcept;
     double coalesce_window_ms(int cand_batch_width = 2) const noexcept;
-    int max_microbatch_cap() const noexcept { return max_microbatch_cap_; }
+    int max_microbatch_cap() const noexcept;
 
-    void set_tpot_slo_ms(double v) noexcept { tpot_slo_ms_ = v; }
-    void set_guard_ms(double v) noexcept { guard_ms_ = v; }
-    void set_ema_layer_ms(double v) noexcept { ema_layer_ms_ = v; }
-    void set_ema_ar_step_ms(double v) noexcept { ema_ar_base_ms_ = v; }
+    void set_tpot_slo_ms(double v) noexcept;
+    void set_guard_ms(double v) noexcept;
+    void set_ema_layer_ms(double v) noexcept;
+    void set_ema_ar_step_ms(double v) noexcept;
     void set_ema_ar_per_extra_ms(double v) noexcept;
     void set_max_microbatch_cap(int v) noexcept;
 
@@ -55,6 +60,14 @@ public:
         std::vector<size_t>& out_deferred_indices) const;
 
 private:
+    double predicted_ar_step_ms_locked(int batch_width) const noexcept;
+    double coalesce_window_ms_locked(int cand_batch_width) const noexcept;
+    int compute_adaptive_chunk_layers_locked(
+        double override_tpot_slo_ms,
+        int active_batch_width) const noexcept;
+    double record_ar_batch_sample_width_locked(double batch_dt_ms, int batch_width) noexcept;
+
+    mutable std::mutex mu_;
     int num_layers_ = 28;
     double tpot_slo_ms_ = 101.4;
     double guard_ms_ = 12.0;

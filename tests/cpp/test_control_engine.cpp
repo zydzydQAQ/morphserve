@@ -13,11 +13,17 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -2227,6 +2233,167 @@ void test_resolution_aware_ar_routing() {
     }
 }
 
+void test_ws1_calibration_rejected_atlas_router_and_guards() {
+    using namespace morphserve::control;
+
+    // 1. Dynamic `MORPHSERVE_OP_PROFILE_JSON` loading + cache stability + clean default restoration.
+    {
+        ::unsetenv("MORPHSERVE_OP_PROFILE_JSON");
+        const OperatorLatencyProfile& def_before = default_operator_profile();
+        const double orig_512 = def_before.bagel_dit_512_step_ms;
+
+        const std::string tmp_path = "/tmp/morphserve_test_op_prof_" + std::to_string(::getpid()) + ".json";
+        {
+            nlohmann::json j = def_before.to_json();
+            j["bagel_dit_512_step_ms"] = 333.5;
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            ofs << j.dump();
+        }
+        ::setenv("MORPHSERVE_OP_PROFILE_JSON", tmp_path.c_str(), 1);
+        const OperatorLatencyProfile& loaded1 = default_operator_profile();
+        const OperatorLatencyProfile& loaded1_cached = default_operator_profile();
+        MS_CHECK(std::abs(loaded1.bagel_dit_512_step_ms - 333.5) < 1e-6);
+        MS_CHECK(&loaded1 == &loaded1_cached);
+
+        // Modify file with different byte length so `(path, mtime_ns, size)` key changes; old reference stays valid!
+        {
+            nlohmann::json j = def_before.to_json();
+            j["bagel_dit_512_step_ms"] = 444.25;
+            j["extra_padding_for_size_change"] = "0123456789abcdef";
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            ofs << j.dump(2);
+        }
+        const OperatorLatencyProfile& loaded2 = default_operator_profile();
+        MS_CHECK(std::abs(loaded2.bagel_dit_512_step_ms - 444.25) < 1e-6);
+        MS_CHECK(std::abs(loaded1.bagel_dit_512_step_ms - 333.5) < 1e-6);  // Never erased / dangling!
+
+        ::unsetenv("MORPHSERVE_OP_PROFILE_JSON");
+        std::error_code ec;
+        std::filesystem::remove(tmp_path, ec);
+        const OperatorLatencyProfile& def_after = default_operator_profile();
+        MS_CHECK(&def_after == &def_before);
+        MS_CHECK(std::abs(def_after.bagel_dit_512_step_ms - orig_512) < 1e-6);
+    }
+
+    // 2. `hash_util` guards, `topology` negative world_size guard, and `ReportAggregator` `"rejected"` status.
+    {
+        bool threw_null_sha = false;
+        try {
+            (void)sha256_hex_bytes(nullptr, 4);
+        } catch (const std::invalid_argument&) {
+            threw_null_sha = true;
+        }
+        MS_CHECK(threw_null_sha);
+
+        const double kNan = std::numeric_limits<double>::quiet_NaN();
+        MS_CHECK(std::abs(percentile_raw({kNan, 10.0, 20.0}, 50.0) - 15.0) < 1e-6);
+        MS_CHECK(std::abs(percentile_raw({10.0, 20.0}, -10.0) - 10.0) < 1e-6);
+        MS_CHECK(std::abs(percentile_raw({10.0, 20.0}, 200.0) - 20.0) < 1e-6);
+
+        bool threw_neg_ws = false;
+        try {
+            (void)ClusterTopologyProfile::from_multinode_measurements(0, 8, 19.67, 9.98, 11.5, 8.75, 10.35);
+        } catch (const std::invalid_argument&) {
+            threw_neg_ws = true;
+        }
+        MS_CHECK(threw_neg_ws);
+
+        const PolicyConfig pol = PolicyConfig::from_preset(
+            "morphserve", 4, {{"steady_window_mode", "session_trim"}, {"steady_state_trim_frac", 0.0}});
+        const nlohmann::json outs = nlohmann::json::array({
+            {{"status", "ok"},
+             {"arrival_offset_s", 1.0},
+             {"e2e_ms", 5000.0},
+             {"active_jct_ms", 5000.0},
+             {"planned_turns", 1},
+             {"ar_ttfts_ms", nlohmann::json::array({150.0})},
+             {"ar_tpots_ms", nlohmann::json::array({50.0})},
+             {"ar_slo_met", true},
+             {"dit_slo_met", true},
+             {"joint_slo_met", true}},
+            {{"status", "rejected"},
+             {"arrival_offset_s", 2.0},
+             {"planned_turns", 1}},
+        });
+        const auto rep = ReportAggregator::aggregate_cluster_run_report(
+            pol, "unit_rejected", 1.0, 10.0, 0.0, outs, nlohmann::json::array());
+        MS_CHECK(rep.at("rejected_sessions").get<int>() == 1);
+        MS_CHECK(rep.at("steady_rejected_sessions").get<int>() == 1);
+        MS_CHECK(rep.at("error_sessions").get<int>() == 0);
+        MS_CHECK(rep.at("oom_sessions").get<int>() == 0);
+        MS_CHECK(rep.at("status").get<std::string>() == "ok");
+    }
+
+    // 3. `PerformanceAtlas` non-BAGEL model family lookup & BAGEL fallback preservation.
+    {
+        PerformanceAtlas atlas = PerformanceAtlas::a100_default();
+        atlas.add_morph_entry({"internvl_u", 512, 0.0, false, 600.0, 120.0, 6.0});
+        atlas.add_morph_entry({"internvl_u", 512, 0.5, false, 300.0, 40.0, 3.0});
+
+        const auto ivl_mid = atlas.estimate_morph_stall("internvl_u", 512, 0.25, false, 4500LL * kMiB, 11.04, 150.0, 6.0);
+        MS_CHECK(ivl_mid.from_atlas);
+        MS_CHECK(std::abs(ivl_mid.exposed_stall_ms - 80.0) < 0.5);
+
+        // BAGEL mismatched expert size still falls back to analytical model.
+        const auto bagel_mismatch = atlas.estimate_morph_stall("bagel", 512, 0.5, false, 6000LL * kMiB, 11.04, 281.0, 11.41);
+        MS_CHECK(!bagel_mismatch.from_atlas);
+
+        // Explicit per-family ref expert bytes check works cleanly for non-BAGEL families too.
+        atlas.set_family_ref_expert_bytes("internvl_u", 4500LL * kMiB);
+        MS_CHECK(atlas.estimate_morph_stall("internvl_u", 512, 0.25, false, 4500LL * kMiB, 11.04, 150.0, 6.0).from_atlas);
+        MS_CHECK(!atlas.estimate_morph_stall("internvl_u", 512, 0.25, false, 9000LL * kMiB, 11.04, 150.0, 6.0).from_atlas);
+    }
+
+    // 4. `DualPathMorphRouter` external worker isolation & `PreemptEdfController`/`GpuWaitQueueScheduler` NaN guards.
+    {
+        const auto topo = ClusterTopologyProfile::a100_pcie_8gpu_default();
+        DualPathMorphRouter router(topo);
+        router.init_workers(
+            2, [](int) { return "hybrid"; }, {{0, 1.0}, {1, 1.0}}, {{0, 16 * kGiB}, {1, 16 * kGiB}});
+
+        std::map<int, WorkerState> ext;
+        ext[0] = WorkerState{0, "hybrid", 0.0, 0.0, 0, 12 * kGiB, 1, false, 0, 0, 0.0, ""};
+        ext[1] = WorkerState{1, "hybrid", 1.0, 0.0, 0, 12 * kGiB, 1, false, 0, 0, 0.0, ""};
+
+        CPTGRequestSpec req;
+        req.req_id = "ext_iso";
+        req.src_gpu = 0;
+        req.architecture = "tight_mot";
+        req.model_family = "bagel";
+        req.kv_bytes = 256 * kMiB;
+        req.gen_expert_bytes = 12446LL * kMiB;
+        req.resolution = 512;
+
+        (void)router.plan_and_reserve_transition("dual_path", {}, {}, req, 3000.0, &ext, {}, false, 10.0);
+        router.reserve_kv_bytes(0, 512 * kMiB, &ext);
+        router.reassign_dit_reservation(1, 0, 3000.0, 256 * kMiB, false, &ext);
+        router.release_kv_reservation(0, 512 * kMiB, 11 * kGiB, 1, &ext);
+
+        // Internal router KV ledger MUST remain completely untouched!
+        MS_CHECK(router.get_worker_state(0).kv_free_bytes == 16 * kGiB);
+        MS_CHECK(router.get_worker_state(1).kv_free_bytes == 16 * kGiB);
+
+        // NaN guards in PreemptEdfController & GpuWaitQueueScheduler
+        const double kNan = std::numeric_limits<double>::quiet_NaN();
+        PreemptEdfController edf(28, kNan, kNan, kNan, kNan, 4);
+        MS_CHECK(edf.compute_adaptive_chunk_layers(kNan, 1) >= 1);
+        MS_CHECK(std::isfinite(edf.record_layer_sample(kNan)));
+        MS_CHECK(std::isfinite(edf.record_ar_batch_sample_width(kNan, 2)));
+        const double dls[3] = {kNan, 5.0, 2.0};
+        std::vector<size_t> due, def;
+        edf.select_edf_microbatch(1.0, dls, 3, false, due, def);
+        MS_CHECK(due.size() + def.size() == 3);
+
+        GpuWaitQueueScheduler sched(GpuQueuePolicy{"memory_slack", 5000.0, 2});
+        std::vector<GpuQueueWaiter> waiters = {
+            {1, kNan, 1 * kGiB, kNan, kNan, 1, 0},
+            {2, 100.0, 1 * kGiB, 1000.0, 5000.0, 1, 0},
+        };
+        const auto sel = sched.select_and_pop(waiters, kNan, 8 * kGiB);
+        MS_CHECK(sel.has_value());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2244,6 +2411,7 @@ int main() {
     test_innov5_soft_role_affinity_clustering();
     test_wp1_bagel_budget_report_aggregator_and_dit_reassign();
     test_resolution_aware_ar_routing();
+    test_ws1_calibration_rejected_atlas_router_and_guards();
 
     if (g_failures > 0) {
         std::cerr << "[FAILED] test_control_engine (" << g_failures << " checks failed)\n";

@@ -259,6 +259,12 @@ _BINDINGS: dict[str, tuple[list[Any], Any]] = {
     "ms_gpu_queue_op_json": ([_P, _C, _C], _P),
 }
 
+# Additive fast-path symbols bound opportunistically when exported by the loaded .so.
+_OPTIONAL_BINDINGS: dict[str, tuple[list[Any], Any]] = {
+    "ms_vmm_quick_pool_bytes": ([_P, _PU64, _PU64, _PU64], _I),
+    "ms_vmm_kv_session_any_swapped": ([_P, _U64], _I),
+}
+
 _LOAD_LOCK = threading.RLock()
 _LIB_CACHE: dict[tuple[int, int], tuple[ctypes.CDLL, Path]] = {}
 
@@ -324,7 +330,8 @@ def resolve_core_so(
                 if os.access(root, os.W_OK):
                     b_tmp, i_tmp = root / "build" / "stage_cmake", root / "build" / "install"
                 else:
-                    scratch = Path(local_tmp) if local_tmp else Path(f"/tmp/morphserve_native_{os.getuid()}")
+                    uid = getattr(os, "getuid", lambda: 0)()
+                    scratch = Path(local_tmp) if local_tmp else Path(f"/tmp/morphserve_native_{uid}")
                     b_tmp, i_tmp = scratch / "native_cmake", scratch / "native_install"
                 env = dict(os.environ, SRC_DIR=str(root), BUILD_TMP=str(b_tmp), INSTALL_TMP=str(i_tmp))
                 proc = subprocess.run(["bash", str(build_sh)], env=env, capture_output=True, text=True, timeout=180)
@@ -343,6 +350,11 @@ def _bind_all_symbols(L: ctypes.CDLL) -> None:
         fn = getattr(L, sym)
         fn.argtypes = argtypes
         fn.restype = restype
+    for sym, (argtypes, restype) in _OPTIONAL_BINDINGS.items():
+        fn = getattr(L, sym, None)
+        if fn is not None:
+            fn.argtypes = argtypes
+            fn.restype = restype
 
 
 def load_core_lib(

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <fcntl.h>
 #include <filesystem>
 #include <stdexcept>
@@ -34,20 +35,23 @@ int HalfNodeH2DPacer::group_of(int gpu_id) const {
 
 double HalfNodeH2DPacer::predicted_wait_ms(int gpu_id, double now_ms) const {
     const int gid = group_of(gpu_id);
+    const double safe_now = std::isfinite(now_ms) ? now_ms : 0.0;
     std::lock_guard<std::mutex> lock(mu_);
     const auto& slots = busy_until_ms_.at(gid);
     const double earliest = *std::min_element(slots.begin(), slots.end());
-    return std::max(0.0, earliest - now_ms);
+    return std::max(0.0, earliest - safe_now);
 }
 
 double HalfNodeH2DPacer::reserve_slot(int gpu_id, double duration_ms, double now_ms) {
     const int gid = group_of(gpu_id);
+    const double safe_now = std::isfinite(now_ms) ? now_ms : 0.0;
+    const double safe_dur = (std::isfinite(duration_ms) && duration_ms > 0.0) ? duration_ms : 0.0;
     std::lock_guard<std::mutex> lock(mu_);
     auto& slots = busy_until_ms_.at(gid);
     auto min_it = std::min_element(slots.begin(), slots.end());
-    const double start_ms = std::max(now_ms, *min_it);
-    *min_it = start_ms + std::max(0.0, duration_ms);
-    return start_ms - now_ms;
+    const double start_ms = std::max(safe_now, *min_it);
+    *min_it = start_ms + safe_dur;
+    return start_ms - safe_now;
 }
 
 void HalfNodeH2DPacer::reset_analytical_slots() {
@@ -83,7 +87,8 @@ int HalfNodeH2DPacer::acquire_process_flock(int gpu_id, int* out_group_id) {
     if (fd < 0) {
         throw std::system_error(errno, std::generic_category(), "open(" + path + ") failed");
     }
-    if (::flock(fd, LOCK_EX) != 0) {
+    while (::flock(fd, LOCK_EX) != 0) {
+        if (errno == EINTR) continue;
         const int err = errno;
         ::close(fd);
         throw std::system_error(err, std::generic_category(), "flock(" + path + ") failed");
@@ -93,7 +98,8 @@ int HalfNodeH2DPacer::acquire_process_flock(int gpu_id, int* out_group_id) {
 
 void HalfNodeH2DPacer::release_process_flock(int fd) noexcept {
     if (fd >= 0) {
-        ::flock(fd, LOCK_UN);
+        while (::flock(fd, LOCK_UN) != 0 && errno == EINTR) {
+        }
         ::close(fd);
     }
 }

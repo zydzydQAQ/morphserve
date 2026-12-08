@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <optional>
 #include <string>
@@ -351,7 +352,27 @@ SessionTurnCounts evaluate_session_turn_counts(
     return c;
 }
 
+int safe_double_to_int(double v, int fallback = 0) noexcept {
+    if (!std::isfinite(v)) return fallback;
+    constexpr double kLo = static_cast<double>(std::numeric_limits<int>::min());
+    constexpr double kHi = static_cast<double>(std::numeric_limits<int>::max());
+    if (v <= kLo) return std::numeric_limits<int>::min();
+    if (v >= kHi) return std::numeric_limits<int>::max();
+    return static_cast<int>(v);
+}
+
+int time_bucket_index(double t_s) noexcept {
+    if (!std::isfinite(t_s) || t_s <= 0.0) return 0;
+    const double b = std::floor(t_s / 10.0);
+    constexpr double kMaxBucket = static_cast<double>(std::numeric_limits<int>::max() - 1);
+    if (b >= kMaxBucket) return std::numeric_limits<int>::max() - 1;
+    return static_cast<int>(b);
+}
+
 double compute_arrival_cv(std::vector<double> arrivals) {
+    arrivals.erase(
+        std::remove_if(arrivals.begin(), arrivals.end(), [](double v) { return !std::isfinite(v); }),
+        arrivals.end());
     if (arrivals.size() < 3) return 0.0;
     std::sort(arrivals.begin(), arrivals.end());
     const size_t n_gaps = arrivals.size() - 1;
@@ -374,27 +395,55 @@ double compute_arrival_cv(std::vector<double> arrivals) {
     return std::sqrt(std::max(0.0, sample_var)) / mean;
 }
 
-nlohmann::json failure_aware_quantile(const std::vector<double>& survivors, size_t total_units, double q_pct) {
-    if (total_units == 0 || survivors.empty()) return nullptr;
-    const double surv_frac = static_cast<double>(survivors.size()) / static_cast<double>(total_units);
+std::vector<double> make_sorted_non_nan(const std::vector<double>& vals) {
+    std::vector<double> s;
+    s.reserve(vals.size());
+    for (double v : vals) {
+        if (!std::isnan(v)) s.push_back(v);
+    }
+    std::sort(s.begin(), s.end());
+    return s;
+}
+
+double percentile_from_sorted(const std::vector<double>& sorted_vals, double p) noexcept {
+    if (sorted_vals.empty()) return 0.0;
+    const double p_clamped = std::isfinite(p) ? std::clamp(p, 0.0, 100.0) : 0.0;
+    const double max_idx = static_cast<double>(sorted_vals.size() - 1);
+    const double idx = std::clamp(max_idx * (p_clamped / 100.0), 0.0, max_idx);
+    const size_t lo = std::min(sorted_vals.size() - 1, static_cast<size_t>(std::floor(idx)));
+    const size_t hi = std::min(sorted_vals.size() - 1, static_cast<size_t>(std::ceil(idx)));
+    if (lo == hi) return sorted_vals[lo];
+    const double frac = idx - static_cast<double>(lo);
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac;
+}
+
+nlohmann::json failure_aware_quantile_sorted(
+    const std::vector<double>& sorted_survivors,
+    size_t total_units,
+    double q_pct) {
+    if (total_units == 0 || sorted_survivors.empty()) return nullptr;
+    const double surv_frac = static_cast<double>(sorted_survivors.size()) / static_cast<double>(total_units);
     const double q_frac = q_pct / 100.0;
     if (q_frac > surv_frac + 1e-9) return nullptr;
-    return percentile_rounded(survivors, std::min(100.0, (q_frac / std::max(1e-9, surv_frac)) * 100.0));
+    return round_2(percentile_from_sorted(
+        sorted_survivors, std::min(100.0, (q_frac / std::max(1e-9, surv_frac)) * 100.0)));
 }
 
 nlohmann::json build_improper_cdf_points(const std::vector<double>& survivors, size_t total_units) {
+    const std::vector<double> sorted = make_sorted_non_nan(survivors);
     nlohmann::json pts = nlohmann::json::array();
     for (double q : {5.0, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0, 85.0, 90.0, 95.0, 99.0}) {
-        pts.push_back({{"p", q}, {"ms", failure_aware_quantile(survivors, total_units, q)}});
+        pts.push_back({{"p", q}, {"ms", failure_aware_quantile_sorted(sorted, total_units, q)}});
     }
     return pts;
 }
 
 void put_dist_stats(nlohmann::json& dst, const std::string& prefix, const std::vector<double>& vals) {
-    dst[prefix + "_mean_ms"] = round_2(mean_raw(vals));
-    dst[prefix + "_p50_ms"] = percentile_rounded(vals, 50.0);
-    dst[prefix + "_p95_ms"] = percentile_rounded(vals, 95.0);
-    dst[prefix + "_p99_ms"] = percentile_rounded(vals, 99.0);
+    const std::vector<double> sorted = make_sorted_non_nan(vals);
+    dst[prefix + "_mean_ms"] = round_2(mean_raw(sorted));
+    dst[prefix + "_p50_ms"] = round_2(percentile_from_sorted(sorted, 50.0));
+    dst[prefix + "_p95_ms"] = round_2(percentile_from_sorted(sorted, 95.0));
+    dst[prefix + "_p99_ms"] = round_2(percentile_from_sorted(sorted, 99.0));
 }
 
 void put_failure_quantiles(
@@ -402,10 +451,11 @@ void put_failure_quantiles(
     const std::string& prefix,
     const std::vector<double>& vals,
     size_t total_units) {
-    dst[prefix + "_p50_ms"] = failure_aware_quantile(vals, total_units, 50.0);
-    dst[prefix + "_p90_ms"] = failure_aware_quantile(vals, total_units, 90.0);
-    dst[prefix + "_p95_ms"] = failure_aware_quantile(vals, total_units, 95.0);
-    dst[prefix + "_p99_ms"] = failure_aware_quantile(vals, total_units, 99.0);
+    const std::vector<double> sorted = make_sorted_non_nan(vals);
+    dst[prefix + "_p50_ms"] = failure_aware_quantile_sorted(sorted, total_units, 50.0);
+    dst[prefix + "_p90_ms"] = failure_aware_quantile_sorted(sorted, total_units, 90.0);
+    dst[prefix + "_p95_ms"] = failure_aware_quantile_sorted(sorted, total_units, 95.0);
+    dst[prefix + "_p99_ms"] = failure_aware_quantile_sorted(sorted, total_units, 99.0);
 }
 
 }  // namespace
@@ -423,14 +473,14 @@ TurnRecordInput TurnRecordInput::from_json(const nlohmann::json& j, int default_
     tr.ar_tpot_mean_ms = first_number_opt(j, {"ar_tpot_mean_ms"});
     tr.ar_tpot_strict_max_ms = first_number_opt(j, {"ar_tpot_strict_max_ms"});
     tr.dit_ms = first_number_opt(j, {"dit_ms", "dit_turn_ms", "dit_lat_ms"});
-    tr.height = static_cast<int>(first_number_opt(j, {"height"}).value_or(0.0));
-    tr.dit_steps = static_cast<int>(first_number_opt(j, {"dit_steps"}).value_or(0.0));
+    tr.height = safe_double_to_int(first_number_opt(j, {"height"}).value_or(0.0));
+    tr.dit_steps = safe_double_to_int(first_number_opt(j, {"dit_steps"}).value_or(0.0));
     if (auto km = first_number_opt(j, {"kv_mib"}); km.has_value()) tr.kv_mib = *km;
     else if (auto kb = first_number_opt(j, {"kv_bytes"}); kb.has_value()) tr.kv_mib = *kb / static_cast<double>(kMiB);
     tr.has_image = opt_bool(j, "has_image");
     if (j.contains("num_images") && j["num_images"].is_number()) tr.num_images = j["num_images"].get<int>();
     else if (j.contains("image_paths") && j["image_paths"].is_array()) tr.num_images = static_cast<int>(j["image_paths"].size());
-    tr.image_res = static_cast<int>(first_number_opt(j, {"image_res"}).value_or(0.0));
+    tr.image_res = safe_double_to_int(first_number_opt(j, {"image_res"}).value_or(0.0));
     tr.use_prev_image = opt_bool(j, "use_prev_image").value_or(false);
     tr.queue_ms = first_number_opt(j, {"queue_ms", "queue_wait_ms"});
     tr.h2d_weight_ms = first_number_opt(j, {"h2d_weight_ms", "h2d_ms", "morph_h2d_ms"});
@@ -719,7 +769,10 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
         }
     }
     if (core_indices.empty() && n_outcomes > 0) {
-        const size_t trim = (n_outcomes >= 20) ? static_cast<size_t>(static_cast<double>(n_outcomes) * policy.steady_state_trim_frac) : 0;
+        const double trim_frac = std::isfinite(policy.steady_state_trim_frac)
+                                     ? std::clamp(policy.steady_state_trim_frac, 0.0, 0.499999)
+                                     : 0.0;
+        const size_t trim = (n_outcomes >= 20) ? static_cast<size_t>(static_cast<double>(n_outcomes) * trim_frac) : 0;
         const size_t cb = (trim > 0 && trim * 2 < n_outcomes) ? trim : 0;
         const size_t ce = (trim > 0 && trim * 2 < n_outcomes) ? (n_outcomes - trim) : n_outcomes;
         core_indices.reserve(ce - cb);
@@ -763,13 +816,13 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
     const double actual_arrival_cv = compute_arrival_cv(std::move(all_arrivals));
     const double steady_arrival_cv = compute_arrival_cv(std::move(steady_arrivals));
 
-    size_t ok_cnt = 0, oom_cnt = 0, err_cnt = 0, joint_cnt = 0;
+    size_t ok_cnt = 0, oom_cnt = 0, rejected_cnt = 0, err_cnt = 0, joint_cnt = 0;
     size_t total_planned_turns = 0, total_completed_turns = 0, total_turn_joint_ok = 0;
     int path_a_ships = 0, path_b_morphs = 0, path_b_weight_morphs = 0, path_b_local_hot = 0;
     int preempted_ar = 0, total_yields = 0, oom_retries = 0, cross_node_ships = 0;
     int64_t max_xnode_bytes = 0;
 
-    size_t core_ok_cnt = 0, core_oom_cnt = 0, core_err_cnt = 0, core_joint_cnt = 0;
+    size_t core_ok_cnt = 0, core_oom_cnt = 0, core_rejected_cnt = 0, core_err_cnt = 0, core_joint_cnt = 0;
     size_t core_sessions_with_ar = 0, core_sessions_with_dit = 0;
     size_t core_ar_cnt = 0, core_ar_mean_cnt = 0, core_ar_strict_max_cnt = 0, core_dit_cnt = 0;
     size_t core_planned_turns = 0, core_completed_turns = 0, core_turn_joint_ok = 0;
@@ -794,7 +847,7 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
     std::map<int, BucketAcc> ts_buckets;
     const bool has_realtime_alpha = !realtime_alpha_samples.empty();
     for (const auto& [t_s, a_val] : realtime_alpha_samples) {
-        auto& ba = ts_buckets[static_cast<int>(std::floor(std::max(0.0, t_s) / 10.0))];
+        auto& ba = ts_buckets[time_bucket_index(t_s)];
         ba.alpha_sum += a_val;
         ++ba.alpha_cnt;
     }
@@ -813,6 +866,7 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
         const auto& o = parsed_outcomes[i];
         const bool is_ok = (o.status == "ok");
         const bool is_oom = (o.status == "oom");
+        const bool is_rejected = (o.status == "rejected");
         const bool core = (in_core[i] != 0);
         bool ar_primary_ok = false, ar_mean_ok = false, ar_strict_max_ok = false, dit_ok = false, joint_ok = false;
 
@@ -844,6 +898,9 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
         } else if (is_oom) {
             ++oom_cnt;
             if (core) ++core_oom_cnt;
+        } else if (is_rejected) {
+            ++rejected_cnt;
+            if (core) ++core_rejected_cnt;
         } else {
             ++err_cnt;
             if (core) ++core_err_cnt;
@@ -928,7 +985,7 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
             }
         }
 
-        auto& ba = ts_buckets[static_cast<int>(std::floor(std::max(0.0, o.arrival_offset_s) / 10.0))];
+        auto& ba = ts_buckets[time_bucket_index(o.arrival_offset_s)];
         ++ba.sessions;
         if (is_ok) ++ba.ok;
         if (is_oom) ++ba.oom;
@@ -1098,6 +1155,7 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
         {"total_sessions", n_outcomes},
         {"completed_sessions", ok_cnt},
         {"oom_sessions", oom_cnt},
+        {"rejected_sessions", rejected_cnt},
         {"error_sessions", err_cnt},
         {"survival_rate_pct", pct_or(ok_cnt, n_outcomes, 100.0)},
         {"steady_state_window_mode", eff_window_mode},
@@ -1108,6 +1166,7 @@ nlohmann::json ReportAggregator::aggregate_cluster_run_report(
         {"steady_sessions_with_dit", core_sessions_with_dit},
         {"steady_state_survival_pct", pct_or(core_ok_cnt, steady_sessions_cnt, 100.0)},
         {"steady_oom_sessions", core_oom_cnt},
+        {"steady_rejected_sessions", core_rejected_cnt},
         {"total_planned_turns", total_planned_turns},
         {"completed_turns", total_completed_turns},
         {"turn_slo_attainment_pct", round_1(100.0 * full_turn_att_frac)},

@@ -164,6 +164,7 @@ private:
     std::mutex dir_mu_;
     std::unordered_map<int, std::pair<std::string, int>> directory_;
     std::unordered_map<int, std::unique_ptr<std::mutex>> out_locks_;
+    std::mutex out_socks_mu_;
     std::unordered_map<int, int> out_socks_;
 
     std::unordered_map<int, std::unique_ptr<InboxQueue>> inboxes_;

@@ -4,10 +4,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
+#include <sys/stat.h>
 
 namespace morphserve::control {
 
@@ -150,10 +155,64 @@ OperatorLatencyProfile OperatorLatencyProfile::from_json(const nlohmann::json& j
 
 const OperatorLatencyProfile& default_operator_profile() noexcept {
     static const OperatorLatencyProfile kDefault{};
-    return kDefault;
+    const char* env_path = std::getenv("MORPHSERVE_OP_PROFILE_JSON");
+    if (!env_path || env_path[0] == '\0') {
+        return kDefault;
+    }
+    try {
+        struct stat st = {};
+        if (::stat(env_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            return kDefault;
+        }
+#if defined(__APPLE__)
+        const int64_t mtime_ns =
+            static_cast<int64_t>(st.st_mtimespec.tv_sec) * 1000000000LL +
+            static_cast<int64_t>(st.st_mtimespec.tv_nsec);
+#else
+        const int64_t mtime_ns =
+            static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000LL +
+            static_cast<int64_t>(st.st_mtim.tv_nsec);
+#endif
+        const int64_t fsize = static_cast<int64_t>(st.st_size);
+        std::string key;
+        key.reserve(std::strlen(env_path) + 48);
+        key.append(env_path);
+        key.push_back('\0');
+        key.append(std::to_string(mtime_ns));
+        key.push_back('\0');
+        key.append(std::to_string(fsize));
+
+        struct OpProfileCache {
+            std::mutex mu;
+            std::unordered_map<std::string, std::unique_ptr<OperatorLatencyProfile>> entries;
+        };
+        static OpProfileCache cache;
+        {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            auto it = cache.entries.find(key);
+            if (it != cache.entries.end()) {
+                return *it->second;
+            }
+        }
+
+        const nlohmann::json parsed = read_json_file(std::filesystem::path(env_path));
+        if (!parsed.is_object()) {
+            return kDefault;
+        }
+        auto prof = std::make_unique<OperatorLatencyProfile>(OperatorLatencyProfile::from_json(parsed));
+        {
+            std::lock_guard<std::mutex> lock(cache.mu);
+            auto [it, inserted] = cache.entries.emplace(std::move(key), std::move(prof));
+            (void)inserted;
+            return *it->second;
+        }
+    } catch (...) {
+        return kDefault;
+    }
 }
 
 int ClusterTopologyProfile::node_of(int gpu_id) const noexcept {
+    if (gpu_id < 0) return -1;
     return gpu_id / std::max(1, gpus_per_node);
 }
 
@@ -202,6 +261,9 @@ double ClusterTopologyProfile::effective_p2p_gbps(
     int concurrent_inter_node) const {
     const std::string tier = fabric_tier(src_gpu, dst_gpu);
     if (tier == "self") return 900.0;
+    if (src_gpu < 0 || dst_gpu < 0) {
+        throw std::out_of_range("ClusterTopologyProfile::effective_p2p_gbps: negative gpu_id");
+    }
     const double raw = p2p_bw_gbps.at(static_cast<size_t>(src_gpu)).at(static_cast<size_t>(dst_gpu));
     double cap = 0.0;
     if (tier == "intra_half") {
@@ -215,6 +277,7 @@ double ClusterTopologyProfile::effective_p2p_gbps(
 }
 
 std::vector<int> ClusterTopologyProfile::peer_candidates(int src_gpu, bool prefer_same_half) const {
+    if (num_gpus <= 0 || src_gpu < 0) return {};
     std::vector<int> peers;
     peers.reserve(static_cast<size_t>(std::max(0, num_gpus - 1)));
     for (int g = 0; g < num_gpus; ++g) {
@@ -232,8 +295,10 @@ std::vector<int> ClusterTopologyProfile::peer_candidates(int src_gpu, bool prefe
             const int ta = tier_rank(a);
             const int tb = tier_rank(b);
             if (ta != tb) return ta < tb;
-            const double bwa = p2p_bw_gbps.at(static_cast<size_t>(src_gpu)).at(static_cast<size_t>(a));
-            const double bwb = p2p_bw_gbps.at(static_cast<size_t>(src_gpu)).at(static_cast<size_t>(b));
+            const double raw_a = p2p_bw_gbps.at(static_cast<size_t>(src_gpu)).at(static_cast<size_t>(a));
+            const double raw_b = p2p_bw_gbps.at(static_cast<size_t>(src_gpu)).at(static_cast<size_t>(b));
+            const double bwa = std::isfinite(raw_a) ? raw_a : 0.0;
+            const double bwb = std::isfinite(raw_b) ? raw_b : 0.0;
             if (bwa != bwb) return bwa > bwb;
             return a < b;
         });
@@ -277,7 +342,10 @@ nlohmann::json ClusterTopologyProfile::to_json() const {
 ClusterTopologyProfile ClusterTopologyProfile::from_json(const nlohmann::json& j) {
     ClusterTopologyProfile out;
     out.num_gpus = j.value("num_gpus", 8);
-    out.gpus_per_node = j.value("gpus_per_node", 8);
+    if (out.num_gpus < 0) {
+        throw std::invalid_argument("ClusterTopologyProfile::from_json: num_gpus must be >= 0");
+    }
+    out.gpus_per_node = std::max(1, j.value("gpus_per_node", 8));
     if (j.contains("gpu_names") && j["gpu_names"].is_array()) {
         out.gpu_names = j["gpu_names"].get<std::vector<std::string>>();
     } else {
@@ -335,6 +403,9 @@ ClusterTopologyProfile ClusterTopologyProfile::from_multinode_measurements(
     const std::string& gpu_name,
     double intra_handoff_ms,
     double inter_handoff_ms) {
+    if (world_size <= 0) {
+        throw std::invalid_argument("ClusterTopologyProfile::from_multinode_measurements: world_size must be > 0");
+    }
     const int gpn = std::max(1, gpus_per_node);
     const int half_sz = std::max(1, std::min(4, (gpn >= 2) ? (gpn / 2) : 1));
     const int n_groups = std::max(1, (world_size + half_sz - 1) / half_sz);

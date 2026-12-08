@@ -9,15 +9,34 @@ namespace morphserve::control {
 
 namespace {
 
+inline double finite_or(double v, double fallback) noexcept {
+    return std::isfinite(v) ? v : fallback;
+}
+
+inline double finite_nonneg(double v) noexcept {
+    return (std::isfinite(v) && v > 0.0) ? v : 0.0;
+}
+
+inline double safe_enqueue_ms(const GpuQueueWaiter& w) noexcept {
+    return finite_or(w.enqueue_ms, 0.0);
+}
+
+inline double safe_deadline_ms(const GpuQueueWaiter& w) noexcept {
+    return (std::isfinite(w.slo_deadline_ms) && w.slo_deadline_ms > 0.0) ? w.slo_deadline_ms : 0.0;
+}
+
 double effective_slack_ms(const GpuQueueWaiter& w, double now_ms) noexcept {
-    if (w.slo_deadline_ms <= 0.0) {
+    const double dl = safe_deadline_ms(w);
+    if (dl <= 0.0) {
         return std::numeric_limits<double>::infinity();
     }
-    return w.slo_deadline_ms - now_ms - std::max(0.0, w.est_exec_ms);
+    return dl - now_ms - finite_nonneg(w.est_exec_ms);
 }
 
 bool is_older_waiter(const GpuQueueWaiter& a, const GpuQueueWaiter& b) noexcept {
-    return std::tie(a.enqueue_ms, a.waiter_id) < std::tie(b.enqueue_ms, b.waiter_id);
+    const double a_enq = safe_enqueue_ms(a);
+    const double b_enq = safe_enqueue_ms(b);
+    return std::tie(a_enq, a.waiter_id) < std::tie(b_enq, b.waiter_id);
 }
 
 size_t find_fifo_head_index(const std::vector<GpuQueueWaiter>& waiters) noexcept {
@@ -93,13 +112,73 @@ nlohmann::json GpuQueueStats::to_json() const {
 
 GpuWaitQueueScheduler::GpuWaitQueueScheduler(GpuQueuePolicy policy) : policy_(std::move(policy)) {}
 
+GpuWaitQueueScheduler::GpuWaitQueueScheduler(const GpuWaitQueueScheduler& other) {
+    std::lock_guard<std::mutex> lock(other.mu_);
+    policy_ = other.policy_;
+    stats_ = other.stats_;
+}
+
+GpuWaitQueueScheduler& GpuWaitQueueScheduler::operator=(const GpuWaitQueueScheduler& other) {
+    if (this != &other) {
+        std::scoped_lock lock(mu_, other.mu_);
+        policy_ = other.policy_;
+        stats_ = other.stats_;
+    }
+    return *this;
+}
+
+GpuWaitQueueScheduler::GpuWaitQueueScheduler(GpuWaitQueueScheduler&& other) noexcept {
+    std::lock_guard<std::mutex> lock(other.mu_);
+    policy_ = std::move(other.policy_);
+    stats_ = other.stats_;
+}
+
+GpuWaitQueueScheduler& GpuWaitQueueScheduler::operator=(GpuWaitQueueScheduler&& other) noexcept {
+    if (this != &other) {
+        std::scoped_lock lock(mu_, other.mu_);
+        policy_ = std::move(other.policy_);
+        stats_ = other.stats_;
+    }
+    return *this;
+}
+
+GpuQueuePolicy GpuWaitQueueScheduler::policy() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return policy_;
+}
+
+void GpuWaitQueueScheduler::set_policy(GpuQueuePolicy policy) {
+    std::lock_guard<std::mutex> lock(mu_);
+    policy_ = std::move(policy);
+}
+
+GpuQueueStats GpuWaitQueueScheduler::stats() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return stats_;
+}
+
+void GpuWaitQueueScheduler::reset_stats() {
+    std::lock_guard<std::mutex> lock(mu_);
+    stats_ = GpuQueueStats{};
+}
+
 std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
     const std::vector<GpuQueueWaiter>& waiters,
     double now_ms,
     int64_t live_free_mem_bytes) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return peek_next_locked(waiters, now_ms, live_free_mem_bytes);
+}
+
+std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next_locked(
+    const std::vector<GpuQueueWaiter>& waiters,
+    double raw_now_ms,
+    int64_t live_free_mem_bytes) const {
     if (waiters.empty()) {
         return std::nullopt;
     }
+    const double now_ms = finite_or(raw_now_ms, 0.0);
+    const double max_aging_ms = finite_nonneg(policy_.max_wait_aging_ms);
 
     const size_t fifo_idx = find_fifo_head_index(waiters);
     if (waiters.size() == 1 || policy_.mode == "fcfs") {
@@ -116,14 +195,14 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
         return w.est_mem_bytes <= 0 || w.est_mem_bytes <= live_free_mem_bytes;
     };
     auto is_feasible = [&](const GpuQueueWaiter& w) noexcept {
-        return (w.slo_deadline_ms <= 0.0) || (effective_slack_ms(w, now_ms) >= 0.0);
+        return (safe_deadline_ms(w) <= 0.0) || (effective_slack_ms(w, now_ms) >= 0.0);
     };
     auto is_hard_expired_starving = [&](const GpuQueueWaiter& w) noexcept {
-        const double waited = std::max(0.0, now_ms - w.enqueue_ms);
-        return policy_.max_wait_aging_ms > 0.0 && waited >= 2.0 * policy_.max_wait_aging_ms;
+        const double waited = std::max(0.0, now_ms - safe_enqueue_ms(w));
+        return max_aging_ms > 0.0 && waited >= 2.0 * max_aging_ms;
     };
     auto bypass_kills_shorter_feasible = [&](const GpuQueueWaiter& w) noexcept {
-        const double w_exec = std::max(0.0, w.est_exec_ms);
+        const double w_exec = finite_nonneg(w.est_exec_ms);
         if (w_exec <= 0.0) {
             return false;
         }
@@ -131,19 +210,20 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
             if (other.waiter_id == w.waiter_id || other.op_priority != w.op_priority) {
                 continue;
             }
-            if (!fits_mem(other) || !is_feasible(other) || other.slo_deadline_ms <= 0.0) {
+            const double o_dl = safe_deadline_ms(other);
+            if (!fits_mem(other) || !is_feasible(other) || o_dl <= 0.0) {
                 continue;
             }
-            const double o_exec = std::max(0.0, other.est_exec_ms);
-            if (o_exec < w_exec && (now_ms + w_exec + o_exec) > other.slo_deadline_ms) {
+            const double o_exec = finite_nonneg(other.est_exec_ms);
+            if (o_exec < w_exec && (now_ms + w_exec + o_exec) > o_dl) {
                 return true;
             }
         }
         return false;
     };
     auto is_starving = [&](const GpuQueueWaiter& w) noexcept {
-        const double waited = std::max(0.0, now_ms - w.enqueue_ms);
-        if (policy_.max_wait_aging_ms > 0.0 && waited >= policy_.max_wait_aging_ms) {
+        const double waited = std::max(0.0, now_ms - safe_enqueue_ms(w));
+        if (max_aging_ms > 0.0 && waited >= max_aging_ms) {
             return true;
         }
         // Only trigger early bypass-count anti-starvation while the waiter is still SLO-feasible;
@@ -196,8 +276,10 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
             const auto& b = waiters[best];
             const int a_fit = fits_mem(a) ? 0 : 1;
             const int b_fit = fits_mem(b) ? 0 : 1;
-            if (std::tie(a.op_priority, a_fit, a.enqueue_ms, a.waiter_id) <
-                std::tie(b.op_priority, b_fit, b.enqueue_ms, b.waiter_id)) {
+            const double a_enq = safe_enqueue_ms(a);
+            const double b_enq = safe_enqueue_ms(b);
+            if (std::tie(a.op_priority, a_fit, a_enq, a.waiter_id) <
+                std::tie(b.op_priority, b_fit, b_enq, b.waiter_id)) {
                 best = idx;
             }
         }
@@ -223,19 +305,9 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
 
     size_t chosen = fifo_idx;
     if (!fitting.empty()) {
-        // Causal Moore-Hodgson Current-Turn SRPT + Joint EDF-Feasibility Admission:
-        // Partition fitting waiters into 3 causal buckets (zero future-turn lookahead):
-        //   0: SLO-feasible (`slack >= 0` or unprioritized) AND `session_slo_intact` (prior turns met SLO)
-        //      - When all Bucket-0 waiters are jointly EDF-feasible (Liu-Layland / Jackson), dispatch
-        //        earliest deadline (EDF) so every feasible waiter finishes on time.
-        //      - Under true overload (`!all_edf_feasible`), dispatch pure causal current-turn SRPT
-        //        (`est_exec_ms` ascending, tie-breaking by tightest feasible slack, then FIFO `enqueue_ms`)
-        //        so short 512px/prep turns complete per GPU-second instead of collapsing behind heavy 1024px turns.
-        //   1: SLO-feasible (`slack >= 0`) with prior turn SLO missed (`!session_slo_intact`; tightest slack EDF)
-        //   2: Already-expired (`slack < 0`), ordered by SRPT (`est_exec_ms` ascending).
         auto waiter_bucket = [&](const GpuQueueWaiter& w) noexcept {
             const double slack = effective_slack_ms(w, now_ms);
-            const bool feasible = (w.slo_deadline_ms <= 0.0) || (slack >= 0.0);
+            const bool feasible = (safe_deadline_ms(w) <= 0.0) || (slack >= 0.0);
             return feasible ? (w.session_slo_intact ? 0 : 1) : 2;
         };
 
@@ -260,17 +332,12 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
         }
 
         if (best_bucket == 0) {
-            // Exact Moore-Hodgson Joint EDF-Feasibility Admission + Causal Current-Turn SRPT:
-            //   1. Test whether ALL Bucket-0 waiters can finish within their SLO deadlines in EDF
-            //      order (Jackson / Liu-Layland theorem). Under non-overload, `all_edf_feasible == true`
-            //      so EDF dispatches the tightest-deadline waiter and finishes all Bucket-0 turns on time.
-            //   2. Under true overload (`all_edf_feasible == false`), dispatch pure current-turn SRPT
-            //      ordered strictly by causal `(est_exec_ms, slack, enqueue_ms, waiter_id)`.
             auto edf_key = [&](size_t idx) noexcept {
                 const auto& w = waiters[idx];
-                const double dl =
-                    (w.slo_deadline_ms > 0.0) ? w.slo_deadline_ms : std::numeric_limits<double>::infinity();
-                return std::make_tuple(dl, effective_slack_ms(w, now_ms), std::max(0.0, w.est_exec_ms), w.enqueue_ms, w.waiter_id);
+                const double raw_dl = safe_deadline_ms(w);
+                const double dl = (raw_dl > 0.0) ? raw_dl : std::numeric_limits<double>::infinity();
+                return std::make_tuple(
+                    dl, effective_slack_ms(w, now_ms), finite_nonneg(w.est_exec_ms), safe_enqueue_ms(w), w.waiter_id);
             };
             std::vector<size_t> edf_order = top_group;
             std::sort(edf_order.begin(), edf_order.end(), [&](size_t a, size_t b) {
@@ -280,8 +347,9 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
             bool all_edf_feasible = true;
             for (size_t idx : edf_order) {
                 const auto& w = waiters[idx];
-                t_cursor += std::max(0.0, w.est_exec_ms);
-                if (w.slo_deadline_ms > 0.0 && t_cursor > w.slo_deadline_ms) {
+                t_cursor += finite_nonneg(w.est_exec_ms);
+                const double dl = safe_deadline_ms(w);
+                if (dl > 0.0 && t_cursor > dl) {
                     all_edf_feasible = false;
                     break;
                 }
@@ -289,14 +357,13 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
             if (all_edf_feasible) {
                 chosen = edf_order.front();
             } else if (policy_.mode == "session_utility") {
-                // Innovation 4 (MorphServe-only): under Bucket-0 overload, rank intact waiters by
-                // strictly causal Session-Utility Density `utility(completed_turns, sunk_compute_ms) / est_exec_ms`.
                 auto utility_key = [&](const GpuQueueWaiter& w) noexcept {
-                    const double exec_ms = std::max(1.0, w.est_exec_ms);
-                    const double sunk_bonus = std::min(3.0, std::max(0.0, w.sunk_compute_ms) / 15000.0);
+                    const double exec_ms = std::max(1.0, finite_nonneg(w.est_exec_ms));
+                    const double sunk_bonus = std::min(3.0, finite_nonneg(w.sunk_compute_ms) / 15000.0);
                     const double utility =
                         1.0 + 1.5 * static_cast<double>(std::max(0, w.completed_turns)) + sunk_bonus;
-                    return std::make_tuple(-(utility / exec_ms), effective_slack_ms(w, now_ms), w.enqueue_ms, w.waiter_id);
+                    return std::make_tuple(
+                        -(utility / exec_ms), effective_slack_ms(w, now_ms), safe_enqueue_ms(w), w.waiter_id);
                 };
                 size_t best_util = top_group.front();
                 for (size_t idx : top_group) {
@@ -306,16 +373,13 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
                 }
                 chosen = best_util;
             } else {
-                // Under true overload, prioritize shortest current-turn duration tier (`250 ms` buckets,
-                // e.g. 512px before 1024px), then higher causal `completed_turns` so nearly-finished
-                // intact multi-turn sessions lock in Session SLO at zero Turn-SLO cost, then exact
-                // `est_exec_ms`, tightest feasible slack, and FIFO arrival (`enqueue_ms`, `waiter_id`).
                 auto srpt_key = [&](const GpuQueueWaiter& w) noexcept {
-                    const double exec_ms = std::max(1.0, w.est_exec_ms);
-                    const int64_t exec_tier = static_cast<int64_t>(exec_ms / 250.0);
+                    const double exec_ms = std::max(1.0, finite_nonneg(w.est_exec_ms));
+                    const double tier_d = std::min(exec_ms / 250.0, 1e15);
+                    const int64_t exec_tier = static_cast<int64_t>(tier_d);
                     const int neg_completed = -std::max(0, w.completed_turns);
                     const double slack = effective_slack_ms(w, now_ms);
-                    return std::make_tuple(exec_tier, neg_completed, exec_ms, slack, w.enqueue_ms, w.waiter_id);
+                    return std::make_tuple(exec_tier, neg_completed, exec_ms, slack, safe_enqueue_ms(w), w.waiter_id);
                 };
                 size_t best_srpt = top_group.front();
                 for (size_t idx : top_group) {
@@ -329,9 +393,10 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
             auto fallback_key = [&](const GpuQueueWaiter& w) noexcept {
                 const double slack = effective_slack_ms(w, now_ms);
                 const bool feasible = (best_bucket == 1);
-                const double primary = feasible ? slack : std::max(0.0, w.est_exec_ms);
-                const double secondary = feasible ? std::max(0.0, w.est_exec_ms) : -slack;
-                return std::make_tuple(primary, secondary, w.enqueue_ms, w.waiter_id);
+                const double exec_ms = finite_nonneg(w.est_exec_ms);
+                const double primary = feasible ? slack : exec_ms;
+                const double secondary = feasible ? exec_ms : -slack;
+                return std::make_tuple(primary, secondary, safe_enqueue_ms(w), w.waiter_id);
             };
             chosen = top_group.front();
             for (size_t idx : top_group) {
@@ -347,8 +412,10 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::peek_next(
         for (size_t i = 1; i < waiters.size(); ++i) {
             const auto& a = waiters[i];
             const auto& b = waiters[chosen];
-            if (std::tie(a.est_mem_bytes, a.enqueue_ms, a.waiter_id) <
-                std::tie(b.est_mem_bytes, b.enqueue_ms, b.waiter_id)) {
+            const double a_enq = safe_enqueue_ms(a);
+            const double b_enq = safe_enqueue_ms(b);
+            if (std::tie(a.est_mem_bytes, a_enq, a.waiter_id) <
+                std::tie(b.est_mem_bytes, b_enq, b.waiter_id)) {
                 chosen = i;
             }
         }
@@ -369,7 +436,8 @@ std::optional<GpuQueueSelection> GpuWaitQueueScheduler::select_and_pop(
     std::vector<GpuQueueWaiter>& waiters,
     double now_ms,
     int64_t live_free_mem_bytes) {
-    auto sel = peek_next(waiters, now_ms, live_free_mem_bytes);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto sel = peek_next_locked(waiters, now_ms, live_free_mem_bytes);
     if (!sel.has_value()) {
         return std::nullopt;
     }

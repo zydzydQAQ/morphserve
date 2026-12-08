@@ -138,11 +138,39 @@ Ret capi_handle(Handle* h, const char* err_msg, Ret err_val, Fn&& fn) noexcept {
 
 template <typename Handle, typename Fn>
 void capi_handle_void(Handle* h, Fn&& fn) noexcept {
+    clear_err();
     if (!h || !h->ptr) return;
     try {
         fn(*h->ptr);
     } catch (...) {
         capture_current_exception();
+    }
+}
+
+void sync_vmm_tls_err() noexcept {
+    const int code = vmm::vmm_tls_error_code();
+    if (code != MS_OK) {
+        set_err_code_msg(code, vmm::vmm_tls_error_msg().c_str());
+        vmm::clear_vmm_tls_error();
+    }
+}
+
+template <typename Ret, typename Fn>
+Ret capi_vmm(ms_vmm_t* h, const char* err_msg, Ret err_val, Fn&& fn) noexcept {
+    clear_err();
+    vmm::clear_vmm_tls_error();
+    if (!h || !h->ptr) {
+        set_err_code_msg(MS_ERR_INVALID_ARG, err_msg);
+        return err_val;
+    }
+    try {
+        Ret res = fn(*h->ptr);
+        sync_vmm_tls_err();
+        return res;
+    } catch (...) {
+        vmm::clear_vmm_tls_error();
+        capture_current_exception();
+        return err_val;
     }
 }
 
@@ -171,7 +199,9 @@ const json& arr_or_empty(const json& j, const char* key) {
 template <typename T>
 std::optional<T> opt_field(const json& j, const char* key) {
     if (j.is_object() && j.contains(key) && !j[key].is_null()) {
-        if constexpr (std::is_arithmetic_v<T> && !std::is_same_v<T, bool>) {
+        if constexpr (std::is_same_v<T, bool>) {
+            if (!j[key].is_boolean()) return std::nullopt;
+        } else if constexpr (std::is_arithmetic_v<T>) {
             if (!j[key].is_number()) return std::nullopt;
         }
         return j[key].get<T>();
@@ -281,9 +311,31 @@ int cuda_memcpy_ctx(int device, const char* tag, CopyFn&& copy_fn) {
             set_err_code_msg(MS_ERR_RUNTIME, (std::string(tag) + ": cuDevicePrimaryCtxRetain failed").c_str());
             return -1;
         }
-        drv.cuCtxSetCurrent(ctx);
+        CUcontext prev = nullptr;
+        const bool got_prev = (drv.cuCtxGetCurrent(&prev) == CUDA_SUCCESS);
+        bool switched = false;
+        struct CtxGuard {
+            rt::CudaDriver& drv;
+            CUdevice dev;
+            CUcontext prev;
+            bool got_prev;
+            bool& switched;
+            ~CtxGuard() noexcept {
+                if (switched && got_prev) {
+                    drv.cuCtxSetCurrent(prev);
+                }
+                drv.cuDevicePrimaryCtxRelease(dev);
+            }
+        } guard{drv, dev, prev, got_prev, switched};
+
+        if (!got_prev || prev != ctx) {
+            if (drv.cuCtxSetCurrent(ctx) != CUDA_SUCCESS) {
+                set_err_code_msg(MS_ERR_RUNTIME, (std::string(tag) + ": cuCtxSetCurrent failed").c_str());
+                return -1;
+            }
+            switched = true;
+        }
         const CUresult rc = copy_fn(drv);
-        drv.cuDevicePrimaryCtxRelease(dev);
         if (rc != CUDA_SUCCESS) {
             set_err_code_msg(MS_ERR_RUNTIME, (std::string(tag) + ": memcpy failed").c_str());
             return -1;
@@ -386,6 +438,10 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
         const auto steps = body.contains("dit_steps")
                                ? parse_int_vec(body, "dit_steps")
                                : parse_int_vec(body, "dit_turn_steps");
+        const double slo_time_scale = opt_field<double>(body, "slo_time_scale")
+                                          .value_or(opt_field<double>(j, "slo_time_scale").value_or(1.0));
+        const double ar_tpot_time_scale = opt_field<double>(body, "ar_tpot_time_scale")
+                                              .value_or(opt_field<double>(j, "ar_tpot_time_scale").value_or(-1.0));
         return ctrl::ReportAggregator::evaluate_session_slos(
             pol,
             parse_double_vec(body, "ar_ttfts_ms"),
@@ -394,10 +450,11 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
             heights,
             steps,
             parse_nested_double_vec(body, "ar_turn_tpots_ms"),
-            body.value("slo_time_scale", 1.0),
+            slo_time_scale,
             parse_int_vec(body, "ar_turn_has_image"),
             parse_int_vec(body, "ar_turn_num_images"),
-            parse_int_vec(body, "ar_turn_image_res"));
+            parse_int_vec(body, "ar_turn_image_res"),
+            ar_tpot_time_scale);
     }
     if (op == "ctrl.deterministic_think_dist_s") {
         const double v = ctrl::MorphControlEngine::deterministic_think_dist_s(
@@ -417,6 +474,10 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
             (j.is_object() && j.contains("worker_stats") && (j["worker_stats"].is_array() || j["worker_stats"].is_object()))
                 ? j["worker_stats"]
                 : kEmptyWorkers;
+        const double slo_time_scale = opt_field<double>(j, "slo_time_scale").value_or(1.0);
+        const json& sim_extra_fields = obj_or_empty(j, "sim_extra_fields");
+        const bool include_sessions = opt_field<bool>(j, "include_sessions").value_or(true);
+        const double ar_tpot_time_scale = opt_field<double>(j, "ar_tpot_time_scale").value_or(-1.0);
         return ctrl::ReportAggregator::aggregate_cluster_run_report(
             pol,
             j.value("suite_name", std::string("")),
@@ -424,7 +485,11 @@ json dispatch_control_rpc(const std::string& op, const json& j) {
             j.value("wall_seconds", 0.0),
             j.value("host_shmem_delta_gib", 0.0),
             arr_or_empty(j, "outcomes"),
-            wstats);
+            wstats,
+            slo_time_scale,
+            sim_extra_fields,
+            include_sessions,
+            ar_tpot_time_scale);
     }
     if (op == "atlas.estimate") {
         const auto atlas = (j.contains("atlas") && j["atlas"].is_object())
@@ -743,56 +808,76 @@ int ms_vmm_shutdown(ms_vmm_t* h) {
         clear_err();
         return 0;
     }
-    return capi_try(-1, [&]() { return h->ptr->shutdown(); });
+    return capi_vmm(h, "ms_vmm_shutdown: null handle", -1, [](auto& v) { return v.shutdown(); });
 }
 int ms_vmm_is_simulated(const ms_vmm_t* h) { return (h && h->ptr && h->ptr->is_simulated()) ? 1 : 0; }
 int ms_vmm_device(const ms_vmm_t* h) { return (h && h->ptr) ? h->ptr->device() : 0; }
 
 void ms_vmm_get_stats(ms_vmm_t* h, UnifiedVmmStatsC* out) {
-    if (!out) return;
+    if (!out) {
+        clear_err();
+        set_err_code_msg(MS_ERR_INVALID_ARG, "ms_vmm_get_stats: null out");
+        return;
+    }
     if (!h || !h->ptr) {
+        clear_err();
+        set_err_code_msg(MS_ERR_INVALID_ARG, "ms_vmm_get_stats: null handle");
         std::memset(out, 0, sizeof(*out));
         return;
     }
     capi_handle_void(h, [&](auto& v) { v.get_stats(reinterpret_cast<vmm::UnifiedVmmStatsPod*>(out)); });
 }
+int ms_vmm_quick_pool_bytes(
+    ms_vmm_t* h, uint64_t* out_pool_total_bytes, uint64_t* out_pool_free_bytes, uint64_t* out_kv_free_bytes) {
+    if (!h || !h->ptr) {
+        if (out_pool_total_bytes) *out_pool_total_bytes = 0;
+        if (out_pool_free_bytes) *out_pool_free_bytes = 0;
+        if (out_kv_free_bytes) *out_kv_free_bytes = 0;
+    }
+    return capi_vmm(h, "ms_vmm_quick_pool_bytes: null handle", -1, [&](auto& v) {
+        return v.quick_pool_bytes(out_pool_total_bytes, out_pool_free_bytes, out_kv_free_bytes);
+    });
+}
 void ms_vmm_reset_suite_stats(ms_vmm_t* h) {
-    clear_err();
     capi_handle_void(h, [](auto& v) { v.reset_suite_stats(); });
 }
 uint64_t ms_vmm_kv_free_bytes(ms_vmm_t* h, int for_dit, uint64_t extra_driver_free_bytes) {
-    if (!h || !h->ptr) return 0;
-    return capi_try<uint64_t>(0, [&]() { return h->ptr->kv_free_bytes(for_dit != 0, extra_driver_free_bytes); });
+    return capi_vmm(h, "ms_vmm_kv_free_bytes: null handle", uint64_t{0}, [&](auto& v) {
+        return v.kv_free_bytes(for_dit != 0, extra_driver_free_bytes);
+    });
 }
 uint64_t ms_vmm_sync_kv_free_bytes(ms_vmm_t* h, int for_dit, uint64_t extra_driver_free_bytes) {
-    if (!h || !h->ptr) return 0;
-    return capi_try<uint64_t>(0, [&]() { return h->ptr->sync_kv_free_bytes(for_dit != 0, extra_driver_free_bytes); });
+    return capi_vmm(h, "ms_vmm_sync_kv_free_bytes: null handle", uint64_t{0}, [&](auto& v) {
+        return v.sync_kv_free_bytes(for_dit != 0, extra_driver_free_bytes);
+    });
 }
 
 void ms_vmm_scope_begin(ms_vmm_t* h) {
     capi_handle_void(h, [](auto& v) { v.scope_begin(); });
 }
 int ms_vmm_scope_end(ms_vmm_t* h, void* stream) {
-    return capi_handle(h, "ms_vmm_scope_end: null handle", -1, [&](auto& v) { return v.scope_end(stream); });
+    return capi_vmm(h, "ms_vmm_scope_end: null handle", -1, [&](auto& v) { return v.scope_end(stream); });
 }
 void* ms_vmm_transient_alloc(ms_vmm_t* h, ssize_t size, void* stream) {
-    return capi_handle<ms_vmm_t, void*>(
+    return capi_vmm<void*>(
         h, "ms_vmm_transient_alloc: null handle", nullptr, [&](auto& v) { return v.transient_alloc(size, stream); });
 }
 void ms_vmm_transient_free(ms_vmm_t* h, void* ptr, ssize_t size, void* stream) {
     capi_handle_void(h, [&](auto& v) { v.transient_free(ptr, size, stream); });
 }
 
-uint64_t ms_vmm_kv_va_base(ms_vmm_t* h) { return (h && h->ptr) ? h->ptr->kv_va_base() : 0; }
+uint64_t ms_vmm_kv_va_base(ms_vmm_t* h) {
+    return capi_vmm(h, "ms_vmm_kv_va_base: null handle", uint64_t{0}, [](auto& v) { return v.kv_va_base(); });
+}
 int32_t ms_vmm_kv_alloc_page(ms_vmm_t* h) {
-    return capi_handle(h, "ms_vmm_kv_alloc_page: null handle", int32_t{-1}, [](auto& v) { return v.kv_alloc_page(); });
+    return capi_vmm(h, "ms_vmm_kv_alloc_page: null handle", int32_t{-1}, [](auto& v) { return v.kv_alloc_page(); });
 }
 int ms_vmm_kv_free_page(ms_vmm_t* h, int32_t slot_idx, void* stream) {
-    return capi_handle(h, "ms_vmm_kv_free_page: null handle", -1, [&](auto& v) { return v.kv_free_page(slot_idx, stream); });
+    return capi_vmm(h, "ms_vmm_kv_free_page: null handle", -1, [&](auto& v) { return v.kv_free_page(slot_idx, stream); });
 }
 
 uint64_t ms_vmm_kv_session_create(ms_vmm_t* h) {
-    return capi_handle(h, "ms_vmm_kv_session_create: null handle", uint64_t{0}, [](auto& v) { return v.kv_session_create(); });
+    return capi_vmm(h, "ms_vmm_kv_session_create: null handle", uint64_t{0}, [](auto& v) { return v.kv_session_create(); });
 }
 void ms_vmm_kv_session_destroy(ms_vmm_t* h, uint64_t session_id) {
     capi_handle_void(h, [&](auto& v) { v.kv_session_destroy(session_id); });
@@ -804,175 +889,200 @@ void ms_vmm_kv_session_set_pinned(ms_vmm_t* h, uint64_t session_id, int pinned) 
     capi_handle_void(h, [&](auto& v) { v.kv_session_set_pinned(session_id, pinned != 0); });
 }
 int ms_vmm_kv_session_mark_active(ms_vmm_t* h, uint64_t session_id, void* stream) {
-    return capi_handle(h, "ms_vmm_kv_session_mark_active: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_session_mark_active: null handle", -1, [&](auto& v) {
         return v.kv_session_mark_active(session_id, stream);
     });
 }
 size_t ms_vmm_kv_session_mark_thinking(
     ms_vmm_t* h, uint64_t session_id, const int32_t* region_ids,
     const size_t* valid_bytes, size_t num_regions, int trigger_watermark, void* stream) {
-    return capi_handle(h, "ms_vmm_kv_session_mark_thinking: null handle", size_t{0}, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_session_mark_thinking: null handle", size_t{0}, [&](auto& v) {
         return v.kv_session_mark_thinking(session_id, region_ids, valid_bytes, num_regions, trigger_watermark != 0, stream);
     });
 }
 size_t ms_vmm_reclaim_thinking_kv_bytes_multi(
     ms_vmm_t* h, size_t target_reclaim_bytes, int sync,
     const uint64_t* exclude_session_ids, size_t num_excludes, void* stream) {
-    return capi_handle(h, "ms_vmm_reclaim_thinking_kv_bytes_multi: null handle", size_t{0}, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_reclaim_thinking_kv_bytes_multi: null handle", size_t{0}, [&](auto& v) {
         return v.reclaim_thinking_kv_bytes_multi(target_reclaim_bytes, sync != 0, exclude_session_ids, num_excludes, stream);
     });
 }
 size_t ms_vmm_maybe_evict_watermark_multi(
     ms_vmm_t* h, int sync, const uint64_t* exclude_session_ids, size_t num_excludes,
     size_t extra_needed_bytes, int for_dit, void* stream) {
-    return capi_handle(h, "ms_vmm_maybe_evict_watermark_multi: null handle", size_t{0}, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_maybe_evict_watermark_multi: null handle", size_t{0}, [&](auto& v) {
         return v.maybe_evict_thinking_kv_on_high_watermark_multi(
             sync != 0, exclude_session_ids, num_excludes, extra_needed_bytes, for_dit != 0, stream);
     });
 }
 
 int32_t ms_vmm_kv_region_alloc(ms_vmm_t* h, size_t max_va_bytes, uint64_t session_id) {
-    return capi_handle(h, "ms_vmm_kv_region_alloc: null handle", int32_t{-1}, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_region_alloc: null handle", int32_t{-1}, [&](auto& v) {
         return v.kv_region_alloc(max_va_bytes, session_id);
     });
 }
 uint64_t ms_vmm_kv_region_ensure(ms_vmm_t* h, int32_t region_id, size_t needed_bytes, void* stream) {
-    return capi_handle(h, "ms_vmm_kv_region_ensure: null handle", uint64_t{0}, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_region_ensure: null handle", uint64_t{0}, [&](auto& v) {
         return v.kv_region_ensure(region_id, needed_bytes, stream);
     });
 }
 uint64_t ms_vmm_kv_region_va(ms_vmm_t* h, int32_t region_id) {
-    return (h && h->ptr) ? h->ptr->kv_region_va(region_id) : 0;
+    return capi_vmm(h, "ms_vmm_kv_region_va: null handle", uint64_t{0}, [&](auto& v) {
+        return v.kv_region_va(region_id);
+    });
 }
 size_t ms_vmm_kv_region_mapped_bytes(ms_vmm_t* h, int32_t region_id) {
-    return (h && h->ptr) ? h->ptr->kv_region_mapped_bytes(region_id) : 0;
+    return capi_vmm(h, "ms_vmm_kv_region_mapped_bytes: null handle", size_t{0}, [&](auto& v) {
+        return v.kv_region_mapped_bytes(region_id);
+    });
 }
 int ms_vmm_kv_region_free(ms_vmm_t* h, int32_t region_id, void* stream) {
-    return capi_handle(h, "ms_vmm_kv_region_free: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_region_free: null handle", -1, [&](auto& v) {
         return v.kv_region_free(region_id, stream);
     });
 }
 int ms_vmm_kv_regions_free_batch(ms_vmm_t* h, const int32_t* region_ids, size_t count, void* stream) {
-    return capi_handle(h, "ms_vmm_kv_regions_free_batch: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_regions_free_batch: null handle", -1, [&](auto& v) {
         return v.kv_regions_free_batch(region_ids, count, stream);
     });
 }
 int ms_vmm_kv_region_set_evictable(
     ms_vmm_t* h, int32_t region_id, int evictable, size_t valid_bytes, void* compute_stream) {
-    return capi_handle(h, "ms_vmm_kv_region_set_evictable: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_region_set_evictable: null handle", -1, [&](auto& v) {
         return v.kv_region_set_evictable(region_id, evictable, valid_bytes, compute_stream);
     });
 }
 int ms_vmm_kv_region_swap_out_async(ms_vmm_t* h, int32_t region_id, size_t valid_bytes, void* compute_stream) {
-    return capi_handle(h, "ms_vmm_kv_region_swap_out_async: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_region_swap_out_async: null handle", -1, [&](auto& v) {
         return v.kv_region_swap_out_async(region_id, valid_bytes, compute_stream);
     });
 }
 int ms_vmm_kv_region_swap_in_async(ms_vmm_t* h, int32_t region_id, void* target_stream) {
-    return capi_handle(h, "ms_vmm_kv_region_swap_in_async: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_region_swap_in_async: null handle", -1, [&](auto& v) {
         return v.kv_region_swap_in_async(region_id, target_stream);
     });
 }
 int ms_vmm_kv_region_is_swapped(ms_vmm_t* h, int32_t region_id) {
-    return (h && h->ptr) ? h->ptr->kv_region_is_swapped(region_id) : 0;
+    return capi_vmm(h, "ms_vmm_kv_region_is_swapped: null handle", 0, [&](auto& v) {
+        return v.kv_region_is_swapped(region_id);
+    });
+}
+int ms_vmm_kv_session_any_swapped(ms_vmm_t* h, uint64_t session_id) {
+    return capi_vmm(h, "ms_vmm_kv_session_any_swapped: null handle", 0, [&](auto& v) {
+        return v.kv_session_any_swapped(session_id);
+    });
 }
 size_t ms_vmm_kv_region_swapped_bytes(ms_vmm_t* h, int32_t region_id) {
-    return (h && h->ptr) ? h->ptr->kv_region_swapped_bytes(region_id) : 0;
+    return capi_vmm(h, "ms_vmm_kv_region_swapped_bytes: null handle", size_t{0}, [&](auto& v) {
+        return v.kv_region_swapped_bytes(region_id);
+    });
 }
 int ms_vmm_kv_region_host_swap_view(
     ms_vmm_t* h, int32_t region_id, uint64_t* out_host_ptr, size_t* out_valid_bytes) {
-    return capi_handle(h, "ms_vmm_kv_region_host_swap_view: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_kv_region_host_swap_view: null handle", -1, [&](auto& v) {
         return v.kv_region_host_swap_view(region_id, out_host_ptr, out_valid_bytes);
     });
 }
 int ms_vmm_kv_flush_swaps(ms_vmm_t* h) {
-    return capi_handle(h, "ms_vmm_kv_flush_swaps: null handle", -1, [](auto& v) { return v.kv_flush_swaps(); });
+    return capi_vmm(h, "ms_vmm_kv_flush_swaps: null handle", -1, [](auto& v) { return v.kv_flush_swaps(); });
 }
 
 int ms_vmm_expert_register(
     ms_vmm_t* h, int num_layers, size_t layer_stride_mib, void* host_pinned_base, size_t host_bytes) {
-    return capi_handle(h, "ms_vmm_expert_register: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_register: null handle", -1, [&](auto& v) {
         return v.expert_register(num_layers, layer_stride_mib, host_pinned_base, host_bytes);
     });
 }
 int ms_vmm_expert_register_variable(
     ms_vmm_t* h, int num_layers, const size_t* layer_strides_mib, void* host_pinned_base, size_t host_bytes) {
-    return capi_handle(h, "ms_vmm_expert_register_variable: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_register_variable: null handle", -1, [&](auto& v) {
         return v.expert_register_variable(num_layers, layer_strides_mib, host_pinned_base, host_bytes);
     });
 }
 uint64_t ms_vmm_expert_layer_va(ms_vmm_t* h, int expert_id, int layer_idx) {
-    return (h && h->ptr) ? h->ptr->expert_layer_va(expert_id, layer_idx) : 0;
+    return capi_vmm(h, "ms_vmm_expert_layer_va: null handle", uint64_t{0}, [&](auto& v) {
+        return v.expert_layer_va(expert_id, layer_idx);
+    });
 }
 size_t ms_vmm_expert_layer_stride_bytes(ms_vmm_t* h, int expert_id) {
-    return (h && h->ptr) ? h->ptr->expert_layer_stride_bytes(expert_id) : 0;
+    return capi_vmm(h, "ms_vmm_expert_layer_stride_bytes: null handle", size_t{0}, [&](auto& v) {
+        return v.expert_layer_stride_bytes(expert_id);
+    });
 }
 size_t ms_vmm_expert_layer_stride_bytes_at(ms_vmm_t* h, int expert_id, int layer_idx) {
-    return (h && h->ptr) ? h->ptr->expert_layer_stride_bytes_at(expert_id, layer_idx) : 0;
+    return capi_vmm(h, "ms_vmm_expert_layer_stride_bytes_at: null handle", size_t{0}, [&](auto& v) {
+        return v.expert_layer_stride_bytes_at(expert_id, layer_idx);
+    });
 }
 int ms_vmm_expert_set_pinned(ms_vmm_t* h, int expert_id, int pinned) {
-    return capi_handle(h, "ms_vmm_expert_set_pinned: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_set_pinned: null handle", -1, [&](auto& v) {
         return v.expert_set_pinned(expert_id, pinned);
     });
 }
 int ms_vmm_expert_set_host_mirror(ms_vmm_t* h, int expert_id, void* host_pinned_base, size_t host_bytes) {
-    return capi_handle(h, "ms_vmm_expert_set_host_mirror: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_set_host_mirror: null handle", -1, [&](auto& v) {
         return v.expert_set_host_mirror(expert_id, host_pinned_base, host_bytes);
     });
 }
 int ms_vmm_expert_set_layer_used_bytes(ms_vmm_t* h, int expert_id, int layer_idx, size_t used_bytes) {
-    return capi_handle(h, "ms_vmm_expert_set_layer_used_bytes: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_set_layer_used_bytes: null handle", -1, [&](auto& v) {
         return v.expert_set_layer_used_bytes(expert_id, layer_idx, used_bytes);
     });
 }
 int ms_vmm_expert_load_layers_sync(ms_vmm_t* h, int expert_id, int start_layer, int end_layer_exclusive) {
-    return capi_handle(h, "ms_vmm_expert_load_layers_sync: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_load_layers_sync: null handle", -1, [&](auto& v) {
         return v.expert_load_layers_sync(expert_id, start_layer, end_layer_exclusive);
     });
 }
 int ms_vmm_expert_prefetch_async(ms_vmm_t* h, int expert_id, int start_layer, int end_layer_exclusive) {
-    return capi_handle(h, "ms_vmm_expert_prefetch_async: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_prefetch_async: null handle", -1, [&](auto& v) {
         return v.expert_prefetch_async(expert_id, start_layer, end_layer_exclusive);
     });
 }
 int ms_vmm_expert_wait_layer(ms_vmm_t* h, int expert_id, int layer_idx, void* compute_stream) {
-    return capi_handle(h, "ms_vmm_expert_wait_layer: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_wait_layer: null handle", -1, [&](auto& v) {
         return v.expert_wait_layer(expert_id, layer_idx, compute_stream);
     });
 }
 int ms_vmm_expert_sync_h2d(ms_vmm_t* h, int expert_id) {
-    return capi_handle(h, "ms_vmm_expert_sync_h2d: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_sync_h2d: null handle", -1, [&](auto& v) {
         return v.expert_sync_h2d(expert_id);
     });
 }
 size_t ms_vmm_coalesce_fine_to_super(ms_vmm_t* h, size_t max_super) {
-    return capi_handle(h, "ms_vmm_coalesce_fine_to_super: null handle", size_t{0}, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_coalesce_fine_to_super: null handle", size_t{0}, [&](auto& v) {
         return v.coalesce_fine_to_super(max_super == 0 ? SIZE_MAX : max_super);
     });
 }
 uint64_t ms_vmm_fine_to_super_coalesces(ms_vmm_t* h) {
-    return (h && h->ptr) ? h->ptr->fine_to_super_coalesces() : 0ULL;
+    return capi_vmm(h, "ms_vmm_fine_to_super_coalesces: null handle", uint64_t{0}, [](auto& v) {
+        return v.fine_to_super_coalesces();
+    });
 }
 size_t ms_vmm_release_free_overflow(ms_vmm_t* h, size_t target_bytes) {
-    return capi_handle(h, "ms_vmm_release_free_overflow: null handle", size_t{0}, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_release_free_overflow: null handle", size_t{0}, [&](auto& v) {
         return v.release_free_overflow_to_driver(target_bytes == 0 ? SIZE_MAX : target_bytes);
     });
 }
 int ms_vmm_expert_evict_range(ms_vmm_t* h, int expert_id, int start_layer, int end_layer_exclusive, void* stream) {
-    return capi_handle(h, "ms_vmm_expert_evict_range: null handle", -1, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_expert_evict_range: null handle", -1, [&](auto& v) {
         return v.expert_evict_range(expert_id, start_layer, end_layer_exclusive, stream);
     });
 }
 int ms_vmm_expert_is_resident(ms_vmm_t* h, int expert_id, int layer_idx) {
-    return (h && h->ptr) ? h->ptr->expert_is_resident(expert_id, layer_idx) : 0;
+    return capi_vmm(h, "ms_vmm_expert_is_resident: null handle", 0, [&](auto& v) {
+        return v.expert_is_resident(expert_id, layer_idx);
+    });
 }
 int ms_vmm_expert_resident_count(ms_vmm_t* h, int expert_id) {
-    return (h && h->ptr) ? h->ptr->expert_resident_count(expert_id) : 0;
+    return capi_vmm(h, "ms_vmm_expert_resident_count: null handle", 0, [&](auto& v) {
+        return v.expert_resident_count(expert_id);
+    });
 }
 size_t ms_vmm_ensure_expert_headroom(
     ms_vmm_t* h, int expert_id, size_t needed_bytes,
     const uint64_t* exclude_session_ids, size_t num_excludes, void* stream) {
-    return capi_handle(h, "ms_vmm_ensure_expert_headroom: null handle", size_t{0}, [&](auto& v) {
+    return capi_vmm(h, "ms_vmm_ensure_expert_headroom: null handle", size_t{0}, [&](auto& v) {
         return v.ensure_expert_headroom(expert_id, needed_bytes, exclude_session_ids, num_excludes, stream);
     });
 }
@@ -981,6 +1091,11 @@ int ms_cuda_memcpy_htod(int device, uint64_t dst_va, const void* src_host, size_
     if (nbytes == 0) {
         clear_err();
         return 0;
+    }
+    if (!src_host) {
+        clear_err();
+        set_err_code_msg(MS_ERR_INVALID_ARG, "ms_cuda_memcpy_htod: null src_host");
+        return -1;
     }
     return cuda_memcpy_ctx(device, "ms_cuda_memcpy_htod", [&](auto& drv) {
         return drv.cuMemcpyHtoD(static_cast<CUdeviceptr>(dst_va), src_host, nbytes);
@@ -992,6 +1107,11 @@ int ms_cuda_memcpy_dtoh(int device, void* dst_host, uint64_t src_va, size_t nbyt
         clear_err();
         return 0;
     }
+    if (!dst_host) {
+        clear_err();
+        set_err_code_msg(MS_ERR_INVALID_ARG, "ms_cuda_memcpy_dtoh: null dst_host");
+        return -1;
+    }
     return cuda_memcpy_ctx(device, "ms_cuda_memcpy_dtoh", [&](auto& drv) {
         return drv.cuMemcpyDtoH(dst_host, static_cast<CUdeviceptr>(src_va), nbytes);
     });
@@ -1000,13 +1120,16 @@ int ms_cuda_memcpy_dtoh(int device, void* dst_host, uint64_t src_va, size_t nbyt
 // --- PyTorch `CUDAPluggableAllocator` Entrypoints ---
 
 void* tripool_alloc(ssize_t size, int device, void* stream) {
+    vmm::clear_vmm_tls_error();
     return capi_try<void*>(nullptr, [&]() -> void* {
         auto inst = vmm::TriPoolVMM::active_device_instance(device);
         if (!inst) {
             set_err_code_msg(MS_ERR_INVALID_ARG, "tripool_alloc: no active TriPoolVMM for device");
             return nullptr;
         }
-        return inst->transient_alloc(size, stream);
+        void* p = inst->transient_alloc(size, stream);
+        sync_vmm_tls_err();
+        return p;
     });
 }
 
@@ -1104,21 +1227,17 @@ ms_pacer_t* ms_pacer_create(
 
 void ms_pacer_destroy(ms_pacer_t* p) { delete p; }
 double ms_pacer_predicted_wait_ms(const ms_pacer_t* p, int gpu_id, double now_ms) {
-    if (!p || !p->ptr) {
-        clear_err();
-        return 0.0;
-    }
-    return capi_try(-1.0, [&]() { return p->ptr->predicted_wait_ms(gpu_id, now_ms); });
+    return capi_handle(p, "ms_pacer_predicted_wait_ms: null handle", -1.0, [&](const auto& pc) {
+        return pc.predicted_wait_ms(gpu_id, now_ms);
+    });
 }
 double ms_pacer_reserve_slot(ms_pacer_t* p, int gpu_id, double duration_ms, double now_ms) {
-    if (!p || !p->ptr) {
-        clear_err();
-        return 0.0;
-    }
-    return capi_try(-1.0, [&]() { return p->ptr->reserve_slot(gpu_id, duration_ms, now_ms); });
+    return capi_handle(p, "ms_pacer_reserve_slot: null handle", -1.0, [&](auto& pc) {
+        return pc.reserve_slot(gpu_id, duration_ms, now_ms);
+    });
 }
 void ms_pacer_reset_slots(ms_pacer_t* p) {
-    if (p && p->ptr) p->ptr->reset_analytical_slots();
+    capi_handle_void(p, [](auto& pc) { pc.reset_analytical_slots(); });
 }
 void ms_pacer_acquire_thread(ms_pacer_t* p, int gpu_id) {
     capi_handle_void(p, [&](auto& pc) { pc.acquire_thread_slot(gpu_id); });
@@ -1278,42 +1397,54 @@ void ms_edf_destroy(ms_edf_t* e) { delete e; }
 void ms_edf_set_state(
     ms_edf_t* e, double tpot_slo_ms, double guard_ms,
     double ema_layer_ms, double ema_ar_step_ms, int max_microbatch_cap) {
+    clear_err();
     if (!e) return;
-    e->ctrl.set_tpot_slo_ms(tpot_slo_ms);
-    e->ctrl.set_guard_ms(guard_ms);
-    e->ctrl.set_ema_layer_ms(ema_layer_ms);
-    e->ctrl.set_ema_ar_step_ms(ema_ar_step_ms);
-    e->ctrl.set_max_microbatch_cap(max_microbatch_cap);
+    try {
+        e->ctrl.set_tpot_slo_ms(tpot_slo_ms);
+        e->ctrl.set_guard_ms(guard_ms);
+        e->ctrl.set_ema_layer_ms(ema_layer_ms);
+        e->ctrl.set_ema_ar_step_ms(ema_ar_step_ms);
+        e->ctrl.set_max_microbatch_cap(max_microbatch_cap);
+    } catch (...) {
+        capture_current_exception();
+    }
 }
 void ms_edf_get_emas(const ms_edf_t* e, double* out_ema_layer_ms, double* out_ema_ar_step_ms) {
+    clear_err();
     if (!e) return;
-    if (out_ema_layer_ms) *out_ema_layer_ms = e->ctrl.ema_layer_ms();
-    if (out_ema_ar_step_ms) *out_ema_ar_step_ms = e->ctrl.ema_ar_step_ms();
+    try {
+        if (out_ema_layer_ms) *out_ema_layer_ms = e->ctrl.ema_layer_ms();
+        if (out_ema_ar_step_ms) *out_ema_ar_step_ms = e->ctrl.ema_ar_step_ms();
+    } catch (...) {
+        capture_current_exception();
+    }
 }
 int ms_edf_adaptive_chunk_layers(const ms_edf_t* e, double override_tpot_slo_ms) {
-    return e ? e->ctrl.compute_adaptive_chunk_layers(override_tpot_slo_ms, 1) : 1;
+    return capi_try(1, [&]() { return e ? e->ctrl.compute_adaptive_chunk_layers(override_tpot_slo_ms, 1) : 1; });
 }
 int ms_edf_adaptive_chunk_layers_for_width(const ms_edf_t* e, double override_tpot_slo_ms, int active_batch_width) {
-    return e ? e->ctrl.compute_adaptive_chunk_layers(override_tpot_slo_ms, active_batch_width) : 1;
+    return capi_try(1, [&]() { return e ? e->ctrl.compute_adaptive_chunk_layers(override_tpot_slo_ms, active_batch_width) : 1; });
 }
 double ms_edf_record_layer(ms_edf_t* e, double layer_dt_ms) {
-    return e ? e->ctrl.record_layer_sample(layer_dt_ms) : 0.0;
+    return capi_try(0.0, [&]() { return e ? e->ctrl.record_layer_sample(layer_dt_ms) : 0.0; });
 }
 double ms_edf_record_ar_batch(ms_edf_t* e, double batch_dt_ms) {
-    return e ? e->ctrl.record_ar_batch_sample(batch_dt_ms) : 0.0;
+    return capi_try(0.0, [&]() { return e ? e->ctrl.record_ar_batch_sample(batch_dt_ms) : 0.0; });
 }
 double ms_edf_record_ar_batch_width(ms_edf_t* e, double batch_dt_ms, int batch_width) {
-    return e ? e->ctrl.record_ar_batch_sample_width(batch_dt_ms, batch_width) : 0.0;
+    return capi_try(0.0, [&]() { return e ? e->ctrl.record_ar_batch_sample_width(batch_dt_ms, batch_width) : 0.0; });
 }
 double ms_edf_predicted_ar_step_ms(const ms_edf_t* e, int batch_width) {
-    return e ? e->ctrl.predicted_ar_step_ms(batch_width) : 0.0;
+    return capi_try(0.0, [&]() { return e ? e->ctrl.predicted_ar_step_ms(batch_width) : 0.0; });
 }
 int ms_edf_should_yield(const ms_edf_t* e, double now_s, double earliest_deadline_s, double next_unit_ms) {
-    return (e && e->ctrl.should_yield_now(now_s, earliest_deadline_s, next_unit_ms, 1)) ? 1 : 0;
+    return capi_try(0, [&]() { return (e && e->ctrl.should_yield_now(now_s, earliest_deadline_s, next_unit_ms, 1)) ? 1 : 0; });
 }
 int ms_edf_should_yield_for_width(
     const ms_edf_t* e, double now_s, double earliest_deadline_s, double next_unit_ms, int active_batch_width) {
-    return (e && e->ctrl.should_yield_now(now_s, earliest_deadline_s, next_unit_ms, active_batch_width)) ? 1 : 0;
+    return capi_try(0, [&]() {
+        return (e && e->ctrl.should_yield_now(now_s, earliest_deadline_s, next_unit_ms, active_batch_width)) ? 1 : 0;
+    });
 }
 int ms_edf_select_microbatch(
     const ms_edf_t* e, double now_s, const double* deadlines_s, size_t num_tasks, int force_all_urgent,
@@ -1321,6 +1452,10 @@ int ms_edf_select_microbatch(
     return capi_try(-1, [&]() -> int {
         if (!e) {
             set_err_code_msg(MS_ERR_INVALID_ARG, "ms_edf_select_microbatch: null handle");
+            return -1;
+        }
+        if (num_tasks > 0 && !deadlines_s) {
+            set_err_code_msg(MS_ERR_INVALID_ARG, "ms_edf_select_microbatch: null deadlines_s with num_tasks > 0");
             return -1;
         }
         std::vector<size_t> due, def;

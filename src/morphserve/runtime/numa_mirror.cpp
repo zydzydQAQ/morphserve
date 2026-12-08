@@ -87,6 +87,9 @@ std::unique_ptr<NumaMemfdMirror> NumaMemfdMirror::create(
     if (populate_len > nbytes) {
         throw std::invalid_argument("populate_len exceeds mirror nbytes");
     }
+    if (populate_len > 0 && !populate_data) {
+        throw std::invalid_argument("populate_data must not be null when populate_len > 0");
+    }
 
     int fd = create_linux_memfd(name, name.size());
     if (::ftruncate(fd, static_cast<off_t>(nbytes)) != 0) {
@@ -147,19 +150,24 @@ std::unique_ptr<NumaMemfdMirror> NumaMemfdMirror::attach_proc_fd(
         throw std::system_error(errno, std::generic_category(), "open(" + proc_path + ") failed");
     }
 
+    struct stat st = {};
+    if (::fstat(fd, &st) != 0) {
+        const int err = errno;
+        ::close(fd);
+        throw std::system_error(err, std::generic_category(), "fstat(" + proc_path + ") failed");
+    }
+    if (st.st_size < 0 || static_cast<uint64_t>(st.st_size) < static_cast<uint64_t>(nbytes)) {
+        ::close(fd);
+        throw std::runtime_error(
+            "NumaMemfdMirror::attach_proc_fd backing file size (" + std::to_string(st.st_size) +
+            ") smaller than requested nbytes (" + std::to_string(nbytes) + ")");
+    }
+
     void* addr = ::mmap(nullptr, nbytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (addr == MAP_FAILED) {
         const int err = errno;
         ::close(fd);
         throw std::system_error(err, std::generic_category(), "mmap(" + proc_path + ") failed");
-    }
-
-    struct stat st = {};
-    if (::fstat(fd, &st) != 0) {
-        const int err = errno;
-        ::munmap(addr, nbytes);
-        ::close(fd);
-        throw std::system_error(err, std::generic_category(), "fstat(" + proc_path + ") failed");
     }
 
     std::unique_ptr<NumaMemfdMirror> out(new NumaMemfdMirror());
@@ -182,7 +190,10 @@ void NumaMemfdMirror::write_bytes(size_t offset, const void* src, size_t len) {
     if (offset > nbytes_ || len > nbytes_ - offset) {
         throw std::out_of_range("NumaMemfdMirror::write_bytes out of bounds");
     }
-    if (len > 0 && src) {
+    if (len > 0 && !src) {
+        throw std::invalid_argument("NumaMemfdMirror::write_bytes requires non-null src");
+    }
+    if (len > 0) {
         std::memcpy(static_cast<uint8_t*>(addr_) + offset, src, len);
     }
 }
@@ -192,7 +203,10 @@ void NumaMemfdMirror::read_bytes(size_t offset, void* dst, size_t len) const {
     if (offset > nbytes_ || len > nbytes_ - offset) {
         throw std::out_of_range("NumaMemfdMirror::read_bytes out of bounds");
     }
-    if (len > 0 && dst) {
+    if (len > 0 && !dst) {
+        throw std::invalid_argument("NumaMemfdMirror::read_bytes requires non-null dst");
+    }
+    if (len > 0) {
         std::memcpy(dst, static_cast<const uint8_t*>(addr_) + offset, len);
     }
 }

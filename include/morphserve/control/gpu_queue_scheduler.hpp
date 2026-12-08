@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -61,11 +62,15 @@ struct GpuQueueStats {
 class GpuWaitQueueScheduler {
 public:
     explicit GpuWaitQueueScheduler(GpuQueuePolicy policy = GpuQueuePolicy{});
+    GpuWaitQueueScheduler(const GpuWaitQueueScheduler& other);
+    GpuWaitQueueScheduler& operator=(const GpuWaitQueueScheduler& other);
+    GpuWaitQueueScheduler(GpuWaitQueueScheduler&& other) noexcept;
+    GpuWaitQueueScheduler& operator=(GpuWaitQueueScheduler&& other) noexcept;
 
-    const GpuQueuePolicy& policy() const noexcept { return policy_; }
-    void set_policy(GpuQueuePolicy policy) noexcept { policy_ = std::move(policy); }
-    const GpuQueueStats& stats() const noexcept { return stats_; }
-    void reset_stats() noexcept { stats_ = GpuQueueStats{}; }
+    GpuQueuePolicy policy() const;
+    void set_policy(GpuQueuePolicy policy);
+    GpuQueueStats stats() const;
+    void reset_stats();
 
     // Selects and erases the next waiter from `waiters`, incrementing `bypass_count` on skipped older waiters.
     std::optional<GpuQueueSelection> select_and_pop(
@@ -80,6 +85,12 @@ public:
         int64_t live_free_mem_bytes) const;
 
 private:
+    std::optional<GpuQueueSelection> peek_next_locked(
+        const std::vector<GpuQueueWaiter>& waiters,
+        double now_ms,
+        int64_t live_free_mem_bytes) const;
+
+    mutable std::mutex mu_;
     GpuQueuePolicy policy_;
     GpuQueueStats stats_;
 };

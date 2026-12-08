@@ -126,6 +126,8 @@ int ms_vmm_shutdown(ms_vmm_t* h);
 int ms_vmm_is_simulated(const ms_vmm_t* h);
 int ms_vmm_device(const ms_vmm_t* h);
 void ms_vmm_get_stats(ms_vmm_t* h, UnifiedVmmStatsC* out);
+int ms_vmm_quick_pool_bytes(
+    ms_vmm_t* h, uint64_t* out_pool_total_bytes, uint64_t* out_pool_free_bytes, uint64_t* out_kv_free_bytes);
 void ms_vmm_reset_suite_stats(ms_vmm_t* h);
 uint64_t ms_vmm_kv_free_bytes(ms_vmm_t* h, int for_dit, uint64_t extra_driver_free_bytes);
 uint64_t ms_vmm_sync_kv_free_bytes(ms_vmm_t* h, int for_dit, uint64_t extra_driver_free_bytes);
@@ -165,6 +167,7 @@ int ms_vmm_kv_region_set_evictable(
 int ms_vmm_kv_region_swap_out_async(ms_vmm_t* h, int32_t region_id, size_t valid_bytes, void* compute_stream);
 int ms_vmm_kv_region_swap_in_async(ms_vmm_t* h, int32_t region_id, void* target_stream);
 int ms_vmm_kv_region_is_swapped(ms_vmm_t* h, int32_t region_id);
+int ms_vmm_kv_session_any_swapped(ms_vmm_t* h, uint64_t session_id);
 size_t ms_vmm_kv_region_swapped_bytes(ms_vmm_t* h, int32_t region_id);
 int ms_vmm_kv_region_host_swap_view(ms_vmm_t* h, int32_t region_id, uint64_t* out_host_ptr, size_t* out_valid_bytes);
 int ms_vmm_kv_flush_swaps(ms_vmm_t* h);

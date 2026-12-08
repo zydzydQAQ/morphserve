@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -324,6 +325,82 @@ void test_tcp_peer_adapter_full_duplex_and_errors() {
     t2.close();
 }
 
+void test_runtime_hardening_regressions() {
+    // 1. `NumaMemfdMirror`: short-file `attach_proc_fd` throws `std::runtime_error` (preventing SIGBUS),
+    //    and null `src`/`dst`/`populate_data` with `len > 0` throw `std::invalid_argument`.
+    {
+        auto m = NumaMemfdMirror::create(4096, 0, "rt_short_attach_test");
+        MS_EXPECT(m != nullptr);
+        MS_EXPECT_THROW(NumaMemfdMirror::attach_proc_fd(getpid(), m->fd(), 8192, 0), std::runtime_error);
+        MS_EXPECT_THROW(m->write_bytes(0, nullptr, 16), std::invalid_argument);
+        MS_EXPECT_THROW(m->read_bytes(0, nullptr, 16), std::invalid_argument);
+        MS_EXPECT_THROW(NumaMemfdMirror::create(4096, 0, "rt_null_pop", nullptr, 16), std::invalid_argument);
+        m->close();
+    }
+
+    // 2. `HalfNodeH2DPacer`: NaN / Inf inputs must not poison analytical slot timelines.
+    {
+        const double kNan = std::numeric_limits<double>::quiet_NaN();
+        const double kInf = std::numeric_limits<double>::infinity();
+        HalfNodeH2DPacer pacer({{0, 0}, {1, 0}}, 1);
+        MS_EXPECT(std::isfinite(pacer.reserve_slot(0, kNan, 10.0)));
+        MS_EXPECT(std::isfinite(pacer.reserve_slot(0, kInf, kNan)));
+        MS_EXPECT(std::isfinite(pacer.predicted_wait_ms(1, kNan)));
+        MS_EXPECT(approx_eq(pacer.predicted_wait_ms(1, 20.0), 0.0));
+        MS_EXPECT(approx_eq(pacer.reserve_slot(0, 50.0, 20.0), 0.0));
+        MS_EXPECT(approx_eq(pacer.predicted_wait_ms(1, 30.0), 40.0));
+    }
+
+    // 3. `TcpPeerAdapter`: concurrent multi-rank sends from multiple threads (out_socks_mu_ safety),
+    //    null `src_ptr` guard, and post-close send rejection.
+    {
+        TcpPeerAdapter t0(0, 4, "127.0.0.1");
+        TcpPeerAdapter t1(1, 4, "127.0.0.1");
+        TcpPeerAdapter t2(2, 4, "127.0.0.1");
+        TcpPeerAdapter t3(3, 4, "127.0.0.1");
+
+        t0.set_peer_endpoint(1, "127.0.0.1", t1.bound_port());
+        t0.set_peer_endpoint(2, "127.0.0.1", t2.bound_port());
+        t0.set_peer_endpoint(3, "127.0.0.1", t3.bound_port());
+
+        MS_EXPECT_THROW(t0.send_bytes(nullptr, 16, 1), std::invalid_argument);
+
+        constexpr int kMsgsPerPeer = 16;
+        auto send_worker = [&](int dst_rank) {
+            for (int i = 0; i < kMsgsPerPeer; ++i) {
+                const uint32_t payload = static_cast<uint32_t>(dst_rank * 1000 + i);
+                t0.send_bytes(&payload, sizeof(payload), dst_rank);
+            }
+        };
+        std::thread w1(send_worker, 1);
+        std::thread w2(send_worker, 2);
+        std::thread w3(send_worker, 3);
+
+        auto recv_verify = [&](TcpPeerAdapter& peer, int dst_rank) {
+            for (int i = 0; i < kMsgsPerPeer; ++i) {
+                uint32_t got = 0;
+                const auto [n, ms] = peer.recv_bytes(&got, sizeof(got), 0);
+                MS_EXPECT(n == sizeof(got) && ms >= 0.0);
+                MS_EXPECT(got == static_cast<uint32_t>(dst_rank * 1000 + i));
+            }
+        };
+        recv_verify(t1, 1);
+        recv_verify(t2, 2);
+        recv_verify(t3, 3);
+
+        w1.join();
+        w2.join();
+        w3.join();
+
+        t0.close();
+        const uint32_t dummy = 42;
+        MS_EXPECT_THROW(t0.send_bytes(&dummy, sizeof(dummy), 1), std::runtime_error);
+        t1.close();
+        t2.close();
+        t3.close();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -331,6 +408,7 @@ int main() {
     test_half_node_h2d_pacer();
     test_in_memory_transport_bus_and_adapter();
     test_tcp_peer_adapter_full_duplex_and_errors();
+    test_runtime_hardening_regressions();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] test_runtime_transport (" << g_failures << " check(s) failed)\n";

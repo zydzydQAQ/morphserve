@@ -46,17 +46,22 @@ CudaPageAdapter::CudaPageAdapter(int device) : device_(device) {
     CUcontext ctx = nullptr;
     drv.check(drv.cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
     primary_ctx_ = ctx;
+    try {
+        CUcontext cur = nullptr;
+        drv.check(drv.cuCtxGetCurrent(&cur), "cuCtxGetCurrent");
+        if (cur != ctx) {
+            drv.check(drv.cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        }
 
-    CUcontext cur = nullptr;
-    drv.check(drv.cuCtxGetCurrent(&cur), "cuCtxGetCurrent");
-    if (cur != ctx) {
-        drv.check(drv.cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
+        const CUmemAllocationProp prop = make_device_prop(device_);
+        drv.check(
+            drv.cuMemGetAllocationGranularity(&min_gran_, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
+            "cuMemGetAllocationGranularity");
+    } catch (...) {
+        drv.cuDevicePrimaryCtxRelease(dev);
+        primary_ctx_ = nullptr;
+        throw;
     }
-
-    const CUmemAllocationProp prop = make_device_prop(device_);
-    drv.check(
-        drv.cuMemGetAllocationGranularity(&min_gran_, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
-        "cuMemGetAllocationGranularity");
 }
 
 CudaPageAdapter::~CudaPageAdapter() noexcept {
@@ -86,7 +91,7 @@ uint64_t CudaPageAdapter::driver_free_overflow_bytes() const noexcept {
         size_t free_b = 0;
         size_t total_b = 0;
         const CUresult rc = drv.cuMemGetInfo(&free_b, &total_b);
-        if (switched && got_prev && prev != nullptr) {
+        if (switched && got_prev) {
             drv.cuCtxSetCurrent(prev);
         }
         if (rc != CUDA_SUCCESS) {
@@ -361,6 +366,9 @@ bool HostMmapPageAdapter::is_rw_covered_locked(uint64_t start, uint64_t end) con
 }
 
 uint64_t HostMmapPageAdapter::reserve_va(size_t bytes, size_t alignment) {
+    if (alignment > 0 && (alignment & (alignment - 1)) != 0) {
+        throw std::invalid_argument("HostMmapPageAdapter::reserve_va alignment must be a power of 2");
+    }
     const size_t page_sz = static_cast<size_t>(::sysconf(_SC_PAGESIZE));
     const size_t eff_align = std::max({page_sz, size_t(4096), alignment});
     const size_t eff_bytes = ((std::max<size_t>(1, bytes) + page_sz - 1) / page_sz) * page_sz;

@@ -2,12 +2,14 @@
 #include "morphserve/vmm/tripool_vmm.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace morphserve::vmm {
@@ -21,6 +23,11 @@ struct TriPoolVMMTestPeer {
     static void* h2d_stream(TriPoolVMM& vmm) {
         std::lock_guard<std::mutex> lock(vmm.mu_);
         return vmm.h2d_stream_;
+    }
+    static void set_region_state(TriPoolVMM& vmm, int32_t region_id, int state_code) {
+        std::lock_guard<std::mutex> lock(vmm.mu_);
+        auto& reg = vmm.kv_regions_.at(static_cast<size_t>(region_id));
+        vmm.set_region_state_locked(reg, static_cast<TriPoolVMM::KvRegionState>(state_code));
     }
 };
 
@@ -1956,6 +1963,254 @@ void test_online_coalesce_zero_ratchet_and_evict_safety() {
     }
 }
 
+void test_fast_apis_concurrent_shutdown_and_partial_rollback() {
+    // 1. `quick_pool_bytes`, `kv_session_any_swapped`, TLS error state, and HostMmapPageAdapter alignment check.
+    {
+        HostMmapPageAdapter align_probe(0, 2 * kMiB, false);
+        MS_EXPECT_THROW(align_probe.reserve_va(2 * kMiB, 6000), std::invalid_argument);
+
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 32;  // 4 x 8 MiB
+        cfg.fine_kv_pool_mib = 8; // 4 x 2 MiB
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = true;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        uint64_t pt = 0, pf = 0, kf = 0;
+        MS_EXPECT(vmm->quick_pool_bytes(&pt, &pf, &kf) == 0);
+        MS_EXPECT(pt == 40 * kMiB && pf == 40 * kMiB && kf == 40 * kMiB);
+
+        const uint64_t s1 = vmm->kv_session_create();
+        const uint64_t s2 = vmm->kv_session_create();
+        const int32_t r1 = vmm->kv_region_alloc(4 * kMiB, s1);
+        const int32_t r2 = vmm->kv_region_alloc(4 * kMiB, s2);
+        MS_EXPECT(vmm->kv_region_ensure(r1, 2 * kMiB, nullptr) != 0);
+        MS_EXPECT(vmm->kv_region_ensure(r2, 2 * kMiB, nullptr) != 0);
+        MS_EXPECT(vmm->kv_session_any_swapped(0) == 0);
+        MS_EXPECT(vmm->kv_session_any_swapped(s1) == 0);
+        MS_EXPECT(vmm->kv_session_any_swapped(s2) == 0);
+
+        MS_EXPECT(vmm->kv_region_swap_out_async(r1, 2 * kMiB, nullptr) == 1);
+        MS_EXPECT(vmm->kv_session_any_swapped(s1) == 1);
+        MS_EXPECT(vmm->kv_session_any_swapped(s2) == 0);
+        MS_EXPECT(vmm->kv_flush_swaps() == 0);
+        MS_EXPECT(vmm->kv_session_any_swapped(s1) == 1);
+        MS_EXPECT(vmm->kv_session_any_swapped(s2) == 0);
+
+        MS_EXPECT(vmm->kv_session_mark_active(s1, nullptr) == 0);
+        MS_EXPECT(vmm->kv_session_any_swapped(s1) == 0);
+
+        // Freeing a SWAPPED region via `kv_regions_free_batch` must decrement session & global swapped counts!
+        MS_EXPECT(vmm->kv_region_swap_out_async(r2, 2 * kMiB, nullptr) == 1);
+        MS_EXPECT(vmm->kv_flush_swaps() == 0);
+        MS_EXPECT(vmm->kv_session_any_swapped(s2) == 1);
+        MS_EXPECT(vmm->kv_regions_free_batch(&r2, 1, nullptr) == 0);
+        MS_EXPECT(vmm->kv_session_any_swapped(s2) == 0);
+
+        // Null pointer guard in `kv_session_mark_thinking` sets TLS invalid-arg error without crashing.
+        MS_EXPECT(vmm->kv_session_mark_thinking(s1, nullptr, nullptr, 1, false, nullptr) == 0);
+        MS_EXPECT(morphserve::vmm::vmm_tls_error_code() == 3);
+
+        MS_EXPECT(vmm->kv_region_free(r1, nullptr) == 0);
+        vmm->kv_session_destroy(s1);
+        vmm->kv_session_destroy(s2);
+        MS_EXPECT(vmm->quick_pool_bytes(&pt, &pf, &kf) == 0);
+        MS_EXPECT(pt == 40 * kMiB && pf == 40 * kMiB && kf == 40 * kMiB);
+        MS_EXPECT(vmm->shutdown() == 0);
+        MS_EXPECT(vmm->quick_pool_bytes(&pt, &pf, &kf) < 0);
+        MS_EXPECT(pt == 0 && pf == 0 && kf == 0);
+    }
+
+    // 2. Concurrent `shutdown()` while threads wait in `expert_wait_layer`, `expert_evict_range`,
+    //    `kv_region_ensure`, and `kv_region_swap_in_async` must exit cleanly without UAF!
+    {
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 16;
+        cfg.fine_kv_pool_mib = 8;
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create(cfg);
+        const int eid = vmm->expert_register(2, 8, nullptr, 0);
+        MS_EXPECT(eid >= 0);
+        TriPoolVMMTestPeer::set_layer_state(*vmm, eid, 0, /*LayerState::STREAMING=*/2);
+
+        const uint64_t sid = vmm->kv_session_create();
+        const int32_t rid1 = vmm->kv_region_alloc(4 * kMiB, sid);
+        const int32_t rid2 = vmm->kv_region_alloc(4 * kMiB, sid);
+        MS_EXPECT(vmm->kv_region_ensure(rid1, 2 * kMiB, nullptr) != 0);
+        MS_EXPECT(vmm->kv_region_ensure(rid2, 2 * kMiB, nullptr) != 0);
+        TriPoolVMMTestPeer::set_region_state(*vmm, rid1, /*KvRegionState::SWAP_OUT_FINISHING=*/2);
+        TriPoolVMMTestPeer::set_region_state(*vmm, rid2, /*KvRegionState::SWAP_OUT_FINISHING=*/2);
+
+        std::atomic<int> rc_wait{0};
+        std::atomic<int> rc_evict{0};
+        std::atomic<uint64_t> va_ensure{1};
+        std::atomic<int> rc_swap_in{0};
+
+        std::thread t_wait([&]() { rc_wait.store(vmm->expert_wait_layer(eid, 0, nullptr)); });
+        std::thread t_evict([&]() { rc_evict.store(vmm->expert_evict_range(eid, 0, 1, nullptr)); });
+        std::thread t_ensure([&]() { va_ensure.store(vmm->kv_region_ensure(rid1, 4 * kMiB, nullptr)); });
+        std::thread t_swapin([&]() { rc_swap_in.store(vmm->kv_region_swap_in_async(rid2, nullptr)); });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        MS_EXPECT(vmm->shutdown() == 0);
+
+        t_wait.join();
+        t_evict.join();
+        t_ensure.join();
+        t_swapin.join();
+
+        MS_EXPECT(rc_wait.load() < 0);
+        MS_EXPECT(rc_evict.load() < 0);
+        MS_EXPECT(va_ensure.load() == 0);
+        MS_EXPECT(rc_swap_in.load() < 0);
+    }
+
+    // 3. Fault-injected 2-phase partial rollback in `map_and_submit_contiguous_locked` and `kv_regions_free_batch`.
+    {
+        struct FaultState {
+            std::atomic<int> fail_record_event_at{0};
+            std::atomic<int> record_event_calls{0};
+            std::atomic<uint64_t> fail_unmap_va{0};
+            std::atomic<bool> saw_sync_before_unmap{false};
+            std::atomic<bool> saw_h2d_sync{false};
+            void* tracked_h2d_stream = nullptr;
+        };
+
+        class FaultPageBackend final : public PageBackend {
+        public:
+            FaultPageBackend(std::unique_ptr<PageBackend> inner, std::shared_ptr<FaultState> st)
+                : inner_(std::move(inner)), st_(std::move(st)) {}
+
+            bool is_simulated() const noexcept override { return inner_->is_simulated(); }
+            int device() const noexcept override { return inner_->device(); }
+            size_t min_granularity_bytes() const noexcept override { return inner_->min_granularity_bytes(); }
+            uint64_t driver_free_overflow_bytes() const noexcept override { return inner_->driver_free_overflow_bytes(); }
+            void ensure_context() override { inner_->ensure_context(); }
+            void sync_context() override { inner_->sync_context(); }
+            uint64_t reserve_va(size_t bytes, size_t alignment) override { return inner_->reserve_va(bytes, alignment); }
+            void free_va(uint64_t va, size_t bytes) noexcept override { inner_->free_va(va, bytes); }
+            uint64_t create_phys_handle(size_t bytes) override { return inner_->create_phys_handle(bytes); }
+            void release_phys_handle(uint64_t handle, size_t bytes) noexcept override { inner_->release_phys_handle(handle, bytes); }
+            void map_range(uint64_t va, size_t bytes, uint64_t handle, bool need_host_access) override {
+                inner_->map_range(va, bytes, handle, need_host_access);
+            }
+            void unmap_range(uint64_t va, size_t bytes, bool was_host_accessible) override {
+                if (st_->fail_unmap_va.load(std::memory_order_acquire) == va) {
+                    throw std::runtime_error("injected unmap_range failure");
+                }
+                if (st_->saw_h2d_sync.load(std::memory_order_acquire)) {
+                    st_->saw_sync_before_unmap.store(true, std::memory_order_release);
+                }
+                inner_->unmap_range(va, bytes, was_host_accessible);
+            }
+            void set_access_rw(uint64_t va, size_t bytes, bool need_host_access) override {
+                inner_->set_access_rw(va, bytes, need_host_access);
+            }
+            void* create_stream(bool high_priority) override { return inner_->create_stream(high_priority); }
+            void destroy_stream(void* stream) noexcept override { inner_->destroy_stream(stream); }
+            void sync_stream(void* stream) override {
+                if (stream != nullptr && stream == st_->tracked_h2d_stream) {
+                    st_->saw_h2d_sync.store(true, std::memory_order_release);
+                }
+                inner_->sync_stream(stream);
+            }
+            void* create_event() override { return inner_->create_event(); }
+            void destroy_event(void* ev) noexcept override { inner_->destroy_event(ev); }
+            void record_event(void* ev, void* stream) override {
+                const int n = st_->record_event_calls.fetch_add(1, std::memory_order_acq_rel) + 1;
+                const int target = st_->fail_record_event_at.load(std::memory_order_acquire);
+                if (target > 0 && n == target) {
+                    throw std::runtime_error("injected record_event failure on layer 1");
+                }
+                inner_->record_event(ev, stream);
+            }
+            void stream_wait_event(void* stream, void* ev) override { inner_->stream_wait_event(stream, ev); }
+            void sync_event(void* ev) override { inner_->sync_event(ev); }
+            bool sync_event_noexcept(void* ev) noexcept override { return inner_->sync_event_noexcept(ev); }
+            void* alloc_host_pinned(size_t bytes) override { return inner_->alloc_host_pinned(bytes); }
+            void free_host_pinned(void* ptr) noexcept override { inner_->free_host_pinned(ptr); }
+            void memcpy_h2d_async(uint64_t dst_va, const void* src_host, size_t bytes, void* stream) override {
+                inner_->memcpy_h2d_async(dst_va, src_host, bytes, stream);
+            }
+            void memcpy_d2h_async(void* dst_host, uint64_t src_va, size_t bytes, void* stream) override {
+                inner_->memcpy_d2h_async(dst_host, src_va, bytes, stream);
+            }
+
+        private:
+            std::unique_ptr<PageBackend> inner_;
+            std::shared_ptr<FaultState> st_;
+        };
+
+        auto fst = std::make_shared<FaultState>();
+        TriPoolVMMConfig cfg;
+        cfg.device = 0;
+        cfg.super_pool_mib = 16;  // 2 x 8 MiB
+        cfg.fine_kv_pool_mib = 8; // 4 x 2 MiB
+        cfg.super_handle_mib = 8;
+        cfg.transient_va_gib = 1;
+        cfg.kv_va_gib = 1;
+        cfg.allow_overflow = false;
+        cfg.simulated = true;
+        cfg.materialize_sim_va = false;
+
+        auto vmm = TriPoolVMM::create_with_backend(
+            cfg, std::make_unique<FaultPageBackend>(
+                     std::make_unique<HostMmapPageAdapter>(0, 2 * kMiB, false), fst));
+        fst->tracked_h2d_stream = TriPoolVMMTestPeer::h2d_stream(*vmm);
+
+        // 3a. Fail record_event on layer 1 of a 2-layer batch -> ALL 2 super handles must roll back & sync before unmap!
+        const int eid = vmm->expert_register(2, 8, nullptr, 0);
+        MS_EXPECT(eid >= 0);
+        fst->fail_record_event_at.store(2, std::memory_order_release);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 2) < 0);
+        MS_EXPECT(morphserve::vmm::vmm_tls_error_code() == 1);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 0);
+        MS_EXPECT(fst->saw_sync_before_unmap.load(std::memory_order_acquire));
+        UnifiedVmmStatsPod st{};
+        vmm->get_stats(&st);
+        MS_EXPECT(st.super_pool_free_handles == 2);
+        MS_EXPECT(st.expert_mapped_handles_current == 0);
+
+        // Clear fault -> subsequent load succeeds cleanly (layers were rolled back to EVICTED, not stuck STREAMING).
+        fst->fail_record_event_at.store(0, std::memory_order_release);
+        MS_EXPECT(vmm->expert_load_layers_sync(eid, 0, 2) == 0);
+        MS_EXPECT(vmm->expert_resident_count(eid) == 2);
+
+        // 3b. Fail unmap_range on first region in `kv_regions_free_batch` -> second region still unmaps & returns page!
+        const uint64_t sid = vmm->kv_session_create();
+        const int32_t r0 = vmm->kv_region_alloc(4 * kMiB, sid);
+        const int32_t r1 = vmm->kv_region_alloc(4 * kMiB, sid);
+        const uint64_t va0 = vmm->kv_region_ensure(r0, 2 * kMiB, nullptr);
+        const uint64_t va1 = vmm->kv_region_ensure(r1, 2 * kMiB, nullptr);
+        MS_EXPECT(va0 != 0 && va1 != 0);
+        vmm->get_stats(&st);
+        MS_EXPECT(st.fine_pool_free_pages == 2);
+
+        fst->fail_unmap_va.store(va0, std::memory_order_release);
+        const int32_t batch[2] = {r0, r1};
+        MS_EXPECT(vmm->kv_regions_free_batch(batch, 2, nullptr) < 0);
+        fst->fail_unmap_va.store(0, std::memory_order_release);
+        vmm->get_stats(&st);
+        // r1's fine page MUST have been returned (free_pages went 2 -> 3) even though r0 threw!
+        MS_EXPECT(st.fine_pool_free_pages == 3);
+
+        vmm->kv_session_destroy(sid);
+        MS_EXPECT(vmm->shutdown() == 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1974,6 +2229,7 @@ int main() {
     test_variable_stride_expert_copaging_and_batch_evict();
     test_reserved_super_protection_quota_transient_kv_swap_and_wait_us();
     test_online_coalesce_zero_ratchet_and_evict_safety();
+    test_fast_apis_concurrent_shutdown_and_partial_rollback();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] test_tripool_vmm (" << g_failures << " check(s) failed)\n";

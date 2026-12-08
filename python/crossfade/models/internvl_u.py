@@ -414,6 +414,8 @@ def unpack_bridge_state(raw: bytes, meta: dict[str, Any], *, device: Any = "cpu"
         if kind == "list":
             return [_rec(x) for x in node["v"]]
         dt = getattr(torch, str(node["dtype"]))
+        if int(node["len"]) == 0:
+            return torch.empty(node["shape"], dtype=dt, device=device)
         u8 = torch.frombuffer(bytearray(mv[node["off"] : node["off"] + node["len"]]), dtype=torch.uint8)
         return u8.view(dt).reshape(node["shape"]).to(device)
 
@@ -1004,14 +1006,15 @@ class InternVLUBackend:
         dt_total_ms = (time.perf_counter() - t0) * 1000.0
 
         tok_seq: list[int] = []
-        if torch.is_tensor(raw_out):
-            seq = raw_out[0] if raw_out.ndim >= 2 else raw_out
+        gen_obj = getattr(raw_out, "generate_output", raw_out)
+        if torch.is_tensor(gen_obj):
+            seq = gen_obj[0] if gen_obj.ndim >= 2 else gen_obj
             tok_seq = [int(x) for x in seq.detach().cpu().tolist()]
             text = self.pipeline.tokenizer.decode(tok_seq, skip_special_tokens=True).strip()
-        elif isinstance(raw_out, (list, tuple)) and raw_out:
-            text = str(raw_out[0]).strip()
+        elif isinstance(gen_obj, (list, tuple)) and gen_obj:
+            text = str(gen_obj[0]).strip()
         else:
-            text = str(raw_out).strip()
+            text = str(gen_obj).strip()
 
         sess.history.append((prompt, text))
         stamps = streamer.step_timestamps_s

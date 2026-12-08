@@ -123,10 +123,16 @@ def unpack_bagel_kv_context(
         if entry is None:
             continue
         dt = getattr(torch, str(entry["dtype"]))
-        k_u8 = torch.frombuffer(bytearray(mv[entry["k_off"] : entry["k_off"] + entry["k_len"]]), dtype=torch.uint8)
-        v_u8 = torch.frombuffer(bytearray(mv[entry["v_off"] : entry["v_off"] + entry["v_len"]]), dtype=torch.uint8)
-        k_t = k_u8.view(dt).reshape(entry["k_shape"]).to(device)
-        v_t = v_u8.view(dt).reshape(entry["v_shape"]).to(device)
+        if int(entry["k_len"]) == 0:
+            k_t = torch.empty(entry["k_shape"], dtype=dt, device=device)
+        else:
+            k_u8 = torch.frombuffer(bytearray(mv[entry["k_off"] : entry["k_off"] + entry["k_len"]]), dtype=torch.uint8)
+            k_t = k_u8.view(dt).reshape(entry["k_shape"]).to(device)
+        if int(entry["v_len"]) == 0:
+            v_t = torch.empty(entry["v_shape"], dtype=dt, device=device)
+        else:
+            v_u8 = torch.frombuffer(bytearray(mv[entry["v_off"] : entry["v_off"] + entry["v_len"]]), dtype=torch.uint8)
+            v_t = v_u8.view(dt).reshape(entry["v_shape"]).to(device)
         cache.append_layer(lidx, k_t, v_t)
     return list(meta.get("kv_lens") or [0]), list(meta.get("ropes") or [0])
 

@@ -46,6 +46,7 @@ def test_internvlu_bridge_pack_unpack_and_diffusers_cloner() -> None:
     bridge = {
         "embeds": torch.randn(2, 5, 16, dtype=torch.bfloat16),
         "lens": torch.tensor([3, 5], dtype=torch.int64),
+        "empty_ref": torch.empty((0, 16), dtype=torch.bfloat16),
         "nested": [torch.ones(4, dtype=torch.float32), None],
         "meta_tag": "ok",
     }
@@ -54,6 +55,7 @@ def test_internvlu_bridge_pack_unpack_and_diffusers_cloner() -> None:
     restored = unpack_bridge_state(raw, meta)
     assert torch.equal(restored["embeds"], bridge["embeds"])
     assert torch.equal(restored["lens"], bridge["lens"])
+    assert restored["empty_ref"].shape == (0, 16) and restored["empty_ref"].dtype == torch.bfloat16
     assert torch.equal(restored["nested"][0], bridge["nested"][0])
     assert restored["nested"][1] is None
     assert restored["meta_tag"] == "ok"
@@ -165,7 +167,7 @@ def test_internvlu_decoder_unwrap_vlm_partition_and_real_interface(tmp_path: Pat
                 streamer.put(torch.tensor([10]))
                 streamer.put(torch.tensor([11]))
                 streamer.end()
-            return torch.tensor([[10, 11]], dtype=torch.long)
+            return type("Out", (), {"generate_output": torch.tensor([[10, 11]], dtype=torch.long)})()
 
         def _prepare_diffusion_inputs(self, **kwargs):
             return {"prompt_embeds": kwargs["vlm_hidden_states"].to(torch.bfloat16)}

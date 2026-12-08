@@ -129,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--think-median", type=float, default=6.0)
     ap.add_argument("--think-sigma", type=float, default=0.75)
     ap.add_argument("--no-think", action="store_true")
+    ap.add_argument("--use-suite-as-is", action="store_true")
     ap.add_argument("--scaling-json", type=Path, default=None, help="TetriServe empirical e2e_scaling_efficiency.json")
     ap.add_argument("--vllm-deploy-config", type=Path, default=None, help="Override deploy YAML for vllm_omni")
     ap.add_argument("--tag", type=str, default="baselines")
@@ -155,16 +156,20 @@ def main(argv: list[str] | None = None) -> int:
         extra["deploy_config"] = str(args.vllm_deploy_config)
 
     for qps in qps_list:
-        suite = build_time_window_suite(
-            base_suite,
-            qps,
-            burst_d if args.arrival_pattern == "trace" else None,
-            gentd_d if args.arrival_pattern == "trace" else None,
-            arrival_duration_s=args.duration_s,
-            warmup_s=args.warmup_s,
-            steady_s=args.steady_s,
-            arrival_pattern=args.arrival_pattern,
-            arrival_cv=args.arrival_cv,
+        suite = (
+            base_suite
+            if args.use_suite_as_is
+            else build_time_window_suite(
+                base_suite,
+                qps,
+                burst_d if args.arrival_pattern == "trace" else None,
+                gentd_d if args.arrival_pattern == "trace" else None,
+                arrival_duration_s=args.duration_s,
+                warmup_s=args.warmup_s,
+                steady_s=args.steady_s,
+                arrival_pattern=args.arrival_pattern,
+                arrival_cv=args.arrival_cv,
+            )
         )
         for pname in policies:
             run_extra = dict(extra)

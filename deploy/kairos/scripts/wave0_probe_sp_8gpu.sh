@@ -36,6 +36,7 @@ else
   echo "== [1/3] Skipped SP probe (SKIP_SP_PROBE=1) =="
 fi
 
+if [ "${SKIP_SF_SMOKE:-0}" != "1" ]; then
 echo "== [2/3] Smoke-testing isolated Static-Fission+Swap (4U:4G weight drop + NCCL KV ship) =="
 cat <<'PY' > /tmp/w0_sf_smoke.py
 import json
@@ -93,6 +94,9 @@ if __name__ == "__main__":
     raise SystemExit(main())
 PY
 python3 /tmp/w0_sf_smoke.py "${MODEL_DIR}" "${RUN_DIR}/static_fission_smoke"
+else
+  echo "== [2/3] Skipped Static-Fission smoke (SKIP_SF_SMOKE=1) =="
+fi
 
 echo "== [3/3] Smoke-testing official vLLM-Omni 2-stage (bagel.yaml SharedMemoryConnector on 2 GPUs) =="
 cat <<'PY' > /tmp/w0_vts_smoke.py

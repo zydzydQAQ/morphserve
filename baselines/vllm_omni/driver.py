@@ -332,6 +332,31 @@ class VllmOmniServerCluster:
         (hook_dir / "sitecustomize.py").write_text(_SITECUSTOMIZE_TEMPLATE, encoding="utf-8")
         return hook_dir
 
+    def _materialize_deploy_config(self) -> Path:
+        """For 2-GPU `bagel.yaml`, follow official dual-GPU instructions (Stage 1 `devices: "1"`)."""
+        if self.gpus_per_instance < 2:
+            return self.deploy_config
+        txt = self.deploy_config.read_text(encoding="utf-8")
+        lines = txt.splitlines()
+        cur_stage: int | None = None
+        out_lines: list[str] = []
+        for line in lines:
+            m_stage = re.match(r"^\s*-\s*stage_id:\s*(\d+)\s*$", line)
+            if m_stage:
+                cur_stage = int(m_stage.group(1))
+            if cur_stage == 0 and re.match(r"^\s*gpu_memory_utilization\s*:", line):
+                indent = line[: len(line) - len(line.lstrip())]
+                out_lines.append(f"{indent}gpu_memory_utilization: 0.85")
+                continue
+            if cur_stage == 1 and re.match(r"^\s*devices\s*:", line):
+                indent = line[: len(line) - len(line.lstrip())]
+                out_lines.append(f'{indent}devices: "1"')
+                continue
+            out_lines.append(line)
+        dst = self._tmp_dir / f"dual_gpu_{self.deploy_config.name}"
+        dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        return dst
+
     def start(self, *, ready_timeout_s: float = 900.0) -> list[str]:
         if self.num_gpus < self.gpus_per_instance:
             raise ValueError(
@@ -339,6 +364,7 @@ class VllmOmniServerCluster:
             )
         num_inst = self.num_gpus // self.gpus_per_instance
         hook_dir = self._write_sitecustomize()
+        eff_deploy_cfg = self._materialize_deploy_config()
         parent_vis = os.environ.get("CUDA_VISIBLE_DEVICES", "")
 
         # Start NVML pollers across all assigned GPUs.
@@ -368,7 +394,7 @@ class VllmOmniServerCluster:
                 "--port",
                 str(port),
                 "--deploy-config",
-                str(self.deploy_config),
+                str(eff_deploy_cfg),
                 "--omni-master-address",
                 "127.0.0.1",
                 "--omni-master-port",

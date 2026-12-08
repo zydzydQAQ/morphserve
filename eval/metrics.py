@@ -17,21 +17,22 @@ from .workloads import compute_arrival_cv
 
 @dataclass(frozen=True)
 class OperatorSloProfile:
-    """Solo-calibrated operator latency anchors for normalized 2x AR / 3x DiT SLO derivation."""
+    """OSDI '27 Stage-1 A100 calibrated unloaded latency anchors for normalized 2x AR / 3x DiT SLOs."""
 
     ar_tpot_ms: float = 50.70
-    ar_ttft_text_ms: float = 400.0
-    ar_ttft_img_512_ms: float = 750.0
-    ar_ttft_img_1024_ms: float = 1150.0
-    bagel_dit_512_step_ms: float = 242.0
-    bagel_dit_1024_step_ms: float = 934.0
-    bagel_vae_512_ms: float = 132.1
-    bagel_vae_1024_ms: float = 393.2
-    internvlu_ar_tpot_ms: float = 34.0
-    internvlu_dit_512_step_ms: float = 92.0
-    internvlu_dit_1024_step_ms: float = 245.0
-    internvlu_vae_512_ms: float = 95.0
-    internvlu_vae_1024_ms: float = 260.0
+    ar_ttft_text_ms: float = 125.0
+    ar_ttft_img_512_ms: float = 1400.0
+    ar_ttft_img_1024_ms: float = 2675.0
+    prep_overhead_ms: float = 64.80
+    bagel_dit_512_step_ms: float = 242.735
+    bagel_dit_1024_step_ms: float = 939.804
+    bagel_vae_512_ms: float = 52.60
+    bagel_vae_1024_ms: float = 212.32
+    internvlu_ar_tpot_ms: float = 44.0
+    internvlu_dit_512_step_ms: float = 145.0
+    internvlu_dit_1024_step_ms: float = 420.0
+    internvlu_vae_512_ms: float = 110.0
+    internvlu_vae_1024_ms: float = 340.0
 
     def ar_tpot_slo_ms(self, *, k: float = 2.0, model_family: str = "bagel") -> float:
         base = self.internvlu_ar_tpot_ms if model_family == "internvl_u" else self.ar_tpot_ms
@@ -40,13 +41,13 @@ class OperatorSloProfile:
     def ar_ttft_slo_ms(
         self, *, has_image: bool = False, image_res: int = 512, k: float = 2.0, model_family: str = "bagel"
     ) -> float:
-        del model_family
         if not has_image:
             base = self.ar_ttft_text_ms
-        elif int(image_res) >= 1024:
-            base = self.ar_ttft_img_1024_ms
         else:
-            base = self.ar_ttft_img_512_ms
+            res_scale = 2.0 if int(image_res) >= 1024 else 1.0
+            fam_scale = 0.70 if model_family == "internvl_u" else 1.0
+            per_img = max(0.0, self.ar_ttft_img_512_ms - self.ar_ttft_text_ms)
+            base = self.ar_ttft_text_ms + per_img * res_scale * fam_scale
         return round(float(k) * base, 2)
 
     def dit_turn_slo_ms(
@@ -59,7 +60,7 @@ class OperatorSloProfile:
         else:
             step_ms = self.bagel_dit_1024_step_ms if hi else self.bagel_dit_512_step_ms
             vae_ms = self.bagel_vae_1024_ms if hi else self.bagel_vae_512_ms
-        return round(float(k) * (step_ms * max(1, int(steps)) + vae_ms), 2)
+        return round(float(k) * (step_ms * max(1, int(steps)) + vae_ms + self.prep_overhead_ms), 2)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

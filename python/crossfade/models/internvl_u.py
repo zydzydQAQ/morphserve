@@ -1,14 +1,21 @@
 """Deep `InternVLUBackend` (`bridge_mllm_dit`) directly implementing `ModelBackend`.
 
-Unifies offline `timm`/`transformers>=5` compat shims, 20-block DiT `ExpertPager` +
-12 GiB VLM co-paging handoff, 16B-aligned compact bridge serialization (~0.44 MiB),
-Scoped-VAE diffusers output cloning, and sub-step preemption yield hooks.
+Unifies offline `timm`/`transformers>=5` compat shims, full `InternVLUPipeline` checkpoint loading,
+20-block DiT `ExpertPager` (unwrapping `generation_decoder.decoder.transformer_blocks`) + 12 GiB VLM
+co-paging (`build_internvlu_vlm_partition`), 16B-aligned compact bridge serialization (~0.44 MiB),
+real `image_pipeline` + `latents_to_pixels` Scoped-VAE decoding, and `scheduler.step()` + DiT-block
+preemption hooks.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
+import gc
+import inspect
 import json
+import math
+import os
 from pathlib import Path
 import sys
 import threading
@@ -18,17 +25,72 @@ from typing import Any
 
 from ..config import MIB, ClusterConfig
 from ..runtime.memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy
-from ..runtime.preempt import PreemptionController
+from ..runtime.preempt import DitSloBudgetTracker, PreemptionController
 from ..runtime.vmm import (
+    ALIGN_BYTES,
     ExpertPager,
     ExpertPartitionSpec,
     H2dLock,
+    LayerPackPlan,
     NumaMirror,
+    ParamSlice,
     TriPoolVmm,
-    build_layer_pack_plans,
+    align_up,
 )
 
 INTERNVLU_DIT_BLOCKS = 20
+
+
+try:
+    from transformers.generation.streamers import BaseStreamer as _HFBaseStreamer  # type: ignore
+except Exception:
+
+    class _HFBaseStreamer:  # type: ignore[no-redef]
+        def put(self, value: Any) -> None:
+            return None
+
+        def end(self) -> None:
+            return None
+
+
+class _TokenTimingStreamer(_HFBaseStreamer):
+    """Lightweight HuggingFace streamer recording `perf_counter()` per generated token."""
+
+    def __init__(self) -> None:
+        self.step_timestamps_s: list[float] = []
+        self._prompt_skipped = False
+
+    def put(self, value: Any) -> None:
+        ndim = int(getattr(value, "ndim", 1))
+        shape = getattr(value, "shape", None)
+        if not self._prompt_skipped:
+            self._prompt_skipped = True
+            if ndim >= 2:
+                return
+        if ndim >= 2 and shape is not None and len(shape) >= 2 and int(shape[-1]) == 0:
+            return
+        self.step_timestamps_s.append(time.perf_counter())
+
+    def end(self) -> None:
+        return None
+
+
+def _resolve_vendor_dir(model_dir: Path, vendor_dir: Path | None) -> Path | None:
+    candidates: list[Path] = []
+    if vendor_dir is not None:
+        candidates.append(Path(vendor_dir))
+    env_v = os.environ.get("INTERNVLU_VENDOR_DIR", "").strip()
+    if env_v:
+        candidates.append(Path(env_v))
+    candidates.extend([
+        model_dir.parent.parent / "vendor" / "internvlu_pkg",
+        Path("/shared/data/MORPHSERVE/vendor/internvlu_pkg"),
+        Path(__file__).resolve().parents[3] / "data" / "internvlu_pkg",
+    ])
+    for cand in candidates:
+        if cand.is_dir():
+            return cand
+    return vendor_dir
 
 
 def install_internvlu_compat_shims(vendor_dir: Path | None = None) -> None:
@@ -47,7 +109,13 @@ def install_internvlu_compat_shims(vendor_dir: Path | None = None) -> None:
                 self.drop_prob, self.scale_by_keep = float(drop_prob), bool(scale_by_keep)
 
             def forward(self, x: Any) -> Any:
-                return x
+                if self.drop_prob == 0.0 or not self.training:
+                    return x
+                keep = 1.0 - self.drop_prob
+                rnd = x.new_empty((x.shape[0],) + (1,) * (x.ndim - 1)).bernoulli_(keep)
+                if keep > 0.0 and self.scale_by_keep:
+                    rnd.div_(keep)
+                return x * rnd
 
         t_mod, l_mod = types.ModuleType("timm"), types.ModuleType("timm.layers")
         l_mod.DropPath = DropPath
@@ -58,18 +126,216 @@ def install_internvlu_compat_shims(vendor_dir: Path | None = None) -> None:
     try:
         import transformers.image_utils as iu
         from transformers.modeling_utils import PreTrainedModel
+        import transformers.processing_utils as pu
         import transformers.utils as tu
 
         for obj, attr, val in (
             (PreTrainedModel, "all_tied_weights_keys", {}),
+            (iu, "concatenate_list", lambda items: [x for sub in items for x in (sub if isinstance(sub, list) else [sub])]),
+            (iu, "make_list_of_images", getattr(iu, "make_flat_list_of_images", lambda imgs: imgs)),
             (iu, "is_valid_image", lambda img: img is not None),
             (iu, "valid_images", lambda imgs: True),
+            (iu, "validate_preprocess_arguments", lambda *a, **kw: None),
             (tu, "is_flash_attn_greater_or_equal_2_10", lambda: False),
         ):
             if not hasattr(obj, attr):
                 setattr(obj, attr, val)
+
+        for mod_name, attrs in (
+            (
+                "transformers.models.internvl.processing_internvl",
+                {
+                    "InternVLImagesKwargs": getattr(pu, "ImagesKwargs", dict),
+                    "InternVLProcessorKwargs": getattr(pu, "ProcessingKwargs", dict),
+                },
+            ),
+            (
+                "transformers.models.internvl.video_processing_internvl",
+                {"InternVLVideoProcessor": type("InternVLVideoProcessor", (), {})},
+            ),
+        ):
+            try:
+                mod = __import__(mod_name, fromlist=["_"])
+            except ImportError:
+                mod = types.ModuleType(mod_name)
+                sys.modules[mod_name] = mod
+            for k, v in attrs.items():
+                if not hasattr(mod, k):
+                    setattr(mod, k, v)
     except ImportError:
         pass
+
+
+def load_internvlu_pipeline(
+    model_dir: Path,
+    vendor_dir: Path | None = None,
+    device_index: int = 0,
+    *,
+    defer_decoder_gpu: bool = False,
+    defer_vlm_gpu: bool = False,
+) -> Any:
+    """Load real `InternVLUPipeline` with offline compat patches and optional CPU-deferred paging weights."""
+    import torch
+
+    eff_vendor = _resolve_vendor_dir(Path(model_dir), vendor_dir)
+    install_internvlu_compat_shims(vendor_dir=eff_vendor)
+
+    from diffusers.models import AutoencoderKLQwenImage  # type: ignore
+    from diffusers.schedulers import DPMSolverMultistepScheduler  # type: ignore
+    from internvlu import InternVLUPipeline  # type: ignore
+    from internvlu.diffusion import InternVLUGenerationDecoder  # type: ignore
+    from internvlu.processing_internvlu import InternVLUProcessor  # type: ignore
+    from internvlu.vlm import InternVLUChatModel  # type: ignore
+    from internvlu.vlm.modeling_intern_vit import InternVisionModel  # type: ignore
+
+    for cls_m in (InternVLUChatModel, InternVisionModel, InternVLUGenerationDecoder):
+        if not getattr(cls_m, "_cf_post_init_patched", False):
+
+            def _make_patched_init(fn: Any):
+                def _patched_init(self: Any, *a: Any, **kw: Any) -> None:
+                    fn(self, *a, **kw)
+                    if "all_tied_weights_keys" not in self.__dict__:
+                        self.all_tied_weights_keys = {}
+
+                return _patched_init
+
+            cls_m.__init__ = _make_patched_init(cls_m.__init__)
+            cls_m._cf_post_init_patched = True
+
+    if not getattr(InternVLUProcessor, "_cf_proc_patched", False):
+        from internvlu.vlm.constants import IMG_CONTEXT_TOKEN, IMG_END_TOKEN, IMG_START_TOKEN  # type: ignore
+
+        def _patched_proc_init(
+            self: Any,
+            image_processor: Any = None,
+            image_gen_processor: Any = None,
+            tokenizer: Any = None,
+            video_processor: Any = None,
+            image_seq_length: int = 256,
+            chat_template: str | None = None,
+            blank_messages: dict[str, Any] | None = None,
+            **kwargs: Any,
+        ) -> None:
+            del kwargs
+            self.image_seq_length = image_seq_length
+            self.start_image_token, self.end_image_token, self.image_token = (
+                IMG_START_TOKEN,
+                IMG_END_TOKEN,
+                IMG_CONTEXT_TOKEN,
+            )
+            self.image_token_id = tokenizer.convert_tokens_to_ids(IMG_CONTEXT_TOKEN) if tokenizer is not None else None
+            self.blank_messages = blank_messages or {
+                "text_blank_message": "Generate an image based on reference images.",
+                "pure_blank_message": "Here is a random image <img_uncond>:",
+            }
+            self.image_processor = image_processor
+            self.image_gen_processor = image_gen_processor
+            self.tokenizer = tokenizer
+            self.video_processor = video_processor
+            self.chat_template = chat_template
+            self.template_name = "qwen2_5-chat-v3"
+
+        def _patched_merge_kwargs(
+            self: Any, processing_kwargs_cls: Any = None, tokenizer_init_kwargs: Any = None, **kwargs: Any
+        ) -> dict[str, Any]:
+            del processing_kwargs_cls, tokenizer_init_kwargs
+            if getattr(self, "tokenizer", None) is not None:
+                self.tokenizer.padding_side = kwargs.get("padding_side", "left")
+            text_kw = {
+                k: v
+                for k, v in kwargs.items()
+                if k in ("padding", "truncation", "max_length", "return_tensors", "add_special_tokens")
+            }
+            img_kw: dict[str, Any] = {"crop_to_patches": False}
+            if "return_tensors" in kwargs:
+                img_kw["return_tensors"] = kwargs["return_tensors"]
+            return {"text_kwargs": text_kw, "images_kwargs": img_kw, "videos_kwargs": {}}
+
+        InternVLUProcessor.__init__ = _patched_proc_init
+        InternVLUProcessor._merge_kwargs = _patched_merge_kwargs
+        InternVLUProcessor._cf_proc_patched = True
+
+    if torch.cuda.is_available():
+        torch.cuda.set_device(device_index)
+    dev = torch.device(f"cuda:{device_index}") if torch.cuda.is_available() else torch.device("cpu")
+
+    def _load_bf16(cls_obj: Any, sub_path: Path) -> Any:
+        try:
+            mod = cls_obj.from_pretrained(str(sub_path), dtype=torch.bfloat16, low_cpu_mem_usage=False, local_files_only=True)
+        except TypeError:
+            mod = cls_obj.from_pretrained(str(sub_path), torch_dtype=torch.bfloat16, low_cpu_mem_usage=False, local_files_only=True)
+        for p in mod.parameters():
+            if p.is_floating_point() and p.dtype != torch.bfloat16:
+                p.data = p.data.to(dtype=torch.bfloat16)
+        for bname, b in mod.named_buffers():
+            if b.is_floating_point() and b.dtype != torch.bfloat16 and "freq" not in bname.lower():
+                b.data = b.data.to(dtype=torch.bfloat16)
+        return mod
+
+    vlm = _load_bf16(InternVLUChatModel, model_dir / "vlm")
+    generation_decoder = _load_bf16(InternVLUGenerationDecoder, model_dir / "generation_decoder")
+    vae = _load_bf16(AutoencoderKLQwenImage, model_dir / "vae")
+    scheduler = DPMSolverMultistepScheduler.from_pretrained(str(model_dir / "scheduler"), local_files_only=True)
+
+    class _MutableConfigDict(dict):
+        def __getattr__(self, name: str) -> Any:
+            try:
+                return self[name]
+            except KeyError as exc:
+                raise AttributeError(name) from exc
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            self[name] = value
+
+    scheduler._internal_dict = _MutableConfigDict(dict(scheduler.config))
+    processor = InternVLUProcessor.from_pretrained(str(model_dir / "processor"), local_files_only=True)
+
+    lm = getattr(vlm, "language_model", None)
+    if lm is not None and hasattr(lm, "forward"):
+        orig_lm_fwd = lm.forward
+        if "padding_type" not in inspect.signature(orig_lm_fwd).parameters:
+
+            def _safe_lm_fwd(*a: Any, **kw: Any) -> Any:
+                kw.pop("padding_type", None)
+                return orig_lm_fwd(*a, **kw)
+
+            lm.forward = _safe_lm_fwd
+        if getattr(lm, "generation_config", None) is not None and lm.generation_config.pad_token_id is None:
+            lm.generation_config.pad_token_id = processor.tokenizer.eos_token_id
+
+    pipe = InternVLUPipeline(
+        vlm=vlm, generation_decoder=generation_decoder, vae=vae, scheduler=scheduler, processor=processor
+    )
+    for mod, defer in (
+        (pipe.vlm, defer_vlm_gpu),
+        (pipe.vae, False),
+        (pipe.generation_decoder, defer_decoder_gpu),
+    ):
+        if defer:
+            for b in mod.buffers():
+                b.data = b.data.to(dev)
+        else:
+            mod.to(dev)
+
+    # Materialize non-persistent plain tensor attributes (e.g. UnifiedMSRoPE.all_inv_freqs).
+    for root_mod in (pipe.vlm, pipe.generation_decoder, pipe.vae):
+        for mod in root_mod.modules():
+            if hasattr(mod, "all_inv_freqs") and hasattr(mod, "axes_dim") and hasattr(mod, "theta"):
+                inv_f = getattr(mod, "all_inv_freqs", None)
+                if inv_f is None or getattr(inv_f, "is_meta", False) or inv_f.device != dev:
+                    mod.all_inv_freqs = torch.cat(
+                        [
+                            1.0 / torch.pow(mod.theta, torch.arange(0, dim, 2, device=dev, dtype=torch.float32).div(dim))
+                            for dim in mod.axes_dim
+                        ],
+                        dim=0,
+                    ).float()
+        root_mod.eval()
+
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return pipe
 
 
 def clone_diffusers_output(obj: Any) -> Any:
@@ -154,17 +420,244 @@ def unpack_bridge_state(raw: bytes, meta: dict[str, Any], *, device: Any = "cpu"
     return {k: _rec(v) for k, v in (meta.get("tree") or {}).items()}
 
 
+def _pack_named_param_list(items: list[tuple[str, Any]]) -> tuple[list[ParamSlice], int]:
+    off = 0
+    slices: list[ParamSlice] = []
+    for pname, param in items:
+        nb = int(param.numel()) * int(param.element_size())
+        slices.append(ParamSlice(pname, off, nb, tuple(int(d) for d in param.shape), str(param.dtype), param))
+        off = align_up(off + nb, ALIGN_BYTES)
+    return slices, max(off, 4096)
+
+
 def build_internvlu_dit_partition(pipeline: Any, *, super_handle_mib: int = 16) -> ExpertPartitionSpec:
-    """Partition the 20 InternVL-U DiT transformer blocks for `ExpertPager`."""
+    """Partition the 20 InternVL-U DiT transformer blocks (unwrapping `generation_decoder.decoder`)."""
     dec = getattr(pipeline, "generation_decoder", None)
-    blocks = getattr(dec, "transformer_blocks", None) or getattr(dec, "blocks", None) or []
-    plans, stride_b = build_layer_pack_plans(blocks, super_handle_mib=super_handle_mib)
+    dec_inner = getattr(dec, "decoder", dec) if dec is not None else None
+    raw_blocks = (
+        getattr(dec_inner, "transformer_blocks", None) or getattr(dec_inner, "blocks", None)
+        if dec_inner is not None
+        else None
+    )
+    hook_blocks = list(raw_blocks) if (raw_blocks is not None and len(raw_blocks) > 0) else []
+    num_layers = len(hook_blocks) if hook_blocks else INTERNVLU_DIT_BLOCKS
+
+    buckets: list[list[tuple[str, Any]]] = [[] for _ in range(num_layers)]
+    named_fn = getattr(dec, "named_parameters", None) if dec is not None else None
+    if callable(named_fn):
+        for pname, param in named_fn():
+            lid = 0
+            for marker in ("transformer_blocks.", "blocks.", "layers."):
+                if marker in pname:
+                    tok = pname.split(marker, 1)[1].split(".", 1)[0]
+                    if tok.isdigit():
+                        lid = min(num_layers - 1, int(tok))
+                    break
+            buckets[lid].append((pname, param))
+    elif hook_blocks:
+        for bidx, blk in enumerate(hook_blocks):
+            if callable(getattr(blk, "named_parameters", None)):
+                for pname, param in blk.named_parameters():
+                    buckets[bidx].append((f"transformer_blocks.{bidx}.{pname}", param))
+
+    plans: list[LayerPackPlan] = []
+    max_used = 4096
+    for lid in range(num_layers):
+        entries, used = _pack_named_param_list(buckets[lid])
+        max_used = max(max_used, used)
+        plans.append(LayerPackPlan(layer_idx=lid, used_bytes=used, params=entries))
+    super_b = max(2 * MIB, int(super_handle_mib) * MIB)
+    stride_b = max(super_b, int(math.ceil(max_used / super_b)) * super_b)
     return ExpertPartitionSpec(
         name="internvlu_dit",
         plans=plans,
         layer_stride_bytes=stride_b,
-        hook_modules=list(blocks),
+        hook_modules=hook_blocks,
     )
+
+
+def build_internvlu_vlm_partition(
+    pipeline: Any,
+    *,
+    super_handle_mib: int = 16,
+    topological_variable_stride: bool = True,
+) -> ExpertPartitionSpec:
+    """Build topological variable-stride (or FFD) VLM parameter partition for 12 GiB co-paging."""
+    vlm = getattr(pipeline, "vlm", None)
+    super_b = max(2 * MIB, int(super_handle_mib) * MIB)
+
+    def _round_super(nbytes: int) -> int:
+        return max(super_b, int(math.ceil(max(4096, nbytes) / super_b)) * super_b)
+
+    def _collect_unique(mod: Any, prefix: str, seen: set[int]) -> list[tuple[str, Any, int, int]]:
+        out: list[tuple[str, Any, int, int]] = []
+        np_fn = getattr(mod, "named_parameters", None) if mod is not None else None
+        if not callable(np_fn):
+            return out
+        for pname, param in np_fn():
+            if id(param) in seen:
+                continue
+            seen.add(id(param))
+            nb = int(param.numel()) * int(param.element_size())
+            out.append((f"{prefix}.{pname}" if prefix else str(pname), param, nb, align_up(max(nb, 1), ALIGN_BYTES)))
+        return out
+
+    def _pack_tuples(items: list[tuple[str, Any, int, int]]) -> tuple[list[ParamSlice], int]:
+        off = 0
+        slices: list[ParamSlice] = []
+        for pname, param, nb, aligned_nb in items:
+            slices.append(ParamSlice(pname, off, nb, tuple(int(d) for d in param.shape), str(param.dtype), param))
+            off += aligned_nb
+        return slices, max(off, 4096)
+
+    if topological_variable_stride and vlm is not None:
+        lm_root = getattr(vlm, "language_model", None) or vlm
+        lm_inner = getattr(lm_root, "model", None) or lm_root
+        embed_mod = getattr(lm_inner, "embed_tokens", None) or getattr(lm_inner, "tok_embeddings", None)
+        layers_seq = getattr(lm_inner, "layers", None)
+        layer_mods = list(layers_seq) if (layers_seq is not None and len(layers_seq) > 0) else []
+        norm_mod = getattr(lm_inner, "norm", None)
+        lm_head_mod = getattr(lm_root, "lm_head", None) or getattr(vlm, "lm_head", None)
+
+        seen_ids: set[int] = set()
+        embed_items = _collect_unique(embed_mod, "embed_tokens", seen_ids)
+        layer_groups = [_collect_unique(lm, f"layers.{i}", seen_ids) for i, lm in enumerate(layer_mods)]
+        head_items = _collect_unique(norm_mod, "norm", seen_ids) + _collect_unique(lm_head_mod, "lm_head", seen_ids)
+        stage0_items = _collect_unique(vlm, "", seen_ids)
+
+        plans: list[LayerPackPlan] = []
+        hook_modules: list[Any] = []
+        hook_indices: list[int] = []
+
+        if stage0_items or (not embed_items and not layer_groups and not head_items):
+            sl, used = _pack_tuples(stage0_items)
+            plans.append(LayerPackPlan(len(plans), used, sl, stride_bytes=_round_super(used)))
+
+        if embed_items:
+            sl, used = _pack_tuples(embed_items)
+            bi = len(plans)
+            plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
+            if embed_mod is not None:
+                hook_modules.append(embed_mod)
+                hook_indices.append(bi)
+
+        target_bin = max(super_b, 2 * super_b)
+        cur_items: list[tuple[str, Any, int, int]] = []
+        cur_bytes = 0
+        cur_mods: list[Any] = []
+
+        def _flush() -> None:
+            nonlocal cur_items, cur_bytes, cur_mods
+            if not cur_items:
+                return
+            sl, used = _pack_tuples(cur_items)
+            bi = len(plans)
+            plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
+            for m in cur_mods:
+                hook_modules.append(m)
+                hook_indices.append(bi)
+            cur_items, cur_bytes, cur_mods = [], 0, []
+
+        for lmod, grp in zip(layer_mods, layer_groups):
+            if not grp:
+                continue
+            lb = sum(it[3] for it in grp)
+            if cur_items and (cur_bytes + lb) > target_bin:
+                _flush()
+            cur_items.extend(grp)
+            cur_bytes += lb
+            cur_mods.append(lmod)
+        _flush()
+
+        if head_items:
+            sl, used = _pack_tuples(head_items)
+            bi = len(plans)
+            plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
+            for hm in (norm_mod, lm_head_mod):
+                if hm is not None:
+                    hook_modules.append(hm)
+                    hook_indices.append(bi)
+
+        max_stride = max((p.stride_bytes for p in plans), default=super_b)
+        return ExpertPartitionSpec(
+            name="internvlu_vlm_topological",
+            plans=plans,
+            layer_stride_bytes=max_stride,
+            hook_modules=hook_modules,
+            hook_layer_indices=hook_indices,
+            install_module_hooks=bool(hook_modules),
+        )
+
+    # FFD fallback bin packing.
+    seen: set[int] = set()
+    uniq = _collect_unique(vlm, "", seen)
+    target_min = max(max((x[3] for x in uniq), default=4096), 256 * MIB)
+    stride_b = _round_super(target_min)
+    bin_offs: list[int] = []
+    bin_slices: list[list[ParamSlice]] = []
+    for pname, param, nb, aligned_nb in sorted(uniq, key=lambda x: -x[3]):
+        bi = next((i for i, off in enumerate(bin_offs) if off + aligned_nb <= stride_b), -1)
+        if bi < 0:
+            bi = len(bin_offs)
+            bin_offs.append(0)
+            bin_slices.append([])
+        bin_slices[bi].append(ParamSlice(pname, bin_offs[bi], nb, tuple(int(d) for d in param.shape), str(param.dtype), param))
+        bin_offs[bi] += aligned_nb
+    plans = (
+        [LayerPackPlan(i, max(bin_offs[i], 4096), bin_slices[i], stride_bytes=stride_b) for i in range(len(bin_offs))]
+        if bin_offs
+        else [LayerPackPlan(0, 4096, [], stride_bytes=stride_b)]
+    )
+    return ExpertPartitionSpec(name="internvlu_vlm", plans=plans, layer_stride_bytes=stride_b, install_module_hooks=False)
+
+
+def _is_real_internvlu_pipeline(pipeline: Any) -> bool:
+    return bool(
+        hasattr(pipeline, "image_pipeline")
+        and hasattr(pipeline, "processor")
+        and hasattr(pipeline, "vlm")
+        and callable(getattr(pipeline, "_prepare_diffusion_inputs", None))
+    )
+
+
+def _format_prompt_with_history(prompt: str, history: list[tuple[str, str]], *, max_turns: int = 6) -> str:
+    if not history:
+        return prompt
+    lines: list[str] = []
+    for old_q, old_a in history[-max(1, int(max_turns)) :]:
+        if str(old_q).strip():
+            lines.append(f"User: {str(old_q).strip()}")
+        if str(old_a).strip():
+            lines.append(f"Assistant: {str(old_a).strip()}")
+    if not lines:
+        return prompt
+    lines.append(f"User: {str(prompt).strip()}")
+    return "\n".join(lines)
+
+
+def _tensor_or_pil_to_rgb_pil(obj: Any) -> Any:
+    from PIL import Image
+    import torch
+
+    if isinstance(obj, Image.Image):
+        return obj.convert("RGB")
+    if isinstance(obj, (list, tuple)) and obj:
+        return _tensor_or_pil_to_rgb_pil(obj[0])
+    if torch.is_tensor(obj):
+        t = obj.detach()
+        if t.ndim == 4:
+            t = t[0]
+        if t.ndim == 3 and t.shape[0] in (1, 3, 4):
+            t = t[:3].permute(1, 2, 0)
+        t = t.float()
+        if float(t.min().item()) < -0.05:
+            t = t * 0.5 + 0.5
+        if float(t.max().item()) <= 1.5:
+            t = t.clamp(0.0, 1.0) * 255.0
+        else:
+            t = t.clamp(0.0, 255.0)
+        return Image.fromarray(t.to(torch.uint8).contiguous().cpu().numpy()).convert("RGB")
+    return None
 
 
 @dataclass
@@ -172,6 +665,7 @@ class _InternVLUSession:
     history: list[tuple[str, str]] = field(default_factory=list)
     bridge_inputs: dict[str, Any] = field(default_factory=dict)
     bridge_bytes: int = 0
+    last_pil_image: Any = None
     last_image_path: str = ""
 
 
@@ -192,14 +686,37 @@ class InternVLUBackend:
         self.rank = int(rank)
         self.config = config
         self.model_dir = Path(model_dir)
-        self.vendor_dir = vendor_dir
+        self.vendor_dir = _resolve_vendor_dir(self.model_dir, vendor_dir)
         self.device_index = int(device_index)
         self.numa_node = int(numa_node)
+        self._quota_constrained = bool(
+            config.vmm.gpu_memory_quota_mib is not None and float(config.vmm.gpu_memory_quota_mib) > 0.0
+        )
+        self._copage_vlm = bool(config.vmm.use_vmm and config.vmm.use_expert_pager and self._quota_constrained)
 
         install_internvlu_compat_shims(vendor_dir=self.vendor_dir)
-        self.pipeline = pipeline if pipeline is not None else self._load_pipeline()
+        self.pipeline = (
+            pipeline
+            if pipeline is not None
+            else load_internvlu_pipeline(
+                self.model_dir,
+                vendor_dir=self.vendor_dir,
+                device_index=self.device_index,
+                defer_decoder_gpu=bool(config.vmm.use_expert_pager),
+                defer_vlm_gpu=bool(self._copage_vlm),
+            )
+        )
+        self._is_real_pipeline = _is_real_internvlu_pipeline(self.pipeline)
         self.dit_partition = build_internvlu_dit_partition(self.pipeline, super_handle_mib=config.vmm.super_handle_mib)
         self.pager = ExpertPager(self.dit_partition, numa_node=self.numa_node)
+
+        self.vlm_partition: ExpertPartitionSpec | None = None
+        self.vlm_pager: ExpertPager | None = None
+        if self._copage_vlm and getattr(self.pipeline, "vlm", None) is not None:
+            self.vlm_partition = build_internvlu_vlm_partition(
+                self.pipeline, super_handle_mib=config.vmm.super_handle_mib, topological_variable_stride=True
+            )
+            self.vlm_pager = ExpertPager(self.vlm_partition, numa_node=self.numa_node)
 
         self.vmm: TriPoolVmm | None = None
         self.budget: HbmBudgetManager | None = None
@@ -208,13 +725,6 @@ class InternVLUBackend:
         self._lock = threading.RLock()
         self._sessions: dict[str, _InternVLUSession] = {}
         self._hooks: list[Any] = []
-
-    def _load_pipeline(self) -> Any:
-        import torch
-        from internvlu import InternVLUPipeline  # type: ignore
-
-        dev = f"cuda:{self.device_index}" if torch.cuda.is_available() else "cpu"
-        return InternVLUPipeline.from_pretrained(str(self.model_dir), torch_dtype=torch.bfloat16, local_files_only=True).to(dev)
 
     def memory_profile(self) -> ModelMemoryProfile:
         return ModelMemoryProfile(
@@ -229,7 +739,9 @@ class InternVLUBackend:
         return self.dit_partition.num_layers or INTERNVLU_DIT_BLOCKS
 
     def total_mirror_bytes(self) -> int:
-        return self.dit_partition.total_mirror_bytes
+        return self.dit_partition.total_mirror_bytes + (
+            self.vlm_partition.total_mirror_bytes if self.vlm_partition is not None else 0
+        )
 
     def resident_alpha(self) -> float:
         return self.pager.resident_alpha()
@@ -240,14 +752,27 @@ class InternVLUBackend:
     def attach_expert_mirror(
         self, mirror: NumaMirror | None, *, populate: bool, pacer: H2dLock | None = None
     ) -> None:
-        if self.vmm is not None and self.config.vmm.use_expert_pager:
-            init_alpha = self.config.initial_alphas_map.get(self.rank, 1.0)
-            self.pager.bind(
+        if self.vmm is None or not self.config.vmm.use_expert_pager:
+            return
+        init_alpha = self.config.initial_alphas_map.get(self.rank, 1.0)
+        eff_pacer = pacer if pacer is not None else self._pacer
+        self.pager.bind(
+            self.vmm,
+            mirror=mirror,
+            populate_mirror=populate,
+            initial_alpha=init_alpha,
+            pacer=eff_pacer,
+            mirror_offset=0,
+        )
+        if self.vlm_pager is not None:
+            vlm_off = self.dit_partition.total_mirror_bytes if mirror is not None else 0
+            self.vlm_pager.bind(
                 self.vmm,
                 mirror=mirror,
                 populate_mirror=populate,
-                initial_alpha=init_alpha,
-                pacer=pacer if pacer is not None else self._pacer,
+                initial_alpha=0.0 if self._copage_vlm else 1.0,
+                pacer=eff_pacer,
+                mirror_offset=vlm_off,
             )
 
     def bind_runtime(
@@ -266,13 +791,16 @@ class InternVLUBackend:
         budget.pager = self.pager
         if (not defer_expert_bind) and vmm is not None and self.config.vmm.use_expert_pager and self.pager.expert_id < 0:
             init_alpha = self.config.initial_alphas_map.get(self.rank, 1.0)
-            self.pager.bind(vmm, populate_mirror=False, initial_alpha=init_alpha, pacer=pacer)
+            # When decoder weights were deferred to CPU on load, we must materialize a host mirror during bind.
+            self.pager.bind(vmm, populate_mirror=True, initial_alpha=init_alpha, pacer=pacer)
+            if self.vlm_pager is not None and self.vlm_pager.expert_id < 0:
+                self.vlm_pager.bind(vmm, populate_mirror=True, initial_alpha=0.0, pacer=pacer)
 
-        # Unified yield hook: every 4 DiT blocks on 40 GB 1024^2, or step boundary on 12 GiB.
+        # Unified yield hook across DiT blocks (active during non-co-paged 1024^2 or mock pipelines).
         def _yield_hook(block_idx: int) -> Any:
             def _hook(_m: Any, _inp: Any, _out: Any) -> None:
-                if self.preempt is not None:
-                    self.preempt.maybe_yield(block_idx)
+                if self.preempt is not None and not self._copage_vlm:
+                    self.preempt.maybe_yield(block_idx, step_boundary=False)
 
             return _hook
 
@@ -296,6 +824,81 @@ class InternVLUBackend:
                 self._sessions[ctx_id] = sess
             return sess
 
+    def _load_pil_if_any(self, sess: _InternVLUSession, image_paths: tuple[str, ...], use_prev_image: bool) -> Any:
+        if use_prev_image and sess.last_pil_image is not None:
+            return sess.last_pil_image
+        if image_paths:
+            from PIL import Image
+
+            with Image.open(image_paths[0]) as raw:
+                im = raw.convert("RGB")
+                im.load()
+            sess.last_pil_image = im
+            return im
+        return None
+
+    @contextmanager
+    def _vlm_execution_scope(self):
+        if self.vlm_pager is None or self.vmm is None or self.vlm_pager.expert_id < 0:
+            yield
+            return
+        if self.pager.expert_id >= 0:
+            self.vmm.expert_set_pinned(self.pager.expert_id, False)
+        with self.vlm_pager.generation_mode(async_prefetch=True):
+            self.vlm_pager.wait_layer_if_needed(0)
+            yield
+
+    def _prepare_real_bridge(
+        self,
+        sess: _InternVLUSession,
+        prompt: str,
+        *,
+        pil_img: Any = None,
+        height: int = 512,
+        width: int = 512,
+    ) -> dict[str, Any]:
+        import torch
+
+        dev = self._device()
+        img_proc = self.pipeline.processor.image_gen_processor
+        stride = int(img_proc.merge_size) * int(img_proc.patch_size)
+        gh = max(stride, (int(height) // stride) * stride)
+        gw = max(stride, (int(width) // stride) * stride)
+
+        with torch.inference_mode():
+            with self._vlm_execution_scope():
+                inp = self.pipeline.processor(
+                    prompt=prompt,
+                    image=pil_img,
+                    generation_mode="image",
+                    padding=True,
+                    return_tensors="pt",
+                    height=gh,
+                    width=gw,
+                )
+                inp = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inp.items()}
+                v_out = self.pipeline.vlm.generate_hidden_states(
+                    input_ids=inp["input_ids"],
+                    attention_mask=inp["attention_mask"],
+                    pixel_values=inp.get("pixel_values"),
+                )
+            diff_inp = self.pipeline._prepare_diffusion_inputs(
+                input_ids=inp["input_ids"],
+                attention_mask=inp["attention_mask"],
+                pixel_values=inp.get("pixel_values"),
+                pixel_values_gen=inp.get("pixel_values_gen"),
+                image_grid_thw_gen=inp.get("image_grid_thw_gen"),
+                generation_flags=inp["generation_flags"],
+                vlm_hidden_states=v_out.hidden_states,
+            )
+            del inp, v_out
+        if getattr(dev, "type", "cpu") == "cuda":
+            torch.cuda.current_stream(dev).synchronize()
+        sess.bridge_inputs = dict(diff_inp)
+        blob, _ = pack_bridge_state(sess.bridge_inputs)
+        sess.bridge_bytes = len(blob)
+        return sess.bridge_inputs
+
     def begin_ar_decode(
         self,
         *,
@@ -306,30 +909,133 @@ class InternVLUBackend:
         max_tokens: int = 48,
         prepare_for_dit: bool = False,
     ) -> dict[str, Any]:
-        del image_paths, use_prev_image
         sess = self._get_session(ctx_id)
-        emitted = [0]
 
-        def _step() -> tuple[int, bool]:
-            emitted[0] += 1
-            return 200 + emitted[0], emitted[0] >= max(1, int(max_tokens))
+        if not self._is_real_pipeline:
+            emitted = [0]
 
-        def _finalize(toks: list[int]) -> dict[str, Any]:
-            chat_fn = getattr(self.pipeline, "chat", None)
-            text = str(chat_fn(prompt, max_new_tokens=max_tokens)) if callable(chat_fn) else f"ivlu_r{self.rank}_toks{len(toks)}"
-            sess.history.append((prompt, text))
-            if prepare_for_dit:
-                prep_fn = getattr(self.pipeline, "prepare_diffusion_inputs", None)
-                if callable(prep_fn):
-                    sess.bridge_inputs = dict(prep_fn(prompt))
-                    blob, _ = pack_bridge_state(sess.bridge_inputs)
-                    sess.bridge_bytes = len(blob)
-                else:
-                    sess.bridge_bytes = 450 * 1024  # ~0.44 MiB nominal bridge
-            est_kv = max(4096, len(prompt) * 9216)
-            return {"text": text, "kv_bytes": est_kv, "bridge_bytes": sess.bridge_bytes}
+            def _mock_step() -> tuple[int, bool]:
+                emitted[0] += 1
+                return 200 + emitted[0], emitted[0] >= max(1, int(max_tokens))
 
-        return {"step_fn": _step, "finalize_fn": _finalize}
+            def _mock_finalize(toks: list[int]) -> dict[str, Any]:
+                chat_fn = getattr(self.pipeline, "chat", None)
+                text = (
+                    str(chat_fn(prompt, max_new_tokens=max_tokens))
+                    if callable(chat_fn)
+                    else f"ivlu_r{self.rank}_toks{len(toks)}"
+                )
+                sess.history.append((prompt, text))
+                if prepare_for_dit:
+                    prep_fn = getattr(self.pipeline, "prepare_diffusion_inputs", None)
+                    if callable(prep_fn):
+                        sess.bridge_inputs = dict(prep_fn(prompt))
+                        blob, _ = pack_bridge_state(sess.bridge_inputs)
+                        sess.bridge_bytes = len(blob)
+                    else:
+                        sess.bridge_bytes = 450 * 1024
+                est_kv = max(4096, len(prompt) * 9216)
+                return {"text": text, "kv_bytes": est_kv, "bridge_bytes": sess.bridge_bytes}
+
+            return {"step_fn": _mock_step, "finalize_fn": _mock_finalize}
+
+        # Real InternVL-U pipeline executes HF `.generate()` with `_TokenTimingStreamer` as an atomic AR wave.
+        res_box: dict[str, Any] = {}
+
+        def _real_step() -> tuple[int, bool]:
+            out = self._run_real_ar(
+                sess=sess,
+                prompt=prompt,
+                image_paths=image_paths,
+                use_prev_image=use_prev_image,
+                max_tokens=max_tokens,
+                prepare_for_dit=prepare_for_dit,
+            )
+            res_box.update(out)
+            return int(out.get("last_token_id", 1)), True
+
+        def _real_finalize(_toks: list[int]) -> dict[str, Any]:
+            return {
+                "text": str(res_box.get("text", "")),
+                "kv_bytes": int(res_box.get("kv_bytes", 4096)),
+                "bridge_bytes": int(res_box.get("bridge_bytes", sess.bridge_bytes)),
+            }
+
+        return {"step_fn": _real_step, "finalize_fn": _real_finalize}
+
+    def _run_real_ar(
+        self,
+        *,
+        sess: _InternVLUSession,
+        prompt: str,
+        image_paths: tuple[str, ...],
+        use_prev_image: bool,
+        max_tokens: int,
+        prepare_for_dit: bool,
+    ) -> dict[str, Any]:
+        import torch
+
+        dev = self._device()
+        pil_img = self._load_pil_if_any(sess, image_paths, use_prev_image)
+        eff_prompt = _format_prompt_with_history(prompt, sess.history)
+        streamer = _TokenTimingStreamer()
+        t0 = time.perf_counter()
+
+        with torch.inference_mode(), self._vlm_execution_scope():
+            pipe_gen_fn = getattr(self.pipeline, "_generate", None)
+            if callable(pipe_gen_fn):
+                inputs = self.pipeline.processor(
+                    prompt=eff_prompt, image=pil_img, generation_mode="text", padding=True, return_tensors="pt"
+                )
+                inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
+                raw_out = pipe_gen_fn(**inputs, max_new_tokens=max(1, int(max_tokens)), do_sample=False, streamer=streamer)
+            else:
+                raw_out = self.pipeline(
+                    prompt=eff_prompt,
+                    image=pil_img,
+                    generation_mode="text",
+                    max_new_tokens=max(1, int(max_tokens)),
+                    do_sample=False,
+                    streamer=streamer,
+                )
+
+        if getattr(dev, "type", "cpu") == "cuda":
+            torch.cuda.current_stream(dev).synchronize()
+        dt_total_ms = (time.perf_counter() - t0) * 1000.0
+
+        tok_seq: list[int] = []
+        if torch.is_tensor(raw_out):
+            seq = raw_out[0] if raw_out.ndim >= 2 else raw_out
+            tok_seq = [int(x) for x in seq.detach().cpu().tolist()]
+            text = self.pipeline.tokenizer.decode(tok_seq, skip_special_tokens=True).strip()
+        elif isinstance(raw_out, (list, tuple)) and raw_out:
+            text = str(raw_out[0]).strip()
+        else:
+            text = str(raw_out).strip()
+
+        sess.history.append((prompt, text))
+        stamps = streamer.step_timestamps_s
+        if stamps:
+            ttft_ms = round(max(0.0, (stamps[0] - t0) * 1000.0), 2)
+            tpots_ms = [round(max(0.0, (stamps[i] - stamps[i - 1]) * 1000.0), 2) for i in range(1, len(stamps))]
+        else:
+            n_est = max(1, len(tok_seq))
+            ttft_ms = round(dt_total_ms / float(n_est), 2)
+            tpots_ms = [round(dt_total_ms / float(n_est), 2)] * max(0, n_est - 1)
+
+        if prepare_for_dit:
+            self._prepare_real_bridge(sess, prompt, pil_img=pil_img)
+
+        est_kv = max(4096, (len(eff_prompt) // 4 + (256 if pil_img is not None else 0)) * 36_864)
+        return {
+            "status": "ok",
+            "text": text,
+            "ttft_ms": ttft_ms,
+            "tpots_ms": tpots_ms,
+            "kv_bytes": max(est_kv, sess.bridge_bytes),
+            "bridge_bytes": sess.bridge_bytes,
+            "last_token_id": tok_seq[-1] if tok_seq else 1,
+        }
 
     def run_ar(
         self,
@@ -341,6 +1047,19 @@ class InternVLUBackend:
         max_tokens: int = 48,
         prepare_for_dit: bool = False,
     ) -> dict[str, Any]:
+        if self._is_real_pipeline:
+            sess = self._get_session(ctx_id)
+            out = self._run_real_ar(
+                sess=sess,
+                prompt=prompt,
+                image_paths=image_paths,
+                use_prev_image=use_prev_image,
+                max_tokens=max_tokens,
+                prepare_for_dit=prepare_for_dit,
+            )
+            out.pop("last_token_id", None)
+            return out
+
         t0 = time.perf_counter()
         it = self.begin_ar_decode(
             ctx_id=ctx_id,
@@ -362,6 +1081,40 @@ class InternVLUBackend:
         tpots = [round((ts[i] - ts[i - 1]) * 1000.0, 2) for i in range(1, len(ts))]
         return {"status": "ok", "ttft_ms": ttft, "tpots_ms": tpots, **final}
 
+    @contextmanager
+    def _scheduler_step_preempt_hook(self, *, dit_budget: DitSloBudgetTracker | None, hw_key: tuple[int, int]):
+        sched_obj = getattr(getattr(self.pipeline, "image_pipeline", None), "scheduler", None)
+        orig_step = getattr(sched_obj, "step", None) if sched_obj is not None else None
+        if self.preempt is None or not self.preempt.config.enabled or not callable(orig_step):
+            yield
+            return
+
+        preempt_cm = self.preempt.dit_session(dit_budget=dit_budget, hw_key=hw_key)
+        n_blocks = self.num_dit_layers()
+
+        def _wrapped_step(*args: Any, **kwargs: Any) -> Any:
+            out = orig_step(*args, **kwargs)
+            assert self.preempt is not None
+            if self._copage_vlm and self.vmm is not None and self.pager.expert_id >= 0 and self.preempt.pending_ar_count() > 0:
+                self.pager.suspend_generation_for_preemption(unpin_expert=True)
+                try:
+                    self.preempt.maybe_yield(n_blocks - 1, step_boundary=True)
+                finally:
+                    if self.vlm_pager is not None and self.vlm_pager.expert_id >= 0:
+                        self.vmm.expert_set_pinned(self.vlm_pager.expert_id, False)
+                    self.pager.ensure_all_resident_sync()
+                    self.vmm.expert_set_pinned(self.pager.expert_id, True)
+            else:
+                self.preempt.maybe_yield(n_blocks - 1, step_boundary=True)
+            return out
+
+        sched_obj.step = _wrapped_step
+        try:
+            with preempt_cm:
+                yield
+        finally:
+            sched_obj.step = orig_step
+
     def run_dit(
         self,
         *,
@@ -374,29 +1127,118 @@ class InternVLUBackend:
         image_paths: tuple[str, ...] = (),
         use_prev_image: bool = False,
         save_image_path: str = "",
+        dit_slo_slack_ms: float | None = None,
     ) -> dict[str, Any]:
-        del image_paths, use_prev_image, seed
         sess = self._get_session(ctx_id)
         t0 = time.perf_counter()
-        with self.pager.generation_mode() as h2d_ms:
-            gen_fn = getattr(self.pipeline, "generate_image", None)
-            out = (
-                gen_fn(prompt=prompt, height=height, width=width, num_inference_steps=dit_steps, diffusion_inputs=sess.bridge_inputs or None)
-                if callable(gen_fn)
-                else None
+
+        if not self._is_real_pipeline:
+            with self.pager.generation_mode() as h2d_ms:
+                gen_fn = getattr(self.pipeline, "generate_image", None)
+                out = (
+                    gen_fn(
+                        prompt=prompt,
+                        height=height,
+                        width=width,
+                        num_inference_steps=dit_steps,
+                        diffusion_inputs=sess.bridge_inputs or None,
+                    )
+                    if callable(gen_fn)
+                    else None
+                )
+            t_vae0 = time.perf_counter()
+            if out is not None and self.budget is not None:
+                out = self.budget.scoped_vae_call(lambda x: x, out, is_decode=True, height=height, width=width)
+            vae_ms = round((time.perf_counter() - t_vae0) * 1000.0, 2)
+            if save_image_path and out is not None and hasattr(out, "save"):
+                Path(save_image_path).parent.mkdir(parents=True, exist_ok=True)
+                out.save(save_image_path)
+                sess.last_image_path = save_image_path
+            return {
+                "status": "ok",
+                "dit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "h2d_weight_ms": h2d_ms,
+                "vae_ms": vae_ms,
+                "kv_bytes": max(4096, sess.bridge_bytes),
+                "image_path": sess.last_image_path,
+            }
+
+        import torch
+
+        dev = self._device()
+        is_cuda = getattr(dev, "type", "cpu") == "cuda"
+        img_proc = self.pipeline.processor.image_gen_processor
+        stride = int(img_proc.merge_size) * int(img_proc.patch_size)
+        gh = max(stride, (int(height) // stride) * stride)
+        gw = max(stride, (int(width) // stride) * stride)
+
+        if not sess.bridge_inputs:
+            pil_img = self._load_pil_if_any(sess, image_paths, use_prev_image)
+            self._prepare_real_bridge(sess, prompt, pil_img=pil_img, height=gh, width=gw)
+
+        if self.vlm_pager is not None and self.vmm is not None and self.vlm_pager.expert_id >= 0:
+            self.vmm.expert_set_pinned(self.vlm_pager.expert_id, False)
+
+        gen = torch.Generator(device=dev).manual_seed(int(seed))
+        base_kwargs: dict[str, Any] = {
+            **sess.bridge_inputs,
+            "all_cfg_scale": 4.5,
+            "part_cfg_scale": 2.0,
+            "num_inference_steps": int(dit_steps),
+            "num_images_per_prompt": 1,
+            "use_resolution_binning": False,
+            "height": gh,
+            "width": gw,
+            "generator": gen,
+        }
+        dit_budget = (
+            DitSloBudgetTracker(
+                guard_enabled=True,
+                dit_slo_intact=True,
+                dit_slo_slack_ms=float(dit_slo_slack_ms),
+                total_dit_steps=int(dit_steps),
+                resolution_bucket=(gh, gw),
             )
-        t_vae0 = time.perf_counter()
-        if out is not None and self.budget is not None:
-            out = self.budget.scoped_vae_call(lambda x: x, out, is_decode=True, height=height, width=width)
-        vae_ms = round((time.perf_counter() - t_vae0) * 1000.0, 2)
-        if save_image_path and out is not None and hasattr(out, "save"):
-            Path(save_image_path).parent.mkdir(parents=True, exist_ok=True)
-            out.save(save_image_path)
-            sess.last_image_path = save_image_path
+            if dit_slo_slack_ms is not None
+            else None
+        )
+
+        with torch.inference_mode():
+            with self._scheduler_step_preempt_hook(dit_budget=dit_budget, hw_key=(gh, gw)):
+                with self.pager.generation_mode(async_prefetch=True) as h2d_ms:
+                    self.pager.wait_layer_if_needed(0)
+                    latents_out = self.pipeline.image_pipeline(**base_kwargs, output_type="latent").images
+            lat_bf16 = latents_out.to(torch.bfloat16)
+            del latents_out
+
+            t_vae0 = time.perf_counter()
+            if self.budget is not None:
+                imgs_t = self.budget.scoped_vae_call(
+                    self.pipeline.image_pipeline.latents_to_pixels,
+                    lat_bf16,
+                    is_decode=True,
+                    height=gh,
+                    width=gw,
+                )
+            else:
+                imgs_t = self.pipeline.image_pipeline.latents_to_pixels(lat_bf16)
+            if is_cuda:
+                torch.cuda.current_stream(dev).synchronize()
+            vae_ms = round((time.perf_counter() - t_vae0) * 1000.0, 2)
+            del lat_bf16
+
+        pil_img = _tensor_or_pil_to_rgb_pil(imgs_t)
+        if pil_img is not None:
+            sess.last_pil_image = pil_img
+            if save_image_path:
+                Path(save_image_path).parent.mkdir(parents=True, exist_ok=True)
+                pil_img.save(save_image_path)
+                sess.last_image_path = save_image_path
+
         return {
             "status": "ok",
             "dit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "h2d_weight_ms": h2d_ms,
+            "h2d_weight_ms": round(float(h2d_ms), 2),
             "vae_ms": vae_ms,
             "kv_bytes": max(4096, sess.bridge_bytes),
             "image_path": sess.last_image_path,
@@ -450,4 +1292,6 @@ class InternVLUBackend:
         self._hooks.clear()
         with self._lock:
             self._sessions.clear()
+        if self.vlm_pager is not None:
+            self.vlm_pager.close()
         self.pager.close()

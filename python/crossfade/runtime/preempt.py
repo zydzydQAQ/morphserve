@@ -1,17 +1,20 @@
 """Deep `PreemptionController` driving C++17 `EdfScheduler` (`cf_edf_*`) for sub-step AR-during-DiT preemption.
 
-Implements Algorithm 1 (adaptive k-layer chunking + EDF microbatching) with 4 default safety guards:
+Implements Algorithm 1 (adaptive k-layer chunking + EDF microbatching) with 5 safety guards:
 1. Mid-step HBM headroom gate before admitting AR waves.
 2. Bounded AR microbatch width (`max_ar_batch_size`).
-3. Single-step decode ceiling per yield slice.
+3. Single-step decode ceiling per yield slice (all GPU work runs on the main GPU thread).
 4. Clean KV rollback if an AR microbatch hits OOM.
+5. `DitSloBudgetTracker`: protects active DiT SLO slack from excessive AR preemption.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass, field
+import math
 import threading
 import time
 from typing import Any
@@ -19,6 +22,16 @@ from typing import Any
 from .._ffi import control_lib
 from ..config import PreemptConfig
 from ..telemetry import is_oom_exception
+
+
+def _normalize_resolution_bucket(resolution_bucket: int | tuple[int, int]) -> int:
+    if isinstance(resolution_bucket, tuple):
+        edge = max(int(resolution_bucket[0]), int(resolution_bucket[1]))
+    else:
+        edge = int(resolution_bucket)
+    if edge <= 0:
+        return 0
+    return 1024 if edge >= 1024 else 512
 
 
 @dataclass
@@ -57,6 +70,81 @@ class ArDecodeTask:
         ]
 
 
+class DitSloBudgetTracker:
+    """Guard 5: tracks remaining DiT SLO slack so AR preemption does not breach an intact DiT SLO."""
+
+    def __init__(
+        self,
+        *,
+        guard_enabled: bool = True,
+        dit_slo_intact: bool = True,
+        dit_slo_slack_ms: float = 0.0,
+        est_dit_ms: float = 0.0,
+        total_dit_steps: int = 0,
+        start_ms: float | None = None,
+        clock: Callable[[], float] | None = None,
+        est_wave_ms: float = 1600.0,
+        resolution_bucket: int | tuple[int, int] = 512,
+    ) -> None:
+        self._clock: Callable[[], float] = clock or time.perf_counter
+        self.guard_enabled = bool(guard_enabled)
+        self.dit_slo_intact = bool(guard_enabled) and bool(dit_slo_intact)
+        self.dit_slo_slack_ms = max(0.0, float(dit_slo_slack_ms)) if self.dit_slo_intact else 0.0
+        self.est_dit_ms = max(0.0, float(est_dit_ms))
+        self.total_dit_steps = max(0, int(total_dit_steps))
+        self.start_ms = float(start_ms) if start_ms is not None else (self._clock() * 1000.0)
+        self.est_wave_ms = float(est_wave_ms)
+        self.resolution_bucket = _normalize_resolution_bucket(resolution_bucket)
+
+    def remaining_wall_ms(
+        self,
+        *,
+        step_times_ms: Sequence[float] = (),
+        ar_compute_total_ms: float = 0.0,
+        now_s: float | None = None,
+    ) -> float:
+        if self.total_dit_steps > 0 and step_times_ms:
+            done = len(step_times_ms)
+            rem_steps = max(0, self.total_dit_steps - done)
+            if rem_steps == 0:
+                return 0.0
+            avg_step = sum(max(0.0, float(x)) for x in step_times_ms) / float(done)
+            if avg_step > 0.0:
+                return max(0.0, float(rem_steps) * avg_step)
+        if self.est_dit_ms <= 0.0:
+            return 0.0
+        now_ms = (self._clock() if now_s is None else float(now_s)) * 1000.0
+        dit_elapsed = max(0.0, (now_ms - self.start_ms) - float(ar_compute_total_ms))
+        return max(0.0, self.est_dit_ms - dit_elapsed)
+
+    def remaining_guarded_slack_ms(
+        self,
+        *,
+        ar_compute_total_ms: float = 0.0,
+        active_tasks: Sequence[ArDecodeTask] = (),
+        ema_ar_step_ms: float = 51.0,
+    ) -> float:
+        rem_toks = max((max(0, int(t.max_tokens) - len(t.generated_tokens)) for t in active_tasks), default=0)
+        return self.dit_slo_slack_ms - float(ar_compute_total_ms) - float(rem_toks) * float(ema_ar_step_ms)
+
+    def can_preempt_step(
+        self,
+        *,
+        ar_compute_total_ms: float = 0.0,
+        predicted_ar_step_ms: float = 51.0,
+        min_margin_ms: float = 100.0,
+    ) -> bool:
+        """Return True if servicing one more AR decode step keeps the active DiT turn within its SLO slack."""
+        if not self.dit_slo_intact:
+            return True
+        if self.dit_slo_slack_ms <= 0.0:
+            return False
+        return (self.dit_slo_slack_ms - float(ar_compute_total_ms)) >= (float(predicted_ar_step_ms) + float(min_margin_ms))
+
+    def can_preempt_wave(self, *, preempt_yield_ms: float = 0.0) -> bool:
+        return (not self.dit_slo_intact) or (self.dit_slo_slack_ms - float(preempt_yield_ms)) >= self.est_wave_ms
+
+
 class PreemptionController:
     """Unified sub-step preemption controller for BAGEL (28 layers) and InternVL-U (20 blocks)."""
 
@@ -87,9 +175,19 @@ class PreemptionController:
         self._lock = threading.Lock()
         self._active_tasks: list[ArDecodeTask] = []
         self._last_layer_t = 0.0
+        self._in_ar_yield = False
+        self._dit_budget: DitSloBudgetTracker | None = None
+        self._session_ar_ms = 0.0
+        self._ema_layer_by_bucket: dict[int, float] = {512: float(init_layer_ms), 1024: max(float(init_layer_ms), 37.0)}
+        self._cur_bucket = 512
+        self._pending_cuda_events: list[tuple[Any, Any]] = []
         self.yields_total = 0
         self.yield_time_ms_total = 0.0
         self.ar_steps_executed = 0
+
+    @property
+    def in_ar_yield(self) -> bool:
+        return self._in_ar_yield
 
     def close(self) -> None:
         h, self._edf = self._edf, None
@@ -98,6 +196,60 @@ class PreemptionController:
 
     def __del__(self) -> None:
         self.close()
+
+    def set_resolution_bucket(self, resolution: int | tuple[int, int]) -> None:
+        """Select resolution-bucketed layer latency EMA (`512` vs `1024`) to prevent cross-resolution drift."""
+        bucket = _normalize_resolution_bucket(resolution)
+        if bucket == 0 or bucket == self._cur_bucket:
+            return
+        cur_l, _ = self.get_emas()
+        self._ema_layer_by_bucket[self._cur_bucket] = cur_l
+        self._cur_bucket = bucket
+        seed = self._ema_layer_by_bucket.get(bucket, 37.0 if bucket >= 1024 else 10.5)
+        self.record_layer_ms(seed)
+
+    def record_layer_cuda_events(self, ev_start: Any, ev_end: Any) -> None:
+        """Queue non-blocking CUDA timing events and drain any already-completed events into the EMA."""
+        self._pending_cuda_events.append((ev_start, ev_end))
+        self._drain_completed_cuda_events()
+
+    def _drain_completed_cuda_events(self) -> None:
+        if not self._pending_cuda_events:
+            return
+        remaining: list[tuple[Any, Any]] = []
+        for ev0, ev1 in self._pending_cuda_events:
+            try:
+                if ev1.query():
+                    dt = float(ev0.elapsed_time(ev1))
+                    if math.isfinite(dt) and dt > 0.0:
+                        self.record_layer_ms(dt)
+                else:
+                    remaining.append((ev0, ev1))
+            except Exception:
+                pass
+        self._pending_cuda_events = remaining
+
+    @contextmanager
+    def dit_session(
+        self,
+        *,
+        dit_budget: DitSloBudgetTracker | None = None,
+        hw_key: tuple[int, int] | None = None,
+    ) -> Iterator["PreemptionController"]:
+        """Scope one DiT execution with optional Guard-5 `DitSloBudgetTracker` and resolution bucket."""
+        prev_budget = self._dit_budget
+        prev_ar_ms = self._session_ar_ms
+        if hw_key is not None:
+            self.set_resolution_bucket(hw_key)
+        self._dit_budget = dit_budget
+        self._session_ar_ms = 0.0
+        self._last_layer_t = time.perf_counter()
+        try:
+            yield self
+        finally:
+            self._drain_completed_cuda_events()
+            self._dit_budget = prev_budget
+            self._session_ar_ms = prev_ar_ms
 
     def submit_ar(self, task: ArDecodeTask) -> None:
         """Enqueue an interactive AR task to be serviced during DiT layer yields."""
@@ -112,7 +264,9 @@ class PreemptionController:
         return int(self._lib.cf_edf_adaptive_chunk_layers(self._edf, -1.0, max(1, int(active_batch_width))))
 
     def record_layer_ms(self, dt_ms: float) -> float:
-        return float(self._lib.cf_edf_record_layer(self._edf, float(dt_ms)))
+        ema = float(self._lib.cf_edf_record_layer(self._edf, float(dt_ms)))
+        self._ema_layer_by_bucket[self._cur_bucket] = ema
+        return ema
 
     def select_due_indices(self, now_s: float, tasks: Sequence[ArDecodeTask], *, force_all: bool = False) -> list[int]:
         n = len(tasks)
@@ -148,8 +302,11 @@ class PreemptionController:
 
     def maybe_yield(self, layer_idx: int, *, step_boundary: bool = False) -> int:
         """Yield hook invoked after DiT layer `layer_idx` (or at `scheduler.step()`)."""
+        if self._in_ar_yield:
+            return 0
+        self._drain_completed_cuda_events()
         now_s = time.perf_counter()
-        if self._last_layer_t > 0.0 and not step_boundary:
+        if self._last_layer_t > 0.0 and not step_boundary and not self._pending_cuda_events:
             self.record_layer_ms((now_s - self._last_layer_t) * 1000.0)
         self._last_layer_t = now_s
 
@@ -166,11 +323,18 @@ class PreemptionController:
         if n_active == 0:
             return 0
 
+        ema_l, ema_ar = self.get_emas()
+        # Guard 5: protect intact DiT SLO slack from excessive AR preemption.
+        if self._dit_budget is not None and not self._dit_budget.can_preempt_step(
+            ar_compute_total_ms=self._session_ar_ms,
+            predicted_ar_step_ms=ema_ar,
+        ):
+            return 0
+
         if not step_boundary:
             chunk = self.adaptive_chunk_layers(min(self.config.max_ar_batch_size, n_active))
             if (int(layer_idx) + 1) % max(1, chunk) != 0:
                 return 0
-            ema_l, _ = self.get_emas()
             if not self.should_yield(now_s, ema_l):
                 return 0
 
@@ -193,44 +357,49 @@ class PreemptionController:
         completed: list[ArDecodeTask] = []
 
         # Guard 3: strictly 1 decode step per task per yield slice (all GPU work runs on main thread).
-        for task in due_tasks:
-            try:
-                if not task.prepared and task.prepare_fn is not None:
-                    it = task.prepare_fn()
-                    task.step_fn = it["step_fn"]
-                    if task.rollback_fn is None:
-                        task.rollback_fn = it.get("rollback_fn")
-                    if task.finalize_fn is None:
-                        task.finalize_fn = it.get("finalize_fn")
-                    task.prepared = True
-                assert task.step_fn is not None
-                tok_id, is_done = task.step_fn()
-                ts = time.perf_counter()
-                task.generated_tokens.append(int(tok_id))
-                task.token_timestamps_s.append(ts)
-                task.last_step_s = ts
-                steps_done += 1
-                if is_done or len(task.generated_tokens) >= task.max_tokens:
-                    if task.finalize_fn is not None:
-                        task.final_result = dict(task.finalize_fn(task.generated_tokens))
+        self._in_ar_yield = True
+        try:
+            for task in due_tasks:
+                try:
+                    if not task.prepared and task.prepare_fn is not None:
+                        it = task.prepare_fn()
+                        task.step_fn = it["step_fn"]
+                        if task.rollback_fn is None:
+                            task.rollback_fn = it.get("rollback_fn")
+                        if task.finalize_fn is None:
+                            task.finalize_fn = it.get("finalize_fn")
+                        task.prepared = True
+                    assert task.step_fn is not None
+                    tok_id, is_done = task.step_fn()
+                    ts = time.perf_counter()
+                    task.generated_tokens.append(int(tok_id))
+                    task.token_timestamps_s.append(ts)
+                    task.last_step_s = ts
+                    steps_done += 1
+                    if is_done or len(task.generated_tokens) >= task.max_tokens:
+                        if task.finalize_fn is not None:
+                            task.final_result = dict(task.finalize_fn(task.generated_tokens))
+                        task.finished = True
+                        completed.append(task)
+                except Exception as exc:
+                    # Guard 4: clean KV rollback on OOM so session can retry or fail cleanly.
+                    if is_oom_exception(exc) and task.rollback_fn is not None:
+                        try:
+                            task.rollback_fn()
+                        except Exception:
+                            pass
+                    task.error = f"{type(exc).__name__}: {exc}"
                     task.finished = True
                     completed.append(task)
-            except Exception as exc:
-                # Guard 4: clean KV rollback on OOM so session can retry or fail cleanly.
-                if is_oom_exception(exc) and task.rollback_fn is not None:
-                    try:
-                        task.rollback_fn()
-                    except Exception:
-                        pass
-                task.error = f"{type(exc).__name__}: {exc}"
-                task.finished = True
-                completed.append(task)
+        finally:
+            self._in_ar_yield = False
 
         dt_ms = (time.perf_counter() - t0) * 1000.0
         if steps_done > 0:
             self._lib.cf_edf_record_ar_batch(self._edf, float(dt_ms), steps_done)
             self.yields_total += 1
             self.yield_time_ms_total += dt_ms
+            self._session_ar_ms += dt_ms
             self.ar_steps_executed += steps_done
 
         if completed:

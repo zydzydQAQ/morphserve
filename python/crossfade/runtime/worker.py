@@ -93,6 +93,9 @@ class ModelWorker:
         mem_profile = backend.memory_profile()
         self.vmm: TriPoolVmm | None = None
         if config.vmm.use_vmm:
+            prep_vmm = getattr(backend, "prepare_for_vmm_init", None)
+            if callable(prep_vmm):
+                prep_vmm()
             simulated = config.model_family == "synthetic"
             max_pool_bytes = compute_vmm_max_pool_bytes(config.vmm, mem_profile)
             self.vmm = TriPoolVmm(

@@ -6,7 +6,7 @@ import time
 import pytest
 
 from crossfade.config import PreemptConfig
-from crossfade.runtime.preempt import ArDecodeTask, PreemptionController
+from crossfade.runtime.preempt import ArDecodeTask, DitSloBudgetTracker, PreemptionController
 
 
 def test_preemption_controller_yields_services_ar_and_updates_emas() -> None:
@@ -96,5 +96,33 @@ def test_non_preemptive_and_step_preemptive_modes(mode: str) -> None:
         else:
             assert step_serviced == 1
             assert task.finished
+    finally:
+        ctrl.close()
+
+
+def test_dit_slo_budget_tracker_guard_and_resolution_buckets() -> None:
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=40.0), num_layers=28)
+    try:
+        tight = DitSloBudgetTracker(
+            guard_enabled=True, dit_slo_intact=True, dit_slo_slack_ms=50.0, total_dit_steps=10, resolution_bucket=(1024, 1024)
+        )
+        assert not tight.can_preempt_step(ar_compute_total_ms=0.0, predicted_ar_step_ms=40.0, min_margin_ms=100.0)
+        generous = DitSloBudgetTracker(
+            guard_enabled=True, dit_slo_intact=True, dit_slo_slack_ms=2000.0, total_dit_steps=10, resolution_bucket=(512, 512)
+        )
+        assert generous.can_preempt_step(ar_compute_total_ms=100.0, predicted_ar_step_ms=40.0, min_margin_ms=100.0)
+
+        task = ArDecodeTask(
+            req_id="r_g5", ctx_id="c_g5", max_tokens=2, tpot_slo_ms=40.0,
+            step_fn=lambda: (7, False), arrival_s=time.perf_counter() - 0.1,
+        )
+        ctrl.submit_ar(task)
+        with ctrl.dit_session(dit_budget=tight, hw_key=(1024, 1024)):
+            assert ctrl.maybe_yield(27, step_boundary=True) == 0
+        assert not task.finished
+
+        with ctrl.dit_session(dit_budget=generous, hw_key=(512, 512)):
+            assert ctrl.maybe_yield(27, step_boundary=True) == 1
+        assert len(task.generated_tokens) == 1
     finally:
         ctrl.close()

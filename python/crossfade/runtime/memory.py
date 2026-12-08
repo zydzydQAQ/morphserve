@@ -451,6 +451,8 @@ class HbmBudgetManager:
         assert self.vmm is not None
         self.vae_scope_calls += 1
         cloner = self.profile.clone_output_fn or _default_clone_output
+        if hasattr(self.vmm, "run_in_transient_scope"):
+            return self.vmm.run_in_transient_scope(fn, *args, clone_fn=cloner, **kwargs)
         with self.vmm.transient_scope():
             raw_out = fn(*args, **kwargs)
             cloned = cloner(raw_out)

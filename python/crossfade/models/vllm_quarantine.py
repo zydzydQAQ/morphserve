@@ -13,6 +13,8 @@ import tempfile
 import time
 from typing import Any
 
+from ..kernels.cfg_prefix_attn import AttnKernelHooks, register_attn_kernel_hooks
+
 
 class FallbackNaiveCache:
     """Minimal pure-Python `NaiveCache` fallback when `vllm_omni` is absent."""
@@ -27,29 +29,120 @@ class FallbackNaiveCache:
     def merge(caches: Sequence[Any]) -> Any:
         return list(caches)
 
+    @classmethod
+    def from_object(cls, obj: Any) -> Any:
+        return obj
+
+
+@dataclass
+class FallbackNavitOutput:
+    """Pure-Python fallback for `vllm_omni`'s `BaseNavitOutputWithPast`."""
+
+    packed_query_sequence: Any
+    past_key_values: Any
+
+
+class FallbackSamplingParams:
+    """Pure-Python fallback for `OmniDiffusionSamplingParams`."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        for k, v in kwargs.items():
+            setattr(self, k, v)
+
 
 @dataclass(frozen=True)
 class BagelOmniTypes:
     naive_cache_cls: type
+    navit_output_cls: type
+    sampling_params_cls: type
+    attn_metadata_cls: type | None
     has_vllm_omni: bool
 
 
 _CACHED_TYPES: BagelOmniTypes | None = None
+_CFG_PROVIDERS_REGISTERED: bool = False
 _ORIG_MERGE: Callable[[Sequence[Any]], Any] | None = None
 
 
-def resolve_bagel_types() -> BagelOmniTypes:
+def resolve_bagel_types(*, fallback_only: bool = False) -> BagelOmniTypes:
     """Resolve `vllm_omni` BAGEL types once with clean offline fallback."""
     global _CACHED_TYPES
+    if fallback_only:
+        return BagelOmniTypes(
+            naive_cache_cls=FallbackNaiveCache,
+            navit_output_cls=FallbackNavitOutput,
+            sampling_params_cls=FallbackSamplingParams,
+            attn_metadata_cls=None,
+            has_vllm_omni=False,
+        )
     if _CACHED_TYPES is not None:
         return _CACHED_TYPES
-    try:
-        from vllm_omni.diffusion.models.bagel.bagel_transformer import NaiveCache  # type: ignore
 
-        _CACHED_TYPES = BagelOmniTypes(naive_cache_cls=NaiveCache, has_vllm_omni=True)
+    has_omni = False
+    try:
+        from vllm_omni.diffusion.models.bagel.bagel_transformer import (  # type: ignore
+            BaseNavitOutputWithPast,
+            NaiveCache,
+        )
+
+        naive_cls: type = NaiveCache
+        navit_cls: type = BaseNavitOutputWithPast
+        has_omni = True
     except ImportError:
-        _CACHED_TYPES = BagelOmniTypes(naive_cache_cls=FallbackNaiveCache, has_vllm_omni=False)
+        naive_cls = FallbackNaiveCache
+        navit_cls = FallbackNavitOutput
+
+    try:
+        from vllm_omni.inputs.data import OmniDiffusionSamplingParams  # type: ignore
+
+        sp_cls: type = OmniDiffusionSamplingParams
+    except ImportError:
+        sp_cls = FallbackSamplingParams
+
+    try:
+        from vllm_omni.diffusion.attention.backends.abstract import (  # type: ignore
+            AttentionMetadata as DiffusionAttentionMetadata,
+        )
+
+        attn_meta_cls: type | None = DiffusionAttentionMetadata
+    except ImportError:
+        attn_meta_cls = None
+
+    _CACHED_TYPES = BagelOmniTypes(
+        naive_cache_cls=naive_cls,
+        navit_output_cls=navit_cls,
+        sampling_params_cls=sp_cls,
+        attn_metadata_cls=attn_meta_cls,
+        has_vllm_omni=has_omni,
+    )
     return _CACHED_TYPES
+
+
+def register_cfg_attn_providers() -> AttnKernelHooks:
+    """Register `vllm_omni` FA2 provider and `AttentionMetadata` factory in `cfg_prefix_attn`."""
+    global _CFG_PROVIDERS_REGISTERED
+    types = resolve_bagel_types()
+    meta_cls = types.attn_metadata_cls
+    meta_factory = (lambda **kwargs: meta_cls(**kwargs)) if meta_cls is not None else None
+    fa2_mods = ("vllm_omni.diffusion.attention.backends.utils.fa", "flash_attn", "vllm.vllm_flash_attn")
+    register_attn_kernel_hooks(attn_meta_factory=meta_factory, fa2_module_names=fa2_mods)
+    _CFG_PROVIDERS_REGISTERED = True
+    return AttnKernelHooks(attn_meta_factory=meta_factory, fa2_module_names=fa2_mods)
+
+
+def ensure_cfg_attn_providers_registered() -> None:
+    if not _CFG_PROVIDERS_REGISTERED:
+        register_cfg_attn_providers()
+
+
+def make_navit_output(packed_query_sequence: Any, past_key_values: Any) -> Any:
+    cls = resolve_bagel_types().navit_output_cls
+    return cls(packed_query_sequence=packed_query_sequence, past_key_values=past_key_values)
+
+
+def make_sampling_params(**kwargs: Any) -> Any:
+    cls = resolve_bagel_types().sampling_params_cls
+    return cls(**kwargs)
 
 
 def install_naive_cache_merge_hook(
@@ -134,6 +227,7 @@ def load_bagel_pipeline(model_dir: Path, device_index: int = 0) -> Any:
             init_distributed_environment(
                 world_size=1, rank=0, distributed_init_method=f"file://{init_file.as_posix()}", local_rank=device_index
             )
+            current_omni_platform.set_device(device)
             pc = od_cfg.parallel_config
             initialize_model_parallel(
                 data_parallel_size=pc.data_parallel_size,
@@ -152,5 +246,7 @@ def load_bagel_pipeline(model_dir: Path, device_index: int = 0) -> Any:
     finally:
         init_file.unlink(missing_ok=True)
     patch_bagel_vit(pipe)
+    ensure_cfg_attn_providers_registered()
     pipe.eval()
+    pipe.device = device
     return pipe

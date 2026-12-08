@@ -264,6 +264,60 @@ class TriPoolVmm:
                 if rc != CF_OK and not unwinding:
                     check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
 
+    def run_in_transient_scope(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        clone_fn: Callable[[Any], Any] | None = None,
+        stream_ptr: int = 0,
+        **kwargs: Any,
+    ) -> Any:
+        """Execute `fn` in Arena-2 `MemPool`, then clone output into default PyTorch HBM BEFORE unmapping Arena 2."""
+        explicit_s = int(stream_ptr or 0)
+        eff_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
+        ctrl = self._allocator_ctrl
+        want_lift = bool(ctrl is not None and getattr(ctrl, "baseline_pt_fraction", None) is not None)
+        alloc_cm = ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift) if ctrl is not None else nullcontext()
+
+        with alloc_cm:
+            self.maybe_evict_watermark(sync=False, stream_ptr=eff_s)
+            pool = None
+            if self._pluggable is not None:
+                import torch
+
+                pool = torch.cuda.MemPool(self._pluggable.allocator())
+            self._lib.cf_vmm_scope_begin(self._handle)
+            with self._lock:
+                self._scope_depth += 1
+            unwinding = False
+            raw_out = None
+            try:
+                if pool is not None:
+                    import torch
+
+                    with torch.cuda.use_mem_pool(pool):
+                        raw_out = fn(*args, **kwargs)
+                    # Now outside `use_mem_pool`: default allocator is active while Arena-2 pages remain mapped!
+                    cloned = clone_fn(raw_out) if clone_fn is not None else raw_out
+                    if cloned is not raw_out:
+                        raw_out = None
+                        gc.collect()
+                    return cloned
+                raw_out = fn(*args, **kwargs)
+                return clone_fn(raw_out) if clone_fn is not None else raw_out
+            except BaseException:
+                unwinding = True
+                raise
+            finally:
+                raw_out = None
+                with self._lock:
+                    self._scope_depth = max(0, self._scope_depth - 1)
+                del pool
+                end_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
+                rc = int(self._lib.cf_vmm_scope_end(self._handle, ctypes.c_void_p(end_s)))
+                if rc != CF_OK and not unwinding:
+                    check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
+
     # --- Arena 1: KV sessions & regions ---
     def kv_session_create(self) -> int:
         return int(self._lib.cf_vmm_kv_session_create(self._handle))
@@ -758,7 +812,7 @@ class PeerTransport:
 
 
 class _AutoResidentLayerMap(dict):
-    """Layer tensor map that auto-swaps in Arena-1 regions on read if currently host-swapped."""
+    """Layer tensor map intercepting `NaiveCache` reads & writes with auto swap-in and Arena-1 VMM routing."""
 
     def __init__(self, owner: "VmmKvCache", kind: str, num_layers: int) -> None:
         super().__init__({l: None for l in range(num_layers)})
@@ -785,9 +839,53 @@ class _AutoResidentLayerMap(dict):
         self._prepare_read()
         return super().items()
 
+    def __setitem__(self, layer_idx: int, value: Any) -> None:
+        lidx = int(layer_idx)
+        stored = self._owner._store_layer_tensor(self._kind, lidx, value)
+        super().__setitem__(lidx, stored)
+
 
 class VmmKvCache:
     """Contiguous-VA KV cache backed directly by `TriPoolVmm` Arena-1 2 MiB pages with zero-copy views & host swap."""
+
+    _compat_subclasses: dict[type, type] = {}
+    _compat_base_cls: type | None = None
+
+    @classmethod
+    def create_compat(
+        cls,
+        base_cls: type,
+        num_layers: int,
+        vmm: TriPoolVmm | None = None,
+        *,
+        max_va_bytes_per_tensor: int = 32 * MIB,
+    ) -> "VmmKvCache":
+        """Create a `VmmKvCache` dynamically subclassing `base_cls` (e.g. `NaiveCache`) with zero `vllm_omni` imports."""
+        if base_cls is object or issubclass(cls, base_cls):
+            return cls(num_layers, vmm=vmm, max_va_bytes_per_tensor=max_va_bytes_per_tensor)
+        sub = cls._compat_subclasses.get(base_cls)
+        if sub is None:
+
+            class _CompatVmmKvCache(cls, base_cls):  # type: ignore[valid-type, misc]
+                _compat_base_cls = base_cls
+
+                def __init__(
+                    self,
+                    n_layers: int,
+                    vmm: TriPoolVmm | None = None,
+                    *,
+                    max_va_bytes_per_tensor: int = 32 * MIB,
+                ) -> None:
+                    cls.__init__(self, n_layers, vmm=vmm, max_va_bytes_per_tensor=max_va_bytes_per_tensor)
+
+                @staticmethod
+                def merge(caches: Sequence[Any]) -> Any:
+                    return base_cls.merge(caches)
+
+            _CompatVmmKvCache.__name__ = f"VmmKvCache_{base_cls.__name__}"
+            sub = _CompatVmmKvCache
+            cls._compat_subclasses[base_cls] = sub
+        return sub(num_layers, vmm=vmm, max_va_bytes_per_tensor=max_va_bytes_per_tensor)
 
     def __init__(
         self,
@@ -976,6 +1074,70 @@ class VmmKvCache:
         self._lengths[key] = seq_l
         self._row_bytes[key] = row_b
         self._dtypes[key] = dtype
+        self._trailing_shapes[key] = trailing
+        self._valid_bytes[key] = seq_l * row_b
+        return view
+
+    def _store_layer_tensor(self, kind: str, layer_idx: int, value: Any) -> Any:
+        """Route `cache.key_cache[l] = tensor` writes into `TriPoolVmm` Arena-1 VA pages (zero duplicate HBM)."""
+        key = (kind, layer_idx)
+        if value is None:
+            rid = self._regions.pop(key, None)
+            self._region_caps.pop(key, None)
+            self._mapped_bytes.pop(key, None)
+            self._capacity_views.pop(key, None)
+            self._lengths.pop(key, None)
+            self._row_bytes.pop(key, None)
+            self._dtypes.pop(key, None)
+            self._trailing_shapes.pop(key, None)
+            self._valid_bytes.pop(key, None)
+            if rid is not None and self.vmm is not None and not self.vmm._closed:
+                self.vmm.kv_regions_free_batch([rid])
+            return None
+
+        if not hasattr(value, "shape") or not hasattr(value, "numel"):
+            return value
+
+        seq_l = int(value.shape[0]) if len(value.shape) > 0 else 0
+        trailing = tuple(int(d) for d in value.shape[1:])
+        row_b = max(1, (int(value.numel()) // max(1, seq_l)) * int(value.element_size()))
+
+        if self.vmm is None:
+            self._lengths[key] = seq_l
+            self._row_bytes[key] = row_b
+            self._dtypes[key] = value.dtype
+            self._trailing_shapes[key] = trailing
+            self._valid_bytes[key] = seq_l * row_b
+            return value
+
+        self.ensure_resident()
+        rid = self._regions.get(key)
+        # Fast-path: if `value` is already a zero-copy prefix view into our own Arena-1 VA region, avoid copy.
+        if (
+            rid is not None
+            and not self.vmm.is_simulated
+            and hasattr(value, "data_ptr")
+            and int(value.data_ptr()) == self.vmm.kv_region_va(rid)
+            and seq_l * row_b <= self._mapped_bytes.get(key, 0)
+        ):
+            self._lengths[key] = seq_l
+            self._row_bytes[key] = row_b
+            self._dtypes[key] = value.dtype
+            self._trailing_shapes[key] = trailing
+            self._valid_bytes[key] = seq_l * row_b
+            return value
+
+        stream_ptr = 0 if self.vmm.is_simulated else _current_stream_ptr(self.vmm.device)
+        cv = self._ensure_capacity_view(kind, layer_idx, max(1, seq_l), row_b, trailing, value.dtype, stream_ptr)
+        if seq_l > 0:
+            src = value.detach().cpu() if self.vmm.is_simulated else value.detach()
+            cv[:seq_l].copy_(src)
+        view = cv[:seq_l]
+        if self.vmm.is_simulated and getattr(value, "is_cuda", False):
+            view = view.to(value.device)
+        self._lengths[key] = seq_l
+        self._row_bytes[key] = row_b
+        self._dtypes[key] = value.dtype
         self._trailing_shapes[key] = trailing
         self._valid_bytes[key] = seq_l * row_b
         return view
@@ -1249,6 +1411,8 @@ class ExpertPartitionSpec:
     plans: list[LayerPackPlan]
     layer_stride_bytes: int
     hook_modules: list[Any] = field(default_factory=list)
+    hook_layer_indices: list[int] = field(default_factory=list)
+    install_module_hooks: bool = True
 
     @property
     def num_layers(self) -> int:
@@ -1277,16 +1441,22 @@ class ExpertPager:
         self.total_mirror_bytes = spec.total_mirror_bytes
         self.vmm: TriPoolVmm | None = None
         self.mirror: NumaMirror | None = None
+        self._mirror_offset: int = 0
         self._owns_mirror = False
         self._lazy_pinned_no_mirror = False
         self.expert_id = -1
         self._pacer: H2dLock | None = None
+        self._wait_gate: Callable[[], bool] | None = None
         self._va_views: list[Any] = []
         self._hook_handles: list[Any] = []
         self._lock = threading.RLock()
         self._generation_active = False
         self._active_pacer_release_cb: Callable[[bool], None] | None = None
         self._active_pacer_thread: threading.Thread | None = None
+
+    def set_wait_gate(self, gate: Callable[[], bool] | None) -> None:
+        """Install optional predicate gating module pre-hooks (e.g. skip waiting during AR preemption yields)."""
+        self._wait_gate = gate
 
     def _flush_torch_cache(self) -> None:
         if self.vmm is not None and self.vmm._allocator_ctrl is not None:
@@ -1308,19 +1478,22 @@ class ExpertPager:
         populate_mirror: bool = False,
         initial_alpha: float = 1.0,
         pacer: H2dLock | None = None,
+        mirror_offset: int = 0,
     ) -> None:
-        """Bind expert layers into `TriPoolVmm` Arena 3, rebinding CUDA `param.data` onto Arena-3 VAs."""
+        """Bind expert layers into `TriPoolVmm` Arena 3, rebinding CUDA/CPU `param.data` onto Arena-3 VAs."""
         if pacer is not None:
             self._pacer = pacer
 
+        eff_off = max(0, int(mirror_offset))
         # Idempotent guard: never register duplicate expert_id or duplicate hooks.
         if self.expert_id >= 0:
             if mirror is not None and self.mirror is None:
                 mirror.pin_cuda(simulated=vmm.is_simulated)
                 if populate_mirror:
-                    self._populate_mirror_from_params(mirror, drop_gpu_weights=False)
-                vmm.expert_set_host_mirror(self.expert_id, mirror.ptr, mirror.nbytes)
+                    self._populate_mirror_from_params(mirror, populate=True, drop_gpu_weights=False, mirror_offset=eff_off)
+                vmm.expert_set_host_mirror(self.expert_id, mirror.ptr + eff_off, self.total_mirror_bytes)
                 self.mirror = mirror
+                self._mirror_offset = eff_off
                 self._owns_mirror = False
                 self._lazy_pinned_no_mirror = False
                 if not self._generation_active:
@@ -1328,6 +1501,7 @@ class ExpertPager:
             return
 
         self.vmm = vmm
+        self._mirror_offset = eff_off
         if mirror is not None:
             self.mirror = mirror
             self._owns_mirror = False
@@ -1339,20 +1513,21 @@ class ExpertPager:
 
         lazy_d2d = self.mirror is None and (not vmm.is_simulated) and self.num_layers > 0
         if self.mirror is not None:
-            # Populate mirror (leader) or drop original GPU parameter storage (leader + follower) BEFORE loading VMM.
+            # Populate mirror (leader) or drop original GPU/CPU parameter storage (leader + follower) BEFORE loading VMM.
             self._populate_mirror_from_params(
                 self.mirror,
                 populate=bool(populate_mirror),
                 drop_gpu_weights=(not vmm.is_simulated),
+                mirror_offset=eff_off,
             )
 
-        host_ptr = self.mirror.ptr if self.mirror is not None else 0
-        host_bytes = self.mirror.nbytes if self.mirror is not None else 0
+        host_ptr = (self.mirror.ptr + eff_off) if self.mirror is not None else 0
+        host_bytes = self.total_mirror_bytes if self.mirror is not None else 0
         self.expert_id = vmm.expert_register(self.spec.layer_strides_mib, host_ptr=host_ptr, host_bytes=host_bytes)
         self._va_views.clear()
 
         if lazy_d2d:
-            # Lazy 40 GB host-mirror fast path: migrate live CUDA weights D2D layer-by-layer into Arena-3 VAs.
+            # Lazy 40 GB host-mirror fast path: migrate live CUDA/CPU weights layer-by-layer into Arena-3 VAs.
             import torch
 
             for idx, plan in enumerate(self.spec.plans):
@@ -1363,11 +1538,14 @@ class ExpertPager:
                 commits: list[tuple[Any, Any]] = []
                 for ps in plan.params:
                     p = ps.param_ref
-                    if p is None or not hasattr(p, "data") or not getattr(p, "is_cuda", False):
+                    if p is None or not hasattr(p, "data"):
                         continue
                     dst_u8 = layer_u8[ps.offset : ps.offset + ps.nbytes]
                     if ps.nbytes > 0 and int(p.numel()) > 0:
-                        dst_u8.copy_(p.detach().contiguous().reshape(-1).view(torch.uint8))
+                        src_t = p.detach().contiguous()
+                        if src_t.device != dst_u8.device:
+                            src_t = src_t.to(dst_u8.device)
+                        dst_u8.copy_(src_t.reshape(-1).view(torch.uint8))
                     commits.append((p, dst_u8.view(p.dtype).view(ps.shape)))
                 for p, new_view in commits:
                     p.data = new_view
@@ -1386,14 +1564,15 @@ class ExpertPager:
                 if not vmm.is_simulated:
                     for ps in plan.params:
                         p = ps.param_ref
-                        if p is not None and hasattr(p, "data") and getattr(p, "is_cuda", False):
+                        if p is not None and hasattr(p, "data"):
                             p.data = layer_u8[ps.offset : ps.offset + ps.nbytes].view(p.dtype).view(ps.shape)
             init_n = max(0, min(self.num_layers, int(round(float(initial_alpha) * self.num_layers))))
             if init_n > 0:
                 vmm.expert_load_sync(self.expert_id, 0, init_n)
             self._lazy_pinned_no_mirror = False
 
-        self._install_pre_hooks()
+        if self.spec.install_module_hooks:
+            self._install_pre_hooks()
 
     def materialize_host_mirror_from_vmm(self) -> NumaMirror:
         """Materialize a host `NumaMirror` from resident Arena-3 VAs before evicting lazy-bound layers."""
@@ -1430,11 +1609,16 @@ class ExpertPager:
             raise
 
     def _populate_mirror_from_params(
-        self, mirror: NumaMirror, *, populate: bool = True, drop_gpu_weights: bool = False
+        self,
+        mirror: NumaMirror,
+        *,
+        populate: bool = True,
+        drop_gpu_weights: bool = False,
+        mirror_offset: int = 0,
     ) -> None:
         import torch
 
-        layer_off = 0
+        layer_off = max(0, int(mirror_offset))
         host_u8 = mirror.as_uint8_tensor() if populate else None
         dropped_any = False
         for plan, stride_b in zip(self.spec.plans, self.spec.layer_strides_bytes):
@@ -1447,7 +1631,7 @@ class ExpertPager:
                     host_u8[layer_off + ps.offset : layer_off + ps.offset + ps.nbytes].copy_(
                         p.detach().contiguous().cpu().view(torch.uint8).reshape(-1)
                     )
-                if drop_gpu_weights and getattr(p, "is_cuda", False):
+                if drop_gpu_weights:
                     p.data = torch.empty(0, dtype=p.dtype, device=p.device)
                     dropped_any = True
             layer_off += int(stride_b)
@@ -1459,9 +1643,10 @@ class ExpertPager:
     def _install_pre_hooks(self) -> None:
         if self._hook_handles:
             return
-        for idx, mod in enumerate(self.spec.hook_modules):
+        indices = self.spec.hook_layer_indices if len(self.spec.hook_layer_indices) == len(self.spec.hook_modules) else list(range(len(self.spec.hook_modules)))
+        for mod, lidx in zip(self.spec.hook_modules, indices):
             if hasattr(mod, "register_forward_pre_hook"):
-                h = mod.register_forward_pre_hook(lambda _m, _inp, li=idx: self.wait_layer(li))
+                h = mod.register_forward_pre_hook(lambda _m, _inp, li=int(lidx): self.wait_layer_if_needed(li))
                 self._hook_handles.append(h)
 
     def resident_alpha(self) -> float:
@@ -1473,6 +1658,22 @@ class ExpertPager:
         if self.vmm is None or self.expert_id < 0 or not self._generation_active:
             return
         self.vmm.expert_wait_layer(self.expert_id, layer_idx, stream_ptr=_current_stream_ptr(self.vmm.device))
+
+    def wait_layer_if_needed(self, layer_idx: int) -> None:
+        if self._wait_gate is not None and not self._wait_gate():
+            return
+        self.wait_layer(layer_idx)
+
+    def ensure_all_resident_sync(self) -> int:
+        """Synchronously load all missing layers into Arena 3; returns number of layers loaded."""
+        if self.vmm is None or self.expert_id < 0:
+            return 0
+        missing = [i for i in range(self.num_layers) if not self.vmm.expert_is_resident(self.expert_id, i)]
+        if not missing:
+            return 0
+        self._ensure_missing_headroom(missing[0])
+        self.vmm.expert_load_sync(self.expert_id, missing[0], self.num_layers)
+        return len(missing)
 
     def _ensure_missing_headroom(self, missing_start: int) -> None:
         if self.vmm is None or self.expert_id < 0 or missing_start >= self.num_layers:

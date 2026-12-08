@@ -213,17 +213,28 @@ def compute_bagel_quota_config(
     """Apply canonical BAGEL-7B-MoT 35 GiB constrained quota overrides (OSDI '27 §6.1)."""
     quota_mib = round(float(constrained_gib) * 1024.0, 2)
     is_single = cfg.num_gpus <= 1
-    fine_mib = 1920
-    super_mib = 12544
     reserve_mib = 1216 if is_single else 1408
+    if cfg.vmm.use_vmm:
+        fine_mib = 1920
+        super_mib = 12544
+        vmm = replace(
+            cfg.vmm,
+            super_pool_mib=super_mib,
+            fine_kv_pool_mib=fine_mib,
+            allow_overflow=False,
+            gpu_memory_quota_mib=quota_mib,
+        )
+    else:
+        fine_mib = 0
+        super_mib = 0
+        vmm = replace(
+            cfg.vmm,
+            super_pool_mib=0,
+            fine_kv_pool_mib=0,
+            allow_overflow=False,
+            gpu_memory_quota_mib=quota_mib,
+        )
     pt_cap_mib = round(quota_mib - (super_mib + fine_mib) - reserve_mib, 2)
-    vmm = replace(
-        cfg.vmm,
-        super_pool_mib=super_mib,
-        fine_kv_pool_mib=fine_mib,
-        allow_overflow=False,
-        gpu_memory_quota_mib=quota_mib,
-    )
     budget = {
         "quota_mib": quota_mib,
         "super_pool_mib": float(super_mib),
@@ -240,21 +251,32 @@ def compute_internvlu_quota_config(
 ) -> tuple[ClusterConfig, dict[str, float]]:
     """Apply canonical InternVL-U 12 GiB constrained co-paging quota overrides (OSDI '27 §6.5)."""
     quota_mib = round(float(constrained_gib) * 1024.0, 2)
-    super_mib = 6656  # 6.5 GiB
-    fine_mib = 32
-    vmm = replace(
-        cfg.vmm,
-        super_pool_mib=super_mib,
-        fine_kv_pool_mib=fine_mib,
-        super_handle_mib=16,
-        allow_overflow=False,
-        gpu_memory_quota_mib=quota_mib,
-    )
+    if cfg.vmm.use_vmm:
+        super_mib = 6656  # 6.5 GiB
+        fine_mib = 32
+        vmm = replace(
+            cfg.vmm,
+            super_pool_mib=super_mib,
+            fine_kv_pool_mib=fine_mib,
+            super_handle_mib=16,
+            allow_overflow=False,
+            gpu_memory_quota_mib=quota_mib,
+        )
+    else:
+        super_mib = 0
+        fine_mib = 0
+        vmm = replace(
+            cfg.vmm,
+            super_pool_mib=0,
+            fine_kv_pool_mib=0,
+            allow_overflow=False,
+            gpu_memory_quota_mib=quota_mib,
+        )
     budget = {
         "quota_mib": quota_mib,
         "super_pool_mib": float(super_mib),
         "fine_kv_pool_mib": float(fine_mib),
-        "super_handle_mib": 16.0,
+        "super_handle_mib": 16.0 if cfg.vmm.use_vmm else 0.0,
         "pt_cap_mib": round(quota_mib - super_mib - fine_mib - 512.0, 2),
     }
     return replace(cfg, vmm=vmm), budget

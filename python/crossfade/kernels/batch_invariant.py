@@ -55,7 +55,10 @@ if _HAS_TRITON:
             k_mask = (kt * BLOCK_K + offs_k) < K
             a = _TL.load(x_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
             b = _TL.load(w_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
-            acc = _TL.dot(a, b, acc, input_precision="ieee") if USE_IEEE_FP32 else _TL.dot(a, b, acc)
+            if USE_IEEE_FP32:
+                acc = _TL.dot(a, b, acc, input_precision="ieee")
+            else:
+                acc = _TL.dot(a, b, acc)
             x_ptrs += BLOCK_K * stride_xk
             w_ptrs += BLOCK_K * stride_wk
         if HAS_BIAS:
@@ -156,3 +159,129 @@ def batch_invariant_sdpa(q: Any, k: Any, v: Any, *, scale: float | None = None) 
         probs = _TORCH.softmax(scores, dim=-1)
         rows.append(_TORCH.matmul(probs, vf).to(q.dtype))
     return _TORCH.cat(rows, dim=0)
+
+
+def extract_linear_weight_bias(mod: Any) -> tuple[Any, Any | None] | None:
+    """Safely extract `(weight_2d, bias_1d_or_None)` from `nn.Linear` or unquantized vLLM linear wrappers."""
+    if mod is None:
+        return None
+    if getattr(mod, "quant_method", None) is not None:
+        if "unquantized" not in type(mod.quant_method).__name__.lower():
+            return None
+    cand = mod
+    for attr in ("und_proj", "linear"):
+        sub = getattr(cand, attr, None)
+        if sub is not None and hasattr(sub, "weight"):
+            cand = sub
+            break
+    w = getattr(cand, "weight", None)
+    if w is None:
+        return None
+    shape = getattr(w, "shape", None)
+    if shape is None or len(shape) != 2:
+        return None
+    if _TORCH is not None and _TORCH.is_tensor(w):
+        if w.dtype not in (_TORCH.bfloat16, _TORCH.float16, _TORCH.float32):
+            return None
+    b = getattr(cand, "bias", None)
+    if b is not None and getattr(b, "numel", lambda: 1)() == 0:
+        b = None
+    return w, b
+
+
+def extract_rmsnorm_weight_eps(mod: Any) -> tuple[Any, float] | None:
+    """Extract `(weight_1d, eps)` from RMSNorm modules (or MoT wrapper exposing `.und_norm`)."""
+    if mod is None:
+        return None
+    cand = getattr(mod, "und_norm", mod)
+    w = getattr(cand, "weight", None)
+    if w is None or getattr(w, "ndim", 0) != 1:
+        return None
+    eps = getattr(cand, "variance_epsilon", getattr(cand, "eps", 1e-6))
+    return w, float(eps)
+
+
+def _add_optional_bias(out: Any, bias: Any | None) -> Any:
+    if bias is None:
+        return out
+    if _TORCH is not None and _TORCH.is_tensor(out) and _TORCH.is_tensor(bias) and bias.dtype != out.dtype:
+        return out + bias.to(dtype=out.dtype)
+    return out + bias
+
+
+def apply_batch_invariant_linear(
+    mod: Any,
+    x: Any,
+    *,
+    return_tuple: bool = False,
+    max_batch_m: int = MAX_BATCH_INVARIANT_M,
+) -> Any:
+    """Run `mod(x)` through `batch_invariant_linear` when `mod` exposes a plain TP=1 2D weight matrix."""
+    if int(getattr(mod, "tp_size", 1) or 1) > 1:
+        return mod(x)
+    wb = extract_linear_weight_bias(mod)
+    if wb is None:
+        return mod(x)
+    w, b = wb
+    skip_bias = bool(getattr(mod, "skip_bias_add", False))
+    eff_bias = None if (skip_bias and return_tuple) else b
+    if _TORCH is not None and _TORCH.is_tensor(x) and _TORCH.is_tensor(w) and x.dtype != w.dtype:
+        x = x.to(w.dtype)
+    out = batch_invariant_linear(x, w, eff_bias, max_batch_m=max_batch_m)
+    if return_tuple:
+        return out, (b if skip_bias else None)
+    return out
+
+
+def apply_batch_invariant_rmsnorm(mod: Any, x: Any) -> Any:
+    """Run `mod(x)` through `batch_invariant_rmsnorm` when `mod` exposes a 1D weight + eps."""
+    we = extract_rmsnorm_weight_eps(mod)
+    if we is None:
+        return mod(x)
+    w, eps = we
+    if hasattr(x, "shape") and int(x.shape[-1]) != int(w.shape[0]):
+        return mod(x)
+    return batch_invariant_rmsnorm(x, w, eps=eps)
+
+
+def apply_batch_invariant_mlp(mlp_mod: Any, x: Any, *, max_batch_m: int = MAX_BATCH_INVARIANT_M) -> Any:
+    """Execute a Qwen2/BAGEL SwiGLU MLP using batch-invariant decode GEMMs for all projections."""
+    gate_up = getattr(mlp_mod, "gate_up_proj", None)
+    down = getattr(mlp_mod, "down_proj", None)
+    act_fn = getattr(mlp_mod, "act_fn", None)
+    if (
+        gate_up is not None
+        and down is not None
+        and callable(act_fn)
+        and int(getattr(gate_up, "tp_size", 1) or 1) == 1
+        and int(getattr(down, "tp_size", 1) or 1) == 1
+        and extract_linear_weight_bias(gate_up) is not None
+        and extract_linear_weight_bias(down) is not None
+    ):
+        gu_res = apply_batch_invariant_linear(gate_up, x, return_tuple=True, max_batch_m=max_batch_m)
+        gu_out = _add_optional_bias(gu_res[0], gu_res[1]) if isinstance(gu_res, tuple) else gu_res
+        down_res = apply_batch_invariant_linear(down, act_fn(gu_out), return_tuple=True, max_batch_m=max_batch_m)
+        return _add_optional_bias(down_res[0], down_res[1]) if isinstance(down_res, tuple) else down_res
+
+    gate = getattr(mlp_mod, "gate_proj", None)
+    up = getattr(mlp_mod, "up_proj", None)
+    if (
+        gate is not None
+        and up is not None
+        and down is not None
+        and callable(act_fn)
+        and int(getattr(gate, "tp_size", 1) or 1) == 1
+        and int(getattr(up, "tp_size", 1) or 1) == 1
+        and int(getattr(down, "tp_size", 1) or 1) == 1
+        and extract_linear_weight_bias(gate) is not None
+        and extract_linear_weight_bias(up) is not None
+        and extract_linear_weight_bias(down) is not None
+    ):
+        g_res = apply_batch_invariant_linear(gate, x, return_tuple=True, max_batch_m=max_batch_m)
+        g_out = _add_optional_bias(g_res[0], g_res[1]) if isinstance(g_res, tuple) else g_res
+        u_res = apply_batch_invariant_linear(up, x, return_tuple=True, max_batch_m=max_batch_m)
+        u_out = _add_optional_bias(u_res[0], u_res[1]) if isinstance(u_res, tuple) else u_res
+        d_res = apply_batch_invariant_linear(down, act_fn(g_out) * u_out, return_tuple=True, max_batch_m=max_batch_m)
+        return _add_optional_bias(d_res[0], d_res[1]) if isinstance(d_res, tuple) else d_res
+
+    return mlp_mod(x)

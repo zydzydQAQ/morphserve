@@ -9,7 +9,7 @@ import queue
 import threading
 import time
 import traceback
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 from morphserve.models import (
     CPTGModelAdapter,
@@ -17,7 +17,7 @@ from morphserve.models import (
     build_worker_adapter,
     resolve_use_unified_runtime,
 )
-from morphserve.router import ClusterTopologyProfile, HalfNodeH2DPacer, PcieHalfGroup, default_topology_for
+from morphserve.router import ClusterTopologyProfile, HalfNodeH2DPacer, PcieHalfGroup, resolve_runtime_topology
 from morphserve.runtime.peer_transport import InMemoryByteBus, NcclPeerAdapter, TcpPeerEndpoint
 from morphserve.telemetry import read_shmem_kib
 from morphserve.vmm import NumaMemfdMirror
@@ -150,10 +150,16 @@ def _build_worker_ready_payload(
     return payload
 
 
-def should_use_lazy_host_mirror(policy: EnginePolicyConfig) -> bool:
+def should_use_lazy_host_mirror(
+    policy: EnginePolicyConfig,
+    *,
+    lazy_host_mirror: bool | None = None,
+) -> bool:
     """Defer 24.6 GiB host memfd mirror on native 40 GB (`allow_vmm_overflow=True`, `initial_alpha=1.0`)."""
     if not bool(getattr(policy, "use_expert_pager", False)):
         return False
+    if lazy_host_mirror is not None:
+        return bool(lazy_host_mirror)
     raw_env = os.environ.get("MORPHSERVE_LAZY_HOST_MIRROR", "").strip().lower()
     if raw_env in ("0", "false", "no", "off"):
         return False
@@ -191,6 +197,8 @@ def run_worker_process(
     ack_q: Any,
     gpus_per_node: int | None = None,
     use_unified_runtime: bool | None = None,
+    topology_dict: Mapping[str, Any] | None = None,
+    lazy_host_mirror: bool | None = None,
 ) -> None:
     """Entry point for each persistent GPU worker process managed by `LocalNodeWorkerHost`."""
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -205,7 +213,11 @@ def run_worker_process(
     if has_cuda:
         torch.cuda.set_device(local_dev)
 
-    topo = default_topology_for(policy.num_gpus, gpus_per_node=eff_gpn)
+    topo = (
+        ClusterTopologyProfile.from_dict(topology_dict)
+        if topology_dict is not None
+        else resolve_runtime_topology(policy.num_gpus, gpus_per_node=eff_gpn)
+    )
     grp = topo.half_group_of(rank)
     numa_node = grp.numa_node
     pacer = HalfNodeH2DPacer(topo, max_concurrent_per_half=1) if policy.use_h2d_pacer else None
@@ -227,7 +239,7 @@ def run_worker_process(
             use_unified_runtime=use_unified_runtime,
         )
 
-        lazy_mirror = should_use_lazy_host_mirror(policy)
+        lazy_mirror = should_use_lazy_host_mirror(policy, lazy_host_mirror=lazy_host_mirror)
         if policy.use_expert_pager and not lazy_mirror:
             if policy.use_shared_numa_mirror and len(grp.gpu_ids) >= 2:
                 is_leader = rank == grp.gpu_ids[0]
@@ -340,7 +352,10 @@ def run_worker_process(
                 pass
         for obj in (mesh, adapter, shared_mirror, pacer):
             if obj is not None:
-                obj.close()
+                try:
+                    obj.close()
+                except Exception:
+                    pass
         gc.collect()
         try:
             import torch.distributed as dist
@@ -371,6 +386,7 @@ class LocalNodeWorkerHost:
         topology: ClusterTopologyProfile | None = None,
         adapter_factory: Callable[[int, EnginePolicyConfig], CPTGModelAdapter] | None = None,
         use_unified_runtime: bool | None = None,
+        lazy_host_mirror: bool | None = None,
     ) -> None:
         self.node_rank, self.gpus_per_node = int(node_rank), int(gpus_per_node)
         self.rank_offset = self.node_rank * self.gpus_per_node
@@ -380,9 +396,10 @@ class LocalNodeWorkerHost:
         if self.backend not in ("mp_gpu", "inproc_mem", "inproc_tcp"):
             raise ValueError(f"unsupported LocalNodeWorkerHost backend: {backend!r}")
         self.on_ack, self.on_worker_fault, self.advertise_host = on_ack, on_worker_fault, str(advertise_host)
-        self.topology = topology or default_topology_for(int(policy.num_gpus), gpus_per_node=self.gpus_per_node)
+        self.topology = topology or resolve_runtime_topology(int(policy.num_gpus), gpus_per_node=self.gpus_per_node)
         self.adapter_factory = adapter_factory
         self.use_unified_runtime = resolve_use_unified_runtime(use_unified_runtime)
+        self.lazy_host_mirror = lazy_host_mirror
 
         self._shmem_before_kib = 0
         self._mp_ctx: Any = None
@@ -436,20 +453,32 @@ class LocalNodeWorkerHost:
                 pass
         return 900.0
 
-    def _drain_local_mp_acks(self, expected_desc: str, timeout_s: float | None = None) -> dict[int, dict[str, Any]]:
-        collected: dict[int, dict[str, Any]] = {}
+    def _drain_local_mp_acks(
+        self,
+        expected_desc: str,
+        timeout_s: float | None = None,
+        *,
+        expected_ranks: Sequence[int] | None = None,
+        expected_ops: frozenset[str] | None = None,
+        stashed_msgs: dict[int, dict[str, Any]] | None = None,
+        pre_collected: Mapping[int, dict[str, Any]] | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        target_ranks = set(int(r) for r in (self.global_ranks if expected_ranks is None else expected_ranks))
+        collected: dict[int, dict[str, Any]] = {
+            int(r): msg for r, msg in (pre_collected or {}).items() if int(r) in target_ranks
+        }
         eff_timeout = self._default_init_timeout_s() if timeout_s is None else float(timeout_s)
         deadline = time.monotonic() + eff_timeout
-        while len(collected) < len(self.global_ranks):
+        while len(collected) < len(target_ranks):
             if time.monotonic() >= deadline:
                 raise TimeoutError(
-                    f"node {self.node_rank} timed out waiting for {expected_desc}; got {sorted(collected.keys())}"
+                    f"node {self.node_rank} timed out waiting for {expected_desc}; got {sorted(collected.keys())} of {sorted(target_ranks)}"
                 )
             try:
                 msg = self._ack_q.get(timeout=min(2.0, max(0.1, deadline - time.monotonic())))
             except queue.Empty:
                 for gr, proc in self._procs.items():
-                    if not proc.is_alive() and gr not in collected:
+                    if gr in target_ranks and (not proc.is_alive()) and gr not in collected:
                         raise RuntimeError(
                             f"node {self.node_rank} worker global_rank {gr} exited prematurely (exitcode={proc.exitcode})"
                         )
@@ -458,11 +487,18 @@ class LocalNodeWorkerHost:
                 raise RuntimeError(
                     f"node {self.node_rank} worker {msg.get('rank')} fatal: {msg.get('error')}\n{msg.get('traceback', '')}"
                 )
-            collected[int(msg["rank"])] = msg
+            rk = int(msg["rank"])
+            op = str(msg.get("op", ""))
+            if rk in target_ranks and (expected_ops is None or op in expected_ops):
+                collected[rk] = msg
+            elif stashed_msgs is not None:
+                stashed_msgs[rk] = msg
+            else:
+                collected[rk] = msg
         return collected
 
     def _setup_inproc_mirror(self, adapter: CPTGModelAdapter, grp: PcieHalfGroup) -> int | None:
-        if not self.policy.use_expert_pager or should_use_lazy_host_mirror(self.policy):
+        if not self.policy.use_expert_pager or should_use_lazy_host_mirror(self.policy, lazy_host_mirror=self.lazy_host_mirror):
             return None
         if self.policy.use_shared_numa_mirror and len(grp.gpu_ids) >= 2:
             shared_m = self._shared_mirrors.get(grp.group_id)
@@ -514,6 +550,7 @@ class LocalNodeWorkerHost:
                 "false",
                 "no",
             )
+            topo_dict = self.topology.to_dict()
             for gr in self.global_ranks:
                 q = self._mp_ctx.Queue()
                 self._cmd_qs[gr] = q
@@ -528,6 +565,8 @@ class LocalNodeWorkerHost:
                         self._ack_q,
                         self.gpus_per_node,
                         self.use_unified_runtime,
+                        topo_dict,
+                        self.lazy_host_mirror,
                     ),
                     daemon=False,
                 )
@@ -548,23 +587,7 @@ class LocalNodeWorkerHost:
                 self._procs[gr] = proc
 
             try:
-                sample_grp = self.topology.half_group_of(self.global_ranks[0])
-                if (
-                    (not should_use_lazy_host_mirror(self.policy))
-                    and self.policy.use_shared_numa_mirror
-                    and self.policy.use_expert_pager
-                    and len(sample_grp.gpu_ids) >= 2
-                ):
-                    leaders: dict[str, dict[str, Any]] = {}
-                    for m in self._drain_local_mp_acks("INIT_LEADER_MIRROR/FOLLOWER").values():
-                        if m.get("op") == "INIT_LEADER_MIRROR":
-                            info = {k: m[k] for k in ("pid", "fd", "nbytes", "inode")}
-                            if "group_id" in m:
-                                leaders[str(m["group_id"])] = info
-                            leaders[str(m["numa_node"])] = info
-                    for gr in self.global_ranks:
-                        self._cmd_qs[gr].put({"op": "ATTACH_SHARED_MIRROR", "leaders": leaders})
-                self._drain_local_mp_acks("READY_FOR_NCCL")
+                self._run_mp_shared_mirror_and_nccl_barrier()
             except BaseException:
                 self.shutdown()
                 raise
@@ -645,19 +668,67 @@ class LocalNodeWorkerHost:
             "workers": {str(r): self._ready_by_rank[r] for r in sorted(self._ready_by_rank)},
         }
 
+    def _shared_mirror_ranks(self) -> list[int]:
+        """Return the per-rank subset participating in shared NUMA mirror handshake (supports 5/7-GPU asymmetric groups)."""
+        use_shared_base = bool(
+            (not should_use_lazy_host_mirror(self.policy, lazy_host_mirror=self.lazy_host_mirror))
+            and self.policy.use_shared_numa_mirror
+            and self.policy.use_expert_pager
+        )
+        if not use_shared_base:
+            return []
+        return [
+            gr for gr in self.global_ranks
+            if len(self.topology.half_group_of(gr).gpu_ids) >= 2
+        ]
+
+    def _run_mp_shared_mirror_and_nccl_barrier(self) -> dict[int, dict[str, Any]]:
+        """Run per-rank shared-mirror handshake for multi-GPU half-groups, stashing early `READY_FOR_NCCL` from solo ranks."""
+        shared_ranks = self._shared_mirror_ranks()
+        stashed_ready: dict[int, dict[str, Any]] = {}
+        if shared_ranks:
+            leaders: dict[str, dict[str, Any]] = {}
+            mirror_msgs = self._drain_local_mp_acks(
+                "INIT_LEADER_MIRROR/FOLLOWER",
+                expected_ranks=shared_ranks,
+                expected_ops=frozenset({"INIT_LEADER_MIRROR", "INIT_FOLLOWER_READY"}),
+                stashed_msgs=stashed_ready,
+            )
+            for m in mirror_msgs.values():
+                if m.get("op") == "INIT_LEADER_MIRROR":
+                    info = {k: m[k] for k in ("pid", "fd", "nbytes", "inode")}
+                    if "group_id" in m:
+                        leaders[str(m["group_id"])] = info
+                    leaders[str(m["numa_node"])] = info
+            for gr in shared_ranks:
+                self._cmd_qs[gr].put({"op": "ATTACH_SHARED_MIRROR", "leaders": leaders})
+        return self._drain_local_mp_acks(
+            "READY_FOR_NCCL",
+            expected_ops=frozenset({"READY_FOR_NCCL"}),
+            pre_collected={r: m for r, m in stashed_ready.items() if m.get("op") == "READY_FOR_NCCL"},
+        )
+
     def _mp_ack_pump(self) -> None:
+        last_liveness_s = time.monotonic()
+        liveness_interval_s = 0.10
         while not self._stop_ack.is_set():
             try:
                 msg = self._ack_q.get(timeout=0.05)
             except queue.Empty:
-                self.check_worker_liveness()
+                now = time.monotonic()
+                if (now - last_liveness_s) >= liveness_interval_s:
+                    self.check_worker_liveness()
+                    last_liveness_s = now
                 continue
             if msg.get("op") == "WORKER_FATAL":
                 rk = int(msg.get("rank", -1))
                 self._emit_fault([rk], f"worker rank {rk} fatal: {msg.get('error', 'unknown')}")
             else:
                 self.on_ack(msg)
-            self.check_worker_liveness()
+            now = time.monotonic()
+            if (now - last_liveness_s) >= liveness_interval_s:
+                self.check_worker_liveness()
+                last_liveness_s = now
 
     def send(self, global_rank: int, payload: dict[str, Any]) -> None:
         r = int(global_rank)
@@ -686,8 +757,10 @@ class LocalNodeWorkerHost:
             term_deadline = time.monotonic() + 5.0
             for proc in alive:
                 proc.join(timeout=max(0.05, term_deadline - time.monotonic()))
+            killed_any = False
             for proc in alive:
                 if proc.is_alive():
+                    killed_any = True
                     try:
                         proc.kill()
                     except Exception:
@@ -699,18 +772,30 @@ class LocalNodeWorkerHost:
                 self._ack_thread = None
             for q in (*self._cmd_qs.values(), self._ack_q):
                 if q is not None:
+                    if killed_any and hasattr(q, "cancel_join_thread"):
+                        try:
+                            q.cancel_join_thread()
+                        except Exception:
+                            pass
                     try:
                         q.close()
                     except Exception:
                         pass
+            self._ack_q = None
             self._procs.clear()
             self._cmd_qs.clear()
             return
 
         for gr, rt in self._runtimes.items():
-            rt.enqueue_command({"op": "SHUTDOWN", "cmd_id": f"shut_{gr}"})
+            try:
+                rt.enqueue_command({"op": "SHUTDOWN", "cmd_id": f"shut_{gr}"})
+            except Exception:
+                pass
         for th in self._threads:
-            th.join(timeout=5.0)
+            try:
+                th.join(timeout=5.0)
+            except Exception:
+                pass
         for obj in (
             *self._tcp_endpoints.values(),
             *self._adapters,
@@ -719,7 +804,10 @@ class LocalNodeWorkerHost:
             self._pacer,
         ):
             if obj is not None:
-                obj.close()
+                try:
+                    obj.close()
+                except Exception:
+                    pass
         self._mem_bus = self._pacer = None
         for c in (
             self._tcp_endpoints,
@@ -745,17 +833,19 @@ class _SingleNodeHostFleet(WorkerFleet):
         topology: ClusterTopologyProfile | None = None,
         adapter_factory: Callable[[int, Any], CPTGModelAdapter] | None = None,
         use_unified_runtime: bool | None = None,
+        lazy_host_mirror: bool | None = None,
     ) -> None:
         self.policy = policy
         self.backend = str(backend)
         self.model_dir = Path(model_dir)
         self.bench_root = Path(bench_root)
-        self.topology = topology or default_topology_for(
+        self.topology = topology or resolve_runtime_topology(
             int(policy.num_gpus),
             gpus_per_node=min(8, max(1, int(policy.num_gpus))),
         )
         self.adapter_factory = adapter_factory
         self.use_unified_runtime = resolve_use_unified_runtime(use_unified_runtime)
+        self.lazy_host_mirror = lazy_host_mirror
         self._host: LocalNodeWorkerHost | None = None
 
     def start(
@@ -776,6 +866,7 @@ class _SingleNodeHostFleet(WorkerFleet):
             topology=self.topology,
             adapter_factory=self.adapter_factory,
             use_unified_runtime=self.use_unified_runtime,
+            lazy_host_mirror=self.lazy_host_mirror,
         )
         self._host.prepare_until_mesh()
         uid_bytes = NcclPeerAdapter.generate_unique_id_bytes() if (self.backend == "mp_gpu" and n >= 2) else None
@@ -815,6 +906,7 @@ class InProcessWorkerFleet(_SingleNodeHostFleet):
         topology: ClusterTopologyProfile | None = None,
         *,
         use_unified_runtime: bool | None = None,
+        lazy_host_mirror: bool | None = None,
     ) -> None:
         super().__init__(
             policy,
@@ -824,6 +916,7 @@ class InProcessWorkerFleet(_SingleNodeHostFleet):
             topology=topology,
             adapter_factory=adapter_factory,
             use_unified_runtime=use_unified_runtime,
+            lazy_host_mirror=lazy_host_mirror,
         )
 
 
@@ -838,6 +931,7 @@ class MpSpawnGpuWorkerFleet(_SingleNodeHostFleet):
         *,
         topology: ClusterTopologyProfile | None = None,
         use_unified_runtime: bool | None = None,
+        lazy_host_mirror: bool | None = None,
     ) -> None:
         super().__init__(
             policy,
@@ -846,6 +940,7 @@ class MpSpawnGpuWorkerFleet(_SingleNodeHostFleet):
             bench_root=bench_root,
             topology=topology,
             use_unified_runtime=use_unified_runtime,
+            lazy_host_mirror=lazy_host_mirror,
         )
 
 

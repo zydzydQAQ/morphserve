@@ -7,9 +7,11 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 import ctypes
 from dataclasses import asdict, dataclass, field, fields
+import hashlib
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import threading
 import time
@@ -26,9 +28,10 @@ from morphserve.router import (
     default_topology_for,
     resolve_runtime_topology,
 )
+from morphserve.telemetry import percentile as _percentile
 
 from .config import EnginePolicyConfig, RunWindowOptions
-from .gpu_scheduler import ClusterWorkStealPool, MemorySlackGpuLock, _select_waiter_python_fallback
+from .gpu_scheduler import ClusterWorkStealPool, MemorySlackGpuLock
 from .state_transfer import ClusterStateShipper
 from .worker_proc import MpSpawnGpuWorkerFleet
 from .worker_runtime import WorkerFleet
@@ -37,14 +40,61 @@ from .workload import InterleavedSession, InterleavedTurn, WorkloadSuite, assign
 MIB = 1024**2
 GIB = 1024**3
 
+_SAFE_FILENAME_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RESERVED_WORKER_CMD_KEYS = frozenset({
+    "op",
+    "cmd_id",
+    "ctx_id",
+    "new_ctx_id",
+    "prompt",
+    "image_paths",
+    "use_prev_image",
+    "prev_image_path",
+    "max_ar_tokens",
+    "prepare_for_dit",
+    "vlm_history",
+    "tpot_slo_ms",
+    "_slo_intact",
+    "_slo_budget_ms",
+    "height",
+    "width",
+    "dit_steps",
+    "seed",
+    "save_tmp_image_path",
+    "save_image_path",
+    "release_after_dit",
+    "vae_batch_size",
+    "est_dit_ms",
+    "live_dit_slack_ms",
+    "dit_slo_intact",
+    "dit_slo_slack_ms",
+    "multi_modal_data",
+})
 
-def _percentile(vals: list[float], p: float) -> float:
-    if not vals:
-        return 0.0
-    s = sorted(float(v) for v in vals)
-    idx = float(len(s) - 1) * (float(p) / 100.0)
-    lo, hi = int(math.floor(idx)), min(len(s) - 1, int(math.ceil(idx)))
-    return s[lo] if lo == hi else (s[lo] * (1.0 - (idx - lo)) + s[hi] * (idx - lo))
+
+def sanitize_filename_token(raw: str, *, max_len: int = 128) -> str:
+    """Return a safe single-segment filename token preserving clean IDs and slugifying unsafe inputs."""
+    text = str(raw or "")
+    if _SAFE_FILENAME_TOKEN_RE.match(text) and ".." not in text and len(text) <= max_len:
+        return text
+    digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:12]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", text)
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip("._-")
+    prefix_cap = max(1, int(max_len) - len(digest) - 1)
+    prefix = cleaned[:prefix_cap] if cleaned else "id"
+    return f"{prefix}_{digest}"
+
+
+def _merge_safe_extra_args(cmd: dict[str, Any], extra_args: Mapping[str, Any] | None) -> dict[str, Any]:
+    if not extra_args:
+        return cmd
+    for k, v in extra_args.items():
+        ks = str(k)
+        if ks not in _RESERVED_WORKER_CMD_KEYS and ks not in cmd:
+            cmd[ks] = v
+    return cmd
 
 
 def _env_bool_override(*env_names: str) -> bool | None:
@@ -485,6 +535,7 @@ class MorphServeClusterEngine:
         vae_batch_size: int | None = None,
     ) -> None:
         self.policy, self.model_dir, self.bench_root, self.tmp_root = policy, Path(model_dir), Path(bench_root), Path(tmp_root)
+        self._active_policy: EnginePolicyConfig = policy
         raw_vae_bs = vae_batch_size if vae_batch_size is not None else os.environ.get("MORPHSERVE_VAE_BATCH_SIZE", "1")
         try:
             self.vae_batch_size = max(1, int(raw_vae_bs or 1))
@@ -492,10 +543,16 @@ class MorphServeClusterEngine:
             self.vae_batch_size = 1
         self.topo = topology or resolve_runtime_topology(int(policy.num_gpus), gpus_per_node=min(8, max(1, int(policy.num_gpus))))
         self.pacer = HalfNodeH2DPacer(self.topo, max_concurrent_per_half=1) if policy.use_h2d_pacer else None
-        self.router = DualPathMorphRouter(self.topo, pacer=self.pacer, cost_model_mode=self.policy.cost_model_mode)
+        self.router = DualPathMorphRouter(
+            self.topo,
+            pacer=self.pacer,
+            cost_model_mode=self.policy.cost_model_mode,
+            use_pacer=bool(policy.use_h2d_pacer),
+        )
         self.fleet: WorkerFleet = fleet or MpSpawnGpuWorkerFleet(policy, self.model_dir, self.bench_root, topology=self.topo)
         self._lib = get_core_lib()
         self._ctrl_handle = self._create_ctrl_handle(self.policy)
+        self._benchmark_driver: Any = None
 
         self._pending_futures: dict[str, tuple[int, asyncio.AbstractEventLoop, asyncio.Future]] = {}
         self._faulted_ranks: dict[int, str] = {}
@@ -586,6 +643,238 @@ class MorphServeClusterEngine:
     def worker_states(self) -> dict[int, WorkerState]:
         return self.router.worker_states_snapshot()
 
+    @property
+    def started(self) -> bool:
+        return bool(self._started)
+
+    @property
+    def active_policy(self) -> EnginePolicyConfig:
+        return getattr(self, "_active_policy", self.policy)
+
+    def mean_resident_alpha(self) -> float:
+        return self._mean_resident_alpha()
+
+    def _router_worker_states(self) -> Mapping[int, WorkerState] | None:
+        fn = getattr(self.router, "worker_states_snapshot", None)
+        if callable(fn):
+            try:
+                return fn()
+            except Exception:
+                return None
+        return None
+
+    def _worker_state_from_snap(self, snap: Mapping[int, WorkerState] | None, gpu: int) -> WorkerState | None:
+        g = int(gpu)
+        if snap is not None:
+            ws = snap.get(g)
+            if ws is not None:
+                return ws
+        try:
+            return self.router.get_worker_state(g)
+        except Exception:
+            return None
+
+    def _aggregate_gpu_lock_stats(self) -> dict[str, int]:
+        reorders = bypasses = promotions = sticky = 0
+        for lk in self._gpu_locks:
+            st = lk.stats()
+            reorders += int(st.get("reorders_total", 0))
+            bypasses += int(st.get("memory_bypasses_total", 0))
+            promotions += int(st.get("starvation_promotions_total", 0))
+            sticky += int(st.get("modality_sticky_boosts_total", 0))
+        return {
+            "queue_reorders_total": reorders,
+            "queue_memory_bypasses_total": bypasses,
+            "queue_starvation_promotions_total": promotions,
+            "modality_sticky_boosts_total": sticky,
+        }
+
+    async def drain_bg_releases(self) -> None:
+        await self._drain_bg_releases()
+
+    async def drain_bg_releases_for_ctxs(self, ctx_ids: set[str]) -> None:
+        await self._drain_bg_releases_for_ctxs(ctx_ids)
+
+    async def execute_turn(
+        self,
+        state: _SessionExecState,
+        turn: InterleavedTurn,
+        *,
+        eff_policy: EnginePolicyConfig | None = None,
+        ctrl_handle: int | None = None,
+        epoch_t0: float,
+        save_image_path: Path | None = None,
+        return_pil: bool = False,
+        seed: int | None = None,
+        extra_args: Mapping[str, Any] | None = None,
+        on_turn_complete: Callable[[], Any] | None = None,
+    ) -> _TurnExecOutcome:
+        return await self._execute_single_turn(
+            state,
+            turn,
+            eff_policy=eff_policy if eff_policy is not None else self.active_policy,
+            ctrl_handle=self._ctrl_handle if ctrl_handle is None else ctrl_handle,
+            epoch_t0=epoch_t0,
+            save_image_path=save_image_path,
+            return_pil=return_pil,
+            seed=seed,
+            extra_args=extra_args,
+            on_turn_complete=on_turn_complete,
+        )
+
+    async def release_session(
+        self,
+        state: _SessionExecState,
+        *,
+        ctrl_handle: int | None = None,
+        drain_ctxs: bool = True,
+    ) -> None:
+        await self._release_session_resources(
+            state,
+            self._ctrl_handle if ctrl_handle is None else ctrl_handle,
+        )
+        if drain_ctxs:
+            await self._drain_bg_releases_for_ctxs(state.known_ctx_ids)
+
+    async def health_snapshot_parts(self, *, include_workers: bool = False) -> dict[str, Any]:
+        eff_pol = self.active_policy
+        n_gpus = int(eff_pol.num_gpus)
+        with self._fut_lock:
+            faulted = dict(self._faulted_ranks)
+        ws = self.router.worker_states_snapshot()
+        worker_alphas = {int(g): float(w.expert_alpha) for g, w in ws.items()}
+        worker_kv_free = {int(g): int(w.kv_free_bytes) for g, w in ws.items()}
+        mean_alpha = (
+            round(sum(worker_alphas.values()) / float(len(worker_alphas)), 4)
+            if worker_alphas
+            else 1.0
+        )
+        worker_stats_list: list[dict[str, Any]] = []
+        if include_workers and self._started:
+            raw_stats = await asyncio.gather(
+                *(self._rpc(g, {"op": "GET_STATS"}) for g in range(n_gpus)),
+                return_exceptions=True,
+            )
+            for g_idx, item in enumerate(raw_stats):
+                if isinstance(item, Mapping):
+                    worker_stats_list.append(dict(item))
+                else:
+                    worker_stats_list.append({"rank": g_idx, "status": "error", "error": str(item)})
+        lock_stats = self._aggregate_gpu_lock_stats()
+        return {
+            "num_gpus": n_gpus,
+            "faulted_ranks": faulted,
+            "worker_alphas": worker_alphas,
+            "worker_kv_free_bytes": worker_kv_free,
+            "mean_expert_alpha": float(mean_alpha),
+            "host_shmem_delta_gib": float(self.host_shmem_delta_gib),
+            **lock_stats,
+            "work_steals_total": (
+                int(self._work_steal_pool.work_steals_total)
+                if self._work_steal_pool is not None
+                else 0
+            ),
+            "worker_stats": worker_stats_list,
+        }
+
+    async def reset_epoch_state(
+        self,
+        target_policy: EnginePolicyConfig,
+        *,
+        reset_alpha: bool = True,
+    ) -> None:
+        """Reset cluster locks, router transient state/cost model, C++ controller handle, and workers for a fresh epoch."""
+        n_gpus = int(target_policy.num_gpus)
+        await self._drain_bg_releases()
+        self._active_policy = target_policy
+
+        prev_ws = self._router_worker_states() or {}
+        if str(target_policy.cost_model_mode) != str(getattr(self.router, "cost_model_mode", "calibrated")):
+            old_router = self.router
+            new_pacer = (
+                self.pacer
+                if (bool(target_policy.use_h2d_pacer) and self.pacer is not None)
+                else (HalfNodeH2DPacer(self.topo, max_concurrent_per_half=1) if target_policy.use_h2d_pacer else None)
+            )
+            self.router = DualPathMorphRouter(
+                self.topo,
+                pacer=new_pacer,
+                cost_model_mode=target_policy.cost_model_mode,
+                use_pacer=bool(target_policy.use_h2d_pacer),
+            )
+            if prev_ws:
+                self.router.init_workers(
+                    num_gpus=n_gpus,
+                    role_of=target_policy.role_of,
+                    initial_alphas={g: float(prev_ws[g].expert_alpha) for g in range(n_gpus) if g in prev_ws},
+                    kv_free_bytes={g: int(prev_ws[g].kv_free_bytes) for g in range(n_gpus) if g in prev_ws},
+                )
+            if hasattr(old_router, "close"):
+                try:
+                    old_router.close()
+                except Exception:
+                    pass
+
+        self._reset_rank_runtime_state(n_gpus, rebuild_locks_policy=target_policy)
+        self.router.pacer.reset_analytical_slots()
+        if self.pacer is not None and self.pacer is not self.router.pacer:
+            self.pacer.reset_analytical_slots()
+        self._replace_ctrl_handle(target_policy)
+
+        reset_acks = await asyncio.gather(
+            *(self._rpc(g, {"op": "RESET_SUITE", "reset_alpha": bool(reset_alpha)}) for g in range(n_gpus))
+        )
+        acks_by_gpu = {g: reset_acks[g] for g in range(n_gpus)}
+        if reset_alpha:
+            self._init_router_workers_from_acks(acks_by_gpu, eff_policy=target_policy)
+        else:
+            # Preserve resident alphas while clearing transient router queue/reservation/active-DiT state.
+            cur_ws = self._router_worker_states() or prev_ws
+            free_est = 22 * GIB if target_policy.use_tripool_vmm else 10 * GIB
+            preserved_alphas: dict[int, float] = {}
+            kv_frees: dict[int, int] = {}
+            for g in range(n_gpus):
+                w = cur_ws.get(g)
+                ack = acks_by_gpu.get(g) or {}
+                if w is not None:
+                    preserved_alphas[g] = float(w.expert_alpha)
+                    kv_frees[g] = int(ack.get("kv_free_bytes", w.kv_free_bytes))
+                else:
+                    preserved_alphas[g] = float(ack.get("resident_alpha", target_policy.initial_alphas.get(g, 1.0)))
+                    kv_frees[g] = int(ack.get("kv_free_bytes", free_est))
+                if ack.get("pt_free_bytes") is not None:
+                    if not hasattr(self, "_worker_pt_free_bytes"):
+                        self._worker_pt_free_bytes = {}
+                    self._worker_pt_free_bytes[g] = max(0, int(ack["pt_free_bytes"]))
+            self.router.init_workers(
+                num_gpus=n_gpus,
+                role_of=target_policy.role_of,
+                initial_alphas=preserved_alphas,
+                kv_free_bytes=kv_frees,
+            )
+        if self._soft_role_ctrl is not None:
+            self.router.set_soft_roles(self._soft_role_ctrl.current_roles)
+        shipper = getattr(self, "_state_shipper", None)
+        if shipper is not None:
+            shipper.cptg_architecture = str(target_policy.cptg_architecture)
+            shipper.routing_mode = str(target_policy.routing_mode)
+
+    def evaluate_session_slos(self, eff_policy: EnginePolicyConfig, **kwargs: Any) -> dict[str, Any]:
+        return self._evaluate_session_slos(eff_policy, **kwargs)
+
+    async def collect_and_aggregate_report(
+        self,
+        eff_policy: EnginePolicyConfig,
+        suite_name: str,
+        eff_qps: float,
+        wall_s: float,
+        outcomes: list[SessionOutcome],
+        alpha_timeline: list[dict[str, float]],
+    ) -> ClusterRunReport:
+        return await self._collect_and_aggregate_report(
+            eff_policy, suite_name, eff_qps, wall_s, outcomes, alpha_timeline
+        )
+
     def _next_cmd_id(self) -> str:
         self._cmd_seq += 1
         return f"cmd_{self._cmd_seq}"
@@ -633,8 +922,10 @@ class MorphServeClusterEngine:
         workers_info: Mapping[Any, Mapping[str, Any]],
         *,
         reset_capabilities: bool = False,
+        eff_policy: EnginePolicyConfig | None = None,
     ) -> None:
-        n, free_est = int(self.policy.num_gpus), 22 * GIB if self.policy.use_tripool_vmm else 10 * GIB
+        pol = eff_policy if eff_policy is not None else self.policy
+        n, free_est = int(pol.num_gpus), 22 * GIB if pol.use_tripool_vmm else 10 * GIB
         alphas, kv_frees = {}, {}
         if reset_capabilities:
             self._rank_supports_stream_transfer = {}
@@ -643,7 +934,7 @@ class MorphServeClusterEngine:
             self._worker_pt_free_bytes = {}
         for rank in range(n):
             info = workers_info.get(rank) or workers_info.get(str(rank)) or {}
-            alphas[rank] = float(info.get("resident_alpha", self.policy.initial_alphas.get(rank, 1.0)))
+            alphas[rank] = float(info.get("resident_alpha", pol.initial_alphas.get(rank, 1.0)))
             kv_frees[rank] = int(info.get("kv_free_bytes", free_est))
             if info.get("pt_free_bytes") is not None:
                 self._worker_pt_free_bytes[rank] = max(0, int(info["pt_free_bytes"]))
@@ -651,7 +942,7 @@ class MorphServeClusterEngine:
                 self._rank_supports_stream_transfer[rank] = bool(info["supports_stream_transfer"])
             elif reset_capabilities:
                 self._rank_supports_stream_transfer[rank] = False
-        self.router.init_workers(num_gpus=n, role_of=self.policy.role_of, initial_alphas=alphas, kv_free_bytes=kv_frees)
+        self.router.init_workers(num_gpus=n, role_of=pol.role_of, initial_alphas=alphas, kv_free_bytes=kv_frees)
 
     def _supports_stream_transfer(self, src_gpu: int, dst_gpu: int) -> bool:
         if bool(getattr(self, "_force_chunked_stream_for_test", False)):
@@ -680,6 +971,7 @@ class MorphServeClusterEngine:
             routing_mode=str(self.policy.routing_mode),
             stream_threshold_bytes=int(getattr(self, "_nccl_stream_threshold_bytes", 64 * MIB)),
             stream_chunk_bytes=int(getattr(self, "_nccl_stream_chunk_bytes", 64 * MIB)),
+            on_rank_fault=self._handle_worker_fault,
         )
 
     def _get_state_shipper(self) -> ClusterStateShipper:
@@ -687,8 +979,9 @@ class MorphServeClusterEngine:
         if shipper is None:
             shipper = self._build_state_shipper()
             self._state_shipper = shipper
-        shipper.cptg_architecture = str(self.policy.cptg_architecture)
-        shipper.routing_mode = str(self.policy.routing_mode)
+        eff_pol = self.active_policy
+        shipper.cptg_architecture = str(eff_pol.cptg_architecture)
+        shipper.routing_mode = str(eff_pol.routing_mode)
         shipper.stream_threshold_bytes = int(getattr(self, "_nccl_stream_threshold_bytes", 64 * MIB))
         shipper.stream_chunk_bytes = int(getattr(self, "_nccl_stream_chunk_bytes", 64 * MIB))
         return shipper
@@ -785,8 +1078,11 @@ class MorphServeClusterEngine:
         est_pt_b: int | None = None,
     ) -> tuple[bool, int, int]:
         """Check if `gpu` (or an eligible peer when `can_reroute`) has safe VMM KV AND PyTorch cap headroom."""
+        ws_snap = self._router_worker_states()
+
         def _fits(g: int) -> tuple[bool, int]:
-            kv_avail = self._free_mem_bytes_for_gpu(g)
+            ws = self._worker_state_from_snap(ws_snap, g)
+            kv_avail = max(0, int(ws.kv_free_bytes)) if ws is not None else 0
             pt_avail = self._pt_free_mem_bytes_for_gpu(g)
             if est_pt_b is not None and pt_avail is not None:
                 ok = (kv_avail >= est_peak_b) and (pt_avail >= est_pt_b)
@@ -883,10 +1179,15 @@ class MorphServeClusterEngine:
         """Causal morph cost estimate on `idle_gpu` for a stolen DiT/PREP waiter."""
         if str(spec.get("op_kind", "dit")) != "dit":
             return 0.0
-        try:
-            alpha = max(0.0, min(1.0, float(self.router.get_worker_state(idle_gpu).expert_alpha)))
-        except Exception:
-            alpha = 1.0
+        pool = getattr(self, "_work_steal_pool", None)
+        ws = pool.current_worker_state(idle_gpu) if pool is not None else None
+        if ws is not None:
+            alpha = max(0.0, min(1.0, float(ws.expert_alpha)))
+        else:
+            try:
+                alpha = max(0.0, min(1.0, float(self.router.get_worker_state(idle_gpu).expert_alpha)))
+            except Exception:
+                alpha = 1.0
         if alpha >= 0.99:
             return 0.0
         expert_b = float(default_operator_profile().expert_bytes(eff_policy.model_family))
@@ -919,18 +1220,25 @@ class MorphServeClusterEngine:
             if self._inflight_ar_on_gpu.get(idle_gpu, 0) > 0:
                 return False
             if is_copaged_bridge and str(spec.get("op_kind", "dit")) == "dit":
-                try:
-                    if float(self.router.get_worker_state(idle_gpu).expert_alpha) <= 0.01:
+                ws = pool.current_worker_state(idle_gpu)
+                if ws is not None:
+                    if float(ws.expert_alpha) <= 0.01:
                         return False
-                except Exception:
-                    return False
+                else:
+                    try:
+                        if float(self.router.get_worker_state(idle_gpu).expert_alpha) <= 0.01:
+                            return False
+                    except Exception:
+                        return False
             return True
 
         steal_enabled = self._work_stealing_enabled(eff_policy)
         pool = ClusterWorkStealPool(
             locks, self.topo, free_mem_provider=self._free_mem_bytes_for_gpu,
             morph_cost_provider=lambda g, s: self._estimate_steal_morph_ms(eff_policy, g, s),
-            can_steal_to_gpu=_can_steal_to, enabled=steal_enabled,
+            can_steal_to_gpu=_can_steal_to,
+            worker_states_provider=self._router_worker_states,
+            enabled=steal_enabled,
         )
         self._work_steal_pool = pool
         if steal_enabled:
@@ -1040,15 +1348,19 @@ class MorphServeClusterEngine:
             self._faulted_ranks.clear()
         # For multi-GPU `vae_batch_size >= 2` with Arena-3 expert paging, prefer shared NUMA host mirrors
         # (2 x 12.25 GiB across 8 GPUs instead of 8 x 12.25 GiB per-rank lazy mirrors) unless overridden.
-        prev_lazy_env = os.environ.get("MORPHSERVE_LAZY_HOST_MIRROR")
-        override_lazy_env = bool(
+        override_lazy_mirror = bool(
             int(getattr(self, "vae_batch_size", 1) or 1) >= 2
             and bool(getattr(self.policy, "use_expert_pager", False))
             and int(self.policy.num_gpus) >= 2
-            and prev_lazy_env is None
+            and os.environ.get("MORPHSERVE_LAZY_HOST_MIRROR") is None
+            and getattr(self.policy, "lazy_host_mirror", None) is None
         )
-        if override_lazy_env:
-            os.environ["MORPHSERVE_LAZY_HOST_MIRROR"] = "0"
+        if (
+            override_lazy_mirror
+            and hasattr(self.fleet, "lazy_host_mirror")
+            and getattr(self.fleet, "lazy_host_mirror", None) is None
+        ):
+            self.fleet.lazy_host_mirror = False
         try:
             init_summary = self.fleet.start(on_ack=self._handle_worker_ack, on_worker_fault=self._handle_worker_fault)
         except BaseException:
@@ -1057,9 +1369,7 @@ class MorphServeClusterEngine:
             except Exception:
                 pass
             raise
-        finally:
-            if override_lazy_env:
-                os.environ.pop("MORPHSERVE_LAZY_HOST_MIRROR", None)
+        self._active_policy = self.policy
         self.host_shmem_delta_gib = float(init_summary.get("host_shmem_delta_gib", 0.0))
         self._init_router_workers_from_acks(init_summary.get("workers") or {}, reset_capabilities=True)
         self._reset_rank_runtime_state(self.policy.num_gpus)
@@ -1077,10 +1387,10 @@ class MorphServeClusterEngine:
             if fault is not None:
                 raise RuntimeError(f"worker rank {r} faulted prior to {payload.get('op')}: {fault}")
             self._pending_futures[cid] = (r, loop, fut)
-        self.fleet.send(r, payload)
         try:
+            self.fleet.send(r, payload)
             res = await asyncio.wait_for(fut, timeout=timeout_s)
-        except Exception:
+        except BaseException:
             with self._fut_lock:
                 self._pending_futures.pop(cid, None)
             raise
@@ -1103,11 +1413,18 @@ class MorphServeClusterEngine:
         if eff_policy.gpu_queue_mode == "fcfs" or (not session_slo_intact) or len(self._gpu_locks) != eff_policy.num_gpus:
             return {}
         now_ms, out = time.perf_counter() * 1000.0, {}
+        ws_snap: Mapping[int, WorkerState] | None = None
+        snap_fetched = False
         for g in range(eff_policy.num_gpus):
             wait_ms = self._gpu_locks[g].feasible_wait_ms(now_ms)
             inflight_ar = self._inflight_ar_on_gpu.get(g, 0)
             if inflight_ar > 0 and not self._gpu_locks[g].locked():
-                wait_ms += max(250.0, min(max(0.0, float(self.router.get_worker_state(g).queue_wait_ms)), float(inflight_ar) * 1800.0))
+                if not snap_fetched:
+                    ws_snap = self._router_worker_states()
+                    snap_fetched = True
+                ws_g = self._worker_state_from_snap(ws_snap, g)
+                q_wait = float(ws_g.queue_wait_ms) if ws_g is not None else 0.0
+                wait_ms += max(250.0, min(max(0.0, q_wait), float(inflight_ar) * 1800.0))
             out[g] = wait_ms
         return out
 
@@ -1208,6 +1525,7 @@ class MorphServeClusterEngine:
         session_slo_intact: bool = True,
         completed_turns: int = 0,
         sunk_compute_ms: float = 0.0,
+        extra_args: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         op_prof = default_operator_profile()
         if eff_policy.model_family == "internvl_u":
@@ -1233,6 +1551,7 @@ class MorphServeClusterEngine:
             "max_ar_tokens": turn.max_ar_tokens, "prepare_for_dit": prepare_for_dit,
             **({"vlm_history": vlm_history} if vlm_history else {}),
         }
+        _merge_safe_extra_args(base_cmd, extra_args)
 
         dit_slo_guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
         active_dit_slack = self._active_dit_slack_budget_ms.get(resident_gpu) if dit_slo_guard_on else None
@@ -1253,11 +1572,7 @@ class MorphServeClusterEngine:
             elif eff_policy.cptg_architecture == "tight_mot":
                 dit_slack_ok = active_dit_slack >= (est_ar_ms + 1500.0 + active_pre * 1200.0)
             if not dit_slack_ok:
-                self._active_dit_slo_critical[resident_gpu] = (
-                    2
-                    if dit_slo_guard_on
-                    else _dit_sponge_crit_tier(float(active_dit_slack), vmm_handoff_ms=vmm_handoff_ms)
-                )
+                self._active_dit_slo_critical[resident_gpu] = 2
                 est_end_map = getattr(self, "_active_dit_est_end_ms", None)
                 est_end = est_end_map.get(resident_gpu) if est_end_map is not None else None
                 ar_budget_ms = max(0.0, _ar_budget_ms())
@@ -1385,6 +1700,9 @@ class MorphServeClusterEngine:
                 self._inflight_ar_on_gpu[resident_gpu] = rem
                 if rem == 0:
                     self._ar_drained_events[resident_gpu].set()
+                    pool = getattr(self, "_work_steal_pool", None)
+                    if pool is not None:
+                        pool.on_gpu_idle(resident_gpu)
             if ar_res.get("status") == "ok":
                 ar_res = dict(ar_res, ttft_ms=round(float(ar_res.get("ttft_ms", 0.0)) + coord_q_ms, 2), queue_ms=round(coord_q_ms + float(ar_res.get("queue_ms", 0.0)), 2))
             return ar_res, False
@@ -1551,6 +1869,7 @@ class MorphServeClusterEngine:
         allow_light_non_idle = active_pre_src >= 4
         best_dst: int | None = None
         best_ship_ms = float("inf")
+        ws_snap = self._router_worker_states()
 
         for dst in self.topo.peer_candidates(src, prefer_same_half=True):
             if int(dst) >= int(eff_policy.num_gpus):
@@ -1564,9 +1883,8 @@ class MorphServeClusterEngine:
             dst_inflight_ar = int(self._inflight_ar_on_gpu.get(dst, 0))
             if dst_inflight_ar > (1 if allow_light_non_idle else 0):
                 continue
-            try:
-                w_dst = self.router.get_worker_state(dst)
-            except Exception:
+            w_dst = self._worker_state_from_snap(ws_snap, dst)
+            if w_dst is None:
                 continue
             if float(w_dst.queue_wait_ms) > (300.0 if allow_light_non_idle else 1.0):
                 continue
@@ -1687,6 +2005,7 @@ class MorphServeClusterEngine:
         guard_enabled: bool | None = None,
         live_dit_slack_ms: float | None = None,
         seed: int | None = None,
+        extra_args: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         eff_guard = bool(getattr(self.policy, "enable_dit_slo_preempt_guard", False)) if guard_enabled is None else bool(guard_enabled)
         if not eff_guard:
@@ -1732,6 +2051,7 @@ class MorphServeClusterEngine:
                 "dit_steps": turn.dit_steps, "seed": (int(seed) if seed is not None else (52 + turn_idx)), "save_tmp_image_path": save_tmp,
                 "release_after_dit": ephemeral_gen_ctx and (not needs_return_ship),
             }
+            _merge_safe_extra_args(dit_cmd, extra_args)
             eff_vae_bs = max(1, int(getattr(self, "vae_batch_size", 1) or 1))
             if eff_vae_bs > 1:
                 dit_cmd["vae_batch_size"] = eff_vae_bs
@@ -1853,10 +2173,12 @@ class MorphServeClusterEngine:
         save_image_path: Path | None = None,
         return_pil: bool = False,
         seed: int | None = None,
+        extra_args: Mapping[str, Any] | None = None,
         on_turn_complete: Callable[[], Any] | None = None,
     ) -> _TurnExecOutcome:
         """Execute one CPTG turn against `state`, updating persistent residency in place."""
         self._ensure_async_primitives(eff_policy)
+        safe_extra = dict(extra_args) if extra_args else None
         ti = int(state.turn_idx)
         plan = str(turn.modality_plan)
         is_tight_mot = eff_policy.cptg_architecture == "tight_mot"
@@ -2022,6 +2344,7 @@ class MorphServeClusterEngine:
                         session_slo_intact=session_slo_intact,
                         completed_turns=ti,
                         sunk_compute_ms=sess_sunk_compute_ms,
+                        extra_args=safe_extra,
                     )
                     if ar_res["status"] == "rejected":
                         rec = _build_turn_record(
@@ -2144,6 +2467,7 @@ class MorphServeClusterEngine:
                         session_slo_intact=session_slo_intact,
                         completed_turns=ti,
                         sunk_compute_ms=sess_sunk_compute_ms,
+                        extra_args=safe_extra,
                     )
                     if cot_res["status"] == "rejected":
                         rec = _build_turn_record(
@@ -2232,6 +2556,7 @@ class MorphServeClusterEngine:
                                 "image_paths": eff_prep_img_paths, "use_prev_image": turn_use_prev_image, "prev_image_path": eff_prev_img,
                                 "prepare_for_dit": True, **({"vlm_history": eff_vlm_hist} if eff_vlm_hist else {}),
                             }
+                            _merge_safe_extra_args(prep_cmd, safe_extra)
                             prep_res = await self._rpc(resident_gpu, prep_cmd)
                         except BaseException:
                             holding_src_lock = False
@@ -2331,7 +2656,7 @@ class MorphServeClusterEngine:
                     is_caller_saved = True
                 elif return_pil or ((not is_tight_mot) and eff_policy.routing_mode in ("twostage_shm", "static_nccl_fission", "dual_path")):
                     self.tmp_root.mkdir(parents=True, exist_ok=True)
-                    save_tmp = str(self.tmp_root / f"{state.session_id}_t{ti}.png")
+                    save_tmp = str(self.tmp_root / f"{sanitize_filename_token(state.session_id)}_t{ti}.png")
                     owned_tmp_imgs.append(save_tmp)
 
                 dit_res: dict[str, Any] = {"status": "error", "error": "not_run"}
@@ -2342,6 +2667,7 @@ class MorphServeClusterEngine:
                         if pass_src_lock:
                             holding_src_lock = False
                         pre_held_dst_lock = False
+                        pre_held_dst_gpu = dst_gpu
                         if (
                             ship_mode == "nccl_dual"
                             and (not is_tight_mot)
@@ -2358,21 +2684,27 @@ class MorphServeClusterEngine:
                                 completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
                                 state_bytes=kv_bytes, src_gpu=resident_gpu, stealable=True, op_kind="dit",
                             )
-                            turn_q_ms += max(0.0, (time.perf_counter() - t_lb0) * 1000.0)
                             pre_held_dst_lock = True
-                            if granted_gpu != dst_gpu:
-                                move_kv = reserved_kv_b if (not kv_res_released and reserved_kv_b > 0) else 0
-                                release_kv_on_new = bool(move_kv > 0 and granted_gpu == resident_gpu)
-                                self.router.reassign_dit_reservation(
-                                    reserved_dit_gpu,
-                                    granted_gpu,
-                                    est_dit_ms,
-                                    kv_bytes_to_move=move_kv,
-                                    release_kv_on_new=release_kv_on_new,
-                                )
-                                if release_kv_on_new:
-                                    kv_res_released = True
-                                dst_gpu = reserved_dit_gpu = granted_gpu
+                            pre_held_dst_gpu = granted_gpu
+                            try:
+                                turn_q_ms += max(0.0, (time.perf_counter() - t_lb0) * 1000.0)
+                                if granted_gpu != dst_gpu:
+                                    move_kv = reserved_kv_b if (not kv_res_released and reserved_kv_b > 0) else 0
+                                    release_kv_on_new = bool(move_kv > 0 and granted_gpu == resident_gpu)
+                                    self.router.reassign_dit_reservation(
+                                        reserved_dit_gpu,
+                                        granted_gpu,
+                                        est_dit_ms,
+                                        kv_bytes_to_move=move_kv,
+                                        release_kv_on_new=release_kv_on_new,
+                                    )
+                                    if release_kv_on_new:
+                                        kv_res_released = True
+                                    dst_gpu = reserved_dit_gpu = granted_gpu
+                            except BaseException:
+                                pre_held_dst_lock = False
+                                self._gpu_locks[pre_held_dst_gpu].release()
+                                raise
                         if pre_held_dst_lock and dst_gpu == resident_gpu:
                             turn_is_dual_local = True
                             try:
@@ -2386,10 +2718,11 @@ class MorphServeClusterEngine:
                                     dst_gpu, ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                     needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
                                     dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                    live_dit_slack_ms=raw_live_sl, seed=seed,
+                                    live_dit_slack_ms=raw_live_sl, seed=seed, extra_args=safe_extra,
                                 )
                             finally:
-                                self._gpu_locks[dst_gpu].release()
+                                pre_held_dst_lock = False
+                                self._gpu_locks[pre_held_dst_gpu].release()
                         else:
                             async with self._nccl_transfer_guard(
                                 resident_gpu, dst_gpu, ctx_id, dit_ctx_id, include_cfg_dup=include_cfg_dup,
@@ -2433,7 +2766,7 @@ class MorphServeClusterEngine:
                                         dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
                                         needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
                                         dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                        live_dit_slack_ms=raw_live_sl, seed=seed,
+                                        live_dit_slack_ms=raw_live_sl, seed=seed, extra_args=safe_extra,
                                     )
                         if fallback_in_place:
                             self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
@@ -2444,8 +2777,8 @@ class MorphServeClusterEngine:
                                 dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms, slo_deadline_ms=dit_dl_ms,
                                 op_priority=1, session_slo_intact=session_slo_intact, completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
                             )
-                            turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                             try:
+                                turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                 guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
                                 raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
                                 sl, in_now, crit = _compute_dit_slo_flags(
@@ -2456,7 +2789,7 @@ class MorphServeClusterEngine:
                                     dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                     needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
                                     dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                    live_dit_slack_ms=raw_live_sl, seed=seed,
+                                    live_dit_slack_ms=raw_live_sl, seed=seed, extra_args=safe_extra,
                                 )
                             finally:
                                 self._gpu_locks[dst_gpu].release()
@@ -2522,17 +2855,21 @@ class MorphServeClusterEngine:
                                 )
                                 turn_q_ms += max(0.0, (time.perf_counter() - t_dq_dit) * 1000.0)
                             if granted_dit_gpu != dst_gpu:
-                                self.router.reassign_dit_reservation(reserved_dit_gpu, granted_dit_gpu, est_dit_ms)
-                                if kv_bytes > 0:
-                                    self.router.reserve_kv_bytes(granted_dit_gpu, kv_bytes)
-                                    reserved_kv_b = int(kv_bytes)
-                                    kv_res_released = False
-                                dst_gpu = reserved_dit_gpu = granted_dit_gpu
-                                turn_is_dual_local = False
-                                stolen_ctx_id = f"{ctx_id}_stl_t{ti}_a{attempt}_g{granted_dit_gpu}"
-                                state.known_ctx_ids.add(stolen_ctx_id)
-                                dit_ctx_id = stolen_ctx_id
-                                steal_fallback_in_place = False
+                                try:
+                                    self.router.reassign_dit_reservation(reserved_dit_gpu, granted_dit_gpu, est_dit_ms)
+                                    if kv_bytes > 0:
+                                        self.router.reserve_kv_bytes(granted_dit_gpu, kv_bytes)
+                                        reserved_kv_b = int(kv_bytes)
+                                        kv_res_released = False
+                                    dst_gpu = reserved_dit_gpu = granted_dit_gpu
+                                    turn_is_dual_local = False
+                                    stolen_ctx_id = f"{ctx_id}_stl_t{ti}_a{attempt}_g{granted_dit_gpu}"
+                                    state.known_ctx_ids.add(stolen_ctx_id)
+                                    dit_ctx_id = stolen_ctx_id
+                                    steal_fallback_in_place = False
+                                except BaseException:
+                                    self._gpu_locks[granted_dit_gpu].release()
+                                    raise
                                 async with self._nccl_transfer_guard(
                                     resident_gpu, granted_dit_gpu, ctx_id, stolen_ctx_id, include_cfg_dup=False,
                                     release_src_ctx=True, defer_src_release=True, src_lock_held=False, dst_lock_held=True,
@@ -2584,7 +2921,7 @@ class MorphServeClusterEngine:
                                             ephemeral_gen_ctx=(not is_tight_mot), needs_return_ship=False,
                                             slo_critical=crit, dit_slo_intact=in_now, dit_slo_slack_ms=sl,
                                             est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                            live_dit_slack_ms=raw_live_sl, seed=seed,
+                                            live_dit_slack_ms=raw_live_sl, seed=seed, extra_args=safe_extra,
                                         )
                                 if steal_fallback_in_place:
                                     self.router.reassign_dit_reservation(reserved_dit_gpu, resident_gpu, est_dit_ms)
@@ -2595,8 +2932,8 @@ class MorphServeClusterEngine:
                                         dst_gpu, est_mem_bytes=est_dit_mem_b, est_exec_ms=est_dit_ms, slo_deadline_ms=dit_dl_ms,
                                         op_priority=1, session_slo_intact=session_slo_intact, completed_turns=ti, sunk_compute_ms=sess_sunk_compute_ms,
                                     )
-                                    turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                     try:
+                                        turn_q_ms += max(0.0, (time.perf_counter() - t_dq_fb) * 1000.0)
                                         guard_on = bool(getattr(eff_policy, "enable_dit_slo_preempt_guard", False))
                                         raw_live_sl = dit_dl_ms - (time.perf_counter() * 1000.0) - est_dit_ms
                                         sl, in_now, crit = _compute_dit_slo_flags(
@@ -2607,7 +2944,7 @@ class MorphServeClusterEngine:
                                             dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=False,
                                             needs_return_ship=False, slo_critical=crit, dit_slo_intact=in_now,
                                             dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                            live_dit_slack_ms=raw_live_sl, seed=seed,
+                                            live_dit_slack_ms=raw_live_sl, seed=seed, extra_args=safe_extra,
                                         )
                                     finally:
                                         self._gpu_locks[dst_gpu].release()
@@ -2623,7 +2960,7 @@ class MorphServeClusterEngine:
                                         dst_gpu, dit_ctx_id, turn, ti, save_tmp=save_tmp, ephemeral_gen_ctx=ephemeral_gen_ctx,
                                         needs_return_ship=needs_return_ship, slo_critical=crit, dit_slo_intact=in_now,
                                         dit_slo_slack_ms=sl, est_dit_ms=est_dit_ms, guard_enabled=guard_on,
-                                        live_dit_slack_ms=raw_live_sl, seed=seed,
+                                        live_dit_slack_ms=raw_live_sl, seed=seed, extra_args=safe_extra,
                                     )
                                 finally:
                                     self._gpu_locks[dst_gpu].release()
@@ -2718,7 +3055,6 @@ class MorphServeClusterEngine:
 
                 if cot_text_pending is not None and not is_tight_mot:
                     bridge_history.append([str(turn.prompt), cot_text_pending])
-                self._sync_worker_telemetry(dst_gpu, dit_res)
                 turn_yield_count += int(dit_res.get("yield_count", 0))
                 if not needs_return_ship:
                     kv_bytes = int(dit_res.get("kv_bytes", kv_bytes))
@@ -2811,6 +3147,16 @@ class MorphServeClusterEngine:
         finally:
             _sync_state()
 
+    def _get_benchmark_driver(self) -> Any:
+        drv = getattr(self, "_benchmark_driver", None)
+        if drv is None:
+            from .benchmark_driver import BenchmarkSuiteDriver
+            from .serving_engine import CrossfadeServingEngine
+
+            drv = BenchmarkSuiteDriver(CrossfadeServingEngine.from_cluster(self))
+            self._benchmark_driver = drv
+        return drv
+
     async def _run_session_coro(
         self,
         sess: InterleavedSession,
@@ -2820,136 +3166,23 @@ class MorphServeClusterEngine:
         save_outputs_dir: Path | None = None,
         on_turn_complete: Callable[[], float] | None = None,
     ) -> SessionOutcome:
-        delay = (suite_t0 + sess.arrival_offset_s) - time.perf_counter()
-        if delay > 0.0:
-            await asyncio.sleep(delay)
+        """Backwards-compatible session runner delegating directly to `BenchmarkSuiteDriver._run_session`."""
+        from .benchmark_driver import BenchmarkSuiteDriver
+        from .serving_engine import CrossfadeServingEngine
 
-        t_sess0 = time.perf_counter()
-        state = _SessionExecState(session_id=sess.session_id, created_s=t_sess0)
-
-        ar_ttfts: list[float] = []
-        ar_tpots: list[float] = []
-        ar_turn_tpots: list[list[float]] = []
-        ar_turn_has_image: list[bool] = []
-        ar_turn_num_images: list[int] = []
-        ar_turn_image_res: list[int] = []
-        dit_turns: list[float] = []
-        dit_heights: list[int] = []
-        dit_steps_list: list[int] = []
-        ar_texts: list[str] = []
-        ar_batch_widths: list[int] = []
-        image_paths_out: list[str] = []
-        turn_records: list[dict[str, Any]] = []
-        cross_node_ship_bytes_list: list[int] = []
-        ship_bytes_list: list[int] = []
-        ship_ms_list: list[float] = []
-        path_a_ships = path_b_morphs = path_b_weight_morphs = path_b_local_hot = transient_expert_reloads = cross_node_ships = preempted_ar_turns = total_yields = oom_retries = 0
-        think_time_ms = sess_queue_ms = sess_h2d_weight_ms = sess_kv_transfer_ms = sess_vae_ms = sess_preempt_yield_ms = 0.0
-        planned_turns = len(sess.turns)
-        planned_ar_turns = sum(1 for t in sess.turns if t.modality_plan in ("ar_only", "cot_then_dit"))
-        planned_dit_turns = sum(1 for t in sess.turns if t.modality_plan != "ar_only")
-
-        def _make_outcome(status: str, *, slo: Mapping[str, Any] | None = None, error: str = "") -> SessionOutcome:
-            now_pc = time.perf_counter()
-            e2e_ms = round((now_pc - t_sess0) * 1000.0, 2)
-            s = slo or {}
-            return SessionOutcome(
-                session_id=sess.session_id, quadrant=sess.quadrant, status=status, e2e_ms=e2e_ms,
-                ar_ttfts_ms=ar_ttfts, ar_tpots_ms=ar_tpots, dit_turns_ms=[round(x, 2) for x in dit_turns],
-                dit_turn_heights=dit_heights, dit_turn_steps=dit_steps_list,
-                ar_slo_met=bool(s.get("ar_slo_met", False)), dit_slo_met=bool(s.get("dit_slo_met", False)),
-                joint_slo_met=(bool(s.get("joint_slo_met", False)) if status == "ok" else False),
-                path_a_ships=path_a_ships, path_b_morphs=path_b_morphs, path_b_weight_morphs=path_b_weight_morphs, path_b_local_hot=path_b_local_hot,
-                transient_expert_reloads=transient_expert_reloads,
-                cross_node_ships=cross_node_ships, cross_node_ship_bytes_list=cross_node_ship_bytes_list,
-                ship_bytes_list=ship_bytes_list, ship_ms_list=[round(x, 3) for x in ship_ms_list],
-                preempted_ar_turns=preempted_ar_turns, total_yields=total_yields, oom_retries=oom_retries,
-                ar_texts=ar_texts, ar_batch_widths=ar_batch_widths, image_paths_out=image_paths_out, error=error,
-                arrival_offset_s=float(sess.arrival_offset_s), phase_label=str(sess.phase_label),
-                think_time_ms=round(think_time_ms, 2), active_jct_ms=round(max(0.0, e2e_ms - think_time_ms), 2),
-                ar_turn_tpots_ms=ar_turn_tpots, ar_slo_p95_tpot_met=bool(s.get("ar_slo_p95_tpot_met", False)),
-                ar_slo_mean_tpot_met=bool(s.get("ar_slo_mean_tpot_met", False)), ar_slo_strict_max_tpot_met=bool(s.get("ar_slo_strict_max_tpot_met", False)),
-                turn_records=turn_records, planned_turns=planned_turns, planned_ar_turns=planned_ar_turns, planned_dit_turns=planned_dit_turns,
-                completed_offset_s=round(max(0.0, now_pc - suite_t0), 3), resident_alpha_sample=self._mean_resident_alpha(),
-                ar_turn_has_image=ar_turn_has_image, ar_turn_num_images=ar_turn_num_images, ar_turn_image_res=ar_turn_image_res,
-                queue_ms=round(sess_queue_ms, 2), h2d_weight_ms=round(sess_h2d_weight_ms, 2),
-                kv_transfer_ms=round(sess_kv_transfer_ms, 2), vae_ms=round(sess_vae_ms, 2), preempt_yield_ms=round(sess_preempt_yield_ms, 2),
-            )
-
-        try:
-            for ti, turn in enumerate(sess.turns):
-                if ti > 0:
-                    think_s = _deterministic_think_s(sess.session_id, ti, eff_policy)
-                    if think_s > 0.0:
-                        t_th0 = time.perf_counter()
-                        await asyncio.sleep(think_s)
-                        think_time_ms += (time.perf_counter() - t_th0) * 1000.0
-
-                save_img_path = (save_outputs_dir / f"{sess.session_id}_t{ti}.png") if (save_outputs_dir is not None and str(turn.modality_plan) != "ar_only") else None
-                res = await self._execute_single_turn(
-                    state,
-                    turn,
-                    eff_policy=eff_policy,
-                    ctrl_handle=ctrl_handle,
-                    epoch_t0=suite_t0,
-                    save_image_path=save_img_path,
-                    return_pil=False,
-                    on_turn_complete=on_turn_complete,
-                )
-                for obs in res.ar_observations:
-                    ar_ttfts.append(float(obs["ttft_ms"]))
-                    tp_list = list(obs["tpots_ms"])
-                    ar_tpots.extend(tp_list)
-                    ar_turn_tpots.append(tp_list)
-                    ar_turn_has_image.append(bool(obs["has_image"]))
-                    ar_turn_num_images.append(int(obs["num_images"]))
-                    ar_turn_image_res.append(int(obs["image_res"]))
-                    ar_batch_widths.append(int(obs["batch_width"]))
-                path_a_ships += res.path_a_ships
-                path_b_morphs += res.path_b_morphs
-                path_b_weight_morphs += res.path_b_weight_morphs
-                path_b_local_hot += res.path_b_local_hot
-                transient_expert_reloads += res.transient_expert_reloads
-                cross_node_ships += res.cross_node_ships
-                cross_node_ship_bytes_list.extend(res.cross_node_ship_bytes_list)
-                ship_bytes_list.extend(res.ship_bytes_list)
-                ship_ms_list.extend(res.ship_ms_list)
-                preempted_ar_turns += res.preempted_ar_count
-                total_yields += res.yield_count
-                oom_retries += res.oom_retries
-                if res.turn_record:
-                    turn_records.append(res.turn_record)
-                if res.status != "ok":
-                    return _make_outcome(res.status, error=res.error)
-                if res.committed_ar_text is not None:
-                    ar_texts.append(res.committed_ar_text)
-                if res.image_path is not None and save_outputs_dir is not None:
-                    image_paths_out.append(res.image_path)
-                if res.dit_ms is not None:
-                    dit_turns.append(res.dit_ms)
-                    dit_heights.append(res.height)
-                    dit_steps_list.append(res.dit_steps)
-                if res.add_to_session_breakdown:
-                    sess_queue_ms += res.queue_ms
-                    sess_h2d_weight_ms += res.h2d_weight_ms
-                    sess_kv_transfer_ms += res.kv_transfer_ms
-                    sess_vae_ms += res.vae_ms
-                    sess_preempt_yield_ms += res.preempt_yield_ms
-
-            slo_eval = self._evaluate_session_slos(
-                eff_policy, ar_ttfts_ms=ar_ttfts, ar_tpots_ms=ar_tpots, ar_turn_tpots_ms=ar_turn_tpots,
-                dit_turns_ms=dit_turns, dit_turn_heights=dit_heights, dit_turn_steps=dit_steps_list,
-                ar_turn_has_image=ar_turn_has_image, ar_turn_num_images=ar_turn_num_images, ar_turn_image_res=ar_turn_image_res, turn_records=turn_records,
-            )
-            return _make_outcome("ok", slo=slo_eval)
-        except Exception as exc:
-            turn_records.append(_build_turn_record(
-                turn_idx=state.turn_idx, modality_plan="", status="error", height=0, dit_steps=None,
-                kv_bytes=state.kv_bytes, has_image=False, num_images=0, image_res=0,
-            ))
-            return _make_outcome("error", error=f"{type(exc).__name__}: {exc}")
-        finally:
-            await self._release_session_resources(state, ctrl_handle)
+        serving = CrossfadeServingEngine.from_cluster(
+            self,
+            active_policy=eff_policy,
+            epoch_t0=suite_t0,
+            ctrl_handle_override=ctrl_handle,
+        )
+        return await BenchmarkSuiteDriver(serving)._run_session(
+            sess,
+            suite_t0,
+            eff_policy,
+            save_outputs_dir=save_outputs_dir,
+            on_turn_complete=on_turn_complete,
+        )
 
     async def _collect_and_aggregate_report(
         self,
@@ -3016,10 +3249,7 @@ class MorphServeClusterEngine:
         for k, v in cluster_utils.items():
             if k not in agg or (agg.get(k) is None and v is not None):
                 agg[k] = v
-        agg["queue_reorders_total"] = int(sum(lk.stats().get("reorders_total", 0) for lk in self._gpu_locks))
-        agg["queue_memory_bypasses_total"] = int(sum(lk.stats().get("memory_bypasses_total", 0) for lk in self._gpu_locks))
-        agg["queue_starvation_promotions_total"] = int(sum(lk.stats().get("starvation_promotions_total", 0) for lk in self._gpu_locks))
-        agg["modality_sticky_boosts_total"] = int(sum(lk.stats().get("modality_sticky_boosts_total", 0) for lk in self._gpu_locks))
+        agg.update(self._aggregate_gpu_lock_stats())
         agg["work_steals_total"] = int(self._work_steal_pool.work_steals_total) if self._work_steal_pool is not None else 0
 
         # Aggregate in-place expert reload telemetry transparently alongside Path-B routing morphs.
@@ -3064,29 +3294,28 @@ class MorphServeClusterEngine:
         agg["vmm_expert_reload_layers"] = int(worker_reload_layers)
         agg["vmm_expert_h2d_bytes"] = int(worker_h2d_bytes)
 
-        # Account for graceful admission-control rejections separately from OOM and runtime errors,
-        # while preserving C++ steady_turn_slo_attainment_pct & steady_joint_slo_attainment_pct over
-        # ALL offered steady-state sessions (rejected sessions count as SLO misses).
-        rejected_cnt = sum(1 for o in outcomes if o.status == "rejected")
-        win_mode = str(agg.get("steady_state_window_mode", "session_trim"))
-        win_start_s = float(agg.get("steady_window_start_s", 0.0))
-        win_end_s = float(agg.get("steady_window_end_s", 0.0))
-        if win_mode == "time":
-            steady_rejected_cnt = sum(
-                1
-                for o in outcomes
-                if o.status == "rejected" and (win_start_s - 1e-9) <= float(o.arrival_offset_s) <= (win_end_s + 1e-9)
-            )
-        else:
-            n_out = len(outcomes)
-            trim = int(n_out * float(eff_policy.steady_state_trim_frac)) if n_out >= 20 else 0
-            cb = trim if (trim > 0 and trim * 2 < n_out) else 0
-            ce = (n_out - trim) if (trim > 0 and trim * 2 < n_out) else n_out
-            steady_rejected_cnt = sum(1 for o in outcomes[cb:ce] if o.status == "rejected")
-        agg["rejected_sessions"] = int(rejected_cnt)
-        agg["steady_rejected_sessions"] = int(steady_rejected_cnt)
-        agg["error_sessions"] = max(0, int(agg.get("error_sessions", 0)) - int(rejected_cnt))
-        agg["status"] = "ok" if int(agg["error_sessions"]) == 0 else "check_failed"
+        # Compatibility guard ONLY for legacy C++ `.so` builds lacking native `"rejected"` session accounting.
+        if "rejected_sessions" not in agg:
+            rejected_cnt = sum(1 for o in outcomes if o.status == "rejected")
+            win_mode = str(agg.get("steady_state_window_mode", "session_trim"))
+            win_start_s = float(agg.get("steady_window_start_s", 0.0))
+            win_end_s = float(agg.get("steady_window_end_s", 0.0))
+            if win_mode == "time":
+                steady_rejected_cnt = sum(
+                    1
+                    for o in outcomes
+                    if o.status == "rejected" and (win_start_s - 1e-9) <= float(o.arrival_offset_s) <= (win_end_s + 1e-9)
+                )
+            else:
+                n_out = len(outcomes)
+                trim = int(n_out * float(eff_policy.steady_state_trim_frac)) if n_out >= 20 else 0
+                cb = trim if (trim > 0 and trim * 2 < n_out) else 0
+                ce = (n_out - trim) if (trim > 0 and trim * 2 < n_out) else n_out
+                steady_rejected_cnt = sum(1 for o in outcomes[cb:ce] if o.status == "rejected")
+            agg["rejected_sessions"] = int(rejected_cnt)
+            agg["steady_rejected_sessions"] = int(steady_rejected_cnt)
+            agg["error_sessions"] = max(0, int(agg.get("error_sessions", 0)) - int(rejected_cnt))
+            agg["status"] = "ok" if int(agg["error_sessions"]) == 0 else "check_failed"
 
         agg.setdefault("alpha_timeline", alpha_timeline)
         if nvml_apps_by_rank:
@@ -3104,62 +3333,17 @@ class MorphServeClusterEngine:
         save_outputs_dir: Path | None = None,
         run_options: RunWindowOptions | None = None,
     ) -> ClusterRunReport:
-        eff_policy = run_options.apply_to_policy(self.policy) if run_options is not None else self.policy
-        n_gpus = eff_policy.num_gpus
-        self._reset_rank_runtime_state(n_gpus, rebuild_locks_policy=eff_policy)
-        self.router.pacer.reset_analytical_slots()
-        if self.pacer is not None and self.pacer is not self.router.pacer:
-            self.pacer.reset_analytical_slots()
-
-        should_reset_alpha = self._suites_completed > 0
-        reset_acks = await asyncio.gather(*(self._rpc(g, {"op": "RESET_SUITE", "reset_alpha": should_reset_alpha}) for g in range(n_gpus)))
-        if should_reset_alpha:
-            self._init_router_workers_from_acks({g: reset_acks[g] for g in range(n_gpus)})
-        self._suites_completed += 1
-
-        if save_outputs_dir is not None:
-            save_outputs_dir.mkdir(parents=True, exist_ok=True)
-        sessions = [
-            InterleavedSession(session_id=s.session_id, quadrant=s.quadrant, source_dataset=s.source_dataset, arrival_offset_s=s.arrival_offset_s, turns=list(s.turns), phase_label=s.phase_label)
-            for s in suite.sessions
-        ]
-        eff_qps = float(target_qps if target_qps is not None else suite.base_qps)
-        if not bool(getattr(suite, "phase_schedule", None)):
-            if target_qps is not None and burstgpt_deltas and gentd26_deltas:
-                assign_dual_trace_arrivals(sessions, burstgpt_deltas, gentd26_deltas, target_qps=eff_qps)
-            elif target_qps is not None and eff_qps > 0.0 and len(sessions) > 1 and all(float(s.arrival_offset_s) == 0.0 for s in sessions):
-                for idx_s, s_item in enumerate(sessions):
-                    s_item.arrival_offset_s = round(idx_s / eff_qps, 4)
-
-        alpha_timeline: list[dict[str, float]] = []
-        with self._scoped_ctrl_handle(eff_policy) as ctrl_handle:
-            t0, t_run0 = time.perf_counter(), time.monotonic()
-
-            def _record_alpha() -> float:
-                ws = self.router.worker_states_snapshot()
-                m = round(sum(float(w.expert_alpha) for w in ws.values()) / float(len(ws)), 4) if ws else 1.0
-                alpha_timeline.append({"t_s": round(max(0.0, time.monotonic() - t_run0), 3), "alpha": m, "resident_alpha": m})
-                return m
-
-            async def _alpha_ticker() -> None:
-                while True:
-                    await asyncio.sleep(2.0)
-                    _record_alpha()
-
-            _record_alpha()
-            ticker = asyncio.create_task(_alpha_ticker())
-            try:
-                outcomes = await asyncio.gather(*(self._run_session_coro(s, t0, eff_policy=eff_policy, ctrl_handle=ctrl_handle, save_outputs_dir=save_outputs_dir, on_turn_complete=_record_alpha) for s in sessions))
-            finally:
-                ticker.cancel()
-                try:
-                    await ticker
-                except asyncio.CancelledError:
-                    pass
-                await self._drain_bg_releases()
-            _record_alpha()
-            wall_s = max(time.perf_counter() - t0, 1e-6)
-        return await self._collect_and_aggregate_report(eff_policy, suite.name, eff_qps, wall_s, outcomes, alpha_timeline)
+        driver = self._get_benchmark_driver()
+        report = await driver.run_suite_async(
+            suite,
+            target_qps=target_qps,
+            burstgpt_deltas=burstgpt_deltas,
+            gentd26_deltas=gentd26_deltas,
+            save_outputs_dir=save_outputs_dir,
+            run_options=run_options,
+        )
+        self._suites_completed = int(driver._suites_completed)
+        return report
 
     def run_suite(
         self,
@@ -3176,6 +3360,7 @@ class MorphServeClusterEngine:
         return asyncio.run(self._run_suite_async(suite, target_qps, burstgpt_deltas, gentd26_deltas, save_outputs_dir, run_options))
 
     def shutdown(self) -> None:
+        self._benchmark_driver = None
         for lk in self._gpu_locks:
             if hasattr(lk, "close"):
                 lk.close()
@@ -3195,4 +3380,5 @@ __all__ = [
     "MemorySlackGpuLock",
     "MorphServeClusterEngine",
     "SessionOutcome",
+    "sanitize_filename_token",
 ]

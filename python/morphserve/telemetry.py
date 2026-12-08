@@ -67,10 +67,23 @@ class _NvmlUtilizationStruct(ctypes.Structure):
 class GpuNvmlPoller:
     """Lightweight background NVML poller tracking true peak HBM (`MiB`), SM/mem utilization, and per-PID audit."""
 
-    def __init__(self, device: Any, rank: int = 0, interval_s: float = 0.075) -> None:
+    def __init__(
+        self,
+        device: Any,
+        rank: int = 0,
+        interval_s: float = 0.075,
+        *,
+        allow_nvidia_smi_subprocess: bool | None = None,
+    ) -> None:
         self.device = device
         self.rank = int(rank)
         self.interval_s = max(0.025, float(interval_s))
+        if allow_nvidia_smi_subprocess is None:
+            self._allow_nvidia_smi_subprocess = (
+                os.environ.get("MORPHSERVE_ALLOW_NVIDIA_SMI_SUBPROC", "").strip().lower() in ("1", "true", "yes")
+            )
+        else:
+            self._allow_nvidia_smi_subprocess = bool(allow_nvidia_smi_subprocess)
         self._lock = threading.Lock()
         self._stop_ev = threading.Event()
         self._thread: threading.Thread | None = None
@@ -78,6 +91,7 @@ class GpuNvmlPoller:
         self._pynvml: Any = None
         self._nvml_lib: Any = None
         self._nvml_handle: Any = None
+        self._nvml_initialized = False
         self._selector_kind = "index"
         self._selector_value: int | str = 0
         self._peak_used_mib = 0.0
@@ -89,11 +103,17 @@ class GpuNvmlPoller:
 
     def _resolve_device_selector(self) -> tuple[str, int | str]:
         dev_idx: int | None = None
-        if isinstance(self.device, str) and ":" in self.device:
-            try:
-                dev_idx = int(self.device.strip().rsplit(":", 1)[-1])
-            except ValueError:
-                dev_idx = None
+        if isinstance(self.device, int) and not isinstance(self.device, bool):
+            dev_idx = int(self.device)
+        elif isinstance(self.device, str):
+            raw_dev = self.device.strip()
+            if ":" in raw_dev:
+                try:
+                    dev_idx = int(raw_dev.rsplit(":", 1)[-1])
+                except ValueError:
+                    dev_idx = None
+            elif raw_dev.isdigit():
+                dev_idx = int(raw_dev)
         elif isinstance(getattr(self.device, "index", None), int):
             dev_idx = int(self.device.index)
         logical_idx = int(dev_idx) if dev_idx is not None else int(self.rank)
@@ -127,6 +147,7 @@ class GpuNvmlPoller:
                 else pynvml.nvmlDeviceGetHandleByIndex(int(selector))
             )
             self._pynvml = pynvml
+            self._nvml_initialized = True
             self._backend = "pynvml"
             return
         except Exception:
@@ -161,7 +182,14 @@ class GpuNvmlPoller:
                         util_fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_NvmlUtilizationStruct)]
                         util_fn.restype = ctypes.c_int
                     self._nvml_lib, self._nvml_handle, self._backend = lib, handle, "ctypes_nvml"
+                    self._nvml_initialized = True
                     return
+                shutdown_fn = getattr(lib, "nvmlShutdown", None)
+                if shutdown_fn is not None:
+                    try:
+                        shutdown_fn()
+                    except Exception:
+                        pass
         except Exception:
             pass
         self._backend = "cuda_mem_info"
@@ -228,6 +256,8 @@ class GpuNvmlPoller:
                 return apps
             except Exception:
                 apps = []
+        if not getattr(self, "_allow_nvidia_smi_subprocess", False):
+            return apps
         try:
             out = subprocess.check_output(
                 [
@@ -260,22 +290,25 @@ class GpuNvmlPoller:
 
     def sample_once(self) -> float:
         used_mib, sm_pct, mem_pct, hbm_pct = self._query_raw()
-        new_peak = False
+        should_query_apps = False
+        now_s = time.monotonic()
         with self._lock:
+            new_peak = False
             if used_mib > self._peak_used_mib:
                 self._peak_used_mib, new_peak = used_mib, True
             for i, val in enumerate((sm_pct, mem_pct, hbm_pct)):
                 if val is not None:
                     self._sums[i] += val
                     self._cnts[i] += 1
-        if new_peak and used_mib > 0.0:
-            now_s = time.monotonic()
-            if self._backend == "pynvml" or (now_s - self._last_apps_query_s) >= 2.0:
-                self._last_apps_query_s = now_s
-                apps = self.query_compute_processes()
-                if apps:
-                    with self._lock:
-                        self._peak_compute_apps = apps
+            if new_peak and used_mib > 0.0:
+                if self._backend == "pynvml" or (now_s - self._last_apps_query_s) >= 2.0:
+                    self._last_apps_query_s = now_s
+                    should_query_apps = True
+        if should_query_apps:
+            apps = self.query_compute_processes()
+            if apps:
+                with self._lock:
+                    self._peak_compute_apps = apps
         return used_mib
 
     def reset(self) -> float:
@@ -342,6 +375,8 @@ class GpuNvmlPoller:
     def start(self) -> None:
         if self._thread is not None and self._thread.is_alive():
             return
+        if self._backend == "none":
+            self._init_backend()
         self._stop_ev.clear()
         self.sample_once()
         self._thread = threading.Thread(target=self._run_loop, name=f"ms-nvml-poller-r{self.rank}", daemon=True)
@@ -352,6 +387,25 @@ class GpuNvmlPoller:
         thr, self._thread = self._thread, None
         if thr is not None and thr.is_alive():
             thr.join(timeout=1.0)
+        if getattr(self, "_nvml_initialized", False):
+            self._nvml_initialized = False
+            backend = getattr(self, "_backend", "none")
+            self._nvml_handle = None
+            self._backend = "none"
+            if backend == "pynvml" and self._pynvml is not None:
+                try:
+                    self._pynvml.nvmlShutdown()
+                except Exception:
+                    pass
+                self._pynvml = None
+            elif backend == "ctypes_nvml" and self._nvml_lib is not None:
+                shutdown_fn = getattr(self._nvml_lib, "nvmlShutdown", None)
+                if shutdown_fn is not None:
+                    try:
+                        shutdown_fn()
+                    except Exception:
+                        pass
+                self._nvml_lib = None
 
 
 _GpuNvmlPoller = GpuNvmlPoller

@@ -948,3 +948,243 @@ def test_benchmark_suite_driver_preserves_multiship_counts_and_lists_parity(tmp_
         serving_eng.shutdown()
 
 
+def test_serving_engine_forwards_turn_request_extra_args_without_mutating_caller(tmp_path: Path) -> None:
+    """Workstream 5: `TurnRequest.extra_args` forwards safe keys into AR/PREP_DIT/EXEC_DIT worker commands
+    without colliding with reserved keys or mutating caller dictionaries."""
+    pol = _fast_policy(num_gpus=2)
+    fleet = _RecordingFleetWrapper(_make_fleet(pol))
+    engine = CrossfadeServingEngine(pol, fleet=fleet, tmp_root=tmp_path / "extra_args_tmp")
+    caller_extra = {"custom_cfg_scale": 6.5, "op": "HIJACK", "save_image_path": "/tmp/hijack.png"}
+    caller_snapshot = dict(caller_extra)
+
+    async def _run() -> None:
+        async with engine:
+            fleet.sent.clear()
+            r_ar = await engine.submit_turn(
+                "extra_s1",
+                TurnRequest(prompt="hello", modality_plan="ar_only", max_ar_tokens=3, extra_args=caller_extra),
+            )
+            assert r_ar.status == "ok"
+            ar_cmds = [p for _, p in fleet.sent if p.get("op") in ("EXEC_AR", "EXEC_AR_PREEMPT")]
+            assert len(ar_cmds) == 1
+            assert ar_cmds[0].get("custom_cfg_scale") == 6.5
+            assert ar_cmds[0]["op"] in ("EXEC_AR", "EXEC_AR_PREEMPT")
+            assert "save_image_path" not in ar_cmds[0]
+
+            fleet.sent.clear()
+            r_dit = await engine.submit_turn(
+                "extra_s1",
+                TurnRequest(
+                    prompt="draw",
+                    modality_plan="dit_t2i",
+                    height=512,
+                    width=512,
+                    dit_steps=2,
+                    end_session=True,
+                    extra_args=caller_extra,
+                ),
+            )
+            assert r_dit.status == "ok"
+            prep_cmds = [p for _, p in fleet.sent if p.get("op") == "PREP_DIT"]
+            dit_cmds = [p for _, p in fleet.sent if p.get("op") == "EXEC_DIT"]
+            assert len(prep_cmds) == 1 and prep_cmds[0].get("custom_cfg_scale") == 6.5
+            assert len(dit_cmds) == 1 and dit_cmds[0].get("custom_cfg_scale") == 6.5
+            assert dit_cmds[0]["op"] == "EXEC_DIT"
+            assert "save_image_path" not in dit_cmds[0]
+
+    asyncio.run(_run())
+    assert caller_extra == caller_snapshot
+
+
+def test_serving_engine_reset_epoch_serializes_concurrent_turn_and_cancellation_cleans_up(tmp_path: Path) -> None:
+    """Workstream 5 (BUG-08): `reset_epoch` waits for in-flight turns & blocks new turns, clears transient
+    router state when `reset_alpha=False`, and `CancelledError` cleans up sessions & `_pending_futures`."""
+    pol = _fast_policy(num_gpus=2, gpu_queue_mode="memory_slack")
+    fleet = _RecordingFleetWrapper(_make_fleet(pol))
+    engine = CrossfadeServingEngine(pol, fleet=fleet, tmp_root=tmp_path / "epoch_guard_tmp")
+
+    async def _run() -> None:
+        async with engine:
+            # 1. Concurrent reset_epoch vs in-flight ephemeral turn + queued second turn
+            events: list[str] = []
+            turn1_entered = asyncio.Event()
+            release_turn1 = asyncio.Event()
+            orig_rpc = engine._cluster._rpc
+
+            async def _gated_rpc(rank: int, payload: dict[str, Any], timeout_s: float = 600.0) -> dict[str, Any]:
+                op = str(payload.get("op", ""))
+                if op in ("EXEC_AR", "EXEC_AR_PREEMPT") and payload.get("prompt") == "t1_slow":
+                    events.append("t1_start")
+                    turn1_entered.set()
+                    await release_turn1.wait()
+                    res = await orig_rpc(rank, payload, timeout_s=timeout_s)
+                    events.append("t1_done")
+                    return res
+                if op == "RESET_SUITE":
+                    events.append(f"reset_r{rank}")
+                if op in ("EXEC_AR", "EXEC_AR_PREEMPT") and payload.get("prompt") == "t2_after":
+                    events.append("t2_start")
+                return await orig_rpc(rank, payload, timeout_s=timeout_s)
+
+            engine._cluster._rpc = _gated_rpc  # type: ignore[method-assign]
+            try:
+                # Seed transient router queue/reservation state before reset_epoch(reset_alpha=False)
+                engine.router.reserve_ar_queue(0, 1234.0)
+                engine.router.reserve_kv_bytes(0, 128 * 1024**2)
+
+                t1 = asyncio.create_task(
+                    engine.submit_turn(
+                        "ephem_1",
+                        TurnRequest(prompt="t1_slow", modality_plan="ar_only", max_ar_tokens=2, end_session=True),
+                    )
+                )
+                await turn1_entered.wait()
+
+                alt_pol = pol.with_overrides(ar_tpot_slo_ms=66.0, gpu_queue_mode="fcfs")
+                t_reset = asyncio.create_task(engine.reset_epoch(eff_policy=alt_pol, reset_alpha=False))
+                await asyncio.sleep(0.02)
+                # While t1 is still running, RESET_SUITE MUST NOT have fired!
+                assert not any(e.startswith("reset_") for e in events)
+
+                t2 = asyncio.create_task(
+                    engine.submit_turn(
+                        "ephem_2",
+                        TurnRequest(prompt="t2_after", modality_plan="ar_only", max_ar_tokens=2, end_session=True),
+                    )
+                )
+                await asyncio.sleep(0.02)
+                assert "t2_start" not in events
+
+                release_turn1.set()
+                r1, snap, r2 = await asyncio.gather(t1, t_reset, t2)
+                assert r1.status == "ok" and r2.status == "ok"
+                assert snap.epoch_id == 1
+                assert engine.active_policy.ar_tpot_slo_ms == pytest.approx(66.0)
+                assert engine._cluster.active_policy.ar_tpot_slo_ms == pytest.approx(66.0)
+                assert engine.policy.ar_tpot_slo_ms == pytest.approx(pol.ar_tpot_slo_ms)
+                assert events.index("t1_done") < min(i for i, e in enumerate(events) if e.startswith("reset_"))
+                assert max(i for i, e in enumerate(events) if e.startswith("reset_")) < events.index("t2_start")
+                # Transient queue_wait_ms & inflight KV reservations were reset even with reset_alpha=False
+                ws0 = engine.router.get_worker_state(0)
+                assert ws0.queue_wait_ms == pytest.approx(0.0)
+                assert ws0.kv_free_bytes > 0
+            finally:
+                engine._cluster._rpc = orig_rpc  # type: ignore[method-assign]
+
+            # 2. CancelledError mid-turn cleans up ephemeral session AND pops `_pending_futures`
+            cancel_ready = asyncio.Event()
+            orig_send = engine.fleet.send
+
+            def _hang_send(rank: int, payload: dict[str, Any]) -> None:
+                if payload.get("op") in ("EXEC_AR", "EXEC_AR_PREEMPT") and payload.get("prompt") == "hang_cancel":
+                    cancel_ready.set()
+                    return  # Drop command so future stays pending until cancelled
+                orig_send(rank, payload)
+
+            engine.fleet.send = _hang_send  # type: ignore[method-assign]
+            try:
+                t_cancel = asyncio.create_task(
+                    engine.submit_turn(
+                        "cancel_sess",
+                        TurnRequest(prompt="hang_cancel", modality_plan="ar_only", max_ar_tokens=2, end_session=True),
+                    )
+                )
+                await asyncio.sleep(0.02)
+                assert cancel_ready.is_set()
+                t_cancel.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await t_cancel
+                assert (await engine.health()).active_sessions == 0
+                with engine._cluster._fut_lock:
+                    assert len(engine._cluster._pending_futures) == 0
+            finally:
+                engine.fleet.send = orig_send  # type: ignore[method-assign]
+
+    asyncio.run(_run())
+
+
+def test_cluster_engine_run_suite_delegates_to_benchmark_driver_with_parity(tmp_path: Path) -> None:
+    """Workstream 5: `MorphServeClusterEngine.run_suite()` delegates directly to `BenchmarkSuiteDriver`
+    and preserves full OOM-retry `ar_observations` & `path_b_weight_morphs` parity."""
+    from morphserve.engine.cluster_engine import _TurnExecOutcome
+
+    pol = _fast_policy(num_gpus=2)
+    suite = WorkloadSuite(
+        name="delegation_parity",
+        trace_source="unit",
+        base_qps=1.0,
+        sessions=[
+            InterleavedSession(
+                session_id="s_del_0",
+                quadrant="interleaved_co_creation",
+                source_dataset="unit",
+                arrival_offset_s=0.0,
+                turns=[
+                    InterleavedTurn(
+                        turn_idx=0,
+                        modality_plan="cot_then_dit",
+                        prompt="cot retry parity",
+                        max_ar_tokens=4,
+                        height=512,
+                        width=512,
+                        dit_steps=2,
+                    )
+                ],
+            )
+        ],
+    )
+    opts = RunWindowOptions(inter_turn_think_s_range=(0.0, 0.0), steady_window_mode="session_trim")
+
+    def _make_multi_obs_stub():
+        async def _stub(state: Any, turn: Any, **kwargs: Any) -> _TurnExecOutcome:
+            del kwargs
+            state.turn_idx += 1
+            return _TurnExecOutcome(
+                session_id=state.session_id,
+                turn_idx=turn.turn_idx,
+                modality_plan=turn.modality_plan,
+                status="ok",
+                text="final_cot",
+                tokens=4,
+                ar_ttft_ms=22.0,
+                ar_tpots_ms=[11.0, 12.0],
+                ar_batch_width=1,
+                dit_ms=90.0,
+                height=512,
+                dit_steps=2,
+                kv_bytes=4096,
+                resident_alpha_mean=1.0,
+                path_b_morphs=1,
+                path_b_weight_morphs=3,
+                oom_retries=1,
+                slo_met=True,
+                turn_record={"turn_idx": 0, "modality_plan": "cot_then_dit", "status": "ok", "slo_met": True},
+                ar_observations=[
+                    {"ttft_ms": 15.0, "tpots_ms": [9.0], "has_image": False, "num_images": 0, "image_res": 0, "batch_width": 1},
+                    {"ttft_ms": 22.0, "tpots_ms": [11.0, 12.0], "has_image": False, "num_images": 0, "image_res": 0, "batch_width": 1},
+                ],
+                committed_ar_text="final_cot",
+                add_to_session_breakdown=True,
+            )
+
+        return _stub
+
+    cluster_eng = MorphServeClusterEngine(pol, fleet=_make_fleet(pol), tmp_root=tmp_path / "del_c")
+    serving_eng = CrossfadeServingEngine(pol, fleet=_make_fleet(pol), tmp_root=tmp_path / "del_s")
+    driver = BenchmarkSuiteDriver(serving_eng)
+    try:
+        cluster_eng._execute_single_turn = _make_multi_obs_stub()  # type: ignore[method-assign]
+        serving_eng._cluster._execute_single_turn = _make_multi_obs_stub()  # type: ignore[method-assign]
+
+        rep_c = cluster_eng.run_suite(suite, target_qps=1.0, run_options=opts)
+        rep_d = driver.run_suite(suite, target_qps=1.0, run_options=opts)
+        assert isinstance(cluster_eng._benchmark_driver, BenchmarkSuiteDriver)
+        assert rep_c.path_b_weight_morphs == rep_d.path_b_weight_morphs == 3
+        assert rep_c.sessions[0]["ar_ttfts_ms"] == rep_d.sessions[0]["ar_ttfts_ms"] == [15.0, 22.0]
+        assert rep_c.sessions[0]["ar_tpots_ms"] == rep_d.sessions[0]["ar_tpots_ms"] == [9.0, 11.0, 12.0]
+    finally:
+        cluster_eng.shutdown()
+        serving_eng.shutdown()
+
+
+

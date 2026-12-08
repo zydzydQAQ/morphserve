@@ -96,10 +96,17 @@ class TurnResult:
     slo_met: bool = True
     error: str = ""
     path_a_ship_count: int = 0
+    path_b_weight_morphs: int = 0
+    height: int = 0
+    dit_steps: int = 0
     cross_node_ship_count: int = 0
     cross_node_ship_bytes_list: tuple[int, ...] = ()
     ship_bytes_list: tuple[int, ...] = ()
     ship_ms_list: tuple[float, ...] = ()
+    turn_record: Mapping[str, Any] | None = None
+    ar_observations: tuple[Mapping[str, Any], ...] = ()
+    committed_ar_text: str | None = None
+    add_to_session_breakdown: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +148,16 @@ def _outcome_to_turn_result(outcome: _TurnExecOutcome) -> TurnResult:
     cross_node_ship_bytes_list = tuple(int(x) for x in outcome.cross_node_ship_bytes_list)
     ship_bytes_list = tuple(int(x) for x in outcome.ship_bytes_list)
     ship_ms_list = tuple(float(x) for x in outcome.ship_ms_list)
+    frozen_turn_record = MappingProxyType(dict(outcome.turn_record)) if outcome.turn_record else None
+    frozen_ar_obs = tuple(
+        MappingProxyType(
+            {
+                **dict(obs),
+                "tpots_ms": tuple(float(x) for x in obs.get("tpots_ms", ())),
+            }
+        )
+        for obs in outcome.ar_observations
+    )
     return TurnResult(
         session_id=outcome.session_id,
         turn_idx=int(outcome.turn_idx),
@@ -179,10 +196,17 @@ def _outcome_to_turn_result(outcome: _TurnExecOutcome) -> TurnResult:
         slo_met=bool(outcome.slo_met),
         error=str(outcome.error),
         path_a_ship_count=path_a_ship_count,
+        path_b_weight_morphs=int(outcome.path_b_weight_morphs),
+        height=int(outcome.height),
+        dit_steps=int(outcome.dit_steps),
         cross_node_ship_count=cross_node_ship_count,
         cross_node_ship_bytes_list=cross_node_ship_bytes_list,
         ship_bytes_list=ship_bytes_list,
         ship_ms_list=ship_ms_list,
+        turn_record=frozen_turn_record,
+        ar_observations=frozen_ar_obs,
+        committed_ar_text=outcome.committed_ar_text,
+        add_to_session_breakdown=bool(outcome.add_to_session_breakdown),
     )
 
 
@@ -213,6 +237,62 @@ class CrossfadeServingEngine:
         self._sessions: dict[str, _LiveSessionState] = {}
         self._epoch_id: int = 0
         self._epoch_t0: float = time.perf_counter()
+        self._ctrl_handle_override: int | None = None
+        self._active_turns: int = 0
+        self._resetting: bool = False
+        self._epoch_loop: asyncio.AbstractEventLoop | None = None
+        self._epoch_idle_ev: asyncio.Event | None = None
+        self._epoch_ready_ev: asyncio.Event | None = None
+
+    @classmethod
+    def from_cluster(
+        cls,
+        cluster: MorphServeClusterEngine,
+        *,
+        active_policy: EnginePolicyConfig | None = None,
+        epoch_t0: float | None = None,
+        ctrl_handle_override: int | None = None,
+    ) -> "CrossfadeServingEngine":
+        """Wrap an existing `MorphServeClusterEngine` without duplicating fleet/router/control state."""
+        inst = cls.__new__(cls)
+        inst._cluster = cluster
+        inst._active_policy = active_policy if active_policy is not None else cluster.active_policy
+        inst._sessions = {}
+        inst._epoch_id = 0
+        inst._epoch_t0 = time.perf_counter() if epoch_t0 is None else float(epoch_t0)
+        inst._ctrl_handle_override = ctrl_handle_override
+        inst._active_turns = 0
+        inst._resetting = False
+        inst._epoch_loop = None
+        inst._epoch_idle_ev = None
+        inst._epoch_ready_ev = None
+        return inst
+
+    def _ensure_epoch_events(self) -> tuple[asyncio.Event, asyncio.Event]:
+        loop = asyncio.get_running_loop()
+        if self._epoch_loop is not loop or self._epoch_idle_ev is None or self._epoch_ready_ev is None:
+            self._epoch_loop = loop
+            self._epoch_idle_ev = asyncio.Event()
+            self._epoch_ready_ev = asyncio.Event()
+            if self._active_turns == 0:
+                self._epoch_idle_ev.set()
+            if not self._resetting:
+                self._epoch_ready_ev.set()
+        return self._epoch_idle_ev, self._epoch_ready_ev
+
+    async def _acquire_turn_epoch_slot(self) -> None:
+        while True:
+            idle_ev, ready_ev = self._ensure_epoch_events()
+            if not self._resetting:
+                self._active_turns += 1
+                idle_ev.clear()
+                return
+            await ready_ev.wait()
+
+    def _release_turn_epoch_slot(self) -> None:
+        self._active_turns = max(0, self._active_turns - 1)
+        if self._active_turns == 0 and self._epoch_idle_ev is not None:
+            self._epoch_idle_ev.set()
 
     @property
     def policy(self) -> EnginePolicyConfig:
@@ -248,7 +328,7 @@ class CrossfadeServingEngine:
 
     @property
     def started(self) -> bool:
-        return bool(self._cluster._started)
+        return bool(self._cluster.started)
 
     @property
     def epoch_id(self) -> int:
@@ -285,7 +365,7 @@ class CrossfadeServingEngine:
 
     async def __aenter__(self) -> "CrossfadeServingEngine":
         if not self.started:
-            self.start()
+            await asyncio.to_thread(self.start)
         return self
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
@@ -296,10 +376,10 @@ class CrossfadeServingEngine:
             )
         if self.started:
             try:
-                await self._cluster._drain_bg_releases()
+                await self._cluster.drain_bg_releases()
             except Exception:
                 pass
-        self.shutdown()
+        await asyncio.to_thread(self.shutdown)
 
     async def submit_turn(
         self,
@@ -312,15 +392,19 @@ class CrossfadeServingEngine:
         if not self.started:
             raise RuntimeError("CrossfadeServingEngine not started")
         sid = str(session_id)
-        while True:
-            state = self._sessions.get(sid)
-            if state is None:
-                state = _LiveSessionState(session_id=sid)
-                self._sessions[sid] = state
-            async with state.lock:
-                if self._sessions.get(sid) is not state:
-                    continue
-                return await self._submit_turn_locked(state, req, on_turn_complete=on_turn_complete)
+        await self._acquire_turn_epoch_slot()
+        try:
+            while True:
+                state = self._sessions.get(sid)
+                if state is None:
+                    state = _LiveSessionState(session_id=sid)
+                    self._sessions[sid] = state
+                async with state.lock:
+                    if self._sessions.get(sid) is not state:
+                        continue
+                    return await self._submit_turn_locked(state, req, on_turn_complete=on_turn_complete)
+        finally:
+            self._release_turn_epoch_slot()
 
     async def _submit_turn_locked(
         self,
@@ -340,22 +424,44 @@ class CrossfadeServingEngine:
             max_ar_tokens=int(req.max_ar_tokens),
             use_prev_image=bool(req.use_prev_image),
         )
-        outcome = await self._cluster._execute_single_turn(
-            state,
-            turn,
-            eff_policy=self._active_policy,
-            ctrl_handle=self._cluster._ctrl_handle,
-            epoch_t0=self._epoch_t0,
-            save_image_path=req.save_image_path,
-            return_pil=bool(req.return_pil),
-            seed=req.seed,
-            on_turn_complete=on_turn_complete,
-        )
+        try:
+            outcome = await self._cluster.execute_turn(
+                state,
+                turn,
+                eff_policy=self._active_policy,
+                ctrl_handle=self._ctrl_handle_override,
+                epoch_t0=self._epoch_t0,
+                save_image_path=req.save_image_path,
+                return_pil=bool(req.return_pil),
+                seed=req.seed,
+                extra_args=dict(req.extra_args) if req.extra_args else None,
+                on_turn_complete=on_turn_complete,
+            )
+        except BaseException:
+            try:
+                await asyncio.shield(
+                    self._cluster.release_session(
+                        state,
+                        ctrl_handle=self._ctrl_handle_override,
+                        drain_ctxs=True,
+                    )
+                )
+            except BaseException:
+                pass
+            finally:
+                if self._sessions.get(state.session_id) is state:
+                    self._sessions.pop(state.session_id, None)
+            raise
         result = _outcome_to_turn_result(outcome)
         if req.end_session or result.status != "ok":
             try:
-                await self._cluster._release_session_resources(state, self._cluster._ctrl_handle)
-                await self._cluster._drain_bg_releases_for_ctxs(state.known_ctx_ids)
+                await asyncio.shield(
+                    self._cluster.release_session(
+                        state,
+                        ctrl_handle=self._ctrl_handle_override,
+                        drain_ctxs=True,
+                    )
+                )
             finally:
                 if self._sessions.get(state.session_id) is state:
                     self._sessions.pop(state.session_id, None)
@@ -364,74 +470,49 @@ class CrossfadeServingEngine:
     async def close_session(self, session_id: str) -> None:
         """Idempotently release worker KV, scratch images, and C++ control state for `session_id`."""
         sid = str(session_id)
-        state = self._sessions.get(sid)
-        if state is None:
+        if sid not in self._sessions:
             return
-        async with state.lock:
-            if self._sessions.get(sid) is not state:
+        await self._acquire_turn_epoch_slot()
+        try:
+            state = self._sessions.get(sid)
+            if state is None:
                 return
-            try:
-                await self._cluster._release_session_resources(state, self._cluster._ctrl_handle)
-                await self._cluster._drain_bg_releases()
-            finally:
-                if self._sessions.get(sid) is state:
-                    self._sessions.pop(sid, None)
+            async with state.lock:
+                if self._sessions.get(sid) is not state:
+                    return
+                try:
+                    await asyncio.shield(
+                        self._cluster.release_session(
+                            state,
+                            ctrl_handle=self._ctrl_handle_override,
+                            drain_ctxs=True,
+                        )
+                    )
+                finally:
+                    if self._sessions.get(sid) is state:
+                        self._sessions.pop(sid, None)
+        finally:
+            self._release_turn_epoch_slot()
 
     async def health(self, *, include_workers: bool = False) -> ClusterSnapshot:
         """Return a read-only cluster snapshot; issues zero worker RPCs unless `include_workers=True`."""
-        n_gpus = int(self._active_policy.num_gpus)
-        with self._cluster._fut_lock:
-            faulted = MappingProxyType(dict(self._cluster._faulted_ranks))
-
-        ws = self._cluster.router.worker_states_snapshot()
-        worker_alphas_raw = {int(g): float(w.expert_alpha) for g, w in ws.items()}
-        worker_kv_raw = {int(g): int(w.kv_free_bytes) for g, w in ws.items()}
-        mean_alpha = (
-            round(sum(worker_alphas_raw.values()) / float(len(worker_alphas_raw)), 4)
-            if worker_alphas_raw
-            else 1.0
-        )
-
-        worker_stats_list: list[Mapping[str, Any]] = []
-        if include_workers and self.started:
-            raw_stats = await asyncio.gather(
-                *(self._cluster._rpc(g, {"op": "GET_STATS"}) for g in range(n_gpus)),
-                return_exceptions=True,
-            )
-            for g_idx, item in enumerate(raw_stats):
-                if isinstance(item, Mapping):
-                    worker_stats_list.append(MappingProxyType(dict(item)))
-                else:
-                    worker_stats_list.append(
-                        MappingProxyType({"rank": g_idx, "status": "error", "error": str(item)})
-                    )
-
+        parts = await self._cluster.health_snapshot_parts(include_workers=include_workers)
         return ClusterSnapshot(
             started=self.started,
             epoch_id=int(self._epoch_id),
-            num_gpus=n_gpus,
+            num_gpus=int(parts["num_gpus"]),
             active_sessions=int(len(self._sessions)),
-            faulted_ranks=faulted,
-            mean_expert_alpha=float(mean_alpha),
-            worker_alphas=MappingProxyType(worker_alphas_raw),
-            worker_kv_free_bytes=MappingProxyType(worker_kv_raw),
-            host_shmem_delta_gib=float(self._cluster.host_shmem_delta_gib),
-            queue_reorders_total=int(sum(lk.stats().get("reorders_total", 0) for lk in self._cluster._gpu_locks)),
-            queue_memory_bypasses_total=int(
-                sum(lk.stats().get("memory_bypasses_total", 0) for lk in self._cluster._gpu_locks)
-            ),
-            queue_starvation_promotions_total=int(
-                sum(lk.stats().get("starvation_promotions_total", 0) for lk in self._cluster._gpu_locks)
-            ),
-            modality_sticky_boosts_total=int(
-                sum(lk.stats().get("modality_sticky_boosts_total", 0) for lk in self._cluster._gpu_locks)
-            ),
-            work_steals_total=(
-                int(self._cluster._work_steal_pool.work_steals_total)
-                if self._cluster._work_steal_pool is not None
-                else 0
-            ),
-            worker_stats=tuple(worker_stats_list),
+            faulted_ranks=MappingProxyType(dict(parts["faulted_ranks"])),
+            mean_expert_alpha=float(parts["mean_expert_alpha"]),
+            worker_alphas=MappingProxyType(dict(parts["worker_alphas"])),
+            worker_kv_free_bytes=MappingProxyType(dict(parts["worker_kv_free_bytes"])),
+            host_shmem_delta_gib=float(parts["host_shmem_delta_gib"]),
+            queue_reorders_total=int(parts["queue_reorders_total"]),
+            queue_memory_bypasses_total=int(parts["queue_memory_bypasses_total"]),
+            queue_starvation_promotions_total=int(parts["queue_starvation_promotions_total"]),
+            modality_sticky_boosts_total=int(parts["modality_sticky_boosts_total"]),
+            work_steals_total=int(parts["work_steals_total"]),
+            worker_stats=tuple(MappingProxyType(dict(st)) for st in parts["worker_stats"]),
         )
 
     async def reset_epoch(
@@ -443,41 +524,42 @@ class CrossfadeServingEngine:
         """Reset worker, lock, router, and C++ control state for a fresh epoch without mutating `self.policy`."""
         if not self.started:
             raise RuntimeError("CrossfadeServingEngine not started")
-        if len(self._sessions) > 0:
-            raise RuntimeError(
-                f"Cannot reset_epoch while {len(self._sessions)} online session(s) are active"
-            )
-        target_policy = eff_policy if eff_policy is not None else self._cluster.policy
-        n_gpus = int(target_policy.num_gpus)
-
-        await self._cluster._drain_bg_releases()
-        self._cluster._reset_rank_runtime_state(n_gpus, rebuild_locks_policy=target_policy)
-        self._cluster.router.pacer.reset_analytical_slots()
-        if self._cluster.pacer is not None and self._cluster.pacer is not self._cluster.router.pacer:
-            self._cluster.pacer.reset_analytical_slots()
-        self._cluster._replace_ctrl_handle(target_policy)
-
-        reset_acks = await asyncio.gather(
-            *(self._cluster._rpc(g, {"op": "RESET_SUITE", "reset_alpha": bool(reset_alpha)}) for g in range(n_gpus))
-        )
-        if reset_alpha:
-            self._cluster._init_router_workers_from_acks({g: reset_acks[g] for g in range(n_gpus)})
-
-        self._active_policy = target_policy
-        self._epoch_id += 1
-        self._epoch_t0 = time.perf_counter()
-        return await self.health(include_workers=False)
+        while True:
+            idle_ev, ready_ev = self._ensure_epoch_events()
+            if not self._resetting:
+                self._resetting = True
+                ready_ev.clear()
+                break
+            await ready_ev.wait()
+        try:
+            while self._active_turns > 0:
+                idle_ev, _ = self._ensure_epoch_events()
+                await idle_ev.wait()
+            if len(self._sessions) > 0:
+                raise RuntimeError(
+                    f"Cannot reset_epoch while {len(self._sessions)} online session(s) are active"
+                )
+            target_policy = eff_policy if eff_policy is not None else self._cluster.policy
+            await self._cluster.reset_epoch_state(target_policy, reset_alpha=reset_alpha)
+            self._active_policy = target_policy
+            self._epoch_id += 1
+            self._epoch_t0 = time.perf_counter()
+            return await self.health(include_workers=False)
+        finally:
+            self._resetting = False
+            if self._epoch_ready_ev is not None:
+                self._epoch_ready_ev.set()
 
     # ---- Shared internal hooks consumed by `BenchmarkSuiteDriver` (zero duplication) ----
 
     def _mean_resident_alpha(self) -> float:
-        return self._cluster._mean_resident_alpha()
+        return self._cluster.mean_resident_alpha()
 
     async def _drain_bg_releases(self) -> None:
-        await self._cluster._drain_bg_releases()
+        await self._cluster.drain_bg_releases()
 
     def _evaluate_session_slos(self, eff_policy: EnginePolicyConfig, **kwargs: Any) -> dict[str, Any]:
-        return self._cluster._evaluate_session_slos(eff_policy, **kwargs)
+        return self._cluster.evaluate_session_slos(eff_policy, **kwargs)
 
     async def _collect_and_aggregate_report(
         self,
@@ -488,7 +570,7 @@ class CrossfadeServingEngine:
         outcomes: list[SessionOutcome],
         alpha_timeline: list[dict[str, float]],
     ) -> ClusterRunReport:
-        return await self._cluster._collect_and_aggregate_report(
+        return await self._cluster.collect_and_aggregate_report(
             eff_policy, suite_name, eff_qps, wall_s, outcomes, alpha_timeline
         )
 

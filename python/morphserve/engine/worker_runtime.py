@@ -32,7 +32,18 @@ _FAST_MAIN_OPS = frozenset({"PACK_CTX", "UNPACK_CTX"})
 _SPEC_OPS = frozenset({"SPEC_LOOPBACK"})
 
 
-def _clear_cuda_cache_if_present() -> None:
+def _clear_cuda_cache_if_present(adapter: Any | None = None, *, reason: str = "worker_oom") -> None:
+    if adapter is not None:
+        budget = getattr(adapter, "budget", None)
+        rel_fn = getattr(budget, "release_torch_cache", None) if budget is not None else None
+        if not callable(rel_fn):
+            rel_fn = getattr(adapter, "release_torch_cache", None)
+        if callable(rel_fn):
+            try:
+                rel_fn(reason)
+                return
+            except Exception:
+                pass
     try:
         import torch
 
@@ -112,6 +123,7 @@ class WorkerRuntime:
             self._adapter_release_has_defrag = "defrag" in inspect.signature(self.adapter.release_context).parameters
         except Exception:
             self._adapter_release_has_defrag = False
+        self._xfer_buf_lock = threading.RLock()
         self._xfer_store_lock = threading.Lock()
         self._telemetry_lock = threading.Lock()
         self._telemetry_seq = 0
@@ -129,6 +141,10 @@ class WorkerRuntime:
         self._xfer_recv_buf: Any = None
         self._xfer_send_bufs: list[Any] = [None, None]
         self._xfer_recv_bufs: list[Any] = [None, None]
+        self._xfer_send_probe_evs: list[Any] | None = None
+        self._xfer_send_copy_evs: list[Any] | None = None
+        self._xfer_recv_done_evs: list[Any] | None = None
+        self._xfer_recv_unpack_evs: list[Any] | None = None
         self._xfer_send_stream: Any = None
         self._xfer_recv_stream: Any = None
         self._shutdown_requested = self._xfer_thread_running = False
@@ -317,6 +333,7 @@ class WorkerRuntime:
         probe_only: bool = False,
         include_telemetry: bool = True,
         clear_pool_on_oom: bool = False,
+        is_xfer_thread: bool = False,
         err_limit: int = 300,
         tb_limit: int = 1200,
     ) -> dict[str, Any]:
@@ -326,8 +343,9 @@ class WorkerRuntime:
                 if clear_pool_on_oom:
                     with self._xfer_store_lock:
                         self._compact_recv_pool.clear()
-                gc.collect()
-                _clear_cuda_cache_if_present()
+                if not is_xfer_thread:
+                    gc.collect()
+                    _clear_cuda_cache_if_present(self.adapter, reason="worker_oom")
             ack: dict[str, Any] = {"cmd_id": cmd_id, "rank": self.rank, "status": "oom", "error": str(exc)[:err_limit]}
             if include_telemetry:
                 ack.update(self._telemetry_snapshot())
@@ -448,7 +466,7 @@ class WorkerRuntime:
                     ack["preempted_mid_dit"] = preempted_flag
                 emitted.append(self._emit_ack(ack))
             return emitted
-        except BaseException as exc:
+        except Exception as exc:
             if len(ar_cmds) > 1:
                 for single in ar_cmds:
                     emitted.extend(self._execute_ar_cmds_and_ack([single], preempted_flag=preempted_flag))
@@ -467,8 +485,6 @@ class WorkerRuntime:
                     rej_ack["preempted_mid_dit"] = preempted_flag
                 emitted.append(self._emit_ack(rej_ack))
                 return emitted
-            if is_oom_exception(exc):
-                cmd["_oom_failed_outside_dit"] = True
             emitted.append(self._error_or_oom_ack(cmd.get("cmd_id"), exc, err_limit=200, tb_limit=1000))
             return emitted
 
@@ -624,63 +640,72 @@ class WorkerRuntime:
                 )
                 use_double_buf = False
                 probe_evs: list[Any] = []
-                if has_gpu_ev_api:
-                    try:
-                        if self._xfer_send_bufs[0] is None and self._xfer_send_buf is not None and int(self._xfer_send_buf.numel()) >= need_cap and getattr(self._xfer_send_buf, "device", None) == dev:
-                            self._xfer_send_bufs[0] = self._xfer_send_buf
-                        for si in (0, 1):
-                            if self._xfer_send_bufs[si] is None or int(self._xfer_send_bufs[si].numel()) < need_cap:
-                                self._xfer_send_bufs[si] = torch.empty((need_cap,), dtype=torch.uint8, device=dev)
-                        probe_evs = [torch.cuda.Event(), torch.cuda.Event()]
-                        for pev in probe_evs:
-                            pev.record(cstream)
-                        use_double_buf = all(int(getattr(pev, "cuda_event", 0) or 0) != 0 for pev in probe_evs)
-                    except Exception:
-                        use_double_buf = False
-                if use_double_buf:
-                    t_db0, off, k_idx = time.perf_counter(), 0, 0
-                    while off < total_bytes:
-                        n, slot = min(chunk_bytes, total_bytes - off), k_idx & 1
-                        if k_idx >= 2:
-                            cstream.wait_event(probe_evs[slot])
-                        buf_slice = self._xfer_send_bufs[slot][:n]
-                        with torch.cuda.stream(cstream):
-                            copy_views_to_chunk(views, off, buf_slice)
-                        copy_ev = cstream.record_event()
-                        self.peer_mesh.send_u8(buf_slice, dst_rank=dst_rank, sync_stream=False, ready_event=copy_ev, use_gpu_wait=True)
-                        self.peer_mesh.record_cuda_event(probe_evs[slot])
-                        off += n
-                        k_idx += 1
-                    self.peer_mesh.sync_transfer_stream()
-                    cstream.synchronize()
-                    ship_ms += round((time.perf_counter() - t_db0) * 1000.0, 3)
-                else:
+                copy_evs: list[Any] = []
+                with self._xfer_buf_lock:
+                    if has_gpu_ev_api:
+                        try:
+                            if self._xfer_send_bufs[0] is None and self._xfer_send_buf is not None and int(self._xfer_send_buf.numel()) >= need_cap and getattr(self._xfer_send_buf, "device", None) == dev:
+                                self._xfer_send_bufs[0] = self._xfer_send_buf
+                            for si in (0, 1):
+                                if self._xfer_send_bufs[si] is None or int(self._xfer_send_bufs[si].numel()) < need_cap:
+                                    self._xfer_send_bufs[si] = torch.empty((need_cap,), dtype=torch.uint8, device=dev)
+                            if self._xfer_send_probe_evs is None:
+                                self._xfer_send_probe_evs = [torch.cuda.Event(), torch.cuda.Event()]
+                            if self._xfer_send_copy_evs is None:
+                                self._xfer_send_copy_evs = [torch.cuda.Event(), torch.cuda.Event()]
+                            probe_evs = self._xfer_send_probe_evs
+                            copy_evs = self._xfer_send_copy_evs
+                            for pev in probe_evs:
+                                pev.record(cstream)
+                            use_double_buf = all(int(getattr(pev, "cuda_event", 0) or 0) != 0 for pev in probe_evs)
+                        except Exception:
+                            use_double_buf = False
+                    if use_double_buf:
+                        t_db0, off, k_idx = time.perf_counter(), 0, 0
+                        while off < total_bytes:
+                            n, slot = min(chunk_bytes, total_bytes - off), k_idx & 1
+                            if k_idx >= 2:
+                                cstream.wait_event(probe_evs[slot])
+                            buf_slice = self._xfer_send_bufs[slot][:n]
+                            with torch.cuda.stream(cstream):
+                                copy_views_to_chunk(views, off, buf_slice)
+                            copy_ev = copy_evs[slot]
+                            copy_ev.record(cstream)
+                            self.peer_mesh.send_u8(buf_slice, dst_rank=dst_rank, sync_stream=False, ready_event=copy_ev, use_gpu_wait=True)
+                            self.peer_mesh.record_cuda_event(probe_evs[slot])
+                            off += n
+                            k_idx += 1
+                        self.peer_mesh.sync_transfer_stream()
+                        cstream.synchronize()
+                        ship_ms += round((time.perf_counter() - t_db0) * 1000.0, 3)
+                    else:
+                        if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
+                            self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device=dev)
+                        off = 0
+                        while off < total_bytes:
+                            n = min(chunk_bytes, total_bytes - off)
+                            buf_slice = self._xfer_send_buf[:n]
+                            with torch.cuda.stream(cstream):
+                                copy_views_to_chunk(views, off, buf_slice)
+                            ev = cstream.record_event()
+                            if use_tensor_wire:
+                                ship_ms += float(self.peer_mesh.send_u8(buf_slice, dst_rank=dst_rank, ready_event=ev))
+                            else:
+                                ev.synchronize()
+                                ship_ms += float(self.peer_mesh.send_u8(buf_slice.detach().cpu().numpy().tobytes(), dst_rank=dst_rank))
+                            off += n
+                        cstream.synchronize()
+            else:
+                with self._xfer_buf_lock:
                     if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
-                        self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device=dev)
+                        self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device="cpu")
                     off = 0
                     while off < total_bytes:
                         n = min(chunk_bytes, total_bytes - off)
                         buf_slice = self._xfer_send_buf[:n]
-                        with torch.cuda.stream(cstream):
-                            copy_views_to_chunk(views, off, buf_slice)
-                        ev = cstream.record_event()
-                        if use_tensor_wire:
-                            ship_ms += float(self.peer_mesh.send_u8(buf_slice, dst_rank=dst_rank, ready_event=ev))
-                        else:
-                            ev.synchronize()
-                            ship_ms += float(self.peer_mesh.send_u8(buf_slice.detach().cpu().numpy().tobytes(), dst_rank=dst_rank))
+                        copy_views_to_chunk(views, off, buf_slice)
+                        ship_ms += float(self.peer_mesh.send_u8(buf_slice if use_tensor_wire else buf_slice.numpy().tobytes(), dst_rank=dst_rank))
                         off += n
-                    cstream.synchronize()
-            else:
-                if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
-                    self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device="cpu")
-                off = 0
-                while off < total_bytes:
-                    n = min(chunk_bytes, total_bytes - off)
-                    buf_slice = self._xfer_send_buf[:n]
-                    copy_views_to_chunk(views, off, buf_slice)
-                    ship_ms += float(self.peer_mesh.send_u8(buf_slice if use_tensor_wire else buf_slice.numpy().tobytes(), dst_rank=dst_rank))
-                    off += n
         del views
         return self._ok_ack(cmd.get("cmd_id"), include_telemetry=False, ship_ms=ship_ms, bytes=total_bytes)
 
@@ -713,59 +738,66 @@ class WorkerRuntime:
                 )
                 use_double_buf = False
                 recv_done_evs: list[Any] = []
-                if has_gpu_ev_api:
-                    try:
-                        if self._xfer_recv_bufs[0] is None and self._xfer_recv_buf is not None and int(self._xfer_recv_buf.numel()) >= need_cap and getattr(self._xfer_recv_buf, "device", None) == dev:
-                            self._xfer_recv_bufs[0] = self._xfer_recv_buf
-                        for si in (0, 1):
-                            if self._xfer_recv_bufs[si] is None or int(self._xfer_recv_bufs[si].numel()) < need_cap:
-                                self._xfer_recv_bufs[si] = self.peer_mesh.alloc_recv_u8(need_cap)
-                        recv_done_evs = [torch.cuda.Event(), torch.cuda.Event()]
-                        for rev in recv_done_evs:
-                            rev.record(rstream)
-                        use_double_buf = all(int(getattr(rev, "cuda_event", 0) or 0) != 0 for rev in recv_done_evs)
-                    except Exception:
-                        use_double_buf = False
-                if use_double_buf:
-                    t_db0 = time.perf_counter()
-                    init_ev = _cuda_stream_event(self._xfer_recv_bufs[0], default_stream=True)
-                    unpack_evs: list[Any] = [init_ev, init_ev]
-                    off, k_idx = 0, 0
-                    while off < total_bytes:
-                        n, slot = min(chunk_bytes, total_bytes - off), k_idx & 1
-                        got, _ = self.peer_mesh.recv_u8(
-                            n, src_rank=src_rank, sync_stream=False, out_tensor=self._xfer_recv_bufs[slot][:n],
-                            ready_event=unpack_evs[slot], use_gpu_wait=True,
-                        )
-                        self.peer_mesh.record_cuda_event(recv_done_evs[slot])
-                        rstream.wait_event(recv_done_evs[slot])
-                        with torch.cuda.stream(rstream):
-                            copy_chunk_to_views(views, off, got[:n])
-                        unpack_evs[slot] = rstream.record_event()
-                        off += n
-                        k_idx += 1
-                    rstream.synchronize()
-                    self.peer_mesh.sync_transfer_stream()
-                    ship_ms += round((time.perf_counter() - t_db0) * 1000.0, 3)
-                else:
-                    if self._xfer_recv_buf is None or int(self._xfer_recv_buf.numel()) < need_cap:
-                        self._xfer_recv_buf = self.peer_mesh.alloc_recv_u8(need_cap) if use_tensor_wire else torch.empty((need_cap,), dtype=torch.uint8, device=dev)
-                        alloc_ev = _cuda_stream_event(self._xfer_recv_buf, default_stream=True)
-                    prev_ev, off = alloc_ev, 0
-                    while off < total_bytes:
-                        n = min(chunk_bytes, total_bytes - off)
-                        if use_tensor_wire:
-                            got, cms = self.peer_mesh.recv_u8(n, src_rank=src_rank, out_tensor=self._xfer_recv_buf[:n], ready_event=prev_ev)
-                            src_t = got[:n]
-                        else:
-                            raw_b, cms = self.peer_mesh.recv_u8(n, src_rank=src_rank)
-                            src_t = torch.frombuffer(bytearray(raw_b), dtype=torch.uint8).to(dev)
-                        ship_ms += float(cms)
-                        with torch.cuda.stream(rstream):
-                            copy_chunk_to_views(views, off, src_t)
-                        prev_ev = rstream.record_event()
-                        off += n
-                    rstream.synchronize()
+                unpack_evs: list[Any] = []
+                with self._xfer_buf_lock:
+                    if has_gpu_ev_api:
+                        try:
+                            if self._xfer_recv_bufs[0] is None and self._xfer_recv_buf is not None and int(self._xfer_recv_buf.numel()) >= need_cap and getattr(self._xfer_recv_buf, "device", None) == dev:
+                                self._xfer_recv_bufs[0] = self._xfer_recv_buf
+                            for si in (0, 1):
+                                if self._xfer_recv_bufs[si] is None or int(self._xfer_recv_bufs[si].numel()) < need_cap:
+                                    self._xfer_recv_bufs[si] = self.peer_mesh.alloc_recv_u8(need_cap)
+                            if self._xfer_recv_done_evs is None:
+                                self._xfer_recv_done_evs = [torch.cuda.Event(), torch.cuda.Event()]
+                            if self._xfer_recv_unpack_evs is None:
+                                self._xfer_recv_unpack_evs = [torch.cuda.Event(), torch.cuda.Event()]
+                            recv_done_evs = self._xfer_recv_done_evs
+                            unpack_evs = self._xfer_recv_unpack_evs
+                            for rev in recv_done_evs:
+                                rev.record(rstream)
+                            use_double_buf = all(int(getattr(rev, "cuda_event", 0) or 0) != 0 for rev in recv_done_evs)
+                        except Exception:
+                            use_double_buf = False
+                    if use_double_buf:
+                        t_db0 = time.perf_counter()
+                        init_ev = _cuda_stream_event(self._xfer_recv_bufs[0], default_stream=True)
+                        off, k_idx = 0, 0
+                        while off < total_bytes:
+                            n, slot = min(chunk_bytes, total_bytes - off), k_idx & 1
+                            ready_ev = init_ev if k_idx < 2 else unpack_evs[slot]
+                            got, _ = self.peer_mesh.recv_u8(
+                                n, src_rank=src_rank, sync_stream=False, out_tensor=self._xfer_recv_bufs[slot][:n],
+                                ready_event=ready_ev, use_gpu_wait=True,
+                            )
+                            self.peer_mesh.record_cuda_event(recv_done_evs[slot])
+                            rstream.wait_event(recv_done_evs[slot])
+                            with torch.cuda.stream(rstream):
+                                copy_chunk_to_views(views, off, got[:n])
+                            unpack_evs[slot].record(rstream)
+                            off += n
+                            k_idx += 1
+                        rstream.synchronize()
+                        self.peer_mesh.sync_transfer_stream()
+                        ship_ms += round((time.perf_counter() - t_db0) * 1000.0, 3)
+                    else:
+                        if self._xfer_recv_buf is None or int(self._xfer_recv_buf.numel()) < need_cap:
+                            self._xfer_recv_buf = self.peer_mesh.alloc_recv_u8(need_cap) if use_tensor_wire else torch.empty((need_cap,), dtype=torch.uint8, device=dev)
+                            alloc_ev = _cuda_stream_event(self._xfer_recv_buf, default_stream=True)
+                        prev_ev, off = alloc_ev, 0
+                        while off < total_bytes:
+                            n = min(chunk_bytes, total_bytes - off)
+                            if use_tensor_wire:
+                                got, cms = self.peer_mesh.recv_u8(n, src_rank=src_rank, out_tensor=self._xfer_recv_buf[:n], ready_event=prev_ev)
+                                src_t = got[:n]
+                            else:
+                                raw_b, cms = self.peer_mesh.recv_u8(n, src_rank=src_rank)
+                                src_t = torch.frombuffer(bytearray(raw_b), dtype=torch.uint8).to(dev)
+                            ship_ms += float(cms)
+                            with torch.cuda.stream(rstream):
+                                copy_chunk_to_views(views, off, src_t)
+                            prev_ev = rstream.record_event()
+                            off += n
+                        rstream.synchronize()
             else:
                 off = 0
                 while off < total_bytes:
@@ -777,7 +809,7 @@ class WorkerRuntime:
                     off += n
         return self._ok_ack(cmd.get("cmd_id"), include_telemetry=False, recv_id=recv_id, ship_ms=ship_ms, bytes=int(meta.get("logical_bytes", total_bytes)))
 
-    def _dispatch_xfer_cmd(self, cmd: dict[str, Any]) -> dict[str, Any] | None:
+    def _dispatch_xfer_cmd(self, cmd: dict[str, Any], *, is_xfer_thread: bool = False) -> dict[str, Any] | None:
         op, cmd_id = cmd.get("op"), cmd.get("cmd_id")
         try:
             if op == "ALLOC_RECV_BUF":
@@ -834,13 +866,14 @@ class WorkerRuntime:
                     buf_dev = adapter_dev if adapter_is_cuda else first_cuda_view.device
                     torch.cuda.set_device(buf_dev)
                     need_cap = min(chunk_bytes, total_bytes)
-                    if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
-                        try:
-                            self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device=buf_dev)
-                        except BaseException:
-                            if callable(getattr(self.adapter, "finish_stream_send", None)):
-                                self.adapter.finish_stream_send(cid, release_ctx=False)
-                            raise
+                    with self._xfer_buf_lock:
+                        if self._xfer_send_buf is None or int(self._xfer_send_buf.numel()) < need_cap:
+                            try:
+                                self._xfer_send_buf = torch.empty((need_cap,), dtype=torch.uint8, device=buf_dev)
+                            except BaseException:
+                                if callable(getattr(self.adapter, "finish_stream_send", None)):
+                                    self.adapter.finish_stream_send(cid, release_ctx=False)
+                                raise
                 stream_id = f"st_{cid}__{cmd_id}"
                 with self._xfer_store_lock:
                     self._stream_send_store[stream_id] = (cid, views, _cuda_stream_event(first_cuda_view, default_stream=True) if first_cuda_view is not None else None, total_bytes)
@@ -872,7 +905,14 @@ class WorkerRuntime:
             return self._emit_ack({"cmd_id": cmd_id, "rank": self.rank, "status": "error", "error": f"unknown xfer op: {op}"})
         except BaseException as exc:
             probe_only = bool((op == "ALLOC_RECV_BUF" and cmd.get("probe_only", False)) or op == "PIN_STREAM_CTX")
-            return self._error_or_oom_ack(cmd_id, exc, probe_only=probe_only, include_telemetry=False, clear_pool_on_oom=True)
+            return self._error_or_oom_ack(
+                cmd_id,
+                exc,
+                probe_only=probe_only,
+                include_telemetry=False,
+                clear_pool_on_oom=True,
+                is_xfer_thread=is_xfer_thread,
+            )
 
     def _serve_xfer_forever(self) -> None:
         self._xfer_thread_running = True
@@ -883,7 +923,7 @@ class WorkerRuntime:
                     continue
                 if cmd.get("op") == "SHUTDOWN":
                     break
-                self._dispatch_xfer_cmd(cmd)
+                self._dispatch_xfer_cmd(cmd, is_xfer_thread=True)
         finally:
             self._xfer_thread_running = False
 
@@ -929,7 +969,7 @@ class WorkerRuntime:
                             pending_inflight.clear()
                             self._notify_main_wake()
                         gc.collect()
-                        _clear_cuda_cache_if_present()
+                        _clear_cuda_cache_if_present(self.adapter, reason="dit_oom")
                         raise
                     err_status = "oom" if is_oom_exception(dit_exc) else "error"
                     for orphan in pending_inflight:
@@ -959,19 +999,20 @@ class WorkerRuntime:
                 alloc_ev, total_bytes = None, int(meta["total_bytes"])
                 if total_bytes > 0 and views and getattr(views[0], "is_cuda", False):
                     need_cap = min(chunk_bytes, total_bytes)
-                    if self._xfer_recv_buf is None or int(self._xfer_recv_buf.numel()) < need_cap:
-                        try:
-                            if self.peer_mesh is not None and hasattr(self.peer_mesh, "alloc_recv_u8"):
-                                self._xfer_recv_buf = self.peer_mesh.alloc_recv_u8(need_cap)
-                            else:
-                                import torch
+                    with self._xfer_buf_lock:
+                        if self._xfer_recv_buf is None or int(self._xfer_recv_buf.numel()) < need_cap:
+                            try:
+                                if self.peer_mesh is not None and hasattr(self.peer_mesh, "alloc_recv_u8"):
+                                    self._xfer_recv_buf = self.peer_mesh.alloc_recv_u8(need_cap)
+                                else:
+                                    import torch
 
-                                self._xfer_recv_buf = torch.empty((need_cap,), dtype=torch.uint8, device=views[0].device)
-                        except BaseException:
-                            if callable(getattr(self.adapter, "abort_stream_recv", None)):
-                                self.adapter.abort_stream_recv(new_cid, partial)
-                            raise
-                    alloc_ev = _cuda_stream_event(self._xfer_recv_buf, default_stream=True)
+                                    self._xfer_recv_buf = torch.empty((need_cap,), dtype=torch.uint8, device=views[0].device)
+                            except BaseException:
+                                if callable(getattr(self.adapter, "abort_stream_recv", None)):
+                                    self.adapter.abort_stream_recv(new_cid, partial)
+                                raise
+                        alloc_ev = _cuda_stream_event(self._xfer_recv_buf, default_stream=True)
                 recv_id = f"srecv_{self.rank}_{cmd_id}"
                 with self._xfer_store_lock:
                     self._stream_recv_store[recv_id] = (new_cid, partial, views, meta, alloc_ev)
@@ -1005,6 +1046,7 @@ class WorkerRuntime:
                 with self._xfer_store_lock:
                     raw, full_pooled = self._recv_store.pop(recv_id), self._recv_pool_meta.pop(recv_id, None)
                 unpacked_ok = False
+                synced_cuda = False
                 try:
                     _record_current_stream_if_cuda_tensor(raw)
                     logical_b = self.adapter.unpack_state(str(cmd["new_ctx_id"]), meta, raw)
@@ -1012,11 +1054,12 @@ class WorkerRuntime:
                         import torch
 
                         torch.cuda.current_stream(raw.device).synchronize()
+                        synced_cuda = True
                     unpacked_ok = True
                 finally:
                     del raw
                     if unpacked_ok and full_pooled is not None:
-                        done_ev = _cuda_stream_event(full_pooled, default_stream=False)
+                        done_ev = None if synced_cuda else _cuda_stream_event(full_pooled, default_stream=False)
                         if done_ev is not None:
                             done_ev.synchronize()
                         with self._xfer_store_lock:
@@ -1047,14 +1090,9 @@ class WorkerRuntime:
                     self._cmd_id_to_cids.clear()
                     self._pending_ctx_ops.clear()
                 self.oom_count = 0
-                with self._xfer_store_lock:
-                    for st_map in (self._stream_send_store, self._stream_recv_store, self._compact_recv_pool, self._recv_pool_meta):
-                        st_map.clear()
-                self._xfer_send_buf = self._xfer_recv_buf = None
-                self._xfer_send_bufs = [None, None]
-                self._xfer_recv_bufs = [None, None]
+                self._clear_all_xfer_state()
                 gc.collect()
-                _clear_cuda_cache_if_present()
+                _clear_cuda_cache_if_present(self.adapter, reason="reset_suite")
                 if bool(cmd.get("reset_alpha", True)):
                     new_alpha = self.adapter.reset_for_new_suite()
                 else:
@@ -1099,6 +1137,28 @@ class WorkerRuntime:
         ack = {"cmd_id": cmd_id, "rank": self.rank, **res}
         return self._emit_ack(ack) if expect_ack else ack
 
+    def _clear_all_xfer_state(self) -> None:
+        """Clear all packed/streamed transfer stores, staging buffers, and reusable CUDA events."""
+        with self._xfer_buf_lock:
+            with self._xfer_store_lock:
+                for st_map in (
+                    self._packed_store,
+                    self._recv_store,
+                    self._stream_send_store,
+                    self._stream_recv_store,
+                    self._compact_recv_pool,
+                    self._recv_pool_meta,
+                ):
+                    st_map.clear()
+            self._xfer_send_buf = None
+            self._xfer_recv_buf = None
+            self._xfer_send_bufs = [None, None]
+            self._xfer_recv_bufs = [None, None]
+            self._xfer_send_probe_evs = None
+            self._xfer_send_copy_evs = None
+            self._xfer_recv_done_evs = None
+            self._xfer_recv_unpack_evs = None
+
     def _handle_shutdown(self, cmd: dict[str, Any]) -> dict[str, Any]:
         self._drain_spec_queue_discard()
         while self._drain_late_preempt_cmds():
@@ -1108,9 +1168,7 @@ class WorkerRuntime:
             self._pending_ctx_ops.clear()
         self._drain_release_cmds(defrag=False)
         self._shutdown_requested = True
-        with self._xfer_store_lock:
-            for st_map in (self._packed_store, self._recv_store, self._compact_recv_pool, self._recv_pool_meta):
-                st_map.clear()
+        self._clear_all_xfer_state()
         return self._ok_ack(cmd.get("cmd_id"), include_telemetry=False)
 
     def handle_command(self, cmd: dict[str, Any]) -> dict[str, Any] | None:

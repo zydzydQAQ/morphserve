@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from multiprocessing import shared_memory
 import os
 import time
 from typing import Any
@@ -39,6 +40,8 @@ class ClusterStateShipper:
         routing_mode: str = "dual_path",
         stream_threshold_bytes: int = 64 * MIB,
         stream_chunk_bytes: int = 64 * MIB,
+        on_rank_fault: Callable[[list[int], str], None] | None = None,
+        peer_settle_timeout_s: float = 10.0,
     ) -> None:
         self._rpc = rpc
         self._acquire_exclusive_gpu = acquire_exclusive_gpu
@@ -58,6 +61,8 @@ class ClusterStateShipper:
         self.routing_mode = str(routing_mode)
         self.stream_threshold_bytes = int(stream_threshold_bytes)
         self.stream_chunk_bytes = int(stream_chunk_bytes)
+        self._on_rank_fault = on_rank_fault
+        self._peer_settle_timeout_s = max(0.05, float(peer_settle_timeout_s))
 
     def _default_next_cmd_id(self) -> str:
         self._local_shm_seq += 1
@@ -83,6 +88,79 @@ class ClusterStateShipper:
 
     def _get_topo(self) -> ClusterTopologyProfile | None:
         return self._topo() if callable(self._topo) else self._topo
+
+    @staticmethod
+    def _unlink_shm_best_effort(shm_name: str) -> None:
+        try:
+            shm = shared_memory.SharedMemory(name=shm_name, create=False)
+        except (FileNotFoundError, OSError):
+            return
+        try:
+            shm.close()
+        except Exception:
+            pass
+        try:
+            shm.unlink()
+        except (FileNotFoundError, OSError):
+            pass
+
+    async def _run_paired_nccl_rpcs(
+        self,
+        *,
+        src_gpu: int,
+        dst_gpu: int,
+        send_payload: dict[str, Any],
+        recv_payload: dict[str, Any],
+        settle_state: dict[str, bool],
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Run paired send/recv NCCL RPCs with bounded peer settle so cleanup never frees in-use buffers."""
+        settle_state["send_settled"] = False
+        settle_state["recv_settled"] = False
+        send_task = asyncio.create_task(self._rpc(src_gpu, send_payload))
+        recv_task = asyncio.create_task(self._rpc(dst_gpu, recv_payload))
+        try:
+            _done, pending = await asyncio.wait(
+                {send_task, recv_task},
+                return_when=asyncio.FIRST_EXCEPTION,
+            )
+            if pending:
+                _done2, still_pending = await asyncio.wait(pending, timeout=self._peer_settle_timeout_s)
+                if still_pending:
+                    hung_ranks: list[int] = []
+                    for task in still_pending:
+                        if task is send_task:
+                            hung_ranks.append(int(src_gpu))
+                        elif task is recv_task:
+                            hung_ranks.append(int(dst_gpu))
+                        task.cancel()
+                    await asyncio.gather(*still_pending, return_exceptions=True)
+                    if hung_ranks and self._on_rank_fault is not None:
+                        self._on_rank_fault(
+                            hung_ranks,
+                            f"paired NCCL transfer {src_gpu}->{dst_gpu} peer did not settle within {self._peer_settle_timeout_s:.2f}s",
+                        )
+        except BaseException:
+            # Outer cancellation: cancel unsettled tasks without claiming remote worker settled.
+            if send_task.done() and not send_task.cancelled():
+                settle_state["send_settled"] = True
+            else:
+                send_task.cancel()
+            if recv_task.done() and not recv_task.cancelled():
+                settle_state["recv_settled"] = True
+            else:
+                recv_task.cancel()
+            await asyncio.gather(send_task, recv_task, return_exceptions=True)
+            raise
+
+        results = await asyncio.gather(send_task, recv_task, return_exceptions=True)
+        send_out, recv_out = results[0], results[1]
+        settle_state["send_settled"] = not send_task.cancelled()
+        settle_state["recv_settled"] = not recv_task.cancelled()
+        if isinstance(send_out, BaseException):
+            raise send_out
+        if isinstance(recv_out, BaseException):
+            raise recv_out
+        return send_out, recv_out
 
     @asynccontextmanager
     async def nccl_transfer_guard(
@@ -140,6 +218,7 @@ class ClusterStateShipper:
                 gpu_locks[src_gpu].release()
             holding_dst_lock = bool(dst_lock_held)
             stream_consumed = stream_unpinned = fallback_to_pack = False
+            xfer_settle: dict[str, bool] = {"send_settled": True, "recv_settled": True}
             stream_id: str | None = None
             recv_id: str | None = None
             try:
@@ -203,9 +282,12 @@ class ClusterStateShipper:
                     recv_id = str(prep_res["recv_id"])
                     t_xf0 = time.perf_counter()
                     async with xfer_locks[lo], xfer_locks[hi]:
-                        s_res, r_res = await asyncio.gather(
-                            self._rpc(src_gpu, {"op": "STREAM_SEND_NCCL", "stream_id": stream_id, "dst_rank": dst_gpu, "chunk_bytes": chunk_b}),
-                            self._rpc(dst_gpu, {"op": "STREAM_RECV_NCCL", "src_rank": src_gpu, "recv_id": recv_id, "chunk_bytes": chunk_b}),
+                        s_res, r_res = await self._run_paired_nccl_rpcs(
+                            src_gpu=src_gpu,
+                            dst_gpu=dst_gpu,
+                            send_payload={"op": "STREAM_SEND_NCCL", "stream_id": stream_id, "dst_rank": dst_gpu, "chunk_bytes": chunk_b},
+                            recv_payload={"op": "STREAM_RECV_NCCL", "src_rank": src_gpu, "recv_id": recv_id, "chunk_bytes": chunk_b},
+                            settle_state=xfer_settle,
                         )
                         stream_consumed = True
                     xfer_wall_ms = max(0.0, (time.perf_counter() - t_xf0) * 1000.0)
@@ -231,12 +313,12 @@ class ClusterStateShipper:
                     }
                     return
             finally:
-                if recv_id is not None:
+                if recv_id is not None and xfer_settle.get("recv_settled", True):
                     try:
                         await self._rpc(dst_gpu, {"op": "DROP_STREAM_RECV", "recv_id": recv_id})
                     except Exception:
                         pass
-                if stream_id is not None and not stream_unpinned:
+                if stream_id is not None and not stream_unpinned and xfer_settle.get("send_settled", True):
                     try:
                         await self._rpc(src_gpu, {"op": "UNPIN_STREAM_CTX", "ctx_id": ctx_id, "stream_id": (None if stream_consumed else stream_id), "release_ctx": False})
                     except Exception:
@@ -290,6 +372,7 @@ class ClusterStateShipper:
         staging_sem = compact_staging_sems[dst_gpu] if is_compact else staging_sems[dst_gpu]
         t_dst_q_acc = 0.0
         holding_sem = packed_consumed = False
+        packed_xfer_settle: dict[str, bool] = {"send_settled": True, "recv_settled": True}
         recv_id = None
         try:
             if (not holding_dst_lock) and gpu_locks[dst_gpu].mode != "fcfs" and not is_compact:
@@ -321,9 +404,12 @@ class ClusterStateShipper:
             recv_id = str(alloc_res["recv_id"])
             t_xf0 = time.perf_counter()
             async with xfer_locks[lo], xfer_locks[hi]:
-                s_res, r_res = await asyncio.gather(
-                    self._rpc(src_gpu, {"op": "SEND_NCCL", "packed_id": packed_id, "dst_rank": dst_gpu}),
-                    self._rpc(dst_gpu, {"op": "RECV_NCCL", "src_rank": src_gpu, "recv_id": recv_id, "meta": meta}),
+                s_res, r_res = await self._run_paired_nccl_rpcs(
+                    src_gpu=src_gpu,
+                    dst_gpu=dst_gpu,
+                    send_payload={"op": "SEND_NCCL", "packed_id": packed_id, "dst_rank": dst_gpu},
+                    recv_payload={"op": "RECV_NCCL", "src_rank": src_gpu, "recv_id": recv_id, "meta": meta},
+                    settle_state=packed_xfer_settle,
                 )
                 packed_consumed = True
             xfer_wall_ms = max(0.0, (time.perf_counter() - t_xf0) * 1000.0)
@@ -355,12 +441,12 @@ class ClusterStateShipper:
                 "kv_free_bytes": u_res.get("kv_free_bytes"), "telemetry_seq": u_res.get("telemetry_seq"),
             }
         finally:
-            if not packed_consumed:
+            if not packed_consumed and packed_xfer_settle.get("send_settled", True):
                 try:
                     await self._rpc(src_gpu, {"op": "DROP_PACKED_CTX", "packed_id": packed_id})
                 except Exception:
                     pass
-            if recv_id is not None:
+            if recv_id is not None and packed_xfer_settle.get("recv_settled", True):
                 try:
                     await self._rpc(dst_gpu, {"op": "DROP_RECV_BUF", "recv_id": recv_id})
                 except Exception:
@@ -402,25 +488,37 @@ class ClusterStateShipper:
             t_sq0 = time.perf_counter()
             await self._acquire_exclusive_gpu(src_gpu, est_mem_bytes=0, est_exec_ms=default_operator_profile().prep_overhead_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=0)
             src_q_ms = max(0.0, (time.perf_counter() - t_sq0) * 1000.0)
+        shm_created = False
         try:
             t_s0 = time.perf_counter()
             s_res = await self._rpc(src_gpu, {"op": "SEND_SHM", "ctx_id": ctx_id, "shm_name": shm_name, "include_cfg_dup": include_cfg_dup, "release_after_send": release_src_ctx})
             send_ms = max(0.0, (time.perf_counter() - t_s0) * 1000.0)
             if s_res.get("status") != "ok":
                 return dict(s_res, sent_ok=False)
+            shm_created = True
         finally:
             gpu_locks[src_gpu].release()
 
-        t_dq0 = time.perf_counter()
-        await self._acquire_exclusive_gpu(dst_gpu, est_mem_bytes=dst_est_mem_bytes, est_exec_ms=dst_est_exec_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=dst_op_priority)
-        dst_q_ms = max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
+        dst_lock_acquired = False
         try:
+            t_dq0 = time.perf_counter()
+            await self._acquire_exclusive_gpu(dst_gpu, est_mem_bytes=dst_est_mem_bytes, est_exec_ms=dst_est_exec_ms, slo_deadline_ms=dst_slo_deadline_ms, op_priority=dst_op_priority)
+            dst_lock_acquired = True
+            dst_q_ms = max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
             t_r0 = time.perf_counter()
             r_res = await self._rpc(dst_gpu, {"op": "RECV_SHM", "shm_name": shm_name, "new_ctx_id": new_ctx_id, "meta": s_res["meta"]})
+            shm_created = False
+            if r_res.get("status") != "ok":
+                self._unlink_shm_best_effort(shm_name)
             r_res.update(bytes=int(s_res.get("bytes", 0)), sent_ok=True, kv_transfer_ms=round(send_ms + max(0.0, (time.perf_counter() - t_r0) * 1000.0), 2), queue_ms=round(src_q_ms + dst_q_ms, 2))
             return r_res
+        except BaseException:
+            if shm_created:
+                self._unlink_shm_best_effort(shm_name)
+            raise
         finally:
-            gpu_locks[dst_gpu].release()
+            if dst_lock_acquired:
+                gpu_locks[dst_gpu].release()
 
 
 __all__ = ["ClusterStateShipper"]

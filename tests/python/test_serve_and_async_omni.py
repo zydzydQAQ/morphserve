@@ -1157,3 +1157,402 @@ def test_serve_runtime_mode_omitted_honors_env_var_and_explicit_legacy_overrides
     assert getattr(app_unified.backend.engine.fleet, "use_unified_runtime", None) is True
 
 
+def test_async_omni_plain_text_with_yaml_defaults_routes_ar_only_and_yaml_utf8_bool_devices(
+    tmp_path: Path,
+) -> None:
+    """Workstream 5: `CrossfadeAsyncOmni.generate('What is 2+2?')` with YAML DiT defaults routes as `ar_only`,
+    stdlib YAML preserves non-ASCII UTF-8 double-quoted scalars, and bool `devices` are rejected."""
+    from morphserve.engine.vllm_omni_backend import _parse_device_ids, _parse_yaml_stdlib
+
+    # 1. Pure-stdlib YAML double-quoted UTF-8 preservation + bool device rejection
+    parsed = _parse_yaml_stdlib('title: "café 中文 \\"ok\\"\\nline2"\ndevices: true\n')
+    assert parsed["title"] == 'café 中文 "ok"\nline2'
+    assert _parse_device_ids(True) == set()
+    assert _parse_device_ids([False, 0, "1"]) == {"0", "1"}
+
+    # 2. Plain text with sampling_params_list=None + YAML DiT defaults MUST route as ar_only!
+    deploy_yaml = tmp_path / "bagel_defaults.yaml"
+    deploy_yaml.write_text(
+        """
+pipeline: bagel_think
+policy: monolithic_dp
+stage_args:
+  - stage_id: 0
+    runtime:
+      devices: "0"
+    default_sampling_params:
+      max_tokens: 6
+      seed: 123
+  - stage_id: 1
+    runtime:
+      devices: "1"
+    default_sampling_params:
+      height: 768
+      width: 512
+      num_inference_steps: 4
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    pol_fast = _fast_policy("monolithic_dp", num_gpus=2)
+    rec_fleet = _make_fleet(pol_fast, png=True, record=True)
+    omni = CrossfadeAsyncOmni(
+        model=str(tmp_path / "BAGEL-7B-MoT"),
+        deploy_config=deploy_yaml,
+        fleet=rec_fleet,
+        tmp_root=tmp_path / "plain_ar_tmp",
+        inter_turn_think_s_range=(0.0, 0.0),
+        use_shared_numa_mirror=False,
+        super_pool_mib=256,
+        fine_kv_pool_mib=64,
+        super_handle_mib=16,
+    )
+
+    async def _run() -> None:
+        async with omni:
+            rec_fleet.sent.clear()
+            outs = [out async for out in omni.generate("What is 2+2?")]
+            assert len(outs) == 1
+            assert outs[0].turn.modality_plan == "ar_only"
+            assert outs[0].turn.tokens == 6
+            assert [p for _, p in rec_fleet.sent if p.get("op") == "EXEC_DIT"] == []
+
+    asyncio.run(_run())
+
+    # 3. Injected backend alongside deploy_config receives default_sampling_params & default_extra_args
+    injected_fleet = _make_fleet(pol_fast, png=False, record=True)
+    injected_backend = VllmOmniUnifiedBackend.from_omni_config(
+        SimpleNamespace(model=str(tmp_path / "BAGEL-7B-MoT"), num_gpus=2),
+        policy=pol_fast,
+        fleet=injected_fleet,
+        tmp_root=tmp_path / "inj_tmp",
+    )
+    omni_inj = CrossfadeAsyncOmni(
+        model=str(tmp_path / "BAGEL-7B-MoT"),
+        deploy_config=deploy_yaml,
+        backend=injected_backend,
+    )
+    assert omni_inj.backend.default_sampling_params.get("max_tokens") == 6
+    assert omni_inj.backend.default_extra_args.get("think") is True
+
+
+def test_serve_security_validation_dedup_and_lifespan_async_shutdown(tmp_path: Path) -> None:
+    """Workstream 5: HTTP 400 validation, file:// default-deny + whitelist, client save_image_path strip,
+    path-traversal session_id sanitization, dedup_response_images, and async ASGI lifespan shutdown."""
+    pol = _fast_policy(num_gpus=1)
+    fleet = _make_fleet(pol, png=True)
+    od_cfg = SimpleNamespace(model=str(tmp_path / "BAGEL-7B-MoT"), num_gpus=1, model_class_name="BagelPipeline")
+    tmp_root = tmp_path / "sec_tmp"
+    stage_dir = tmp_path / "sec_stage"
+    allowed_dir = tmp_path / "allowed_imgs"
+    allowed_dir.mkdir(parents=True, exist_ok=True)
+    forbidden_dir = tmp_path / "forbidden_imgs"
+    forbidden_dir.mkdir(parents=True, exist_ok=True)
+
+    # Create tiny valid PNGs in allowed & forbidden dirs
+    png_bytes = base64.b64decode(_make_png_data_uri(16, 16).split(",", 1)[1])
+    ok_img = allowed_dir / "ok.png"
+    ok_img.write_bytes(png_bytes)
+    bad_img = forbidden_dir / "secret.png"
+    bad_img.write_bytes(png_bytes)
+
+    backend = VllmOmniUnifiedBackend.from_omni_config(
+        od_cfg,
+        policy=pol,
+        fleet=fleet,
+        tmp_root=tmp_root,
+        staging_dir=stage_dir,
+    )
+    app_default = CrossfadeServingApp(backend, model_name="bagel-sec")
+    app_allowed = CrossfadeServingApp(
+        backend,
+        model_name="bagel-sec",
+        allow_local_file_urls=True,
+        allowed_local_dirs=(allowed_dir,),
+        dedup_response_images=True,
+    )
+
+    async def _run() -> None:
+        async with backend:
+            # 1. Invalid steps / seed / max_tokens -> HTTP 400 JSON (never unhandled 500)
+            for bad_payload in (
+                {"prompt": "p", "num_inference_steps": "abc"},
+                {"prompt": "p", "num_inference_steps": True},
+                {"prompt": "p", "seed": "not_an_int"},
+                {"prompt": "p", "max_tokens": 0},
+            ):
+                st, _, body = await app_default.handle_http(
+                    "POST",
+                    "/v1/images/generations",
+                    body=json.dumps(bad_payload).encode("utf-8"),
+                )
+                assert st == 400
+                assert "error" in json.loads(body)
+
+            # 2. file:// & bare local paths denied by default
+            for local_ref in (ok_img.as_uri(), str(ok_img)):
+                st_deny, _, body_deny = await app_default.handle_http(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "text", "text": "inspect"},
+                                        {"type": "image_url", "image_url": {"url": local_ref}},
+                                    ],
+                                }
+                            ]
+                        }
+                    ).encode("utf-8"),
+                )
+                assert st_deny == 400
+                assert "disabled" in json.loads(body_deny)["error"]["message"].lower()
+
+            # 3. file:// inside allowed_local_dirs succeeds; outside allowed_local_dirs -> 400
+            st_ok_local, _, _ = await app_allowed.handle_http(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "inspect allowed"},
+                                    {"type": "image_url", "image_url": {"url": ok_img.as_uri()}},
+                                ],
+                            }
+                        ],
+                        "max_tokens": 2,
+                    }
+                ).encode("utf-8"),
+            )
+            assert st_ok_local == 200
+
+            st_esc_local, _, _ = await app_allowed.handle_http(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": "inspect forbidden"},
+                                    {"type": "image_url", "image_url": {"url": bad_img.as_uri()}},
+                                ],
+                            }
+                        ]
+                    }
+                ).encode("utf-8"),
+            )
+            assert st_esc_local == 400
+
+            # 4. Client-supplied extra_args["save_image_path"] is stripped/ignored
+            pwn_path = tmp_path / "pwn_output.png"
+            st_img, _, body_img = await app_default.handle_http(
+                "POST",
+                "/v1/images/generations",
+                body=json.dumps(
+                    {
+                        "prompt": "safe write",
+                        "size": "512x512",
+                        "num_inference_steps": 2,
+                        "response_format": "url",
+                        "extra_args": {"save_image_path": str(pwn_path)},
+                    }
+                ).encode("utf-8"),
+            )
+            assert st_img == 200
+            assert not pwn_path.exists()
+            gen_url = Path(json.loads(body_img)["data"][0]["url"])
+            assert gen_url.resolve().is_relative_to(stage_dir.resolve())
+
+            # 5. Path-traversal session_id is safely slugged on disk while logical session_id is returned
+            from morphserve.engine.cluster_engine import sanitize_filename_token
+
+            bad_sid = "../escape/../../evil_sess"
+            safe_tok = sanitize_filename_token(bad_sid)
+            assert "/" not in safe_tok and "\\" not in safe_tok and ".." not in safe_tok
+            assert sanitize_filename_token("sess_interleaved_0") == "sess_interleaved_0"
+            st_sid, _, body_sid = await app_allowed.handle_http(
+                "POST",
+                "/v1/chat/completions",
+                body=json.dumps(
+                    {
+                        "messages": [{"role": "user", "content": "draw safe slug"}],
+                        "modalities": ["text", "image"],
+                        "max_tokens": 2,
+                        "height": 512,
+                        "width": 512,
+                        "num_inference_steps": 2,
+                        "session_id": bad_sid,
+                        "close_session": True,
+                    }
+                ).encode("utf-8"),
+            )
+            assert st_sid == 200
+            d_sid = json.loads(body_sid)
+            assert d_sid["crossfade"]["session_id"] == bad_sid
+            # 6. dedup_response_images=True omits top-level "images" while keeping choices[0].message.images
+            assert "images" not in d_sid
+            assert len(d_sid["choices"][0]["message"]["images"]) == 1
+            assert not (tmp_path / "evil_sess_t0.png").exists()
+
+    asyncio.run(_run())
+
+    # 7. ASGI lifespan shutdown invokes async backend.__aexit__ and drains active sessions
+    async def _run_lifespan_drain() -> None:
+        backend2 = VllmOmniUnifiedBackend.from_omni_config(
+            od_cfg,
+            policy=pol,
+            fleet=_make_fleet(pol, png=False),
+            tmp_root=tmp_path / "life_drain_tmp",
+        )
+        app2 = CrossfadeServingApp(backend2, model_name="bagel-life")
+        aexit_called = False
+        orig_aexit = backend2.__aexit__
+
+        async def _spy_aexit(exc_type: Any, exc: Any, tb: Any) -> None:
+            nonlocal aexit_called
+            aexit_called = True
+            await orig_aexit(exc_type, exc, tb)
+
+        backend2.__aexit__ = _spy_aexit  # type: ignore[method-assign]
+        msgs = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+        sent: list[dict[str, Any]] = []
+
+        async def _recv() -> dict[str, Any]:
+            return next(msgs)
+
+        async def _send(m: dict[str, Any]) -> None:
+            sent.append(m)
+            if m["type"] == "lifespan.startup.complete":
+                # Open a persistent session before shutdown
+                st_open, _, _ = await app2.handle_http(
+                    "POST",
+                    "/v1/chat/completions",
+                    body=json.dumps(
+                        {
+                            "messages": [{"role": "user", "content": "keep open"}],
+                            "session_id": "life_open_s1",
+                            "close_session": False,
+                        }
+                    ).encode("utf-8"),
+                )
+                assert st_open == 200
+                assert (await backend2.health()).active_sessions == 1
+
+        await app2({"type": "lifespan", "asgi": {"version": "3.0"}}, _recv, _send)
+        assert aexit_called is True
+        assert [m["type"] for m in sent] == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
+        assert backend2.engine.started is False
+
+    asyncio.run(_run_lifespan_drain())
+
+
+def test_stdlib_http_server_body_limit_chunked_lf_and_error_responses(tmp_path: Path) -> None:
+    """Workstream 5: StdlibAsyncHttpServer returns 413 on oversized bodies, handles LF chunk terminators,
+    and returns structured 400/500 JSON responses instead of silent TCP drops."""
+    pol = _fast_policy(num_gpus=1)
+    od_cfg = SimpleNamespace(model=str(tmp_path / "BAGEL-7B-MoT"), num_gpus=1, model_class_name="BagelPipeline")
+    backend = VllmOmniUnifiedBackend.from_omni_config(
+        od_cfg,
+        policy=pol,
+        fleet=_make_fleet(pol, png=False),
+        tmp_root=tmp_path / "http_lim_tmp",
+    )
+    app = CrossfadeServingApp(backend, model_name="bagel-lim")
+
+    async def _raw_exchange(host: str, port: int, wire: bytes) -> tuple[int, dict[str, Any]]:
+        reader, writer = await asyncio.open_connection(host, port)
+        try:
+            writer.write(wire)
+            await writer.drain()
+            raw = await asyncio.wait_for(reader.read(), timeout=5.0)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        head, _, body = raw.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin-1")
+        code = int(status_line.split(" ")[1])
+        return code, json.loads(body.decode("utf-8"))
+
+    async def _run() -> None:
+        async with backend:
+            server = StdlibAsyncHttpServer(app, host="127.0.0.1", port=0, max_body_bytes=64, read_timeout_s=2.0)
+            async with server:
+                h, p = server.bound_host, server.bound_port
+
+                # 1. Oversized Content-Length -> 413
+                big_body = b"x" * 128
+                code_413, payload_413 = await _raw_exchange(
+                    h,
+                    p,
+                    (
+                        f"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                        f"Content-Length: {len(big_body)}\r\n\r\n"
+                    ).encode("latin-1")
+                    + big_body,
+                )
+                assert code_413 == 413
+                assert payload_413["error"]["type"] == "payload_too_large"
+
+                # 2. Oversized chunked body -> 413
+                chunk_big = f"{len(big_body):x}\r\n".encode("ascii") + big_body + b"\r\n0\r\n\r\n"
+                code_c413, _ = await _raw_exchange(
+                    h,
+                    p,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    + chunk_big,
+                )
+                assert code_c413 == 413
+
+                # 3. Valid small chunked body with bare LF terminator -> 200
+                small_json = b'{"messages":[{"role":"user","content":"ok"}]}'
+                chunk_lf = f"{len(small_json):x}\n".encode("ascii") + small_json + b"\n0\n\n"
+                code_lf, payload_lf = await _raw_exchange(
+                    h,
+                    p,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n"
+                    + chunk_lf,
+                )
+                assert code_lf == 200
+                assert payload_lf["object"] == "chat.completion"
+
+                # 4. Invalid Content-Length -> 400 JSON (not silent drop!)
+                code_400, payload_400 = await _raw_exchange(
+                    h,
+                    p,
+                    b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: nope\r\n\r\n",
+                )
+                assert code_400 == 400
+                assert payload_400["error"]["type"] == "bad_request"
+
+                # 5. Unexpected app error -> 500 JSON (not silent drop!)
+                orig_handle = app.handle_http
+
+                async def _boom(*args: Any, **kwargs: Any) -> Any:
+                    del args, kwargs
+                    raise KeyError("unexpected_boom")
+
+                app.handle_http = _boom  # type: ignore[method-assign]
+                try:
+                    code_500, payload_500 = await _raw_exchange(
+                        h,
+                        p,
+                        b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+                    )
+                    assert code_500 == 500
+                    assert payload_500["error"]["type"] == "internal_server_error"
+                finally:
+                    app.handle_http = orig_handle  # type: ignore[method-assign]
+
+    asyncio.run(_run())
+
+
+

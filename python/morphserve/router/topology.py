@@ -115,8 +115,14 @@ def _base_cpp_operator_profile() -> OperatorLatencyProfile:
 
 
 @lru_cache(maxsize=8)
-def _load_operator_profile_cached(path_str: str, mtime_ns: int) -> OperatorLatencyProfile:
-    del mtime_ns
+def _load_operator_profile_cached(
+    path_str: str,
+    st_dev: int,
+    st_ino: int,
+    mtime_ns: int,
+    st_size: int,
+) -> OperatorLatencyProfile:
+    del st_dev, st_ino, mtime_ns, st_size
     raw = json.loads(Path(path_str).read_text(encoding="utf-8"))
     payload = raw.get("operator_profile") if isinstance(raw, Mapping) and isinstance(raw.get("operator_profile"), Mapping) else raw
     if not isinstance(payload, Mapping):
@@ -134,11 +140,19 @@ def _load_operator_profile_cached(path_str: str, mtime_ns: int) -> OperatorLaten
 def default_operator_profile() -> OperatorLatencyProfile:
     """Return the active `OperatorLatencyProfile` (respecting optional `MORPHSERVE_OP_PROFILE_JSON`)."""
     env_path = os.environ.get("MORPHSERVE_OP_PROFILE_JSON", "").strip()
-    if env_path:
-        p = Path(env_path)
-        if p.exists():
-            return _load_operator_profile_cached(str(p.resolve()), int(p.stat().st_mtime_ns))
-    return _base_cpp_operator_profile()
+    if not env_path:
+        return _base_cpp_operator_profile()
+    try:
+        st = os.stat(env_path)
+    except OSError:
+        return _base_cpp_operator_profile()
+    return _load_operator_profile_cached(
+        env_path,
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_mtime_ns),
+        int(st.st_size),
+    )
 
 
 @dataclass(frozen=True)

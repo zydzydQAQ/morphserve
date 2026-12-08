@@ -35,11 +35,77 @@ def _select_waiter_python_fallback(
         m = int(w.get("est_mem_bytes", 0))
         return m <= 0 or m <= live_free_mem_bytes
 
+    def _is_feasible(w: dict[str, Any]) -> bool:
+        return float(w.get("slo_deadline_ms", 0.0)) <= 0.0 or _slack(w) >= 0.0
+
     def _bucket(w: dict[str, Any]) -> int:
-        feasible = float(w.get("slo_deadline_ms", 0.0)) <= 0.0 or _slack(w) >= 0.0
-        if not feasible:
+        if not _is_feasible(w):
             return 2
         return 0 if bool(w.get("session_slo_intact", True)) else 1
+
+    max_aging = max(0.0, float(max_wait_aging_ms))
+
+    def _is_hard_expired_starving(w: dict[str, Any]) -> bool:
+        waited = max(0.0, now_ms - float(w.get("enqueue_ms", now_ms)))
+        return max_aging > 0.0 and waited >= 2.0 * max_aging
+
+    def _bypass_kills_shorter_feasible(w: dict[str, Any]) -> bool:
+        w_exec = max(0.0, float(w.get("est_exec_ms", 0.0)))
+        if w_exec <= 0.0:
+            return False
+        w_wid = int(w["waiter_id"])
+        w_prio = int(w.get("op_priority", 1))
+        for other in waiters:
+            if int(other["waiter_id"]) == w_wid or int(other.get("op_priority", 1)) != w_prio:
+                continue
+            o_dl = float(other.get("slo_deadline_ms", 0.0))
+            if (not _fits(other)) or (not _is_feasible(other)) or o_dl <= 0.0:
+                continue
+            o_exec = max(0.0, float(other.get("est_exec_ms", 0.0)))
+            if o_exec < w_exec and (now_ms + w_exec + o_exec) > o_dl:
+                return True
+        return False
+
+    def _is_starving(w: dict[str, Any]) -> bool:
+        waited = max(0.0, now_ms - float(w.get("enqueue_ms", now_ms)))
+        if max_aging > 0.0 and waited >= max_aging:
+            return True
+        if max_bypasses <= 0 or not _is_feasible(w):
+            return False
+        kills_shorter = _bypass_kills_shorter_feasible(w)
+        if _fits(w):
+            return (not kills_shorter) and (int(w.get("bypass_count", 0)) >= max_bypasses)
+        eff_max_byp = (2 * max_bypasses) if (kills_shorter and max_bypasses >= 4) else max_bypasses
+        return int(w.get("bypass_count", 0)) >= eff_max_byp
+
+    min_feasible_fit_prio = min(
+        (int(w.get("op_priority", 1)) for w in waiters if _fits(w) and _is_feasible(w)),
+        default=(1 << 30),
+    )
+    urgent = [
+        w
+        for w in waiters
+        if _is_hard_expired_starving(w)
+        or (
+            _is_starving(w)
+            and (
+                (int(w.get("op_priority", 1)) <= min_feasible_fit_prio)
+                if _is_feasible(w)
+                else (int(w.get("op_priority", 1)) < min_feasible_fit_prio)
+            )
+        )
+    ]
+    if urgent:
+        best_urgent = min(
+            urgent,
+            key=lambda w: (
+                int(w.get("op_priority", 1)),
+                0 if _fits(w) else 1,
+                float(w.get("enqueue_ms", 0.0)),
+                int(w["waiter_id"]),
+            ),
+        )
+        return int(best_urgent["waiter_id"])
 
     fitting = [w for w in waiters if _fits(w)]
     if not fitting:
@@ -129,6 +195,7 @@ class MemorySlackGpuLock:
         self._modality_streak_kind: str | None = None
         self._modality_streak_count: int = 0
         self._modality_sticky_boosts_total: int = 0
+        self._fast_dispatches_total: int = 0
         self._lib: Any = None
         self._handle = 0
         if use_cpp:
@@ -312,13 +379,14 @@ class MemorySlackGpuLock:
     def stats(self) -> dict[str, int]:
         if not self._handle or self._lib is None:
             return {
-                "dispatches_total": 0,
+                "dispatches_total": int(self._fast_dispatches_total),
                 "reorders_total": 0,
                 "memory_bypasses_total": 0,
                 "starvation_promotions_total": 0,
                 "modality_sticky_boosts_total": int(self._modality_sticky_boosts_total),
             }
         out = {k: int(v) for k, v in gpu_queue_op(self._handle, "stats", lib=self._lib).items()}
+        out["dispatches_total"] = int(out.get("dispatches_total", 0)) + int(self._fast_dispatches_total)
         out["modality_sticky_boosts_total"] = int(self._modality_sticky_boosts_total)
         return out
 
@@ -407,30 +475,47 @@ class MemorySlackGpuLock:
             if self._on_idle_cb is not None:
                 self._on_idle_cb(self.gpu_id)
             return
-        live_free = 0
-        if self._free_mem_provider is not None:
-            try:
-                live_free = max(0, int(self._free_mem_provider(self.gpu_id)))
-            except Exception:
-                live_free = 0
-        now_ms = float(time.perf_counter() * 1000.0)
-        raw_specs = [s for s, _ in self._waiters]
-        eval_specs, sticky_mod = self._apply_modality_sticky_priorities(raw_specs, now_ms)
         rem_by_id: dict[int, dict[str, Any]] = {}
-        if self._handle and self._lib is not None:
-            resp = gpu_queue_op(self._handle, "select", {"waiters": eval_specs, "now_ms": now_ms, "live_free_mem_bytes": live_free}, lib=self._lib)
-            sel = resp.get("selected")
-            rem_by_id = {int(w["waiter_id"]): w for w in resp.get("remaining_waiters", [])}
-            chosen_wid = int(sel["waiter_id"]) if isinstance(sel, Mapping) else int(self._waiters[0][0]["waiter_id"])
-        else:
-            chosen_wid = _select_waiter_python_fallback(
-                eval_specs,
-                mode=self.mode, now_ms=now_ms, live_free_mem_bytes=live_free,
-                max_wait_aging_ms=self._max_wait_aging_ms, max_bypasses=self._max_bypasses,
+        sticky_mod: str | None = None
+        used_fallback = False
+        if len(self._waiters) == 1 or self.mode == "fcfs":
+            chosen_spec = min(
+                (s for s, _ in self._waiters),
+                key=lambda w: (float(w.get("enqueue_ms", 0.0)), int(w["waiter_id"])),
             )
+            chosen_wid = int(chosen_spec["waiter_id"])
+            self._fast_dispatches_total += 1
+        else:
+            live_free = 0
+            if self._free_mem_provider is not None:
+                try:
+                    live_free = max(0, int(self._free_mem_provider(self.gpu_id)))
+                except Exception:
+                    live_free = 0
+            now_ms = float(time.perf_counter() * 1000.0)
+            raw_specs = [s for s, _ in self._waiters]
+            eval_specs, sticky_mod = self._apply_modality_sticky_priorities(raw_specs, now_ms)
+            if self._handle and self._lib is not None:
+                resp = gpu_queue_op(self._handle, "select", {"waiters": eval_specs, "now_ms": now_ms, "live_free_mem_bytes": live_free}, lib=self._lib)
+                sel = resp.get("selected")
+                rem_by_id = {int(w["waiter_id"]): w for w in resp.get("remaining_waiters", [])}
+                chosen_wid = int(sel["waiter_id"]) if isinstance(sel, Mapping) else int(self._waiters[0][0]["waiter_id"])
+            else:
+                used_fallback = True
+                chosen_wid = _select_waiter_python_fallback(
+                    eval_specs,
+                    mode=self.mode, now_ms=now_ms, live_free_mem_bytes=live_free,
+                    max_wait_aging_ms=self._max_wait_aging_ms, max_bypasses=self._max_bypasses,
+                )
+                self._fast_dispatches_total += 1
         chosen_fut: asyncio.Future[int] | None = None
         chosen_est = 0.0
         chosen_kind = "dit"
+        chosen_enq_key: tuple[float, int] | None = None
+        for s, _ in self._waiters:
+            if int(s["waiter_id"]) == chosen_wid:
+                chosen_enq_key = (float(s.get("enqueue_ms", 0.0)), chosen_wid)
+                break
         next_waiters: list[tuple[dict[str, Any], asyncio.Future[int]]] = []
         for s, f in self._waiters:
             wid = int(s["waiter_id"])
@@ -440,6 +525,8 @@ class MemorySlackGpuLock:
             else:
                 if wid in rem_by_id:
                     s["bypass_count"] = int(rem_by_id[wid].get("bypass_count", s.get("bypass_count", 0)))
+                elif used_fallback and chosen_enq_key is not None and (float(s.get("enqueue_ms", 0.0)), wid) < chosen_enq_key:
+                    s["bypass_count"] = int(s.get("bypass_count", 0)) + 1
                 next_waiters.append((s, f))
         self._waiters = next_waiters
         if chosen_fut is not None and not chosen_fut.done():
@@ -472,6 +559,7 @@ class ClusterWorkStealPool:
         free_mem_provider: Callable[[int], int],
         morph_cost_provider: Callable[[int, Mapping[str, Any]], float] | None = None,
         can_steal_to_gpu: Callable[[int, Mapping[str, Any]], bool] | None = None,
+        worker_states_provider: Callable[[], Mapping[int, Any] | None] | None = None,
         max_inter_node_state_bytes: int = 128 * MIB,
         hysteresis_ms: float = 300.0,
         enabled: bool = True,
@@ -479,11 +567,18 @@ class ClusterWorkStealPool:
         self.locks, self.topo, self.free_mem_provider = locks, topo, free_mem_provider
         self.morph_cost_provider = morph_cost_provider or (lambda _g, _s: 0.0)
         self.can_steal_to_gpu = can_steal_to_gpu or (lambda _g, _s: True)
+        self.worker_states_provider = worker_states_provider
         self.max_inter_node_state_bytes = int(max(0, max_inter_node_state_bytes))
         self.hysteresis_ms = float(max(0.0, hysteresis_ms))
         self.enabled = bool(enabled)
         self.work_steals_total: int = 0
         self._in_steal: bool = False
+        self._active_ws_snap: Mapping[int, Any] | None = None
+
+    def current_worker_state(self, gpu_id: int) -> Any | None:
+        """Return cached `WorkerState` for `gpu_id` during an active `on_gpu_idle` callback (O(1), 0 RPCs)."""
+        snap = self._active_ws_snap
+        return snap.get(int(gpu_id)) if snap is not None else None
 
     def estimate_ship_ms(self, src_gpu: int, dst_gpu: int, state_bytes: int) -> float:
         if src_gpu < 0 or src_gpu == dst_gpu or state_bytes <= 0:
@@ -501,8 +596,13 @@ class ClusterWorkStealPool:
             return None
         self._in_steal = True
         try:
+            ws_snap = self.worker_states_provider() if self.worker_states_provider is not None else None
+            self._active_ws_snap = ws_snap
             t_now = float(time.perf_counter() * 1000.0) if now_ms is None else float(now_ms)
-            idle_free_b = max(0, int(self.free_mem_provider(idle_gpu)))
+            if ws_snap is not None and idle_gpu in ws_snap:
+                idle_free_b = max(0, int(ws_snap[idle_gpu].kv_free_bytes))
+            else:
+                idle_free_b = max(0, int(self.free_mem_provider(idle_gpu)))
             best_score: tuple[int, float, float] | None = None
             best_src_lock: MemorySlackGpuLock | None = None
             best_spec: dict[str, Any] | None = None
@@ -545,6 +645,7 @@ class ClusterWorkStealPool:
             idle_lock.release()
             return None
         finally:
+            self._active_ws_snap = None
             self._in_steal = False
 
 

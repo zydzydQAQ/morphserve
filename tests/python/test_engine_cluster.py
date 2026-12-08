@@ -1896,3 +1896,301 @@ def test_compute_phase_breakdown_turn_slo_attainment_pct_and_vllm_omni_priority_
     assert seen_order == ["rel_1", "turn_1"]
     cmd_q.put(None)
     rel_q.put(None)
+
+
+def test_router_get_worker_single_op_inf_tmorph_and_unpaced_mode() -> None:
+    """Workstream 5: `get_worker_state` calls single-worker C++ op `get_worker`, `t_morph_ms=-1.0` parses as `inf`,
+    `use_pacer=False` configures contention-mode pacer, and closed `HalfNodeH2DPacer` raises RuntimeError."""
+    from morphserve.router import HalfNodeH2DPacer, RouteDecision
+
+    topo = default_topology_for(4, gpus_per_node=4)
+    router = DualPathMorphRouter(topo, pacer=None, use_pacer=False)
+    try:
+        router.init_workers(num_gpus=4, role_of=lambda _g: "unified", initial_alphas={i: 1.0 for i in range(4)})
+        # 1. use_pacer=False must NOT create a serialized max_concurrent_per_half=1 pacer
+        assert router.pacer.max_concurrent_per_half >= 2
+
+        # 2. get_worker_state invokes single-worker op "get_worker" instead of full "snapshot"
+        ops_called: list[tuple[str, Any]] = []
+        orig_op = router._op
+
+        def _spy_op(op: str, payload: Any = None) -> dict[str, Any]:
+            ops_called.append((op, payload))
+            return orig_op(op, payload)
+
+        router._op = _spy_op  # type: ignore[method-assign]
+        ws = router.get_worker_state(2)
+        assert ws.gpu_id == 2
+        assert ops_called == [("get_worker", {"gpu_id": 2})]
+
+        with pytest.raises(KeyError):
+            router.get_worker_state(999)
+    finally:
+        router.close()
+
+    # 3. C++ `-1.0` sentinel for +inf `t_morph_ms` maps to float("inf")
+    dec = RouteDecision.from_dict(
+        {
+            "req_id": "req_inf",
+            "path": "state_ship",
+            "src_gpu": 0,
+            "dst_gpu": 1,
+            "t_ship_ms": 10.0,
+            "t_morph_ms": -1.0,
+            "chosen_cost_ms": 10.0,
+            "selected_bw_gbps": 19.0,
+            "effective_state_mib": 128.0,
+            "reason": "infeasible_morph",
+            "hop_tier": "intra_half",
+        }
+    )
+    assert dec.t_morph_ms == float("inf")
+
+    # 4. Closed HalfNodeH2DPacer raises RuntimeError on acquire_thread_slot
+    pacer = HalfNodeH2DPacer(topo, max_concurrent_per_half=1)
+    pacer.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        with pacer.acquire_thread_slot(0):
+            pass
+
+
+def test_multinode_partial_start_failure_cleanup_and_asymmetric_5gpu_mirror_handshake(tmp_path: Path) -> None:
+    """Workstream 5 (BUG-10): `TcpMultinodeWorkerFleet.start()` cleans up partial startup on mid-start failure,
+    and 5-GPU asymmetric half-groups `[(0,1,2,3), (4,)]` complete mirror/NCCL barrier cleanly."""
+    import queue as _q
+    from types import SimpleNamespace
+    from morphserve.router import ClusterTopologyProfile, PcieHalfGroup
+
+    # 1. Partial startup failure cleanup in TcpMultinodeWorkerFleet
+    pol4 = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=4,
+        model_family="synthetic",
+        use_shared_numa_mirror=False,
+    )
+    sent_to_remotes: list[tuple[int, dict[str, Any]]] = []
+    drained_remotes: list[int] = []
+
+    class _FakeHub:
+        num_nodes = 2
+        gpus_per_node = 2
+        world_size = 4
+        backend = "inproc_tcp"
+        advertise_host = "127.0.0.1"
+        adapter_factory = None
+
+        def wait_for_remote_nodes(self) -> None:
+            return None
+
+        def set_ack_callback(self, cb: Any) -> None:
+            del cb
+
+        def set_fault_callback(self, cb: Any) -> None:
+            del cb
+
+        def send_to_remote(self, nr: int, msg: dict[str, Any]) -> None:
+            sent_to_remotes.append((nr, dict(msg)))
+
+        def recv_ctrl_from_remote(self, nr: int, expected_op: str, timeout_s: float | None = None) -> dict[str, Any]:
+            del nr, expected_op, timeout_s
+            raise RuntimeError("remote_node_1_failed_prepare")
+
+        def drain_ctrl_until(self, nr: int, target_op: str, timeout_s: float = 15.0) -> dict[str, Any] | None:
+            del target_op, timeout_s
+            drained_remotes.append(nr)
+            return {"op": "STOP_FLEET_DONE", "node_rank": nr}
+
+    fleet = TcpMultinodeWorkerFleet(
+        pol4,
+        tmp_path,
+        tmp_path,
+        hub=_FakeHub(),  # type: ignore[arg-type]
+        lazy_host_mirror=False,
+    )
+    with pytest.raises(RuntimeError, match="remote_node_1_failed_prepare"):
+        fleet.start(on_ack=lambda _a: None)
+
+    assert fleet._local_host is None
+    assert fleet._started is False
+    assert fleet._started_local is False
+    assert fleet._started_remotes == set()
+    ops_sent = [m["op"] for _, m in sent_to_remotes]
+    assert ops_sent == ["START_FLEET", "STOP_FLEET"]
+    assert sent_to_remotes[0][1]["lazy_host_mirror"] is False
+    assert "topology" in sent_to_remotes[0][1]
+    assert drained_remotes == [1]
+
+    # 2. Asymmetric 5-GPU half-group `[(0,1,2,3), (4,)]` shared mirror + READY_FOR_NCCL handshake
+    p2p5 = [[0.0 if i == j else 15.0 for j in range(5)] for i in range(5)]
+    topo5 = ClusterTopologyProfile(
+        num_gpus=5,
+        gpu_names=["A100"] * 5,
+        half_groups=[
+            PcieHalfGroup(0, 0, (0, 1, 2, 3), 10.35, 8.75),
+            PcieHalfGroup(1, 1, (4,), 10.35, 8.75),
+        ],
+        p2p_bw_gbps=p2p5,
+        gpus_per_node=5,
+    )
+    pol5 = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=5,
+        model_family="bagel",
+        use_expert_pager=True,
+        use_shared_numa_mirror=True,
+    )
+    host5 = LocalNodeWorkerHost(
+        node_rank=0,
+        gpus_per_node=5,
+        policy=pol5,
+        model_dir=tmp_path,
+        bench_root=tmp_path,
+        backend="mp_gpu",
+        on_ack=lambda _a: None,
+        topology=topo5,
+        lazy_host_mirror=False,
+    )
+    host5._ack_q = _q.Queue()
+    host5._cmd_qs = {r: _q.Queue() for r in range(5)}
+    host5._procs = {r: SimpleNamespace(is_alive=lambda: True, exitcode=None) for r in range(5)}
+
+    # Solo rank 4 sends READY_FOR_NCCL early; ranks 0..3 perform shared mirror handshake first!
+    host5._ack_q.put({"op": "READY_FOR_NCCL", "rank": 4})
+    host5._ack_q.put({"op": "INIT_LEADER_MIRROR", "rank": 0, "group_id": 0, "numa_node": 0, "pid": 111, "fd": 5, "nbytes": 4096, "inode": 99})
+    for r in (1, 2, 3):
+        host5._ack_q.put({"op": "INIT_FOLLOWER_READY", "rank": r, "group_id": 0, "numa_node": 0})
+    for r in (0, 1, 2, 3):
+        host5._ack_q.put({"op": "READY_FOR_NCCL", "rank": r})
+
+    ready_map = host5._run_mp_shared_mirror_and_nccl_barrier()
+    assert sorted(ready_map.keys()) == [0, 1, 2, 3, 4]
+    for r in (0, 1, 2, 3):
+        attach_msg = host5._cmd_qs[r].get_nowait()
+        assert attach_msg["op"] == "ATTACH_SHARED_MIRROR"
+    # Solo rank 4 MUST NOT receive ATTACH_SHARED_MIRROR!
+    assert host5._cmd_qs[4].empty()
+
+
+def test_state_shipper_paired_nccl_waits_for_recv_settle_and_shm_failure_unlinks(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Workstream 5 (BUG-09): Paired NCCL failure waits for `recv_rpc` settle before `DROP_STREAM_RECV`,
+    skips `DROP_STREAM_RECV` & faults hanging peer on timeout, and `ship_shm` unlinks shm on failure."""
+    from morphserve.engine.state_transfer import ClusterStateShipper, MIB
+
+    # 1. Send fails immediately while recv finishes 30ms later -> DROP_STREAM_RECV runs strictly AFTER recv_done
+    events: list[str] = []
+
+    async def _rpc_settle(rank: int, cmd: dict[str, Any]) -> dict[str, Any]:
+        op = str(cmd["op"])
+        if op == "PIN_STREAM_CTX":
+            return {"status": "ok", "stream_id": "st_1", "meta": {"total_bytes": 96 * MIB, "logical_bytes": 96 * MIB}}
+        if op == "PREP_STREAM_RECV":
+            return {"status": "ok", "recv_id": "rv_1"}
+        if op == "STREAM_SEND_NCCL":
+            events.append("send_fail")
+            raise RuntimeError("send_rank_error")
+        if op == "STREAM_RECV_NCCL":
+            await asyncio.sleep(0.03)
+            events.append("recv_done")
+            return {"status": "ok", "ship_ms": 1.0}
+        if op == "DROP_STREAM_RECV":
+            events.append("drop_recv")
+            return {"status": "ok"}
+        return {"status": "ok"}
+
+    async def _run_settle() -> None:
+        locks = [MemorySlackGpuLock(0, mode="fcfs", use_cpp=False), MemorySlackGpuLock(1, mode="fcfs", use_cpp=False)]
+        shipper = ClusterStateShipper(
+            rpc=_rpc_settle,
+            acquire_exclusive_gpu=lambda g, **kw: locks[g].acquire(),
+            gpu_locks=locks,
+            xfer_locks=[asyncio.Lock(), asyncio.Lock()],
+            staging_sems=[asyncio.Semaphore(1), asyncio.Semaphore(1)],
+            await_bg_release_ctx=lambda _g, _c: asyncio.sleep(0),
+            schedule_bg_release_ctx=lambda _g, _c: None,
+            supports_stream_transfer_fn=lambda _s, _d: True,
+            cptg_architecture="tight_mot",
+            routing_mode="dual_path",
+            peer_settle_timeout_s=1.0,
+        )
+        with pytest.raises(RuntimeError, match="send_rank_error"):
+            async with shipper.nccl_transfer_guard(0, 1, "c0", "c1", False, est_state_bytes=96 * MIB):
+                pass
+
+    asyncio.run(_run_settle())
+    assert events.index("recv_done") < events.index("drop_recv")
+
+    # 2. Hanging recv peer exceeds peer_settle_timeout_s -> marks rank 1 faulted & skips DROP_STREAM_RECV
+    hung_drops: list[str] = []
+    faulted_calls: list[tuple[list[int], str]] = []
+
+    async def _rpc_hang(rank: int, cmd: dict[str, Any]) -> dict[str, Any]:
+        del rank
+        op = str(cmd["op"])
+        if op == "PIN_STREAM_CTX":
+            return {"status": "ok", "stream_id": "st_h", "meta": {"total_bytes": 96 * MIB, "logical_bytes": 96 * MIB}}
+        if op == "PREP_STREAM_RECV":
+            return {"status": "ok", "recv_id": "rv_h"}
+        if op == "STREAM_SEND_NCCL":
+            raise RuntimeError("send_boom")
+        if op == "STREAM_RECV_NCCL":
+            await asyncio.sleep(10.0)
+            return {"status": "ok"}
+        if op == "DROP_STREAM_RECV":
+            hung_drops.append(op)
+            return {"status": "ok"}
+        return {"status": "ok"}
+
+    async def _run_hang() -> None:
+        locks = [MemorySlackGpuLock(0, mode="fcfs", use_cpp=False), MemorySlackGpuLock(1, mode="fcfs", use_cpp=False)]
+        shipper = ClusterStateShipper(
+            rpc=_rpc_hang,
+            acquire_exclusive_gpu=lambda g, **kw: locks[g].acquire(),
+            gpu_locks=locks,
+            xfer_locks=[asyncio.Lock(), asyncio.Lock()],
+            staging_sems=[asyncio.Semaphore(1), asyncio.Semaphore(1)],
+            await_bg_release_ctx=lambda _g, _c: asyncio.sleep(0),
+            schedule_bg_release_ctx=lambda _g, _c: None,
+            supports_stream_transfer_fn=lambda _s, _d: True,
+            cptg_architecture="tight_mot",
+            routing_mode="dual_path",
+            on_rank_fault=lambda ranks, reason: faulted_calls.append((ranks, reason)),
+            peer_settle_timeout_s=0.06,
+        )
+        with pytest.raises(RuntimeError, match="send_boom"):
+            async with shipper.nccl_transfer_guard(0, 1, "c0", "c1", False, est_state_bytes=96 * MIB):
+                pass
+
+    asyncio.run(_run_hang())
+    assert hung_drops == []
+    assert faulted_calls and faulted_calls[0][0] == [1]
+
+    # 3. ship_shm unlinks created shm segment if RECV_SHM fails
+    unlinked_names: list[str] = []
+    monkeypatch.setattr(ClusterStateShipper, "_unlink_shm_best_effort", staticmethod(unlinked_names.append))
+
+    async def _rpc_shm_fail(rank: int, cmd: dict[str, Any]) -> dict[str, Any]:
+        del rank
+        if cmd["op"] == "SEND_SHM":
+            return {"status": "ok", "meta": {"total_bytes": 16}, "bytes": 16}
+        if cmd["op"] == "RECV_SHM":
+            raise RuntimeError("dst_died")
+        return {"status": "ok"}
+
+    async def _run_shm_fail() -> None:
+        locks = [MemorySlackGpuLock(0, mode="fcfs", use_cpp=False), MemorySlackGpuLock(1, mode="fcfs", use_cpp=False)]
+        shipper = ClusterStateShipper(
+            rpc=_rpc_shm_fail,
+            acquire_exclusive_gpu=lambda g, **kw: locks[g].acquire(),
+            gpu_locks=locks,
+            xfer_locks=[asyncio.Lock(), asyncio.Lock()],
+            staging_sems=[asyncio.Semaphore(1), asyncio.Semaphore(1)],
+            await_bg_release_ctx=lambda _g, _c: asyncio.sleep(0),
+            schedule_bg_release_ctx=lambda _g, _c: None,
+            topo=default_topology_for(2, gpus_per_node=2),
+        )
+        with pytest.raises(RuntimeError, match="dst_died"):
+            await shipper.ship_shm(0, 1, "c0", "c1")
+
+    asyncio.run(_run_shm_fail())
+    assert len(unlinked_names) == 1 and unlinked_names[0].startswith("ms_shm_")
+

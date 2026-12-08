@@ -27,6 +27,46 @@ from morphserve.engine.worker_runtime import WorkerFleet
 
 _SIZE_RE = re.compile(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*$")
 _SESSION_PATH_RE = re.compile(r"^/v1/sessions/([^/]+)$")
+_STRIPPED_HTTP_EXTRA_KEYS = frozenset({
+    "save_image_path",
+    "save_tmp_image_path",
+    "image_paths",
+    "multi_modal_data",
+})
+_DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
+_DEFAULT_READ_TIMEOUT_S = 30.0
+
+
+class _HttpBadRequestError(ValueError):
+    """Internal HTTP framing/syntax error mapped to 400 Bad Request."""
+
+
+class _HttpBodyTooLargeError(ValueError):
+    """Internal HTTP payload-size error mapped to 413 Payload Too Large."""
+
+
+def _parse_optional_int(val: Any, field_name: str, *, min_val: int | None = None) -> int | None:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"'{field_name}' must be an integer, not bool")
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid integer for '{field_name}': {val!r}") from exc
+    if min_val is not None and parsed < min_val:
+        raise ValueError(f"'{field_name}' must be >= {min_val}, got {parsed}")
+    return parsed
+
+
+def _sanitize_http_extra_args(raw_extra: Any) -> dict[str, Any]:
+    if not isinstance(raw_extra, Mapping):
+        return {}
+    return {
+        str(k): v
+        for k, v in raw_extra.items()
+        if str(k) not in _STRIPPED_HTTP_EXTRA_KEYS
+    }
 
 
 def _json_response(
@@ -47,27 +87,64 @@ def _error_response(status: int, message: str, *, err_type: str = "invalid_reque
 
 def _encode_output_images_b64(out: UnifiedGenerationOutput) -> list[str]:
     encoded: list[str] = []
+    for p_str in out.image_paths:
+        p = Path(p_str)
+        if p.is_file():
+            encoded.append(base64.b64encode(p.read_bytes()).decode("ascii"))
+    if encoded:
+        return encoded
     for img in out.images:
         if hasattr(img, "save") and callable(img.save):
             buf = io.BytesIO()
             img.save(buf, format="PNG")
             encoded.append(base64.b64encode(buf.getvalue()).decode("ascii"))
-    if encoded:
-        return encoded
-    for p_str in out.image_paths:
-        p = Path(p_str)
-        if p.is_file():
-            encoded.append(base64.b64encode(p.read_bytes()).decode("ascii"))
     return encoded
 
 
-def _decode_data_uri(uri: str) -> bytes:
+def _decode_data_uri(uri: str) -> tuple[str, bytes]:
     header, sep, data_part = uri.partition(",")
     if not sep:
         raise ValueError("malformed data URI (missing comma separator)")
+    media_type = header[len("data:") :].split(";", 1)[0].strip().lower()
     if ";base64" in header.lower():
-        return base64.b64decode(data_part)
-    return unquote(data_part).encode("utf-8")
+        try:
+            raw = base64.b64decode(data_part, validate=True)
+        except Exception as exc:
+            raise ValueError(f"malformed base64 data URI: {exc}") from exc
+        return media_type, raw
+    return media_type, unquote(data_part).encode("utf-8")
+
+
+def _image_ext_for_data(media_type: str, raw_bytes: bytes) -> str:
+    if media_type == "image/png" or raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if media_type in ("image/jpeg", "image/jpg") or raw_bytes.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if media_type == "image/webp" or (len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP"):
+        return ".webp"
+    return ".bin"
+
+
+def _resolve_allowed_local_path(
+    raw_path: str,
+    *,
+    allow_local_file_urls: bool,
+    allowed_local_dirs: tuple[Path, ...],
+) -> str:
+    if not allow_local_file_urls:
+        raise ValueError(
+            "Local file image URLs/paths are disabled; provide a base64 data: URI or enable allow_local_file_urls"
+        )
+    if not allowed_local_dirs:
+        raise ValueError("allow_local_file_urls=True requires non-empty allowed_local_dirs")
+    candidate = Path(raw_path).resolve()
+    for root in allowed_local_dirs:
+        try:
+            candidate.relative_to(root)
+            return str(candidate)
+        except ValueError:
+            continue
+    raise ValueError(f"Local image path is outside allowed_local_dirs: {raw_path!r}")
 
 
 def _extract_image_ref(
@@ -77,37 +154,50 @@ def _extract_image_ref(
     image_paths: list[str],
     ephemeral_files: list[Path],
     upload_dir: Path,
+    allow_local_file_urls: bool = False,
+    allowed_local_dirs: tuple[Path, ...] = (),
 ) -> None:
+    _ = pil_images
     url = str(raw_url).strip()
     if not url:
         return
     if url.startswith("data:"):
-        raw_bytes = _decode_data_uri(url)
-        try:
-            from PIL import Image
-
-            with Image.open(io.BytesIO(raw_bytes)) as im:
-                rgb = im.convert("RGB")
-                rgb.load()
-                pil_images.append(rgb)
-                return
-        except Exception:
-            upload_dir.mkdir(parents=True, exist_ok=True)
-            tmp_file = upload_dir / f"upload_{uuid.uuid4().hex[:12]}.bin"
-            tmp_file.write_bytes(raw_bytes)
-            image_paths.append(str(tmp_file))
-            ephemeral_files.append(tmp_file)
-            return
-    if url.startswith("file://"):
-        image_paths.append(unquote(url[len("file://") :]))
+        media_type, raw_bytes = _decode_data_uri(url)
+        ext = _image_ext_for_data(media_type, raw_bytes)
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = upload_dir / f"upload_{uuid.uuid4().hex[:12]}{ext}"
+        tmp_file.write_bytes(raw_bytes)
+        image_paths.append(str(tmp_file))
+        ephemeral_files.append(tmp_file)
         return
-    image_paths.append(url)
+    if url.startswith("file://"):
+        parsed = urlsplit(url)
+        if parsed.netloc not in ("", "localhost"):
+            raise ValueError(f"Unsupported remote host in file:// URL: {url!r}")
+        local_path = unquote(parsed.path)
+        if len(local_path) >= 3 and local_path[0] == "/" and local_path[2] == ":":
+            local_path = local_path[1:]
+        resolved = _resolve_allowed_local_path(
+            local_path,
+            allow_local_file_urls=allow_local_file_urls,
+            allowed_local_dirs=allowed_local_dirs,
+        )
+        image_paths.append(resolved)
+        return
+    resolved = _resolve_allowed_local_path(
+        url,
+        allow_local_file_urls=allow_local_file_urls,
+        allowed_local_dirs=allowed_local_dirs,
+    )
+    image_paths.append(resolved)
 
 
 def _parse_chat_messages(
     messages: Any,
     *,
     upload_dir: Path,
+    allow_local_file_urls: bool = False,
+    allowed_local_dirs: tuple[Path, ...] = (),
 ) -> tuple[str, list[str], list[Any], list[Path]]:
     if not isinstance(messages, list) or not messages:
         raise ValueError("'messages' must be a non-empty list")
@@ -117,38 +207,48 @@ def _parse_chat_messages(
     pil_images: list[Any] = []
     ephemeral_files: list[Path] = []
 
-    for msg in messages:
-        if not isinstance(msg, Mapping):
-            raise ValueError("each message in 'messages' must be a JSON object")
-        content = msg.get("content")
-        if isinstance(content, str):
-            if content:
-                text_segments.append(content)
-        elif isinstance(content, list):
-            for part in content:
-                if isinstance(part, str):
-                    if part:
-                        text_segments.append(part)
-                    continue
-                if not isinstance(part, Mapping):
-                    continue
-                ptype = str(part.get("type", "")).strip().lower()
-                if ptype in ("text", "input_text"):
-                    txt = str(part.get("text", ""))
-                    if txt:
-                        text_segments.append(txt)
-                elif ptype in ("image_url", "input_image", "image"):
-                    img_obj = part.get("image_url") if "image_url" in part else part.get("image")
-                    raw_url = img_obj.get("url", "") if isinstance(img_obj, Mapping) else str(img_obj or "")
-                    _extract_image_ref(
-                        raw_url,
-                        pil_images=pil_images,
-                        image_paths=image_paths,
-                        ephemeral_files=ephemeral_files,
-                        upload_dir=upload_dir,
-                    )
-        elif content is not None:
-            text_segments.append(str(content))
+    try:
+        for msg in messages:
+            if not isinstance(msg, Mapping):
+                raise ValueError("each message in 'messages' must be a JSON object")
+            content = msg.get("content")
+            if isinstance(content, str):
+                if content:
+                    text_segments.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, str):
+                        if part:
+                            text_segments.append(part)
+                        continue
+                    if not isinstance(part, Mapping):
+                        continue
+                    ptype = str(part.get("type", "")).strip().lower()
+                    if ptype in ("text", "input_text"):
+                        txt = str(part.get("text", ""))
+                        if txt:
+                            text_segments.append(txt)
+                    elif ptype in ("image_url", "input_image", "image"):
+                        img_obj = part.get("image_url") if "image_url" in part else part.get("image")
+                        raw_url = img_obj.get("url", "") if isinstance(img_obj, Mapping) else str(img_obj or "")
+                        _extract_image_ref(
+                            raw_url,
+                            pil_images=pil_images,
+                            image_paths=image_paths,
+                            ephemeral_files=ephemeral_files,
+                            upload_dir=upload_dir,
+                            allow_local_file_urls=allow_local_file_urls,
+                            allowed_local_dirs=allowed_local_dirs,
+                        )
+            elif content is not None:
+                text_segments.append(str(content))
+    except BaseException:
+        for ep in ephemeral_files:
+            try:
+                ep.unlink(missing_ok=True)
+            except Exception:
+                pass
+        raise
 
     return "\n".join(text_segments), image_paths, pil_images, ephemeral_files
 
@@ -196,10 +296,16 @@ class CrossfadeServingApp:
         backend: VllmOmniUnifiedBackend,
         *,
         model_name: str | None = None,
+        allow_local_file_urls: bool = False,
+        allowed_local_dirs: Sequence[Path | str] = (),
+        dedup_response_images: bool = False,
     ) -> None:
         self.backend = backend
         inferred_name = backend.engine.model_dir.name or str(backend.engine.model_dir) or "crossfade-model"
         self.model_name = str(model_name) if model_name else inferred_name
+        self.allow_local_file_urls: bool = bool(allow_local_file_urls)
+        self.allowed_local_dirs: tuple[Path, ...] = tuple(Path(d).resolve() for d in allowed_local_dirs)
+        self.dedup_response_images: bool = bool(dedup_response_images)
         self._created_ts = int(time.time())
 
     async def handle_http(
@@ -306,14 +412,23 @@ class CrossfadeServingApp:
         upload_dir = self.backend.engine.tmp_root / "http_uploads"
         ephemeral_files: list[Path] = []
         try:
-            prompt_text, image_paths, pil_images, ephemeral_files = _parse_chat_messages(
+            prompt_text, image_paths, pil_images, ephemeral_files = await asyncio.to_thread(
+                _parse_chat_messages,
                 req.get("messages"),
                 upload_dir=upload_dir,
+                allow_local_file_urls=self.allow_local_file_urls,
+                allowed_local_dirs=self.allowed_local_dirs,
             )
         except ValueError as exc:
             return _error_response(400, str(exc))
 
         try:
+            height = _parse_optional_int(req.get("height"), "height", min_val=1)
+            width = _parse_optional_int(req.get("width"), "width", min_val=1)
+            steps = _parse_optional_int(req.get("num_inference_steps", req.get("dit_steps")), "num_inference_steps", min_val=1)
+            max_tokens = _parse_optional_int(req.get("max_tokens"), "max_tokens", min_val=1)
+            seed = _parse_optional_int(req.get("seed"), "seed")
+
             prompt_payload: dict[str, Any] = {
                 "prompt": prompt_text,
                 "use_prev_image": bool(req.get("use_prev_image", False)),
@@ -327,15 +442,14 @@ class CrossfadeServingApp:
             if pil_images:
                 prompt_payload["multi_modal_data"] = {"images": pil_images}
 
-            raw_extra = req.get("extra_args")
-            extra_args = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
+            extra_args = _sanitize_http_extra_args(req.get("extra_args"))
             sp = merge_sampling_params_list(
                 SimpleNamespace(
-                    height=req.get("height"),
-                    width=req.get("width"),
-                    num_inference_steps=req.get("num_inference_steps", req.get("dit_steps")),
-                    max_tokens=req.get("max_tokens"),
-                    seed=req.get("seed"),
+                    height=height,
+                    width=width,
+                    num_inference_steps=steps,
+                    max_tokens=max_tokens,
+                    seed=seed,
                     extra_args=extra_args or None,
                 )
             )
@@ -364,52 +478,51 @@ class CrossfadeServingApp:
                 err_type=f"generation_{out.status}",
             )
 
-        encoded_images = _encode_output_images_b64(out)
+        encoded_images = await asyncio.to_thread(_encode_output_images_b64, out)
         req_model = str(req.get("model") or self.model_name)
         prompt_tokens = len(prompt_text.split()) if prompt_text.strip() else 0
         completion_tokens = int(out.turn.tokens)
-        return _json_response(
-            200,
-            {
-                "id": f"chatcmpl-{out.request_id}",
-                "object": "chat.completion",
-                "created": int(time.time()),
-                "model": req_model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": out.text,
-                            "images": encoded_images,
-                            "image_paths": list(out.image_paths),
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-                "usage": {
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": prompt_tokens + completion_tokens,
-                },
-                "images": encoded_images,
-                "image_paths": list(out.image_paths),
-                "crossfade": {
-                    "request_id": out.request_id,
-                    "session_id": out.session_id,
-                    "turn_idx": int(out.turn.turn_idx),
-                    "modality_plan": out.turn.modality_plan,
-                    "status": out.status,
-                    "final_output_type": out.final_output_type,
-                    "ar_ttft_ms": out.turn.ar_ttft_ms,
-                    "dit_ms": out.turn.dit_ms,
-                    "kv_bytes": int(out.turn.kv_bytes),
-                    "resident_alpha_mean": float(out.turn.resident_alpha_mean),
-                    "has_image": bool(out.turn.has_image),
-                    "image_res": int(out.turn.image_res),
-                },
+        resp_payload: dict[str, Any] = {
+            "id": f"chatcmpl-{out.request_id}",
+            "object": "chat.completion",
+            "created": int(time.time()),
+            "model": req_model,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": out.text,
+                        "images": encoded_images,
+                        "image_paths": list(out.image_paths),
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": prompt_tokens + completion_tokens,
             },
-        )
+            "image_paths": list(out.image_paths),
+            "crossfade": {
+                "request_id": out.request_id,
+                "session_id": out.session_id,
+                "turn_idx": int(out.turn.turn_idx),
+                "modality_plan": out.turn.modality_plan,
+                "status": out.status,
+                "final_output_type": out.final_output_type,
+                "ar_ttft_ms": out.turn.ar_ttft_ms,
+                "dit_ms": out.turn.dit_ms,
+                "kv_bytes": int(out.turn.kv_bytes),
+                "resident_alpha_mean": float(out.turn.resident_alpha_mean),
+                "has_image": bool(out.turn.has_image),
+                "image_res": int(out.turn.image_res),
+            },
+        }
+        if not self.dedup_response_images:
+            resp_payload["images"] = encoded_images
+        return _json_response(200, resp_payload)
 
     async def _handle_image_generations(self, body: bytes) -> tuple[int, dict[str, str], bytes]:
         try:
@@ -439,17 +552,18 @@ class CrossfadeServingApp:
         if response_format not in ("b64_json", "url"):
             return _error_response(400, f"Unsupported response_format={response_format!r}; expected 'b64_json' or 'url'")
 
-        raw_steps = req.get("num_inference_steps", req.get("dit_steps"))
-        steps: int | None = int(raw_steps) if raw_steps is not None else None
-        raw_max_tokens = req.get("max_tokens")
-        max_tokens: int | None = int(raw_max_tokens) if raw_max_tokens is not None else None
-        seed = req.get("seed")
+        try:
+            steps = _parse_optional_int(req.get("num_inference_steps", req.get("dit_steps")), "num_inference_steps", min_val=1)
+            max_tokens = _parse_optional_int(req.get("max_tokens"), "max_tokens", min_val=1)
+            seed = _parse_optional_int(req.get("seed"), "seed")
+        except (TypeError, ValueError) as exc:
+            return _error_response(400, str(exc))
+
         session_id = str(req["session_id"]) if req.get("session_id") is not None else None
         close_session = bool(req["close_session"]) if req.get("close_session") is not None else None
         use_prev_image = bool(req.get("use_prev_image", False))
 
-        raw_extra = req.get("extra_args")
-        extra_args: dict[str, Any] = dict(raw_extra) if isinstance(raw_extra, Mapping) else {}
+        extra_args = _sanitize_http_extra_args(req.get("extra_args"))
         if response_format == "url" and self.backend.staging_dir is None:
             gen_dir = self.backend.engine.tmp_root / "http_generated"
             gen_dir.mkdir(parents=True, exist_ok=True)
@@ -465,17 +579,17 @@ class CrossfadeServingApp:
         if req.get("modality_plan") is not None:
             img_prompt_payload["modality_plan"] = req["modality_plan"]
 
-        sp = merge_sampling_params_list(
-            SimpleNamespace(
-                height=height,
-                width=width,
-                num_inference_steps=steps,
-                max_tokens=max_tokens,
-                seed=int(seed) if seed is not None else None,
-                extra_args=extra_args or None,
-            )
-        )
         try:
+            sp = merge_sampling_params_list(
+                SimpleNamespace(
+                    height=height,
+                    width=width,
+                    num_inference_steps=steps,
+                    max_tokens=max_tokens,
+                    seed=seed,
+                    extra_args=extra_args or None,
+                )
+            )
             out = await self.backend.generate(
                 img_prompt_payload,
                 sp,
@@ -500,10 +614,10 @@ class CrossfadeServingApp:
             if out.image_paths:
                 data_items = [{"url": p} for p in out.image_paths]
             else:
-                b64s = _encode_output_images_b64(out)
+                b64s = await asyncio.to_thread(_encode_output_images_b64, out)
                 data_items = [{"url": f"data:image/png;base64,{b}" if b else ""} for b in (b64s or [""])]
         else:
-            b64s = _encode_output_images_b64(out)
+            b64s = await asyncio.to_thread(_encode_output_images_b64, out)
             data_items = [{"b64_json": b} for b in (b64s or [""])]
 
         return _json_response(
@@ -541,7 +655,7 @@ class CrossfadeServingApp:
                 if mtype == "lifespan.startup":
                     try:
                         if not self.backend.engine.started:
-                            self.backend.start()
+                            await asyncio.to_thread(self.backend.start)
                         await send({"type": "lifespan.startup.complete"})
                     except BaseException as exc:
                         await send({"type": "lifespan.startup.failed", "message": str(exc)})
@@ -549,7 +663,7 @@ class CrossfadeServingApp:
                 elif mtype == "lifespan.shutdown":
                     try:
                         if self.backend.engine.started:
-                            self.backend.shutdown()
+                            await self.backend.__aexit__(None, None, None)
                         await send({"type": "lifespan.shutdown.complete"})
                     except BaseException as exc:
                         await send({"type": "lifespan.shutdown.failed", "message": str(exc)})
@@ -616,10 +730,14 @@ class StdlibAsyncHttpServer:
         *,
         host: str = "127.0.0.1",
         port: int = 0,
+        max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES,
+        read_timeout_s: float = _DEFAULT_READ_TIMEOUT_S,
     ) -> None:
         self.app = app
         self.host = str(host)
         self.port = int(port)
+        self.max_body_bytes = max(1, int(max_body_bytes))
+        self.read_timeout_s = max(0.05, float(read_timeout_s))
         self.bound_host: str = self.host
         self.bound_port: int = self.port
         self._server: asyncio.AbstractServer | None = None
@@ -657,25 +775,72 @@ class StdlibAsyncHttpServer:
         await self.close()
 
     @staticmethod
-    async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
+    async def _read_chunked_body(
+        reader: asyncio.StreamReader,
+        *,
+        max_body_bytes: int = _DEFAULT_MAX_BODY_BYTES,
+        read_timeout_s: float = _DEFAULT_READ_TIMEOUT_S,
+    ) -> bytes:
         buf = bytearray()
+        deadline = time.monotonic() + max(0.05, float(read_timeout_s))
+
+        def _rem() -> float:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                raise asyncio.TimeoutError("Timed out reading chunked HTTP request body")
+            return rem
+
         while True:
-            size_line = await reader.readline()
+            size_line = await asyncio.wait_for(reader.readline(), timeout=_rem())
             if not size_line:
-                break
+                raise _HttpBadRequestError("Unexpected EOF while reading chunk size")
             size_hex = size_line.split(b";", 1)[0].strip()
             if not size_hex:
                 continue
-            chunk_len = int(size_hex, 16)
+            try:
+                chunk_len = int(size_hex, 16)
+            except ValueError as exc:
+                raise _HttpBadRequestError(f"Malformed chunk size: {size_hex!r}") from exc
+            if chunk_len < 0:
+                raise _HttpBadRequestError(f"Negative chunk size: {chunk_len}")
             if chunk_len == 0:
                 while True:
-                    trailer = await reader.readline()
+                    trailer = await asyncio.wait_for(reader.readline(), timeout=_rem())
                     if not trailer or trailer in (b"\r\n", b"\n"):
                         break
                 break
-            buf.extend(await reader.readexactly(chunk_len))
-            await reader.readexactly(2)  # trailing CRLF
+            if len(buf) + chunk_len > int(max_body_bytes):
+                raise _HttpBodyTooLargeError(
+                    f"Request body exceeds max_body_bytes={int(max_body_bytes)}"
+                )
+            try:
+                chunk_data = await asyncio.wait_for(reader.readexactly(chunk_len), timeout=_rem())
+            except asyncio.IncompleteReadError as exc:
+                raise _HttpBadRequestError("Truncated HTTP chunked body") from exc
+            buf.extend(chunk_data)
+            term = await asyncio.wait_for(reader.readline(), timeout=_rem())
+            if term not in (b"\r\n", b"\n"):
+                raise _HttpBadRequestError("Malformed chunk terminator (expected CRLF or LF)")
         return bytes(buf)
+
+    @staticmethod
+    async def _write_http_response(
+        writer: asyncio.StreamWriter,
+        status: int,
+        resp_headers: Mapping[str, str],
+        resp_body: bytes,
+    ) -> None:
+        hdr_lines = [f"HTTP/1.1 {int(status)} {_reason_phrase(status)}"]
+        out_hdrs = {k.lower(): str(v) for k, v in resp_headers.items()}
+        out_hdrs["content-length"] = str(len(resp_body))
+        out_hdrs["connection"] = "close"
+        for k, v in out_hdrs.items():
+            hdr_lines.append(f"{k}: {v}")
+        head_bytes = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin-1")
+        writer.write(head_bytes)
+        if resp_body:
+            writer.write(resp_body)
+        await writer.drain()
 
     async def _handle_client(
         self,
@@ -683,33 +848,76 @@ class StdlibAsyncHttpServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         try:
-            raw_req_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
-            if not raw_req_line:
-                return
-            parts = raw_req_line.decode("latin-1").strip().split(" ")
-            if len(parts) < 2:
-                status, resp_headers, resp_body = _error_response(400, "Malformed HTTP request line")
-            else:
+            deadline = time.monotonic() + self.read_timeout_s
+
+            def _rem() -> float:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    raise asyncio.TimeoutError("HTTP request read timeout")
+                return rem
+
+            try:
+                raw_req_line = await asyncio.wait_for(reader.readline(), timeout=_rem())
+                if not raw_req_line:
+                    return
+                parts = raw_req_line.decode("latin-1").strip().split(" ")
+                if len(parts) < 2:
+                    raise _HttpBadRequestError("Malformed HTTP request line")
                 method, target = parts[0], parts[1]
                 req_headers: dict[str, str] = {}
+                header_count = 0
                 while True:
-                    hdr_line = await asyncio.wait_for(reader.readline(), timeout=30.0)
+                    hdr_line = await asyncio.wait_for(reader.readline(), timeout=_rem())
                     if not hdr_line or hdr_line in (b"\r\n", b"\n"):
                         break
+                    header_count += 1
+                    if header_count > 256:
+                        raise _HttpBadRequestError("Too many HTTP headers")
                     decoded = hdr_line.decode("latin-1").rstrip("\r\n")
-                    if ":" in decoded:
-                        k, v = decoded.split(":", 1)
-                        req_headers[k.strip().lower()] = v.strip()
+                    if ":" not in decoded:
+                        raise _HttpBadRequestError("Malformed HTTP header line")
+                    k, v = decoded.split(":", 1)
+                    req_headers[k.strip().lower()] = v.strip()
 
                 if req_headers.get("expect", "").lower() == "100-continue":
+                    raw_cl = req_headers.get("content-length")
+                    if raw_cl is not None:
+                        try:
+                            cl_check = int(raw_cl)
+                        except ValueError as exc:
+                            raise _HttpBadRequestError(f"Invalid Content-Length: {raw_cl!r}") from exc
+                        if cl_check > self.max_body_bytes:
+                            raise _HttpBodyTooLargeError(
+                                f"Request body exceeds max_body_bytes={self.max_body_bytes}"
+                            )
                     writer.write(b"HTTP/1.1 100 Continue\r\n\r\n")
                     await writer.drain()
 
                 if "chunked" in req_headers.get("transfer-encoding", "").lower():
-                    body = await self._read_chunked_body(reader)
+                    body = await self._read_chunked_body(
+                        reader,
+                        max_body_bytes=self.max_body_bytes,
+                        read_timeout_s=_rem(),
+                    )
                 else:
-                    content_length = int(req_headers.get("content-length", "0") or "0")
-                    body = await reader.readexactly(content_length) if content_length > 0 else b""
+                    raw_cl = req_headers.get("content-length", "0") or "0"
+                    try:
+                        content_length = int(raw_cl)
+                    except ValueError as exc:
+                        raise _HttpBadRequestError(f"Invalid Content-Length: {raw_cl!r}") from exc
+                    if content_length < 0:
+                        raise _HttpBadRequestError(f"Negative Content-Length: {content_length}")
+                    if content_length > self.max_body_bytes:
+                        raise _HttpBodyTooLargeError(
+                            f"Request body ({content_length} bytes) exceeds max_body_bytes={self.max_body_bytes}"
+                        )
+                    if content_length > 0:
+                        try:
+                            body = await asyncio.wait_for(reader.readexactly(content_length), timeout=_rem())
+                        except asyncio.IncompleteReadError as exc:
+                            raise _HttpBadRequestError("Truncated HTTP request body") from exc
+                    else:
+                        body = b""
 
                 status, resp_headers, resp_body = await self.app.handle_http(
                     method,
@@ -717,20 +925,23 @@ class StdlibAsyncHttpServer:
                     body=body,
                     headers=req_headers,
                 )
+            except _HttpBodyTooLargeError as exc:
+                status, resp_headers, resp_body = _error_response(413, str(exc), err_type="payload_too_large")
+            except _HttpBadRequestError as exc:
+                status, resp_headers, resp_body = _error_response(400, str(exc), err_type="bad_request")
+            except asyncio.TimeoutError:
+                status, resp_headers, resp_body = _error_response(408, "HTTP request read timeout", err_type="request_timeout")
+            except Exception as exc:
+                status, resp_headers, resp_body = _error_response(
+                    500,
+                    f"Internal server error: {type(exc).__name__}: {exc}",
+                    err_type="internal_server_error",
+                )
 
-            hdr_lines = [f"HTTP/1.1 {int(status)} {_reason_phrase(status)}"]
-            out_hdrs = {k.lower(): str(v) for k, v in resp_headers.items()}
-            out_hdrs["content-length"] = str(len(resp_body))
-            out_hdrs["connection"] = "close"
-            for k, v in out_hdrs.items():
-                hdr_lines.append(f"{k}: {v}")
-            head_bytes = ("\r\n".join(hdr_lines) + "\r\n\r\n").encode("latin-1")
-            writer.write(head_bytes)
-            if resp_body:
-                writer.write(resp_body)
-            await writer.drain()
-        except Exception:
-            pass
+            try:
+                await self._write_http_response(writer, status, resp_headers, resp_body)
+            except (ConnectionError, OSError):
+                pass
         finally:
             try:
                 writer.close()

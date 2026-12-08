@@ -13,6 +13,7 @@ from .cluster_engine import (
     SessionOutcome,
     _build_turn_record,
     _deterministic_think_s,
+    sanitize_filename_token,
 )
 from .config import EnginePolicyConfig, RunWindowOptions
 from .serving_engine import CrossfadeServingEngine, TurnRequest
@@ -136,7 +137,7 @@ class BenchmarkSuiteDriver:
                 has_prior_dit = any(t.modality_plan != "ar_only" for t in sess.turns[:ti])
                 turn_use_prev_image = (ti > 0) and (bool(turn.use_prev_image) or (plan == "dit_edit" and has_prior_dit))
                 save_img_path = (
-                    (save_outputs_dir / f"{sess.session_id}_t{ti}.png")
+                    (save_outputs_dir / f"{sanitize_filename_token(sess.session_id)}_t{ti}.png")
                     if (save_outputs_dir is not None and plan != "ar_only")
                     else None
                 )
@@ -157,7 +158,17 @@ class BenchmarkSuiteDriver:
                 last_kv_bytes = int(res.kv_bytes)
                 last_meta = [ti, plan, 0 if plan == "ar_only" else int(turn.height), res.has_image, res.num_images, res.image_res]
 
-                if res.ar_ttft_ms is not None:
+                if res.ar_observations:
+                    for obs in res.ar_observations:
+                        ar_ttfts.append(float(obs["ttft_ms"]))
+                        tp_list = [float(x) for x in obs.get("tpots_ms", ())]
+                        ar_tpots.extend(tp_list)
+                        ar_turn_tpots.append(tp_list)
+                        ar_turn_has_image.append(bool(obs["has_image"]))
+                        ar_turn_num_images.append(int(obs["num_images"]))
+                        ar_turn_image_res.append(int(obs["image_res"]))
+                        ar_batch_widths.append(int(obs["batch_width"]))
+                elif res.ar_ttft_ms is not None:
                     ar_ttfts.append(float(res.ar_ttft_ms))
                     tp_list = list(res.ar_tpots_ms)
                     ar_tpots.extend(tp_list)
@@ -169,7 +180,7 @@ class BenchmarkSuiteDriver:
 
                 path_a_ships += int(res.path_a_ship_count) if res.path_a_ship_count > 0 else int(res.path_a_shipped)
                 path_b_morphs += int(res.path_b_morphed)
-                path_b_weight_morphs += int(res.path_b_morphed)
+                path_b_weight_morphs += int(res.path_b_weight_morphs) if res.turn_record is not None else int(res.path_b_morphed)
                 path_b_local_hot += int(res.path_b_local_hot)
                 transient_expert_reloads += int(res.transient_expert_reloads)
                 if res.cross_node_ship_count > 0:
@@ -193,20 +204,9 @@ class BenchmarkSuiteDriver:
                 oom_retries += int(res.oom_retries)
 
                 is_ar_only = plan == "ar_only"
-                if res.status == "ok":
-                    if plan in ("ar_only", "cot_then_dit"):
-                        ar_texts.append(res.text)
-                    if res.image_path is not None and save_outputs_dir is not None:
-                        image_paths_out.append(res.image_path)
-                    if res.dit_ms is not None:
-                        dit_turns.append(float(res.dit_ms))
-                        dit_heights.append(int(turn.height))
-                        dit_steps_list.append(int(turn.dit_steps))
-                    sess_queue_ms += float(res.queue_ms)
-                    sess_h2d_weight_ms += float(res.h2d_weight_ms)
-                    sess_kv_transfer_ms += float(res.kv_transfer_ms)
-                    sess_vae_ms += float(res.vae_ms)
-                    sess_preempt_yield_ms += float(res.preempt_yield_ms)
+                if res.turn_record is not None:
+                    turn_records.append(dict(res.turn_record))
+                elif res.status == "ok":
                     extra: dict[str, Any] = {
                         "use_prev_image": bool(turn_use_prev_image),
                         "slo_met": bool(res.slo_met),
@@ -268,7 +268,26 @@ class BenchmarkSuiteDriver:
                             extra=extra_fail,
                         )
                     )
+
+                if res.status != "ok":
                     return _make_outcome(res.status, error=res.error)
+
+                if res.committed_ar_text is not None:
+                    ar_texts.append(res.committed_ar_text)
+                elif res.turn_record is None and plan in ("ar_only", "cot_then_dit"):
+                    ar_texts.append(res.text)
+                if res.image_path is not None and save_outputs_dir is not None:
+                    image_paths_out.append(res.image_path)
+                if res.dit_ms is not None:
+                    dit_turns.append(float(res.dit_ms))
+                    dit_heights.append(int(res.height) if res.height > 0 else int(turn.height))
+                    dit_steps_list.append(int(res.dit_steps) if res.dit_steps > 0 else int(turn.dit_steps))
+                if res.add_to_session_breakdown:
+                    sess_queue_ms += float(res.queue_ms)
+                    sess_h2d_weight_ms += float(res.h2d_weight_ms)
+                    sess_kv_transfer_ms += float(res.kv_transfer_ms)
+                    sess_vae_ms += float(res.vae_ms)
+                    sess_preempt_yield_ms += float(res.preempt_yield_ms)
 
             slo_eval = self.engine._evaluate_session_slos(
                 eff_policy,

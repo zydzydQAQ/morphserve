@@ -118,7 +118,7 @@ class RouteDecision:
             src_gpu=int(d["src_gpu"]),
             dst_gpu=int(d["dst_gpu"]),
             t_ship_ms=float(d["t_ship_ms"]),
-            t_morph_ms=float("inf") if tm is None or float(tm) > 1e14 else float(tm),
+            t_morph_ms=float("inf") if (tm is None or float(tm) < 0.0 or float(tm) > 1e14) else float(tm),
             chosen_cost_ms=float(d["chosen_cost_ms"]),
             selected_bw_gbps=float(d["selected_bw_gbps"]),
             effective_state_mib=float(d["effective_state_mib"]),
@@ -169,18 +169,25 @@ class HalfNodeH2DPacer:
 
     @contextmanager
     def acquire_thread_slot(self, gpu_id: int) -> Iterator[int]:
+        h = getattr(self, "_handle", 0)
+        if h == 0:
+            raise RuntimeError("HalfNodeH2DPacer is closed")
         gid = self.topology.half_group_of(gpu_id).group_id
-        self._lib.ms_pacer_acquire_thread(ctypes.c_void_p(self._handle), ctypes.c_int(int(gpu_id)))
+        self._lib.ms_pacer_acquire_thread(ctypes.c_void_p(h), ctypes.c_int(int(gpu_id)))
         try:
             yield gid
         finally:
-            self._lib.ms_pacer_release_thread(ctypes.c_void_p(self._handle), ctypes.c_int(int(gpu_id)))
+            if getattr(self, "_handle", 0):
+                self._lib.ms_pacer_release_thread(ctypes.c_void_p(h), ctypes.c_int(int(gpu_id)))
 
     @contextmanager
     def acquire_process_slot(self, gpu_id: int) -> Iterator[int]:
+        h = getattr(self, "_handle", 0)
+        if h == 0:
+            raise RuntimeError("HalfNodeH2DPacer is closed")
         _ = self.topology.half_group_of(gpu_id)
         out_gid = ctypes.c_int(-1)
-        fd = int(self._lib.ms_pacer_acquire_process_flock(ctypes.c_void_p(self._handle), ctypes.c_int(int(gpu_id)), ctypes.byref(out_gid)))
+        fd = int(self._lib.ms_pacer_acquire_process_flock(ctypes.c_void_p(h), ctypes.c_int(int(gpu_id)), ctypes.byref(out_gid)))
         if fd < 0:
             raise OSError(f"ms_pacer_acquire_process_flock({gpu_id}) failed: {last_error(self._lib)}")
         try:
@@ -205,9 +212,24 @@ class DualPathMorphRouter:
         max_inter_node_state_bytes: int = 128 * MIB,
         cost_model_mode: str = "pipeline_analytical",
         performance_atlas: Mapping[str, Any] | None = None,
+        *,
+        use_pacer: bool = True,
     ) -> None:
         self.topology = topology
-        self.pacer = pacer if pacer is not None else HalfNodeH2DPacer(topology)
+        self.use_pacer = bool(use_pacer)
+        self._owned_pacer: HalfNodeH2DPacer | None = None
+        if pacer is not None:
+            self.pacer = pacer
+        elif self.use_pacer:
+            self._owned_pacer = HalfNodeH2DPacer(topology, max_concurrent_per_half=1)
+            self.pacer = self._owned_pacer
+        else:
+            # C++ `DualPathMorphRouter` replaces nullptr pacer with max_concurrent_per_half=1;
+            # pass a contention-mode pacer (`max_concurrent_per_half >= max half-group size, >= 2`)
+            # so C++ models unpaced concurrent H2D contention without serializing slots.
+            unpaced_conc = max(2, max((len(g.gpu_ids) for g in topology.half_groups), default=4))
+            self._owned_pacer = HalfNodeH2DPacer(topology, max_concurrent_per_half=unpaced_conc)
+            self.pacer = self._owned_pacer
         self.operator_profile = operator_profile if operator_profile is not None else default_operator_profile()
         self.state_handoff_ms = state_handoff_ms
         self.map_overhead_ms_full, self.overlap_efficiency = float(map_overhead_ms_full), float(overlap_efficiency)
@@ -227,8 +249,12 @@ class DualPathMorphRouter:
         }
         if performance_atlas is not None:
             opts["performance_atlas"] = dict(performance_atlas)
-        h = int(self._lib.ms_router_create(encode_json(topology.to_dict()), ctypes.c_void_p(self.pacer._handle), encode_json(opts)) or 0)
+        pacer_ptr = ctypes.c_void_p(self.pacer._handle) if self.pacer is not None else ctypes.c_void_p(0)
+        h = int(self._lib.ms_router_create(encode_json(topology.to_dict()), pacer_ptr, encode_json(opts)) or 0)
         if h == 0:
+            if self._owned_pacer is not None:
+                self._owned_pacer.close()
+                self._owned_pacer = None
             raise RuntimeError(f"ms_router_create failed: {last_error(self._lib)}")
         self._handle = h
 
@@ -241,6 +267,13 @@ class DualPathMorphRouter:
             self._handle = 0
             try:
                 self._lib.ms_router_destroy(ctypes.c_void_p(h))
+            except Exception:
+                pass
+        owned = getattr(self, "_owned_pacer", None)
+        if owned is not None:
+            self._owned_pacer = None
+            try:
+                owned.close()
             except Exception:
                 pass
 
@@ -271,10 +304,12 @@ class DualPathMorphRouter:
 
     def get_worker_state(self, gpu_id: int) -> WorkerState:
         gid = int(gpu_id)
-        snap = self.worker_states_snapshot()
-        if gid not in snap:
-            raise KeyError(f"gpu_id={gid} not initialized in DualPathMorphRouter")
-        return snap[gid]
+        try:
+            return WorkerState.from_dict(self._op("get_worker", {"gpu_id": gid}))
+        except (ValueError, RuntimeError) as exc:
+            if "not found" in str(exc).lower():
+                raise KeyError(f"gpu_id={gid} not initialized in DualPathMorphRouter") from exc
+            raise
 
     def set_worker_state_fields(
         self,

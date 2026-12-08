@@ -5,13 +5,16 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from morphserve.models.registry import resolve_use_unified_runtime
+from morphserve.router import resolve_runtime_topology
 
+from .cluster_engine import sanitize_filename_token
 from .config import EnginePolicyConfig
 from .serving_engine import ClusterSnapshot, CrossfadeServingEngine, TurnRequest, TurnResult
 from .worker_runtime import WorkerFleet
@@ -230,12 +233,80 @@ def _split_flow_items(inner: str) -> list[str]:
     return parts
 
 
+_YAML_SIMPLE_ESCAPES: dict[str, str] = {
+    '"': '"',
+    "\\": "\\",
+    "/": "/",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "b": "\b",
+    "f": "\f",
+    "0": "\x00",
+    "a": "\a",
+    "v": "\v",
+    "e": "\x1b",
+    " ": " ",
+}
+
+
+def _decode_yaml_double_quoted(s: str) -> str:
+    """Decode a YAML double-quoted scalar while preserving arbitrary non-ASCII UTF-8 text."""
+    try:
+        decoded = json.loads(s)
+        if isinstance(decoded, str):
+            return decoded
+    except Exception:
+        pass
+    inner = s[1:-1]
+    out: list[str] = []
+    i, n = 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch != "\\" or i + 1 >= n:
+            out.append(ch)
+            i += 1
+            continue
+        esc = inner[i + 1]
+        if esc in _YAML_SIMPLE_ESCAPES:
+            out.append(_YAML_SIMPLE_ESCAPES[esc])
+            i += 2
+        elif esc == "x" and i + 4 <= n:
+            try:
+                out.append(chr(int(inner[i + 2 : i + 4], 16)))
+                i += 4
+                continue
+            except ValueError:
+                out.append("\\x")
+                i += 2
+        elif esc == "u" and i + 6 <= n:
+            try:
+                out.append(chr(int(inner[i + 2 : i + 6], 16)))
+                i += 6
+                continue
+            except ValueError:
+                out.append("\\u")
+                i += 2
+        elif esc == "U" and i + 10 <= n:
+            try:
+                out.append(chr(int(inner[i + 2 : i + 10], 16)))
+                i += 10
+                continue
+            except ValueError:
+                out.append("\\U")
+                i += 2
+        else:
+            out.append(esc)
+            i += 2
+    return "".join(out)
+
+
 def _parse_yaml_scalar_or_flow(raw: str) -> Any:
     s = raw.strip()
     if not s:
         return None
     if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        return bytes(s[1:-1], "utf-8").decode("unicode_escape")
+        return _decode_yaml_double_quoted(s)
     if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
         return s[1:-1].replace("''", "'")
     if s.startswith("[") and s.endswith("]"):
@@ -352,7 +423,7 @@ def _parse_yaml_stdlib(text: str) -> Any:
 
 def _parse_device_ids(raw_devices: Any) -> set[str]:
     ids: set[str] = set()
-    if raw_devices is None:
+    if raw_devices is None or isinstance(raw_devices, bool):
         return ids
     if isinstance(raw_devices, int):
         ids.add(str(raw_devices))
@@ -567,6 +638,14 @@ class VllmOmniUnifiedBackend:
             overrides = {"model_family": inferred_family, **policy_overrides}
             eff_policy = EnginePolicyConfig.from_preset(str(policy), num_gpus=num_gpus, **overrides)
 
+        eff_topo = (
+            getattr(fleet, "topology", None)
+            if fleet is not None and getattr(fleet, "topology", None) is not None
+            else resolve_runtime_topology(
+                int(eff_policy.num_gpus),
+                gpus_per_node=min(8, max(1, int(eff_policy.num_gpus))),
+            )
+        )
         eff_fleet = fleet
         if eff_fleet is None and use_unified_runtime is not None:
             from .worker_proc import MpSpawnGpuWorkerFleet
@@ -575,6 +654,7 @@ class VllmOmniUnifiedBackend:
                 eff_policy,
                 Path(model_str),
                 Path(bench_root),
+                topology=eff_topo,
                 use_unified_runtime=bool(use_unified_runtime),
             )
 
@@ -585,6 +665,7 @@ class VllmOmniUnifiedBackend:
             bench_root=Path(bench_root),
             tmp_root=eff_tmp_root,
             fleet=eff_fleet,
+            topology=eff_topo,
         )
         return cls(
             engine,
@@ -638,12 +719,13 @@ class VllmOmniUnifiedBackend:
             return staged_paths, ephemeral_files
 
         in_dir = (self.staging_dir or (self.engine.tmp_root / "omni_input_staging"))
+        safe_req_id = sanitize_filename_token(req_id)
         for idx, item in enumerate(raw_imgs):
             if isinstance(item, (str, Path)):
                 staged_paths.append(str(item))
             elif hasattr(item, "save") and callable(item.save):
                 in_dir.mkdir(parents=True, exist_ok=True)
-                out_p = in_dir / f"{req_id}_in_{idx}.png"
+                out_p = in_dir / f"{safe_req_id}_in_{idx}.png"
                 item.save(out_p, format="PNG")
                 staged_paths.append(str(out_p))
                 ephemeral_files.append(out_p)
@@ -751,7 +833,7 @@ class VllmOmniUnifiedBackend:
             save_image_path = Path(explicit_save_path)
         elif modality_plan != "ar_only" and self.staging_dir is not None:
             self.staging_dir.mkdir(parents=True, exist_ok=True)
-            save_image_path = self.staging_dir / f"{eff_req_id}.png"
+            save_image_path = self.staging_dir / f"{sanitize_filename_token(eff_req_id)}.png"
 
         return_pil = bool(sp_extra.get("return_pil", modality_plan != "ar_only"))
         turn_req = TurnRequest(
@@ -856,6 +938,16 @@ class CrossfadeAsyncOmni:
 
         if backend is not None:
             self.backend = backend
+            if self._default_sampling_params:
+                self.backend.default_sampling_params = {
+                    **self._default_sampling_params,
+                    **dict(self.backend.default_sampling_params),
+                }
+            if self._default_extra_args:
+                self.backend.default_extra_args = {
+                    **self._default_extra_args,
+                    **dict(self.backend.default_extra_args),
+                }
         else:
             eff_policy_arg: EnginePolicyConfig | str = (
                 policy if policy is not None else (self.deploy_config.get("policy") or "morphserve")
@@ -916,18 +1008,29 @@ class CrossfadeAsyncOmni:
     def _resolve_sampling_params(self, sampling_params_list: Any) -> OmniSamplingParamsLike | None:
         caller_sp = merge_sampling_params_list(sampling_params_list)
         if caller_sp is None:
-            if not self._default_sampling_params and not self._default_extra_args:
-                return None
-            base = dict(self._default_sampling_params)
-            if self._default_extra_args:
-                base["extra_args"] = {**self._default_extra_args, **dict(base.get("extra_args") or {})}
-            return merge_sampling_params_list(base)
+            # Return `None` so `VllmOmniUnifiedBackend.generate` runs `_infer_modality_plan` FIRST
+            # (routing plain-text prompts to `ar_only`), and then resolves `default_sampling_params`
+            # (`max_tokens`, `seed`, etc.) and `default_extra_args` without leaking DiT fields.
+            return None
 
-        if not self._default_extra_args and self._default_sampling_params.get("seed") is None:
+        if not self._default_sampling_params and not self._default_extra_args:
             return caller_sp
 
+        has_dit = any(
+            getattr(caller_sp, attr, None) is not None
+            for attr in ("height", "width", "num_inference_steps")
+        )
+        def_sp = self._default_sampling_params
         ambient = _MergedSamplingParams(
-            seed=self._default_sampling_params.get("seed"),
+            height=(def_sp.get("height") if has_dit else None),
+            width=(def_sp.get("width") if has_dit else None),
+            num_inference_steps=(
+                def_sp.get("num_inference_steps", def_sp.get("dit_steps")) if has_dit else None
+            ),
+            max_tokens=(
+                None if has_dit else def_sp.get("max_tokens", def_sp.get("max_ar_tokens"))
+            ),
+            seed=def_sp.get("seed"),
             extra_args=self._default_extra_args or None,
         )
         return merge_sampling_params_list([ambient, caller_sp])

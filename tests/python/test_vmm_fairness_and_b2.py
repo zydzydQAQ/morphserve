@@ -546,12 +546,15 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
     wrapped = _engine_factory_with_vae_bs(dummy_factory, 2)
     assert wrapped is not None and wrapped().vae_batch_size == 2
 
-    # 2) `MorphServeClusterEngine`: `EXEC_DIT` forwarding & multi-GPU shared-mirror env guard
+    # 2) `MorphServeClusterEngine`: `EXEC_DIT` forwarding & explicit `fleet.lazy_host_mirror` propagation (no global env mutation)
     seen_env: dict[str, Any] = {}
 
     class _FakeFleet:
+        lazy_host_mirror: bool | None = None
+
         def start(self, **_kw: Any) -> dict[str, Any]:
             seen_env["lazy_during_start"] = os.environ.get("MORPHSERVE_LAZY_HOST_MIRROR")
+            seen_env["fleet_lazy_host_mirror"] = self.lazy_host_mirror
             return {"host_shmem_delta_gib": 0.0, "workers": {0: {"resident_alpha": 1.0, "kv_free_bytes": 4 * GIB}}}
 
         def stop(self) -> None:
@@ -562,7 +565,8 @@ def test_vae_batch_size_cli_cluster_engine_and_native_40gb_b2_decode(
     pol8 = EnginePolicyConfig.from_preset("morphserve", num_gpus=8)
     eng2 = MorphServeClusterEngine(pol8, tmp_path, tmp_path, tmp_path / "t2", fleet=_FakeFleet(), vae_batch_size=2)
     eng2.start()
-    assert seen_env["lazy_during_start"] == "0"
+    assert seen_env["fleet_lazy_host_mirror"] is False
+    assert seen_env["lazy_during_start"] is None
     assert "MORPHSERVE_LAZY_HOST_MIRROR" not in os.environ
 
     sent_cmds: list[dict[str, Any]] = []
@@ -734,3 +738,80 @@ def test_worker_init_timeout_default_and_failed_start_shutdown(monkeypatch: pyte
     assert shutdown_calls["n"] >= 1
     eng.shutdown()
     assert shutdown_calls["n"] >= 2
+
+
+def test_bug_a11_1_and_a10_4_lazy_d2d_driver_headroom_no_spurious_eviction_and_counter_reset() -> None:
+    """Bug A11.1 & A10.4 regressions:
+    - `ensure_driver_headroom` with `_vmm_initial_pool_mib == 0` / lazy_d2d when `release_free_overflow`
+      returns 0 must NOT trigger spurious idle-KV evictions;
+    - `reset_eviction_counters()` is thread-safe and supports optional `reset_host_pinned_bytes`."""
+    from morphserve.vmm import BudgetPlanSpec, FakeGpuDeviceProbe, HbmBudgetCoordinator
+
+    evicted: list[str] = []
+
+    class _ZeroReleaseVmm:
+        allow_overflow = True
+
+        def quick_pool_bytes(self) -> tuple[int, int, int]:
+            return 12_544 * MIB, 0, 0
+
+        def stats_dict(self) -> dict[str, int]:
+            return {"pool_total_bytes": 12_544 * MIB, "pool_free_bytes": 0}
+
+        def release_free_overflow_bytes(self, _target: int = 0) -> int:
+            return 0
+
+        def flush_kv_swaps(self) -> None:
+            pass
+
+    class _Store:
+        def context_ids(self) -> list[str]:
+            return ["s_idle"]
+
+        def has_context(self, ctx_id: str) -> bool:
+            return ctx_id == "s_idle"
+
+        def context_is_swapped(self, _ctx_id: str) -> bool:
+            return False
+
+        def context_last_used_s(self, _ctx_id: str) -> float:
+            return 1.0
+
+        def context_logical_bytes(self, _ctx_id: str) -> int:
+            return 512 * MIB
+
+        def clear_speculative_caches(self, exclude_ctx_ids: Any = ()) -> int:
+            return 0
+
+        def evict_context(self, ctx_id: str, *, mode: str) -> tuple[int, bool]:
+            evicted.append(ctx_id)
+            return 512 * MIB, False
+
+    probe = FakeGpuDeviceProbe(total_mib=40_442.0, free_mib=1_024.0, allocated_mib=25_000.0, reserved_mib=25_000.0)
+    coord = HbmBudgetCoordinator(
+        probe=probe,
+        plan_spec=BudgetPlanSpec(allow_vmm_overflow=True, use_idle_kv_swap=True),
+        store=_Store(),
+    )
+    coord.attach_runtime_handles(
+        vmm=_ZeroReleaseVmm(),
+        pager=SimpleNamespace(mirror=None, total_mirror_bytes=12_544 * MIB),
+        quota_constrained=False,
+        vmm_initial_pool_mib=0.0,
+    )
+    assert coord.ensure_driver_headroom(4096 * MIB) == 0
+    assert evicted == []
+
+    # A10.4: reset_eviction_counters preserves kv_host_pinned_bytes by default, resets when requested
+    coord.kv_host_swap_outs = 3
+    coord.kv_host_swap_ins = 2
+    coord.kv_host_pinned_bytes = 256 * MIB
+    coord.kv_recompute_evictions = 1
+    coord.kv_recompute_restores = 1
+    coord.reset_eviction_counters()
+    assert coord.kv_host_swap_outs == 0 and coord.kv_host_swap_ins == 0
+    assert coord.kv_recompute_evictions == 0 and coord.kv_recompute_restores == 0
+    assert coord.kv_host_pinned_bytes == 256 * MIB
+    coord.reset_eviction_counters(reset_host_pinned_bytes=True)
+    assert coord.kv_host_pinned_bytes == 0
+

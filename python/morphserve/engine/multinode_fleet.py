@@ -13,7 +13,8 @@ import time
 import traceback
 from typing import Any, Callable, Mapping
 
-from morphserve.models import CPTGModelAdapter
+from morphserve.models import CPTGModelAdapter, resolve_use_unified_runtime
+from morphserve.router import ClusterTopologyProfile, resolve_runtime_topology
 from morphserve.runtime.peer_transport import NcclPeerAdapter, TcpByteMesh, TcpPeerEndpoint
 
 from .config import EnginePolicyConfig
@@ -34,10 +35,13 @@ def _recv_exact(sock: socket.socket, nbytes: int) -> bytes:
 class _FramedJsonChannel:
     """Thread-safe full-duplex length-prefixed JSON over TCP (`TCP_NODELAY=1`)."""
 
-    def __init__(self, sock: socket.socket) -> None:
+    def __init__(self, sock: socket.socket, *, timeout_s: float | None = None) -> None:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.settimeout(None)
+        sock.settimeout(timeout_s)
         self.sock, self._write_lock, self._closed = sock, threading.Lock(), False
+
+    def set_timeout(self, timeout_s: float | None) -> None:
+        self.sock.settimeout(timeout_s)
 
     def send_json(self, obj: Mapping[str, Any]) -> None:
         raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
@@ -104,15 +108,46 @@ class MultinodeCoordinatorHub:
             return
         deadline = time.monotonic() + self.connect_timeout_s
         while len(self._remote_channels) < (self.num_nodes - 1):
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
                 raise TimeoutError(f"timed out waiting for remote nodes; got {sorted(self._remote_channels.keys())} of 1..{self.num_nodes - 1}")
-            self._srv.settimeout(max(0.5, deadline - time.monotonic()))
-            ch = _FramedJsonChannel(self._srv.accept()[0])
-            hello = ch.recv_json()
+            self._srv.settimeout(max(0.05, remaining))
+            try:
+                conn, _addr = self._srv.accept()
+            except socket.timeout:
+                continue
+            rem_hello = deadline - time.monotonic()
+            if rem_hello <= 0.0:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                raise TimeoutError(f"timed out waiting for remote nodes; got {sorted(self._remote_channels.keys())} of 1..{self.num_nodes - 1}")
+            ch = _FramedJsonChannel(conn, timeout_s=max(0.05, rem_hello))
+            try:
+                hello = ch.recv_json()
+            except (TimeoutError, socket.timeout):
+                ch.close()
+                continue
+            except (ConnectionError, OSError, ValueError, json.JSONDecodeError):
+                ch.close()
+                continue
             if hello.get("op") != "HELLO_NODE":
                 ch.close()
                 raise RuntimeError(f"expected HELLO_NODE, got {hello}")
-            nr = int(hello["node_rank"])
+            try:
+                nr = int(hello["node_rank"])
+            except (KeyError, TypeError, ValueError):
+                ch.close()
+                continue
+            if nr < 1 or nr >= self.num_nodes or nr in self._remote_channels:
+                try:
+                    ch.send_json({"op": "NODE_ERROR", "node_rank": nr, "error": f"rejected invalid or duplicate node_rank={nr}"})
+                except Exception:
+                    pass
+                ch.close()
+                continue
+            ch.set_timeout(None)
             self._remote_channels[nr], self._ctrl_queues[nr] = ch, queue.Queue()
             th = threading.Thread(target=self._remote_reader_loop, args=(nr, ch), name=f"ms_hub_reader_n{nr}", daemon=True)
             th.start()
@@ -173,6 +208,23 @@ class MultinodeCoordinatorHub:
             raise RuntimeError(f"remote node {node_rank} expected {expected_op}, got {msg}")
         return msg
 
+    def drain_ctrl_until(self, node_rank: int, target_op: str, timeout_s: float = 15.0) -> dict[str, Any] | None:
+        """Drain remote control messages until `target_op` arrives or `timeout_s` expires (used during shutdown)."""
+        q = self._ctrl_queues.get(int(node_rank))
+        if q is None:
+            return None
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return None
+            try:
+                msg = q.get(timeout=min(1.0, rem))
+            except queue.Empty:
+                continue
+            if msg.get("op") == target_op:
+                return msg
+
     def close(self) -> None:
         if self._closed:
             return
@@ -193,12 +245,27 @@ class MultinodeCoordinatorHub:
 class TcpMultinodeWorkerFleet(WorkerFleet):
     """Distributed `WorkerFleet` spanning `num_nodes x gpus_per_node` over TCP + N-rank `NcclPeerAdapter`."""
 
-    def __init__(self, policy: EnginePolicyConfig, model_dir: Path, bench_root: Path, *, hub: MultinodeCoordinatorHub) -> None:
+    def __init__(
+        self,
+        policy: EnginePolicyConfig,
+        model_dir: Path,
+        bench_root: Path,
+        *,
+        hub: MultinodeCoordinatorHub,
+        topology: ClusterTopologyProfile | None = None,
+        use_unified_runtime: bool | None = None,
+        lazy_host_mirror: bool | None = None,
+    ) -> None:
         if policy.num_gpus != hub.world_size:
             raise ValueError(f"policy.num_gpus={policy.num_gpus} != hub.world_size={hub.world_size}")
         self.policy, self.model_dir, self.bench_root, self.hub = policy, Path(model_dir), Path(bench_root), hub
+        self.topology = topology or resolve_runtime_topology(int(policy.num_gpus), gpus_per_node=int(hub.gpus_per_node))
+        self.use_unified_runtime = resolve_use_unified_runtime(use_unified_runtime)
+        self.lazy_host_mirror = lazy_host_mirror
         self._local_host: LocalNodeWorkerHost | None = None
         self._started = False
+        self._started_local = False
+        self._started_remotes: set[int] = set()
 
     def start(self, on_ack: Callable[[dict[str, Any]], None], on_worker_fault: Callable[[list[int], str], None] | None = None) -> dict[str, Any]:
         self.hub.wait_for_remote_nodes()
@@ -206,41 +273,63 @@ class TcpMultinodeWorkerFleet(WorkerFleet):
         self.hub.set_fault_callback(on_worker_fault)
 
         start_msg = {
-            "op": "START_FLEET", "policy": self.policy.to_dict(), "model_dir": str(self.model_dir),
-            "bench_root": str(self.bench_root), "gpus_per_node": self.hub.gpus_per_node, "backend": self.hub.backend,
+            "op": "START_FLEET",
+            "policy": self.policy.to_dict(),
+            "model_dir": str(self.model_dir),
+            "bench_root": str(self.bench_root),
+            "gpus_per_node": self.hub.gpus_per_node,
+            "backend": self.hub.backend,
+            "topology": self.topology.to_dict(),
+            "use_unified_runtime": self.use_unified_runtime,
+            "lazy_host_mirror": self.lazy_host_mirror,
         }
-        for nr in range(1, self.hub.num_nodes):
-            self.hub.send_to_remote(nr, start_msg)
+        try:
+            for nr in range(1, self.hub.num_nodes):
+                self.hub.send_to_remote(nr, start_msg)
+                self._started_remotes.add(nr)
 
-        self._local_host = LocalNodeWorkerHost(
-            node_rank=0, gpus_per_node=self.hub.gpus_per_node, policy=self.policy,
-            model_dir=self.model_dir, bench_root=self.bench_root, backend=self.hub.backend,
-            on_ack=on_ack, on_worker_fault=on_worker_fault,
-            advertise_host=self.hub.advertise_host, adapter_factory=self.hub.adapter_factory,
-        )
-        merged_tcp_dir = dict(self._local_host.prepare_until_mesh().get("tcp_endpoints") or {})
-        for nr in range(1, self.hub.num_nodes):
-            merged_tcp_dir.update(self.hub.recv_ctrl_from_remote(nr, "NODE_READY_FOR_MESH").get("tcp_endpoints") or {})
+            self._local_host = LocalNodeWorkerHost(
+                node_rank=0,
+                gpus_per_node=self.hub.gpus_per_node,
+                policy=self.policy,
+                model_dir=self.model_dir,
+                bench_root=self.bench_root,
+                backend=self.hub.backend,
+                on_ack=on_ack,
+                on_worker_fault=on_worker_fault,
+                advertise_host=self.hub.advertise_host,
+                topology=self.topology,
+                adapter_factory=self.hub.adapter_factory,
+                use_unified_runtime=self.use_unified_runtime,
+                lazy_host_mirror=self.lazy_host_mirror,
+            )
+            self._started_local = True
+            merged_tcp_dir = dict(self._local_host.prepare_until_mesh().get("tcp_endpoints") or {})
+            for nr in range(1, self.hub.num_nodes):
+                merged_tcp_dir.update(self.hub.recv_ctrl_from_remote(nr, "NODE_READY_FOR_MESH").get("tcp_endpoints") or {})
 
-        uid_bytes = NcclPeerAdapter.generate_unique_id_bytes() if (self.hub.backend == "mp_gpu" and self.policy.num_gpus >= 2) else None
-        init_msg = {"op": "INIT_MESH", "uid_hex": uid_bytes.hex() if uid_bytes is not None else None, "tcp_directory": merged_tcp_dir}
-        for nr in range(1, self.hub.num_nodes):
-            self.hub.send_to_remote(nr, init_msg)
+            uid_bytes = NcclPeerAdapter.generate_unique_id_bytes() if (self.hub.backend == "mp_gpu" and self.policy.num_gpus >= 2) else None
+            init_msg = {"op": "INIT_MESH", "uid_hex": uid_bytes.hex() if uid_bytes is not None else None, "tcp_directory": merged_tcp_dir}
+            for nr in range(1, self.hub.num_nodes):
+                self.hub.send_to_remote(nr, init_msg)
 
-        local_ready = self._local_host.finalize_mesh_and_start(uid_bytes=uid_bytes, tcp_directory=merged_tcp_dir)
-        merged_workers = {int(r): info for r, info in (local_ready.get("workers") or {}).items()}
-        max_shmem = float(local_ready.get("host_shmem_delta_gib", 0.0))
-        for nr in range(1, self.hub.num_nodes):
-            r_ready = self.hub.recv_ctrl_from_remote(nr, "NODE_WORKERS_READY")
-            merged_workers.update({int(r): info for r, info in (r_ready.get("workers") or {}).items()})
-            max_shmem = max(max_shmem, float(r_ready.get("host_shmem_delta_gib", 0.0)))
+            local_ready = self._local_host.finalize_mesh_and_start(uid_bytes=uid_bytes, tcp_directory=merged_tcp_dir)
+            merged_workers = {int(r): info for r, info in (local_ready.get("workers") or {}).items()}
+            max_shmem = float(local_ready.get("host_shmem_delta_gib", 0.0))
+            for nr in range(1, self.hub.num_nodes):
+                r_ready = self.hub.recv_ctrl_from_remote(nr, "NODE_WORKERS_READY")
+                merged_workers.update({int(r): info for r, info in (r_ready.get("workers") or {}).items()})
+                max_shmem = max(max_shmem, float(r_ready.get("host_shmem_delta_gib", 0.0)))
 
-        self._started = True
-        return {
-            "num_gpus": self.policy.num_gpus, "num_nodes": self.hub.num_nodes, "gpus_per_node": self.hub.gpus_per_node,
-            "policy": self.policy.policy_name, "host_shmem_delta_gib": max_shmem,
-            "workers": {r: merged_workers[r] for r in sorted(merged_workers)},
-        }
+            self._started = True
+            return {
+                "num_gpus": self.policy.num_gpus, "num_nodes": self.hub.num_nodes, "gpus_per_node": self.hub.gpus_per_node,
+                "policy": self.policy.policy_name, "host_shmem_delta_gib": max_shmem,
+                "workers": {r: merged_workers[r] for r in sorted(merged_workers)},
+            }
+        except BaseException:
+            self.shutdown()
+            raise
 
     def send(self, rank: int, payload: dict[str, Any]) -> None:
         r, target_node = int(rank), int(rank) // self.hub.gpus_per_node
@@ -251,23 +340,32 @@ class TcpMultinodeWorkerFleet(WorkerFleet):
             self.hub.send_to_remote(target_node, {"op": "WORKER_CMD", "rank": r, "payload": payload})
 
     def shutdown(self) -> None:
-        if not self._started:
+        if not self._started and not self._started_local and not self._started_remotes and self._local_host is None:
             return
-        for nr in range(1, self.hub.num_nodes):
+        remotes_to_stop = sorted(self._started_remotes) if self._started_remotes else (list(range(1, self.hub.num_nodes)) if self._started else [])
+        stop_wait_s = 60.0 if self._started else 10.0
+        for nr in remotes_to_stop:
             try:
                 self.hub.send_to_remote(nr, {"op": "STOP_FLEET"})
             except Exception:
                 pass
         if self._local_host is not None:
-            self._local_host.shutdown()
-            self._local_host = None
-        for nr in range(1, self.hub.num_nodes):
             try:
-                self.hub.recv_ctrl_from_remote(nr, "STOP_FLEET_DONE", timeout_s=60.0)
+                self._local_host.shutdown()
+            finally:
+                self._local_host = None
+        for nr in remotes_to_stop:
+            try:
+                if hasattr(self.hub, "drain_ctrl_until"):
+                    self.hub.drain_ctrl_until(nr, "STOP_FLEET_DONE", timeout_s=stop_wait_s)
+                else:
+                    self.hub.recv_ctrl_from_remote(nr, "STOP_FLEET_DONE", timeout_s=stop_wait_s)
             except Exception:
                 pass
         self.hub.set_ack_callback(None)
         self.hub.set_fault_callback(None)
+        self._started_remotes.clear()
+        self._started_local = False
         self._started = False
 
 
@@ -323,6 +421,8 @@ def run_multinode_worker_daemon(
                 if op == "START_FLEET":
                     if host_runtime is not None:
                         host_runtime.shutdown()
+                    raw_topo = msg.get("topology")
+                    topo_obj = ClusterTopologyProfile.from_dict(raw_topo) if isinstance(raw_topo, Mapping) else None
                     host_runtime = LocalNodeWorkerHost(
                         node_rank=int(node_rank), gpus_per_node=int(msg.get("gpus_per_node", gpus_per_node)),
                         policy=EnginePolicyConfig.from_dict(msg["policy"]),
@@ -330,7 +430,9 @@ def run_multinode_worker_daemon(
                         backend=str(msg.get("backend", "mp_gpu")),
                         on_ack=lambda ack: _safe_send({"op": "WORKER_ACK", "ack": ack}),
                         on_worker_fault=lambda ranks, err: _safe_send({"op": "WORKER_FAULT", "node_rank": int(node_rank), "ranks": [int(r) for r in ranks], "error": err}),
-                        advertise_host=adv_host, adapter_factory=adapter_factory,
+                        advertise_host=adv_host, topology=topo_obj, adapter_factory=adapter_factory,
+                        use_unified_runtime=msg.get("use_unified_runtime"),
+                        lazy_host_mirror=msg.get("lazy_host_mirror"),
                     )
                     ch.send_json({"op": "NODE_READY_FOR_MESH", **host_runtime.prepare_until_mesh()})
                 elif op == "INIT_MESH":
@@ -340,8 +442,40 @@ def run_multinode_worker_daemon(
                     fleets_served += 1
                     ch.send_json({"op": "NODE_WORKERS_READY", **ready})
                 elif op == "WORKER_CMD":
-                    assert host_runtime is not None
-                    host_runtime.send(int(msg["rank"]), msg["payload"])
+                    try:
+                        assert host_runtime is not None
+                        host_runtime.send(int(msg["rank"]), msg["payload"])
+                    except BaseException as exc:
+                        err_text = f"{type(exc).__name__}: {exc}"
+                        tb_text = traceback.format_exc()[-1200:]
+                        try:
+                            rk = int(msg["rank"])
+                        except Exception:
+                            rk = -1
+                        payload_obj = msg.get("payload")
+                        cmd_id = payload_obj.get("cmd_id") if isinstance(payload_obj, Mapping) else None
+                        if cmd_id is not None:
+                            _safe_send({
+                                "op": "WORKER_ACK",
+                                "ack": {
+                                    "cmd_id": cmd_id,
+                                    "rank": rk,
+                                    "status": "error",
+                                    "error": f"remote WORKER_CMD dispatch failed: {err_text}",
+                                    "traceback": tb_text,
+                                },
+                            })
+                        fault_ranks = (
+                            [rk]
+                            if rk >= 0
+                            else list(range(int(node_rank) * int(gpus_per_node), (int(node_rank) + 1) * int(gpus_per_node)))
+                        )
+                        _safe_send({
+                            "op": "WORKER_FAULT",
+                            "node_rank": int(node_rank),
+                            "ranks": fault_ranks,
+                            "error": f"remote WORKER_CMD dispatch failed on node {node_rank}: {err_text}",
+                        })
                 elif op == "STOP_FLEET":
                     if host_runtime is not None:
                         host_runtime.shutdown()

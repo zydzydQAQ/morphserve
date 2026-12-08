@@ -142,3 +142,74 @@ def test_bagel_main_cli_supports_ablations_only_and_skip_accuracy() -> None:
     ])
     assert args_b.skip_accuracy is True
     assert args_b.phase_shift_qps == pytest.approx(1.2)
+
+
+def test_default_operator_profile_stat_cache_and_vllm_omni_topology_resolution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workstream 5: `default_operator_profile()` performs 0 syscalls when env is unset, 1 stat when set,
+    invalidates immediately on file update, and `VllmOmniUnifiedBackend.from_omni_config` honors `MORPHSERVE_TOPOLOGY_JSON`."""
+    import os
+    from types import SimpleNamespace
+    from morphserve.engine.vllm_omni_backend import VllmOmniUnifiedBackend
+    from morphserve.router import topology as topo_mod
+
+    stat_calls: list[Any] = []
+    real_stat = os.stat
+
+    def _spy_stat(path: Any, *args: Any, **kwargs: Any) -> Any:
+        stat_calls.append(path)
+        return real_stat(path, *args, **kwargs)
+
+    # 1. Env unset -> 0 os.stat syscalls
+    monkeypatch.delenv("MORPHSERVE_OP_PROFILE_JSON", raising=False)
+    _ = default_operator_profile()
+    monkeypatch.setattr(topo_mod.os, "stat", _spy_stat)
+    stat_calls.clear()
+    for _ in range(5):
+        _ = default_operator_profile()
+    assert stat_calls == []
+
+    # 2. Env set -> 1 os.stat per call, LRU caches JSON parse, immediately reflects file updates
+    op_path = tmp_path / "cached_op.json"
+    op_path.write_text(json.dumps({"ar_tpot_ms": 33.5}), encoding="utf-8")
+    monkeypatch.setenv("MORPHSERVE_OP_PROFILE_JSON", str(op_path))
+
+    read_calls = 0
+    real_read_text = Path.read_text
+
+    def _spy_read_text(self_p: Path, *args: Any, **kwargs: Any) -> str:
+        nonlocal read_calls
+        if str(self_p) == str(op_path):
+            read_calls += 1
+        return real_read_text(self_p, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _spy_read_text)
+    stat_calls.clear()
+    p1 = default_operator_profile()
+    p2 = default_operator_profile()
+    assert p1.ar_tpot_ms == pytest.approx(33.5)
+    assert p2 is p1
+    assert len(stat_calls) == 2
+    assert read_calls == 1
+
+    # Mutate file content/size -> cache immediately refreshes
+    op_path.write_text(json.dumps({"ar_tpot_ms": 41.25, "ar_prefill_ms": 111.0}), encoding="utf-8")
+    p3 = default_operator_profile()
+    assert p3.ar_tpot_ms == pytest.approx(41.25)
+    assert read_calls == 2
+
+    # 3. VllmOmniUnifiedBackend.from_omni_config resolves topology via MORPHSERVE_TOPOLOGY_JSON
+    nv_topo = _make_nvlink_8gpu_topo()
+    topo_path = tmp_path / "nvlink_topo.json"
+    topo_path.write_text(json.dumps(nv_topo.to_dict()), encoding="utf-8")
+    monkeypatch.setenv("MORPHSERVE_TOPOLOGY_JSON", str(topo_path))
+
+    backend = VllmOmniUnifiedBackend.from_omni_config(
+        SimpleNamespace(model=str(tmp_path / "BAGEL-7B-MoT"), num_gpus=4, model_class_name="BagelPipeline"),
+        tmp_root=tmp_path / "omni_topo_tmp",
+    )
+    assert backend.engine.topo.num_gpus == 4
+    assert backend.engine.topo.effective_p2p_gbps(0, 3) == pytest.approx(172.5)
+

@@ -27,16 +27,6 @@ from .multinode_fleet import (
 )
 from .serving_engine import ClusterSnapshot, CrossfadeServingEngine, TurnRequest, TurnResult
 from .state_transfer import ClusterStateShipper
-from .vllm_omni_backend import (
-    CrossfadeAsyncOmni,
-    CrossfadeOmni,
-    OmniConfigLike,
-    OmniSamplingParamsLike,
-    UnifiedGenerationOutput,
-    VllmOmniUnifiedBackend,
-    merge_sampling_params_list,
-    parse_omni_deploy_config,
-)
 from .worker_proc import InProcessWorkerFleet, LocalNodeWorkerHost, MpSpawnGpuWorkerFleet
 from .worker_runtime import WorkerFleet, WorkerRuntime
 from .workload import (
@@ -55,8 +45,6 @@ __all__ = [
     "ClusterSnapshot",
     "ClusterStateShipper",
     "ClusterWorkStealPool",
-    "CrossfadeAsyncOmni",
-    "CrossfadeOmni",
     "CrossfadeServingEngine",
     "EnginePolicyConfig",
     "InMemoryByteBus",
@@ -70,8 +58,6 @@ __all__ = [
     "MorphServeClusterEngine",
     "MpSpawnGpuWorkerFleet",
     "MultinodeCoordinatorHub",
-    "OmniConfigLike",
-    "OmniSamplingParamsLike",
     "RunWindowOptions",
     "STATIC_SPLIT_POLICIES",
     "SessionOutcome",
@@ -80,9 +66,7 @@ __all__ = [
     "TcpPeerEndpoint",
     "TurnRequest",
     "TurnResult",
-    "UnifiedGenerationOutput",
     "VALID_POLICIES",
-    "VllmOmniUnifiedBackend",
     "WorkerBudgetPlanner",
     "WorkerFleet",
     "WorkerRuntime",
@@ -92,8 +76,6 @@ __all__ = [
     "build_static_split_configs",
     "build_time_window_suite",
     "hamilton_apportion",
-    "merge_sampling_params_list",
-    "parse_omni_deploy_config",
     "run_multinode_worker_daemon",
     "scale_arrivals_to_qps",
 ]

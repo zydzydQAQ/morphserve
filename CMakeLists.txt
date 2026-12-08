@@ -43,16 +43,8 @@ add_custom_command(TARGET morphserve_core POST_BUILD
         "$<TARGET_FILE_DIR:morphserve_core>/libtripool_vmm.so"
 )
 
-add_executable(tripool_vmm_probe cmd/tripool_vmm_probe.cpp)
-target_include_directories(tripool_vmm_probe PRIVATE ${MORPHSERVE_INCLUDE_DIRS})
-target_link_libraries(tripool_vmm_probe PRIVATE morphserve_core ${CMAKE_DL_LIBS})
-set_target_properties(tripool_vmm_probe PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
-
 install(TARGETS morphserve_core
     LIBRARY DESTINATION lib
-)
-install(TARGETS tripool_vmm_probe
-    RUNTIME DESTINATION bin
 )
 install(CODE "
     execute_process(COMMAND \${CMAKE_COMMAND} -E create_symlink libmorphserve_core.so \"\${CMAKE_INSTALL_PREFIX}/lib/libtripool_vmm.so\")

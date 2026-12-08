@@ -11,11 +11,92 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 
+from .budget_coordinator import (
+    AllocatorScopeController,
+    VaeScopeGate,
+    VaeScopePolicy,
+    VaeShapeInfo,
+)
+from .device_probe import CudaGpuDeviceProbe
 from .tripool import NumaMemfdMirror
 
 ALIGN_BYTES = 512
 MIB = 1024**2
 _VALID_VAE_ENCODE_RESTORE = ("none", "async", "sync")
+
+
+def _release_torch_cache(
+    reason: str,
+    *,
+    budget_coordinator: Any | None = None,
+    vmm: Any | None = None,
+    device: Any | None = None,
+    allow_inside_pool: bool = False,
+) -> int:
+    """Route all Layer-4 pager cache flushes through `HbmBudgetCoordinator`/`AllocatorScopeController`."""
+    coord = budget_coordinator
+    if coord is None and vmm is not None:
+        coord = getattr(vmm, "_budget_coordinator", None) or getattr(vmm, "_allocator_controller", None)
+    if coord is not None and callable(getattr(coord, "release_torch_cache", None)):
+        return int(coord.release_torch_cache(reason, record_hwm=False, allow_inside_pool=allow_inside_pool))
+    dev_idx = int(getattr(vmm, "device", 0)) if vmm is not None else 0
+    probe = CudaGpuDeviceProbe(device=device, device_index=dev_idx)
+    return int(
+        AllocatorScopeController(probe=probe).release_torch_cache(
+            reason,
+            record_hwm=False,
+            allow_inside_pool=allow_inside_pool,
+        )
+    )
+
+
+class _CallableVaeScopeGate:
+    """Thin compatibility adapter wrapping legacy boolean/shape-aware callables as `VaeScopeGate`."""
+
+    def __init__(self, fn: Callable[..., bool]) -> None:
+        self._fn = fn
+        self._accepts_shape = bool(getattr(fn, "_accepts_vae_shape", False))
+
+    def should_scope_vae(self, shape: VaeShapeInfo) -> bool:
+        if self._accepts_shape:
+            return bool(self._fn(shape.is_decode, height=shape.height, width=shape.width, batch_size=shape.batch_size))
+        return bool(self._fn(shape.is_decode))
+
+
+def _normalize_vae_scope_gate(gate: VaeScopeGate | Callable[..., bool] | None) -> VaeScopeGate | None:
+    if gate is None:
+        return None
+    if isinstance(gate, VaeScopeGate):
+        return gate
+    if callable(gate):
+        return _CallableVaeScopeGate(gate)
+    raise TypeError(f"expected VaeScopeGate, callable, or None; got {type(gate).__name__}")
+
+
+@dataclass(frozen=True, slots=True)
+class ParamFilterSpec:
+    """Declarative parameter-name filter keeping Layer 4 completely free of model-specific tokens."""
+
+    contains_any: tuple[str, ...] = ()
+    suffixes_any: tuple[str, ...] = ()
+    exact_any: tuple[str, ...] = ()
+    invert: bool = False
+
+    def matches(self, name: str) -> bool:
+        hit = (
+            any(tok in name for tok in self.contains_any)
+            or any(name.endswith(suf) for suf in self.suffixes_any)
+            or (name in self.exact_any)
+        )
+        return (not hit) if self.invert else hit
+
+    def inverted(self) -> "ParamFilterSpec":
+        return ParamFilterSpec(
+            contains_any=self.contains_any,
+            suffixes_any=self.suffixes_any,
+            exact_any=self.exact_any,
+            invert=not self.invert,
+        )
 
 
 @dataclass
@@ -40,10 +121,6 @@ def align_up(n: int, align: int = ALIGN_BYTES) -> int:
     return (n + align - 1) & ~(align - 1)
 
 
-def is_generation_param_name(name: str) -> bool:
-    return ("moe_gen" in name) or (".gen_exp." in name) or name.endswith(".gen_weight") or (name == "gen_weight")
-
-
 def pack_named_params(items: Sequence[tuple[str, Any]]) -> tuple[list[ParamSlice], int]:
     offset, entries = 0, []
     for pname, param in items:
@@ -56,13 +133,24 @@ def pack_named_params(items: Sequence[tuple[str, Any]]) -> tuple[list[ParamSlice
 _pack_named_params = pack_named_params
 
 
-def build_layer_pack_plans(layers_module: Any, role: str = "generation", super_handle_mib: int = 64) -> tuple[list[LayerPackPlan], int]:
-    if role not in ("generation", "understanding"):
-        raise ValueError(f"unsupported role: {role}")
+def build_layer_pack_plans(
+    layers_module: Any,
+    *,
+    param_filter: ParamFilterSpec | Callable[[str], bool] | None = None,
+    super_handle_mib: int = 64,
+) -> tuple[list[LayerPackPlan], int]:
+    if param_filter is None:
+        pred: Callable[[str], bool] = lambda _name: True
+    elif isinstance(param_filter, ParamFilterSpec):
+        pred = param_filter.matches
+    elif callable(param_filter):
+        pred = param_filter
+    else:
+        raise TypeError(f"unsupported param_filter: {type(param_filter).__name__}")
     plans: list[LayerPackPlan] = []
     max_used = 0
     for layer_idx, layer in enumerate(layers_module):
-        chosen = [(pn, p) for pn, p in layer.named_parameters() if (is_generation_param_name(pn) == (role == "generation"))]
+        chosen = [(pn, p) for pn, p in layer.named_parameters() if bool(pred(pn))]
         entries, offset = _pack_named_params(chosen)
         max_used = max(max_used, max(offset, 4096) if entries else 0)
         plans.append(LayerPackPlan(layer_idx=layer_idx, used_bytes=offset, params=entries))
@@ -84,6 +172,7 @@ class ExpertPartitionSpec:
     vae_encode_restore: str = "none"
     vae_output_cloner: Callable[[Any], Any] | None = None
     hook_layer_indices: list[int] = field(default_factory=list)
+    vae_scope_policy: VaeScopePolicy = field(default_factory=VaeScopePolicy)
 
     def __post_init__(self) -> None:
         if self.vae_encode_restore not in _VALID_VAE_ENCODE_RESTORE:
@@ -144,6 +233,8 @@ class LayerExpertPager:
         numa_node: int = 0,
         should_wait_predicate: Callable[[], bool] | None = None,
         vae_output_cloner: Callable[[Any], Any] | None = None,
+        *,
+        budget_coordinator: Any | None = None,
     ) -> None:
         self.spec, self.numa_node = spec, int(numa_node)
         self.plans, self.num_layers = spec.plans, spec.num_layers
@@ -159,8 +250,9 @@ class LayerExpertPager:
         self.layer_offsets_bytes: list[int] = offsets
         self.total_mirror_bytes = acc_off if offsets else (self.num_layers * self.layer_stride_bytes)
         self._should_wait_predicate = should_wait_predicate
-        self._should_scope_vae_predicate: Callable[[bool], bool] | None = None
+        self._vae_scope_gate: VaeScopeGate | None = None
         self._vae_output_cloner = vae_output_cloner if vae_output_cloner is not None else spec.vae_output_cloner
+        self._budget_coordinator: Any | None = budget_coordinator
 
         self.mirror: NumaMemfdMirror | None = None
         self._owns_mirror, self._mirror_offset, self.vmm, self.expert_id = False, 0, None, -1
@@ -336,10 +428,12 @@ class LayerExpertPager:
         self._packed_params_count, self._packed_data_bytes = packed_params, packed_bytes
         gc.collect()
         if has_torch:
-            import torch
-
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            _release_torch_cache(
+                "pager_populate_drop_gpu_weights",
+                budget_coordinator=self._budget_coordinator,
+                vmm=self.vmm,
+                allow_inside_pool=False,
+            )
         return {
             "name": self.spec.name, "num_layers": self.num_layers, "layer_stride_mib": self.layer_stride_mib,
             "packed_params": packed_params, "packed_data_mib": round(packed_bytes / MIB, 2),
@@ -406,13 +500,14 @@ class LayerExpertPager:
                     packed_params += 1
                     packed_bytes += int(ps.nbytes)
                 if has_torch and ((idx + 1) % 2 == 0 or (idx + 1) == len(self.plans)):
-                    import torch
-
-                    if torch.cuda.is_available():
-                        _sync_cuda_stream(vmm.device)
+                    _sync_cuda_stream(vmm.device)
                     gc.collect()
-                    if torch.cuda.is_available():
-                        torch.cuda.empty_cache()
+                    _release_torch_cache(
+                        "pager_lazy_d2d_migration",
+                        budget_coordinator=self._budget_coordinator,
+                        vmm=vmm,
+                        allow_inside_pool=False,
+                    )
             self._packed_params_count, self._packed_data_bytes = packed_params, packed_bytes
             # Keep expert bank pinned while no host mirror exists so Arena-1/Arena-2 cannot drop unmirrored layers.
             vmm.set_expert_pinned(self.expert_id, True)
@@ -450,11 +545,22 @@ class LayerExpertPager:
             "lazy_host_mirror": bool(lazy_d2d),
         }
 
+    def set_budget_coordinator(self, coordinator: Any | None) -> None:
+        self._budget_coordinator = coordinator
+
     def set_wait_gate(self, predicate: Callable[[], bool] | None) -> None:
         self._should_wait_predicate = predicate
 
-    def set_scope_vae_gate(self, predicate: Callable[[bool], bool] | None) -> None:
-        self._should_scope_vae_predicate = predicate
+    def set_scope_vae_gate(self, gate: VaeScopeGate | Callable[..., bool] | None) -> None:
+        self._vae_scope_gate = _normalize_vae_scope_gate(gate)
+
+    @property
+    def _should_scope_vae_predicate(self) -> VaeScopeGate | None:
+        return self._vae_scope_gate
+
+    @_should_scope_vae_predicate.setter
+    def _should_scope_vae_predicate(self, gate: VaeScopeGate | Callable[..., bool] | None) -> None:
+        self.set_scope_vae_gate(gate)
 
     def wait_layer_if_needed(self, layer_idx: int, method_tag: str = "forward") -> None:
         if self.vmm is None or not self._generation_active or (self._should_wait_predicate is not None and not self._should_wait_predicate()):
@@ -495,17 +601,16 @@ class LayerExpertPager:
             low = str(e).lower()
             return isinstance(e, MemoryError) or type(e).__name__ == "OutOfMemoryError" or "out of memory" in low or "cudaerrormemoryallocation" in low
 
-        def _call_scope_pred(vae_h: int | None, vae_w: int | None, vae_b: int | None) -> bool:
-            pred = self._should_scope_vae_predicate
-            if pred is None:
+        def _call_scope_gate(shape: VaeShapeInfo) -> bool:
+            gate = getattr(self, "_vae_scope_gate", None)
+            if gate is None:
                 return True
-            if getattr(pred, "_accepts_vae_shape", False):
-                return bool(pred(is_decode, height=vae_h, width=vae_w, batch_size=vae_b))
-            return bool(pred(is_decode))
+            return bool(gate.should_scope_vae(shape))
 
         def _wrapped(*args: Any, **kwargs: Any) -> Any:
             assert self.vmm is not None
             vmm = self.vmm
+            budget_coord = getattr(self, "_budget_coordinator", None)
             vae_h: int | None = None
             vae_w: int | None = None
             vae_b: int | None = None
@@ -518,7 +623,8 @@ class LayerExpertPager:
                     vae_h, vae_w = h_t * 8, w_t * 8
                 else:
                     vae_h, vae_w = h_t, w_t
-            if self._should_scope_vae_predicate is not None and not _call_scope_pred(vae_h, vae_w, vae_b):
+            shape_info = VaeShapeInfo(is_decode=bool(is_decode), height=vae_h, width=vae_w, batch_size=vae_b)
+            if getattr(self, "_vae_scope_gate", None) is not None and not _call_scope_gate(shape_info):
                 try:
                     return orig_fn(*args, **kwargs)
                 except BaseException as exc:
@@ -527,20 +633,19 @@ class LayerExpertPager:
                     reclaimed_pt_b = 0
                     try:
                         import traceback
-                        import torch
 
-                        has_cuda = bool(torch.cuda.is_available())
-                        dev_idx = int(getattr(vmm, "device", 0))
-                        res_before = int(torch.cuda.memory_reserved(dev_idx)) if has_cuda else 0
                         if exc.__traceback__ is not None:
                             traceback.clear_frames(exc.__traceback__)
                         gc.collect()
-                        if has_cuda:
-                            torch.cuda.empty_cache()
-                            reclaimed_pt_b = max(0, res_before - int(torch.cuda.memory_reserved(dev_idx)))
+                        reclaimed_pt_b = _release_torch_cache(
+                            "pager_unscoped_vae_oom",
+                            budget_coordinator=budget_coord,
+                            vmm=vmm,
+                            allow_inside_pool=True,
+                        )
                     except Exception:
                         pass
-                    if reclaimed_pt_b >= 256 * MIB and not _call_scope_pred(vae_h, vae_w, vae_b):
+                    if reclaimed_pt_b >= 256 * MIB and not _call_scope_gate(shape_info):
                         try:
                             return orig_fn(*args, **kwargs)
                         except BaseException as exc2:
@@ -548,16 +653,19 @@ class LayerExpertPager:
                                 raise
                             try:
                                 import traceback
-                                import torch
 
                                 if exc2.__traceback__ is not None:
                                     traceback.clear_frames(exc2.__traceback__)
                                 gc.collect()
-                                if torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
+                                _release_torch_cache(
+                                    "pager_unscoped_vae_oom_retry",
+                                    budget_coordinator=budget_coord,
+                                    vmm=vmm,
+                                    allow_inside_pool=True,
+                                )
                             except Exception:
                                 pass
-            if self.mirror is None:
+            if getattr(self, "mirror", None) is None:
                 # Native 40 GB lazy host-mirror fast path: keep experts pinned so Arena-2 uses free fine-KV
                 # bundles / overflow super-handles first without allocating a 12.25 GiB host memfd mirror
                 # per GPU. Only materialize the host mirror + unpin experts if Arena-2 genuinely hits OOM.
@@ -572,13 +680,16 @@ class LayerExpertPager:
                         raise
                     try:
                         import traceback
-                        import torch
 
                         if exc_lazy.__traceback__ is not None:
                             traceback.clear_frames(exc_lazy.__traceback__)
                         gc.collect()
-                        if torch.cuda.is_available():
-                            torch.cuda.empty_cache()
+                        _release_torch_cache(
+                            "pager_lazy_arena2_vae_oom",
+                            budget_coordinator=budget_coord,
+                            vmm=vmm,
+                            allow_inside_pool=True,
+                        )
                     except Exception:
                         pass
                     self.materialize_host_mirror_from_vmm()
@@ -899,7 +1010,12 @@ class LayerExpertPager:
         self.mirror = None
 
 
-def drop_partition_weights(spec: ExpertPartitionSpec, device: Any | None = None) -> int:
+def drop_partition_weights(
+    spec: ExpertPartitionSpec,
+    device: Any | None = None,
+    *,
+    budget_coordinator: Any | None = None,
+) -> int:
     import torch
 
     dropped = 0
@@ -910,19 +1026,37 @@ def drop_partition_weights(spec: ExpertPartitionSpec, device: Any | None = None)
                 dropped += ps.nbytes
                 p.data = torch.empty(0, dtype=p.dtype, device=(device if device is not None else p.device))
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    _release_torch_cache(
+        "pager_drop_partition_weights",
+        budget_coordinator=budget_coordinator,
+        device=device,
+        allow_inside_pool=False,
+    )
     return dropped
 
 
 class StaticFissionDropper:
     """Baseline `static_nccl_fission` secondary-expert dropper driven declaratively by `ExpertPartitionSpec`."""
 
-    def __init__(self, spec: ExpertPartitionSpec, device: Any | None = None) -> None:
+    def __init__(
+        self,
+        spec: ExpertPartitionSpec,
+        device: Any | None = None,
+        *,
+        budget_coordinator: Any | None = None,
+    ) -> None:
         self.spec, self.device, self.dropped_bytes = spec, device, 0
+        self._budget_coordinator = budget_coordinator
+
+    def set_budget_coordinator(self, coordinator: Any | None) -> None:
+        self._budget_coordinator = coordinator
 
     def drop(self) -> int:
-        self.dropped_bytes = drop_partition_weights(self.spec, device=self.device)
+        self.dropped_bytes = drop_partition_weights(
+            self.spec,
+            device=self.device,
+            budget_coordinator=self._budget_coordinator,
+        )
         return self.dropped_bytes
 
     def close(self) -> None:
@@ -932,11 +1066,21 @@ class StaticFissionDropper:
 class NaiveHostOffloader:
     """Baseline pinned-CPU async H2D/D2H weight offloader with ref-counted `hold_resident()` guard."""
 
-    def __init__(self, spec: ExpertPartitionSpec, device: Any) -> None:
+    def __init__(
+        self,
+        spec: ExpertPartitionSpec,
+        device: Any,
+        *,
+        budget_coordinator: Any | None = None,
+    ) -> None:
         self.spec, self.device = spec, device
+        self._budget_coordinator = budget_coordinator
         self._cpu_shadows: list[tuple[Any, Any]] = []
         self._resident_on_gpu, self._hold_depth, self._pinned_host = True, 0, False
         self.swap_in_count, self.last_h2d_ms, self.total_h2d_ms, self.total_bytes = 0, 0.0, 0.0, 0
+
+    def set_budget_coordinator(self, coordinator: Any | None) -> None:
+        self._budget_coordinator = coordinator
 
     @property
     def is_resident(self) -> bool:
@@ -988,7 +1132,12 @@ class NaiveHostOffloader:
         self.total_bytes = int(moved)
         gc.collect()
         if is_cuda:
-            torch.cuda.empty_cache()
+            _release_torch_cache(
+                "naive_offload_to_cpu",
+                budget_coordinator=self._budget_coordinator,
+                device=self.device,
+                allow_inside_pool=False,
+            )
         return moved
 
     def swap_in_sync(self) -> bool:
@@ -1014,7 +1163,12 @@ class NaiveHostOffloader:
                     p.data = torch.empty(0, dtype=p.dtype, device=self.device)
             self._resident_on_gpu = False
             if is_cuda:
-                torch.cuda.empty_cache()
+                _release_torch_cache(
+                    "naive_swap_in_oom_cleanup",
+                    budget_coordinator=self._budget_coordinator,
+                    device=self.device,
+                    allow_inside_pool=True,
+                )
             raise
         dt_ms = (time.perf_counter() - t0) * 1000.0
         self.last_h2d_ms, self.total_h2d_ms, self.swap_in_count, self._resident_on_gpu = round(dt_ms, 3), self.total_h2d_ms + dt_ms, self.swap_in_count + 1, True
@@ -1032,7 +1186,12 @@ class NaiveHostOffloader:
             p.data = torch.empty(0, dtype=p.dtype, device=self.device)
         self._resident_on_gpu = False
         if is_cuda:
-            torch.cuda.empty_cache()
+            _release_torch_cache(
+                "naive_drop_from_gpu",
+                budget_coordinator=self._budget_coordinator,
+                device=self.device,
+                allow_inside_pool=False,
+            )
 
     def acquire_resident(self, *, swap_in: bool = True) -> bool:
         self._hold_depth += 1

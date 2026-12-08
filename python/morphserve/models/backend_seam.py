@@ -61,6 +61,7 @@ class RuntimeMemoryHooks:
     reported_kv_free_bytes: Callable[[], int]
     reported_pt_free_bytes: Callable[[], int | None]
     drain_pending_releases: Callable[[], int]
+    budget_coordinator: Any | None = None
 
 
 @dataclass

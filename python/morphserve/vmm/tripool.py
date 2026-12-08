@@ -27,6 +27,9 @@ from morphserve._core import (
     resolve_core_so,
 )
 
+from .budget_coordinator import AllocatorScopeController
+from .device_probe import CudaGpuDeviceProbe, FakeGpuDeviceProbe
+
 MIB = 1024**2
 UnifiedVmmStats = UnifiedVmmStatsC
 
@@ -254,6 +257,8 @@ class TriPoolVMM:
         self._closed, self._handle, self._has_torch_cuda, self._pluggable = True, 0, False, None
         self._pt_quota_fraction: float | None = None
         self._pre_scope_hwm_cb: Callable[[], None] | None = None
+        self._budget_coordinator: Any | None = None
+        self._allocator_controller: AllocatorScopeController | None = None
         self._last_scope_default_peak_bytes, self._scope_depth = 0, 0
         self._suite_stats_baseline: dict[str, int | float] = {}
         self._raw_transient_frames: list[list[tuple[int, int]]] = []
@@ -550,33 +555,89 @@ class TriPoolVMM:
             ptr, nbytes = frame.pop()
             self.lib.ms_vmm_transient_free(self._hp, ctypes.c_void_p(ptr), ctypes.c_ssize_t(nbytes), ctypes.c_void_p(stream_ptr))
 
+    def set_budget_coordinator(self, coordinator: Any | None) -> None:
+        self._budget_coordinator = coordinator
+        if coordinator is not None:
+            ctrl = getattr(coordinator, "allocator", None)
+            if isinstance(ctrl, AllocatorScopeController):
+                self._allocator_controller = ctrl
+                if self._pt_quota_fraction is not None and ctrl.baseline_pt_fraction is None:
+                    ctrl.set_baseline_memory_fraction(self._pt_quota_fraction, apply_now=False)
+
+    def set_allocator_controller(self, controller: AllocatorScopeController | None) -> None:
+        self._allocator_controller = controller
+        if controller is not None and self._pt_quota_fraction is not None and controller.baseline_pt_fraction is None:
+            controller.set_baseline_memory_fraction(self._pt_quota_fraction, apply_now=False)
+
+    def _get_allocator_controller(self) -> AllocatorScopeController:
+        coord = getattr(self, "_budget_coordinator", None)
+        if coord is not None:
+            ctrl = getattr(coord, "allocator", None)
+            if isinstance(ctrl, AllocatorScopeController):
+                return ctrl
+        ctrl = getattr(self, "_allocator_controller", None)
+        pt_frac = getattr(self, "_pt_quota_fraction", None)
+        if ctrl is None:
+            is_sim = bool(getattr(self, "is_simulated", False))
+            has_pluggable = getattr(self, "_pluggable", None) is not None
+            probe = (
+                FakeGpuDeviceProbe(is_cuda=False, device_index=int(getattr(self, "device", 0)))
+                if (is_sim and not has_pluggable)
+                else CudaGpuDeviceProbe(
+                    device=getattr(self, "device", 0),
+                    device_index=int(getattr(self, "device", 0)),
+                    torch_getter=lambda: _TORCH,
+                    assume_cuda=has_pluggable,
+                )
+            )
+            ctrl = AllocatorScopeController(
+                probe=probe,
+                update_hwm_cb=getattr(self, "_pre_scope_hwm_cb", None),
+            )
+            self._allocator_controller = ctrl
+        if pt_frac is not None and ctrl.baseline_pt_fraction != float(pt_frac):
+            ctrl.set_baseline_memory_fraction(pt_frac, apply_now=False)
+        return ctrl
+
     @contextmanager
     def transient_scope(self, stream: int = 0):
         explicit_stream = int(stream or 0)
-        self.maybe_evict_thinking_kv_on_high_watermark(sync=False, stream=explicit_stream or self._current_stream_ptr())
-        frame: list[tuple[int, int]] = []
-        pool = _TORCH.cuda.MemPool(self._pluggable.allocator()) if (self._pluggable is not None and _TORCH is not None) else None
-        self.lib.ms_vmm_scope_begin(self._hp)
-        self._scope_depth += 1
-        self._raw_transient_frames.append(frame)
-        try:
-            if pool is not None:
-                assert _TORCH is not None
-                with _TORCH.cuda.use_mem_pool(pool):
-                    yield pool
-            else:
-                yield self
-        finally:
-            self._scope_depth = max(0, self._scope_depth - 1)
-            popped = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
-            del pool
-            end_s = explicit_stream or self._current_stream_ptr()
-            self._release_raw_transient_frame(popped, end_s)
-            self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
+        ctrl = self._get_allocator_controller()
+        with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=False):
+            self.maybe_evict_thinking_kv_on_high_watermark(sync=False, stream=explicit_stream or self._current_stream_ptr())
+            frame: list[tuple[int, int]] = []
+            pool = _TORCH.cuda.MemPool(self._pluggable.allocator()) if (self._pluggable is not None and _TORCH is not None) else None
+            self.lib.ms_vmm_scope_begin(self._hp)
+            self._scope_depth += 1
+            self._raw_transient_frames.append(frame)
+            try:
+                if pool is not None:
+                    assert _TORCH is not None
+                    with _TORCH.cuda.use_mem_pool(pool):
+                        yield pool
+                else:
+                    yield self
+            finally:
+                self._scope_depth = max(0, self._scope_depth - 1)
+                popped = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
+                del pool
+                end_s = explicit_stream or self._current_stream_ptr()
+                self._release_raw_transient_frame(popped, end_s)
+                self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
 
     def set_scoped_torch_hooks(self, *, pt_quota_fraction: float | None = None, pre_scope_hwm_cb: Callable[[], None] | None = None) -> None:
         self._pt_quota_fraction = None if pt_quota_fraction is None else float(pt_quota_fraction)
         self._pre_scope_hwm_cb = pre_scope_hwm_cb
+        ctrl = (
+            getattr(self._budget_coordinator, "allocator", None)
+            if self._budget_coordinator is not None
+            else self._allocator_controller
+        )
+        if isinstance(ctrl, AllocatorScopeController):
+            if self._pt_quota_fraction is not None:
+                ctrl.set_baseline_memory_fraction(self._pt_quota_fraction, apply_now=False)
+            if pre_scope_hwm_cb is not None:
+                ctrl.set_update_hwm_cb(pre_scope_hwm_cb)
 
     @property
     def last_scope_default_peak_bytes(self) -> int:
@@ -587,99 +648,128 @@ class TriPoolVMM:
 
     def run_in_transient_scope(self, fn: Callable[..., Any], *args: Any, stream: int = 0, clone_fn: Callable[[Any], Any] | None = None, **kwargs: Any) -> Any:
         explicit_stream = int(stream or 0)
-        self.maybe_evict_thinking_kv_on_high_watermark(sync=False, stream=explicit_stream or self._current_stream_ptr())
+        ctrl = self._get_allocator_controller()
+        want_lift = bool(self._pt_quota_fraction is not None or ctrl.baseline_pt_fraction is not None)
         cloner = clone_fn if clone_fn is not None else _clone_outputs
         frame: list[tuple[int, int]] = []
 
         if self._pluggable is None or _TORCH is None:
-            self.lib.ms_vmm_scope_begin(self._hp)
-            self._scope_depth += 1
-            self._raw_transient_frames.append(frame)
+            entered_sim = False
+            popped_sim: list[tuple[int, int]] = frame
             try:
-                return cloner(fn(*args, **kwargs))
+                with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift):
+                    self.maybe_evict_thinking_kv_on_high_watermark(sync=False, stream=explicit_stream or self._current_stream_ptr())
+                    self.lib.ms_vmm_scope_begin(self._hp)
+                    entered_sim = True
+                    self._scope_depth += 1
+                    self._raw_transient_frames.append(frame)
+                    pooled_out = None
+                    try:
+                        pooled_out = fn(*args, **kwargs)
+                        safe_out = cloner(pooled_out)
+                    except BaseException as exc:
+                        pooled_out = None
+                        try:
+                            if exc.__traceback__ is not None:
+                                traceback.clear_frames(exc.__traceback__)
+                        except Exception:
+                            pass
+                        raise
+                    finally:
+                        self._scope_depth = max(0, self._scope_depth - 1)
+                        popped_sim = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
+                        pooled_out = None
             finally:
-                self._scope_depth = max(0, self._scope_depth - 1)
-                popped = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
-                end_s = explicit_stream or self._current_stream_ptr()
-                self._release_raw_transient_frame(popped, end_s)
-                self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
+                if entered_sim:
+                    end_s = explicit_stream or self._current_stream_ptr()
+                    self._release_raw_transient_frame(popped_sim, end_s)
+                    self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
+            return safe_out
 
         if self._pre_scope_hwm_cb is not None and self._scope_depth == 0:
             self._pre_scope_hwm_cb()
-        pool = _TORCH.cuda.MemPool(self._pluggable.allocator())
-        self.lib.ms_vmm_scope_begin(self._hp)
-        self._scope_depth += 1
-        self._raw_transient_frames.append(frame)
-        pooled_out = None
-        lifted_frac = mempool_peak_cleared = cloner_ok = had_exc = False
+        entered_cuda = False
+        mempool_peak_cleared = cloner_ok = had_exc = False
+        peak_after_clone_b: int | None = None
+        res_before_drop_b: int | None = None
+        popped_cuda: list[tuple[int, int]] = frame
         try:
-            if self._pt_quota_fraction is not None and self._scope_depth == 1:
-                _TORCH.cuda.set_per_process_memory_fraction(1.0, self.device)
-                lifted_frac = True
-            with _TORCH.cuda.use_mem_pool(pool):
-                pooled_out = fn(*args, **kwargs)
-            if self._pre_scope_hwm_cb is not None and self._scope_depth == 1 and self._torch_cuda_ready():
-                _TORCH.cuda.reset_peak_memory_stats(self.device)
-                mempool_peak_cleared = True
-            try:
-                safe_out = cloner(pooled_out)
-            except BaseException:
-                _TORCH.cuda.empty_cache()
-                safe_out = cloner(pooled_out)
-            cloner_ok = True
-        except BaseException as exc:
-            had_exc = True
-            pooled_out = None
-            try:
-                if exc.__traceback__ is not None:
-                    traceback.clear_frames(exc.__traceback__)
-            except Exception:
-                pass
-            raise
-        finally:
-            self._scope_depth = max(0, self._scope_depth - 1)
-            popped = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
-            has_res_api = (
-                mempool_peak_cleared and cloner_ok and self._pre_scope_hwm_cb is not None and self._scope_depth == 0
-                and self._torch_cuda_ready()
-                and callable(getattr(_TORCH.cuda, "max_memory_reserved", None))
-                and callable(getattr(_TORCH.cuda, "memory_reserved", None))
-            )
-            peak_after_clone_b = int(_TORCH.cuda.max_memory_reserved(self.device)) if has_res_api else None
-            res_before_drop_b = int(_TORCH.cuda.memory_reserved(self.device)) if has_res_api else None
-            pooled_out = None
-            del pool
-            try:
-                live_after_del = int(self._raw_stats().transient_live_allocs)
-            except Exception:
-                live_after_del = 1
-            if had_exc or live_after_del > 0:
-                gc.collect()
-                if self._torch_cuda_ready():
+            with ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift):
+                self.maybe_evict_thinking_kv_on_high_watermark(sync=False, stream=explicit_stream or self._current_stream_ptr())
+                pool = _TORCH.cuda.MemPool(self._pluggable.allocator())
+                self.lib.ms_vmm_scope_begin(self._hp)
+                entered_cuda = True
+                self._scope_depth += 1
+                self._raw_transient_frames.append(frame)
+                pooled_out = None
+                try:
+                    with _TORCH.cuda.use_mem_pool(pool):
+                        pooled_out = fn(*args, **kwargs)
+                    if self._pre_scope_hwm_cb is not None and self._scope_depth == 1 and self._torch_cuda_ready():
+                        _TORCH.cuda.reset_peak_memory_stats(self.device)
+                        mempool_peak_cleared = True
                     try:
-                        _TORCH.cuda.empty_cache()
+                        safe_out = cloner(pooled_out)
+                    except BaseException:
+                        ctrl.release_torch_cache("tripool_cloner_retry", record_hwm=False, allow_inside_pool=True)
+                        safe_out = cloner(pooled_out)
+                    cloner_ok = True
+                except BaseException as exc:
+                    had_exc = True
+                    pooled_out = None
+                    try:
+                        if exc.__traceback__ is not None:
+                            traceback.clear_frames(exc.__traceback__)
                     except Exception:
                         pass
-                try:
-                    if int(self._raw_stats().transient_live_allocs) > 0:
+                    raise
+                finally:
+                    self._scope_depth = max(0, self._scope_depth - 1)
+                    popped_cuda = self._raw_transient_frames.pop() if self._raw_transient_frames else frame
+                    has_res_api = (
+                        mempool_peak_cleared and cloner_ok and self._pre_scope_hwm_cb is not None and self._scope_depth == 0
+                        and self._torch_cuda_ready()
+                        and callable(getattr(_TORCH.cuda, "max_memory_reserved", None))
+                        and callable(getattr(_TORCH.cuda, "memory_reserved", None))
+                    )
+                    peak_after_clone_b = int(_TORCH.cuda.max_memory_reserved(self.device)) if has_res_api else None
+                    res_before_drop_b = int(_TORCH.cuda.memory_reserved(self.device)) if has_res_api else None
+                    pooled_out = None
+                    del pool
+                    try:
+                        live_after_del = int(self._raw_stats().transient_live_allocs)
+                    except Exception:
+                        live_after_del = 1
+                    if had_exc or live_after_del > 0:
                         gc.collect()
-                except Exception:
-                    pass
-            if lifted_frac and self._pt_quota_fraction is not None:
-                _TORCH.cuda.set_per_process_memory_fraction(self._pt_quota_fraction, self.device)
-            if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():
-                if not (mempool_peak_cleared and cloner_ok):
-                    _TORCH.cuda.reset_peak_memory_stats(self.device)
-                elif peak_after_clone_b is not None and res_before_drop_b is not None:
-                    res_after_drop_b = int(_TORCH.cuda.memory_reserved(self.device))
-                    pool_live_b = max(0, res_before_drop_b - res_after_drop_b)
-                    self._last_scope_default_peak_bytes = max(self.last_scope_default_peak_bytes, max(res_after_drop_b, peak_after_clone_b - pool_live_b))
-                    if pool_live_b > 0:
+                        if self._torch_cuda_ready():
+                            try:
+                                ctrl.release_torch_cache("tripool_scope_cleanup", record_hwm=False, allow_inside_pool=True)
+                            except Exception:
+                                pass
+                        try:
+                            if int(self._raw_stats().transient_live_allocs) > 0:
+                                gc.collect()
+                        except Exception:
+                            pass
+        finally:
+            if entered_cuda:
+                if self._pre_scope_hwm_cb is not None and self._scope_depth == 0 and self._torch_cuda_ready():
+                    if not (mempool_peak_cleared and cloner_ok):
                         _TORCH.cuda.reset_peak_memory_stats(self.device)
-                self._pre_scope_hwm_cb()
-            end_s = explicit_stream or self._current_stream_ptr()
-            self._release_raw_transient_frame(popped, end_s)
-            self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
+                    elif peak_after_clone_b is not None and res_before_drop_b is not None:
+                        res_after_drop_b = int(_TORCH.cuda.memory_reserved(self.device))
+                        pool_live_b = max(0, res_before_drop_b - res_after_drop_b)
+                        self._last_scope_default_peak_bytes = max(
+                            self.last_scope_default_peak_bytes,
+                            max(res_after_drop_b, peak_after_clone_b - pool_live_b),
+                        )
+                        if pool_live_b > 0:
+                            _TORCH.cuda.reset_peak_memory_stats(self.device)
+                    self._pre_scope_hwm_cb()
+                end_s = explicit_stream or self._current_stream_ptr()
+                self._release_raw_transient_frame(popped_cuda, end_s)
+                self.lib.ms_vmm_scope_end(self._hp, ctypes.c_void_p(end_s))
         return safe_out
 
     # --- Arena 3: Opportunistic Expert Cache ---

@@ -1015,11 +1015,43 @@ class VmmNaiveCache:
         except (MemoryError, RuntimeError) as exc:
             if not _is_vmm_oom_exc(exc):
                 raise
-            if bool(getattr(self.vmm, "allow_overflow", False)) and not getattr(self.vmm, "is_simulated", False) and _TORCH is not None and _TORCH.cuda.is_available() and _TORCH.cuda.is_initialized():
+            if bool(getattr(self.vmm, "allow_overflow", False)):
                 try:
-                    dev_i = int(getattr(self.vmm, "device", 0))
-                    if max(0, int(_TORCH.cuda.memory_reserved(dev_i)) - int(_TORCH.cuda.memory_allocated(dev_i))) >= 128 * MIB:
-                        _TORCH.cuda.empty_cache()
+                    coord = getattr(self.vmm, "_budget_coordinator", None) or getattr(self.vmm, "_allocator_controller", None)
+                    flushed_cache = False
+                    if coord is not None and callable(getattr(coord, "release_torch_cache", None)):
+                        alloc_obj = getattr(coord, "allocator", coord)
+                        reason = "kv_cache_vmm_oom_overflow"
+                        before_calls = int(getattr(alloc_obj, "empty_cache_calls_by_reason", {}).get(reason, 0))
+                        released = int(
+                            coord.release_torch_cache(
+                                reason,
+                                min_unused_bytes=128 * MIB,
+                                record_hwm=False,
+                                allow_inside_pool=False,
+                            )
+                        )
+                        after_calls = int(getattr(alloc_obj, "empty_cache_calls_by_reason", {}).get(reason, 0))
+                        flushed_cache = bool(released > 0 or after_calls > before_calls)
+                    elif (
+                        not getattr(self.vmm, "is_simulated", False)
+                        and _TORCH is not None
+                        and _TORCH.cuda.is_available()
+                        and _TORCH.cuda.is_initialized()
+                    ):
+                        from .budget_coordinator import AllocatorScopeController
+                        from .device_probe import CudaGpuDeviceProbe
+
+                        dev_i = int(getattr(self.vmm, "device", 0))
+                        ctrl = AllocatorScopeController(probe=CudaGpuDeviceProbe(device_index=dev_i))
+                        ctrl.release_torch_cache(
+                            "kv_cache_vmm_oom_overflow",
+                            min_unused_bytes=128 * MIB,
+                            record_hwm=False,
+                            allow_inside_pool=False,
+                        )
+                        flushed_cache = bool(ctrl.empty_cache_calls_by_reason.get("kv_cache_vmm_oom_overflow", 0) > 0)
+                    if flushed_cache:
                         try:
                             self.vmm.kv_region_ensure(rid, req_b, stream_ptr=stream_ptr)
                             return

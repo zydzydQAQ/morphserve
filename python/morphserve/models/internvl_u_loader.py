@@ -10,6 +10,7 @@ import sys
 import types
 from typing import Any, Callable
 
+from morphserve.vmm import VaeScopePolicy
 from morphserve.vmm.pager import (
     ALIGN_BYTES,
     MIB,
@@ -19,6 +20,8 @@ from morphserve.vmm.pager import (
     align_up,
     pack_named_params,
 )
+
+INTERNVLU_VAE_SCOPE_POLICY = VaeScopePolicy(force_always_scope=True)
 
 
 def _install_runtime_compat_shims(vendor_dir: Path | None = None) -> None:
@@ -298,6 +301,7 @@ def build_internvlu_decoder_partition(
         install_module_hooks=install_module_hooks,
         vae_encode_restore=vae_encode_restore,
         vae_output_cloner=vae_output_cloner,
+        vae_scope_policy=INTERNVLU_VAE_SCOPE_POLICY,
     )
 
 
@@ -458,6 +462,7 @@ def build_internvlu_vlm_partition(
 
 
 __all__ = [
+    "INTERNVLU_VAE_SCOPE_POLICY",
     "build_internvlu_decoder_partition",
     "build_internvlu_vlm_partition",
     "load_internvlu_pipeline",

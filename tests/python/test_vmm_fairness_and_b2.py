@@ -102,83 +102,64 @@ def _make_stub_bagel_pipeline(torch: Any, *, res: int = 1024) -> tuple[Any, dict
 def test_40gb_kv_vmm_only_elastic_floor_symmetry(monkeypatch: pytest.MonkeyPatch) -> None:
     """`kv_vmm_only` (`Prism-WT` / `Prism+CoW`) gets the exact same 2,816 MiB elastic non-VAE
     PyTorch floor as Crossfade on native 40 GB while keeping `fine_kv_pool_mib=1024` & `pt_reserve_mib=6656`."""
-    torch = pytest.importorskip("torch")
-    import morphserve.models.bagel_adapter as ba
     from morphserve.engine.config import EnginePolicyConfig
+    from morphserve.vmm import (
+        BudgetPlanSpec,
+        FakeGpuDeviceProbe,
+        HbmBudgetCoordinator,
+        SimulatedTriPoolBackend,
+    )
+
+    monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
 
     def _run_plan(preset: str, *, num_gpus: int, has_pager: bool, free_drv_mib: int, unfreed_exp_mib: int) -> dict[str, Any]:
         pol = EnginePolicyConfig.from_preset(preset, num_gpus=num_gpus, preemption_mode="non_preemptive")
-        ad = ba.BagelCPTGAdapter.__new__(ba.BagelCPTGAdapter)
-        ad.rank = 0
-        ad.cuda_device_index = 0
-        ad.policy = pol
-        ad.device = torch.device("cuda:0")
-        ad.role = pol.role_of(0)
-        ad._init_gpu_lifecycle_state()
-        ad.vmm = None
-        ad.naive_offloader = None
-        ad.pacer = None
-        ad.sched = None
-        ad.interceptor = SimpleNamespace(
-            enable_shared_prefix_cfg=lambda **_kw: None,
-            set_batch_invariant_decode=lambda _v: None,
+        probe = FakeGpuDeviceProbe(
+            total_mib=40_442.0,
+            free_mib=float(free_drv_mib),
+            allocated_mib=0.0,
+            reserved_mib=0.0,
+            is_cuda=True,
         )
-        ad._ctx_store = {}
-        ad._memory_plan = {}
-        ad._quota_constrained = False
-        ad._max_pytorch_reserved_mib = 0.0
-        ad._max_reserved_mib = 0.0
-        ad._vmm_initial_pool_mib = 0.0
-        ad._should_scope_vae_fn = None
-        ad._is_cuda_device = lambda: True  # type: ignore[method-assign]
-        ad._cuda_unused_reserved_bytes = lambda: 0  # type: ignore[method-assign]
-        ad._update_hwm = lambda: None  # type: ignore[method-assign]
-        ad._vmm_physical_pool_mib = lambda: 0.0  # type: ignore[method-assign]
-        ad.resident_alpha = lambda: 1.0  # type: ignore[method-assign]
-        ad.reported_kv_free_bytes = lambda: 4096 * MIB  # type: ignore[method-assign]
-        if has_pager:
-            ad.pager = SimpleNamespace(
+        spec = BudgetPlanSpec.from_policy(pol, quota_reserve_kind="bagel")
+        coord = HbmBudgetCoordinator(probe=probe, plan_spec=spec)
+        pager = (
+            SimpleNamespace(
                 mirror=None,
                 total_mirror_bytes=unfreed_exp_mib * MIB,
                 num_layers=28,
                 layer_stride_bytes=448 * MIB,
+                layer_stride_mib=448,
+                spec=SimpleNamespace(vae_scope_policy=None),
                 bind_vmm=lambda *_a, **_kw: None,
-                set_scope_vae_gate=lambda _fn: None,
+                set_scope_vae_gate=lambda _g: None,
+                set_budget_coordinator=lambda _c: None,
                 needs_lazy_d2d_migration=lambda: unfreed_exp_mib > 0,
                 unfreed_param_bytes=lambda: unfreed_exp_mib * MIB,
             )
-            ad._aligned_pager_mirror_mib = lambda _h: 12544  # type: ignore[method-assign]
-        else:
-            ad.pager = None
-            ad._aligned_pager_mirror_mib = lambda _h: 0  # type: ignore[method-assign]
-        ad.pipeline = SimpleNamespace(bagel=None)
-        ad._nvml_poller = None
-        ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
-
+            if has_pager
+            else None
+        )
         captured: dict[str, Any] = {}
 
-        class _CaptureVMM:
-            def __init__(self, **kwargs: Any) -> None:
-                captured.update(kwargs)
-                self.max_pool_bytes = int(kwargs.get("max_pool_bytes", 0))
-                self.allow_overflow = bool(kwargs.get("allow_overflow", True))
+        def _cap_vmm(**kwargs: Any) -> SimulatedTriPoolBackend:
+            captured.update(kwargs)
+            return SimulatedTriPoolBackend(
+                device=kwargs["device"],
+                super_pool_mib=16,
+                fine_kv_pool_mib=8,
+                super_handle_mib=8,
+                allow_overflow=bool(kwargs.get("allow_overflow", True)),
+                max_pool_bytes=int(kwargs.get("max_pool_bytes", 0)) or None,
+                kv_vmm_only=bool(kwargs.get("kv_vmm_only", False)),
+            )
 
-            def stats_dict(self) -> dict[str, int]:
-                return {"pool_total_bytes": 0, "pool_free_bytes": 0}
-
-            def reset_suite_stats(self) -> None:
-                pass
-
-        monkeypatch.setattr(ba, "TriPoolVMM", _CaptureVMM)
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (free_drv_mib * MIB, 40442 * MIB))
-        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 0)
-        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 0)
-        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d=None: 0)
-        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-        monkeypatch.delenv("MORPHSERVE_40GB_ARENA2_VAE", raising=False)
-
-        ad.bind_runtime_resources()
-        return {"plan": dict(ad._memory_plan), "vmm_kwargs": captured}
+        plan, vmm = coord.plan_and_bind_vmm(spec, pager=pager, rank=0, vmm_factory=_cap_vmm)
+        try:
+            return {"plan": plan.to_dict(), "vmm_kwargs": captured}
+        finally:
+            if vmm is not None:
+                vmm.shutdown()
 
     # Same 40 GB HBM footprint (free_drv=12000 MiB after 27.5 GiB weights):
     # Crossfade (1 GPU, nccl=0) has 12,544 MiB expert weights migrating out of PyTorch -> avail = 24,544 MiB
@@ -212,26 +193,35 @@ def test_40gb_kv_vmm_only_elastic_floor_symmetry(monkeypatch: pytest.MonkeyPatch
 # ---------------------------------------------------------------------------
 # Task 2: VMM Overflow Thrashing Elimination & Hysteresis
 # ---------------------------------------------------------------------------
-def test_overflow_hysteresis_no_spurious_thrash_and_vmm_oom_no_trim(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify:
-    (1) `_ensure_cuda_driver_headroom_for_dit` never dumps PyTorch warm cache before checking VMM overflow
+def test_overflow_hysteresis_no_spurious_thrash_and_vmm_oom_no_trim() -> None:
+    """Verify via real `HbmBudgetCoordinator` + `FakeGpuDeviceProbe` (ZERO `torch.cuda` monkeypatch):
+    (1) `ensure_driver_headroom` never dumps PyTorch warm cache before checking VMM overflow
         and obeys the 256 MiB hysteresis deadband;
-    (2) `_reclaim_for_oom` suppresses VMM overflow trimming on `VmmOutOfMemoryError` and trims bounded
+    (2) `reclaim_for_oom` suppresses VMM overflow trimming on `VmmOutOfMemoryError` and trims bounded
         2,048 MiB (not `0 -> SIZE_MAX`) on non-VMM CUDA OOM;
-    (3) `_prepare_dit_headroom` for `kv_vmm_only` avoids premature 5.5 GiB pre-DiT overflow dumps."""
-    torch = pytest.importorskip("torch")
-    from morphserve.models.bagel_adapter import BagelCPTGAdapter
-    from morphserve.vmm import VmmOutOfMemoryError
+    (3) `prepare_dit_headroom` for `kv_vmm_only` avoids premature 5.5 GiB pre-DiT overflow dumps."""
+    from morphserve.vmm import (
+        BudgetPlanSpec,
+        FakeGpuDeviceProbe,
+        HbmBudgetCoordinator,
+        VmmOutOfMemoryError,
+    )
 
     release_calls: list[int] = []
-    empty_calls: list[int] = []
-    evict_calls: list[int] = []
     flushed = {"n": 0}
+    probe = FakeGpuDeviceProbe(
+        total_mib=40_442.0,
+        free_mib=1_500.0,
+        allocated_mib=0.0,
+        reserved_mib=4_700.0,
+        is_cuda=True,
+    )
 
     class _MockVmm:
         def __init__(self, total_mib: int = 18000, free_mib: int = 2000) -> None:
             self.total_b = total_mib * MIB
             self.free_b = free_mib * MIB
+            self.credit_probe = False
 
         def stats_dict(self) -> dict[str, int]:
             return {"pool_total_bytes": self.total_b, "pool_free_bytes": self.free_b}
@@ -241,90 +231,63 @@ def test_overflow_hysteresis_no_spurious_thrash_and_vmm_oom_no_trim(monkeypatch:
             give = min(int(target) if target > 0 else self.free_b, self.free_b)
             self.free_b -= give
             self.total_b -= give
+            if self.credit_probe and give > 0:
+                cur_free_b, _ = probe.mem_get_info()
+                probe.set_memory_state(free_mib=(cur_free_b + give) / MIB)
             return give
 
         def flush_kv_swaps(self) -> None:
             flushed["n"] += 1
 
-    ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
-    ad.device = torch.device("cuda:0")
-    ad.policy = SimpleNamespace(use_idle_kv_swap=True, allow_vmm_overflow=True, use_scoped_vae=False, kv_vmm_only=True)
-    ad.vmm = _MockVmm()
-    ad.pager = None
-    ad._quota_constrained = False
-    ad._vmm_initial_pool_mib = 16512.0
-    ad._suppress_oom_overflow_trim = False
-    ad._is_cuda_device = lambda: True  # type: ignore[method-assign]
-    ad._update_hwm = lambda: None  # type: ignore[method-assign]
-    ad._drain_pending_releases = lambda: 0  # type: ignore[method-assign]
-    ad.clear_all_speculative_loopback_caches = lambda **_kw: 0  # type: ignore[method-assign]
-    ad.available_kv_bytes = lambda **_kw: 1024 * MIB  # type: ignore[method-assign]
-    ad.evict_idle_kv_to_host = lambda *a, **kw: evict_calls.append(int(kw.get("reclaim_delta_bytes") or 0)) or 0  # type: ignore[method-assign]
-
-    state = {"free_drv": 1500 * MIB, "unused_pt": 4700 * MIB}
-    ad._cuda_unused_reserved_bytes = lambda: state["unused_pt"]  # type: ignore[method-assign]
-
-    def _fake_mem_info(_dev: Any = None) -> tuple[int, int]:
-        return (state["free_drv"], 40442 * MIB)
-
-    def _fake_empty_cache() -> None:
-        empty_calls.append(1)
-        state["free_drv"] += state["unused_pt"]
-        state["unused_pt"] = 0
-
-    monkeypatch.setattr(torch.cuda, "mem_get_info", _fake_mem_info)
-    monkeypatch.setattr(torch.cuda, "empty_cache", _fake_empty_cache)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: state["unused_pt"])
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 0)
+    vmm = _MockVmm()
+    spec = BudgetPlanSpec(
+        use_idle_kv_swap=True,
+        allow_vmm_overflow=True,
+        use_scoped_vae=False,
+        kv_vmm_only=True,
+    )
+    coord = HbmBudgetCoordinator(probe=probe, plan_spec=spec)
+    coord.attach_runtime_handles(vmm=vmm, pager=None, quota_constrained=False, vmm_initial_pool_mib=16_512.0)
 
     # Case A: Steady state (`free_drv=1500 + unused_pt=4700 = 6200 >= 6144`, `free_drv >= 256`) -> NO churn!
-    assert ad._ensure_cuda_driver_headroom_for_dit(6144 * MIB) == 0
+    assert coord.ensure_driver_headroom(6144 * MIB) == 0
     assert release_calls == []
-    assert empty_calls == []
+    assert probe.empty_cache_calls == 0
 
     # Case B: Sub-deadband deficit (`eff_free=6000`, deficit `144 MiB < 256 MiB`, `free_drv=1500 >= 256`) -> NO overflow trim!
-    state["unused_pt"] = 4500 * MIB
-    assert ad._ensure_cuda_driver_headroom_for_dit(6144 * MIB) == 0
+    probe.set_memory_state(reserved_mib=4_500.0)
+    assert coord.ensure_driver_headroom(6144 * MIB) == 0
     assert release_calls == []
 
     # Case C: Real deficit (`free_drv=1000`, `unused_pt=4500` -> deficit `644 MiB >= 256 MiB`):
     # MUST release only `644 MiB` of VMM overflow FIRST and NOT dump PyTorch's 4500 MiB warm cache beforehand!
-    empty_calls.clear()
-    state["free_drv"] = 1000 * MIB
-    state["unused_pt"] = 4500 * MIB
-    orig_release = ad.vmm.release_free_overflow_bytes
-
-    def _release_and_credit(target: int = 0) -> int:
-        got = orig_release(target)
-        state["free_drv"] += got
-        return got
-
-    ad.vmm.release_free_overflow_bytes = _release_and_credit  # type: ignore[method-assign]
-    trimmed = ad._ensure_cuda_driver_headroom_for_dit(6144 * MIB)
+    empty_before_c = probe.empty_cache_calls
+    probe.set_memory_state(free_mib=1_000.0, reserved_mib=4_500.0, allocated_mib=0.0)
+    vmm.credit_probe = True
+    trimmed = coord.ensure_driver_headroom(6144 * MIB)
     assert trimmed == 644 * MIB
     assert release_calls == [644 * MIB]
-    assert empty_calls == []  # PyTorch warm 4.5 GiB VAE cache preserved intact!
+    assert probe.empty_cache_calls == empty_before_c  # PyTorch warm 4.5 GiB VAE cache preserved intact!
 
-    # Case D: `_reclaim_for_oom` on `VmmOutOfMemoryError` MUST NOT release VMM overflow back to driver!
+    # Case D: `reclaim_for_oom` on `VmmOutOfMemoryError` MUST NOT release VMM overflow back to driver!
     release_calls.clear()
-    ad._reclaim_for_oom(exclude_ctx_ids=("s0",), exc=VmmOutOfMemoryError("fine kv full"))
+    coord.reclaim_for_oom(exclude_ctx_ids=("s0",), exc=VmmOutOfMemoryError("fine kv full"))
     assert release_calls == []
     assert flushed["n"] >= 1
 
-    # Case E: `_reclaim_for_oom` on non-VMM CUDA OOM trims bounded `2048 * MIB` (never `0 -> SIZE_MAX`).
+    # Case E: `reclaim_for_oom` on non-VMM CUDA OOM trims bounded `2048 * MIB` (never `0 -> SIZE_MAX`).
     release_calls.clear()
-    ad._reclaim_for_oom(exclude_ctx_ids=("s0",), exc=RuntimeError("CUDA out of memory"))
+    coord.reclaim_for_oom(exclude_ctx_ids=("s0",), exc=RuntimeError("CUDA out of memory"))
     assert release_calls == [2048 * MIB]
 
-    # Case F: `_prepare_dit_headroom` for `kv_vmm_only` at 1024px uses 2,048 MiB pre-DiT threshold
+    # Case F: `prepare_dit_headroom` for `kv_vmm_only` at 1024px uses 2,048 MiB pre-DiT threshold
     # (no premature 5.5 GiB overflow dump when `free_drv + unused_pt == 3584 MiB`).
     release_calls.clear()
-    empty_calls.clear()
-    state["free_drv"] = 3072 * MIB
-    state["unused_pt"] = 512 * MIB
-    ad._prepare_dit_headroom("p0", 1024, 1024, has_pending=False, use_idle_kv_swap=True)
+    empty_before_f = probe.empty_cache_calls
+    probe.set_memory_state(free_mib=3_072.0, reserved_mib=512.0, allocated_mib=0.0)
+    coord.prepare_dit_headroom("p0", 1024, 1024, has_pending=False, use_idle_kv_swap=True)
     assert release_calls == []
-    assert empty_calls == []
+    assert probe.empty_cache_calls == empty_before_f
 
 
 # ---------------------------------------------------------------------------
@@ -334,9 +297,9 @@ def test_35gib_expert_reload_vmm_headroom_and_xfer_pin_wait() -> None:
     """Reproduces the `0bf5c52` 35 GiB `q=0.40` layer-27 reload OOM (`allow_overflow=0`):
     7 super-slots missing (`448 MiB`), `free_super=6`, `free_fine=24` (stranded `< 32`), and
     an idle session temporarily pinned by an overlapping Path-A NCCL stream send on XFER thread.
-    `_ensure_expert_reload_vmm_headroom` MUST wait for the pin to clear, swap idle KV, flush swaps,
-    and coalesce fine->super so all 7 super-slots are ready before `prefetch_expert_async`."""
-    from morphserve.models.bagel_adapter import BagelCPTGAdapter
+    `HbmBudgetCoordinator.ensure_expert_reload_headroom` MUST wake on pin release, swap idle KV,
+    flush swaps, and coalesce fine->super so all 7 super-slots are ready before `prefetch_expert_async`."""
+    from morphserve.vmm import BudgetPlanSpec, FakeGpuDeviceProbe, HbmBudgetCoordinator
 
     vmm_state = {
         "super_handle_bytes": 64 * MIB,
@@ -349,6 +312,7 @@ def test_35gib_expert_reload_vmm_headroom_and_xfer_pin_wait() -> None:
     }
     coalesce_calls: list[int] = []
     flush_calls = {"n": 0}
+    swapped: set[str] = set()
 
     class _StrictQuotaVmm:
         allow_overflow = False
@@ -368,40 +332,58 @@ def test_35gib_expert_reload_vmm_headroom_and_xfer_pin_wait() -> None:
                 vmm_state["super_pool_free_handles"] += made
             return made
 
-    ad = BagelCPTGAdapter.__new__(BagelCPTGAdapter)
-    ad.policy = SimpleNamespace(
+    class _Store:
+        def context_ids(self) -> list[str]:
+            return ["s_dit", "s_xfer"]
+
+        def has_context(self, ctx_id: str) -> bool:
+            return ctx_id in ("s_dit", "s_xfer")
+
+        def context_is_swapped(self, ctx_id: str) -> bool:
+            return ctx_id in swapped
+
+        def context_last_used_s(self, ctx_id: str) -> float:
+            return 1.0
+
+        def context_logical_bytes(self, ctx_id: str) -> int:
+            return 32 * MIB
+
+        def clear_speculative_caches(self, exclude_ctx_ids: Any = ()) -> int:
+            return 0
+
+        def evict_context(self, ctx_id: str, *, mode: str) -> tuple[int, bool]:
+            # Once unpinned, swapping `s_xfer` frees 16 fine pages (32 MiB) -> 24 + 16 = 40 >= 32 -> 1 super-slot!
+            swapped.add(ctx_id)
+            vmm_state["fine_pool_free_pages"] += 16
+            vmm_state["pool_free_bytes"] += 16 * 2 * MIB
+            return 16 * 2 * MIB, False
+
+    spec = BudgetPlanSpec(
         super_handle_mib=64,
         allow_vmm_overflow=False,
         use_idle_kv_swap=True,
         kv_eviction_mode="swap",
     )
-    ad.vmm = _StrictQuotaVmm()
-    ad.pager = SimpleNamespace(num_layers=28, layer_stride_bytes=448 * MIB, total_mirror_bytes=12544 * MIB)
-    ad._ctx_lock = threading.RLock()
-    ad._active_ctx_pins = {"s_dit": 1, "s_xfer": 1}  # `s_xfer` pinned by Path-A NCCL send!
-    ad._release_drain_cb = None
-    ad._quota_constrained = True
-    ad.available_kv_bytes = lambda **_kw: vmm_state["pool_free_bytes"]  # type: ignore[method-assign]
-
-    def _evict_idle(_target: int, exclude_ctx_ids: Any = (), **_kw: Any) -> int:
-        with ad._ctx_lock:
-            if ad._active_ctx_pins.get("s_xfer", 0) > 0:
-                return 0  # Still pinned by XFER thread!
-        # Once unpinned, swapping `s_xfer` frees 16 fine pages (32 MiB) -> 24 + 16 = 40 >= 32 -> 1 super-slot!
-        vmm_state["fine_pool_free_pages"] += 16
-        vmm_state["pool_free_bytes"] += 16 * 2 * MIB
-        return 16 * 2 * MIB
-
-    ad.evict_idle_kv_to_host = _evict_idle  # type: ignore[method-assign]
+    coord = HbmBudgetCoordinator(
+        probe=FakeGpuDeviceProbe(is_cuda=True),
+        plan_spec=spec,
+        store=_Store(),
+    )
+    coord.attach_runtime_handles(
+        vmm=_StrictQuotaVmm(),
+        pager=SimpleNamespace(num_layers=28, layer_stride_bytes=448 * MIB, total_mirror_bytes=12544 * MIB),
+        quota_constrained=True,
+    )
+    coord.pin_context("s_dit")
+    coord.pin_context("s_xfer")  # `s_xfer` pinned by Path-A NCCL send!
 
     def _release_xfer_pin_soon() -> None:
         time.sleep(0.03)
-        with ad._ctx_lock:
-            ad._active_ctx_pins.pop("s_xfer", None)
+        coord.unpin_context("s_xfer")
 
     t = threading.Thread(target=_release_xfer_pin_soon, daemon=True)
     t.start()
-    reclaimed = ad._ensure_expert_reload_vmm_headroom(exclude_ctx_ids=("s_dit",), wait_for_pins_s=0.5)
+    reclaimed = coord.ensure_expert_reload_headroom(exclude_ctx_ids=("s_dit",), wait_for_pins_s=0.5)
     t.join(timeout=1.0)
 
     assert reclaimed > 0
@@ -410,116 +392,119 @@ def test_35gib_expert_reload_vmm_headroom_and_xfer_pin_wait() -> None:
     assert flush_calls["n"] >= 2
 
 
-def test_35gib_should_scope_vae_and_quota_defrag_hardening(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify tightened 35 GiB `_should_scope_vae` (`4480 MiB` 1024px decode, `3072/2304 MiB` encode),
-    `_quota_defrag_pytorch` checking `(pt_cap - res) < cap_headroom`, and `_has_mid_dit_vmm_headroom_for_ar`
-    enforcing PyTorch headroom even with `enable_graceful_admission_control=False`."""
-    torch = pytest.importorskip("torch")
-    import morphserve.models.bagel_adapter as ba
+def test_35gib_should_scope_vae_and_quota_defrag_hardening() -> None:
+    """Verify tightened 35 GiB `should_scope_vae` (`4480 MiB` 1024px decode, `3072/2304 MiB` encode),
+    `defrag_pytorch_for_quota` checking `(pt_cap - res) < cap_headroom`, and `has_mid_dit_headroom_for_ar`
+    enforcing PyTorch headroom (`768 / 384 MiB`) via real `HbmBudgetCoordinator` + `FakeGpuDeviceProbe`."""
     from morphserve.engine.config import EnginePolicyConfig
-
-    pol = EnginePolicyConfig.from_preset("morphserve", num_gpus=8, gpu_memory_quota_mib=35840.0, preemption_mode="non_preemptive")
-    ad = ba.BagelCPTGAdapter.__new__(ba.BagelCPTGAdapter)
-    ad.rank = 0
-    ad.cuda_device_index = 0
-    ad.policy = pol
-    ad.device = torch.device("cuda:0")
-    ad.role = pol.role_of(0)
-    ad._init_gpu_lifecycle_state()
-    ad.vmm = None
-    ad.naive_offloader = None
-    ad.pacer = None
-    ad.sched = None
-    ad.interceptor = SimpleNamespace(
-        enable_shared_prefix_cfg=lambda **_kw: None,
-        set_batch_invariant_decode=lambda _v: None,
+    from morphserve.models.bagel_loader import BAGEL_VAE_SCOPE_POLICY
+    from morphserve.vmm import (
+        BudgetPlanSpec,
+        FakeGpuDeviceProbe,
+        HbmBudgetCoordinator,
+        SimulatedTriPoolBackend,
+        VaeShapeInfo,
     )
-    ad._ctx_store = {}
-    ad._memory_plan = {}
-    ad._quota_constrained = False
-    ad._max_pytorch_reserved_mib = 0.0
-    ad._max_reserved_mib = 0.0
-    ad._vmm_initial_pool_mib = 0.0
-    ad._should_scope_vae_fn = None
-    ad.pipeline = SimpleNamespace(bagel=None)
-    ad._nvml_poller = None
-    ad._ensure_nvml_poller = lambda: None  # type: ignore[method-assign]
-    ad._is_cuda_device = lambda: True  # type: ignore[method-assign]
-    ad._cuda_unused_reserved_bytes = lambda: 0  # type: ignore[method-assign]
-    ad._update_hwm = lambda: None  # type: ignore[method-assign]
-    ad._vmm_physical_pool_mib = lambda: 0.0  # type: ignore[method-assign]
-    ad.resident_alpha = lambda: 1.0  # type: ignore[method-assign]
-    ad.reported_kv_free_bytes = lambda: 2048 * MIB  # type: ignore[method-assign]
 
-    scope_gate: dict[str, Any] = {}
-    ad.pager = SimpleNamespace(
+    pol = EnginePolicyConfig.from_preset(
+        "morphserve",
+        num_gpus=8,
+        gpu_memory_quota_mib=35840.0,
+        preemption_mode="non_preemptive",
+    )
+    probe = FakeGpuDeviceProbe(
+        total_mib=40_442.0,
+        free_mib=20_000.0,
+        allocated_mib=15_600.0,
+        reserved_mib=15_600.0,
+        is_cuda=True,
+    )
+    spec = BudgetPlanSpec.from_policy(pol, quota_reserve_kind="bagel")
+    coord = HbmBudgetCoordinator(probe=probe, plan_spec=spec, vae_scope_policy=BAGEL_VAE_SCOPE_POLICY)
+
+    bound_gate: dict[str, Any] = {}
+    pager = SimpleNamespace(
         mirror=object(),
         total_mirror_bytes=12544 * MIB,
         num_layers=28,
         layer_stride_bytes=448 * MIB,
+        layer_stride_mib=448,
+        spec=SimpleNamespace(vae_scope_policy=BAGEL_VAE_SCOPE_POLICY),
         bind_vmm=lambda *_a, **_kw: None,
-        set_scope_vae_gate=lambda fn: scope_gate.__setitem__("fn", fn),
+        set_scope_vae_gate=lambda g: bound_gate.__setitem__("gate", g),
+        set_budget_coordinator=lambda _c: None,
+        needs_lazy_d2d_migration=lambda: False,
+        unfreed_param_bytes=lambda: 0,
     )
-    ad._aligned_pager_mirror_mib = lambda _h: 12544  # type: ignore[method-assign]
+    plan, vmm = coord.plan_and_bind_vmm(
+        spec,
+        pager=pager,
+        rank=0,
+        vmm_factory=lambda **kw: SimulatedTriPoolBackend(
+            device=kw["device"],
+            super_pool_mib=16,
+            fine_kv_pool_mib=8,
+            super_handle_mib=8,
+            allow_overflow=bool(kw.get("allow_overflow", False)),
+            max_pool_bytes=int(kw.get("max_pool_bytes", 0)) or None,
+        ),
+    )
+    try:
+        gate = bound_gate["gate"]
+        assert gate is coord
+        pt_cap_mib = float(plan.to_dict()["pytorch_cap_mib"])
 
-    class _StubVmm:
-        def __init__(self, **kwargs: Any) -> None:
-            self.allow_overflow = bool(kwargs.get("allow_overflow", False))
-            self.max_pool_bytes = int(kwargs.get("max_pool_bytes", 0))
+        # Real 35 GiB steady-state free PT (`4368 MiB < 4480 MiB`) MUST scope 1024px decode!
+        probe.set_memory_state(allocated_mib=pt_cap_mib - 4368.0, reserved_mib=pt_cap_mib - 4368.0)
+        assert gate.should_scope_vae(VaeShapeInfo(is_decode=True, height=1024, width=1024, batch_size=1)) is True
+        assert gate.should_scope_vae(VaeShapeInfo(is_decode=False, height=1024, width=1024, batch_size=1)) is False
+        # Encode thresholds (`3072 MiB` @ 1024px, `2304 MiB` @ 512px)
+        probe.set_memory_state(allocated_mib=pt_cap_mib - 2800.0, reserved_mib=pt_cap_mib - 2800.0)
+        assert gate.should_scope_vae(VaeShapeInfo(is_decode=False, height=1024, width=1024, batch_size=1)) is True
+        assert gate.should_scope_vae(VaeShapeInfo(is_decode=False, height=512, width=512, batch_size=1)) is False
 
-        def stats_dict(self) -> dict[str, int]:
-            return {"pool_total_bytes": 14848 * MIB, "pool_free_bytes": 2048 * MIB}
+        # With 4568 MiB free (>= 4480 MiB), 1024px b=1 decode stays un-scoped; `force_scoped_vae_once` overrides it.
+        probe.set_memory_state(allocated_mib=pt_cap_mib - 4568.0, reserved_mib=pt_cap_mib - 4568.0)
+        assert gate.should_scope_vae(VaeShapeInfo(is_decode=True, height=1024, width=1024, batch_size=1)) is False
+        coord.force_scoped_vae_once = True
+        assert gate.should_scope_vae(VaeShapeInfo(is_decode=True, height=1024, width=1024, batch_size=1)) is True
+        coord.force_scoped_vae_once = False
 
-    monkeypatch.setattr(ba, "TriPoolVMM", _StubVmm)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (20000 * MIB, 40442 * MIB))
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 15600 * MIB)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 15600 * MIB)
-    monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d=None: 15600 * MIB)
-    monkeypatch.setattr(torch.cuda, "set_per_process_memory_fraction", lambda *_a, **_kw: None)
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    ad.bind_runtime_resources()
+        # `defrag_pytorch_for_quota`: when `pt_cap - res = 800 MiB < 1280 MiB` and `unused = 600 MiB >= 256 MiB`,
+        # MUST defragment even though `pt_cap - alloc = 1400 MiB >= 1280 MiB`!
+        calls_before = probe.empty_cache_calls
+        probe.set_memory_state(reserved_mib=pt_cap_mib - 800.0, allocated_mib=pt_cap_mib - 1400.0)
+        assert coord.defrag_pytorch_for_quota(unused_thresh_bytes=1024 * MIB, cap_headroom_bytes=1280 * MIB) is True
+        assert probe.empty_cache_calls == calls_before + 1
 
-    gate = scope_gate["fn"]
-    pt_cap_mib = float(ad._memory_plan["pytorch_cap_mib"])
-    # Real 35 GiB steady-state free PT (`4368 MiB < 4480 MiB`) MUST scope 1024px decode!
-    res_low = int((pt_cap_mib - 4368.0) * MIB)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: res_low)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: res_low)
-    assert gate(True, height=1024, width=1024, batch_size=1) is True
-    assert gate(False, height=1024, width=1024, batch_size=1) is False
+        # Negative boundary: `unused = 200 MiB < 256 MiB` MUST NOT defragment.
+        calls_before = probe.empty_cache_calls
+        probe.set_memory_state(reserved_mib=pt_cap_mib - 800.0, allocated_mib=pt_cap_mib - 1000.0)
+        assert coord.defrag_pytorch_for_quota(unused_thresh_bytes=1024 * MIB, cap_headroom_bytes=1280 * MIB) is False
+        assert probe.empty_cache_calls == calls_before
 
-    # With 4568 MiB free (>= 4480 MiB), 1024px b=1 decode stays un-scoped; `_force_scoped_vae_once` overrides it.
-    res_ok = int((pt_cap_mib - 4568.0) * MIB)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: res_ok)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: res_ok)
-    assert gate(True, height=1024, width=1024, batch_size=1) is False
-    ad._force_scoped_vae_once = True
-    assert gate(True, height=1024, width=1024, batch_size=1) is True
-    ad._force_scoped_vae_once = False
-
-    # `_quota_defrag_pytorch`: when `pt_cap - res = 800 MiB < 1280 MiB` and `unused = 300 MiB >= 256 MiB`,
-    # MUST defragment even though `pt_cap - alloc = 1100 MiB` (or `>= 1280 MiB`)!
-    defrag_calls: list[int] = []
-    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: defrag_calls.append(1))
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: int((pt_cap_mib - 800.0) * MIB))
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: int((pt_cap_mib - 1400.0) * MIB))
-    assert ad._quota_defrag_pytorch(unused_thresh_bytes=1024 * MIB, cap_headroom_bytes=1280 * MIB) is True
-    assert len(defrag_calls) == 1
-
-    # Negative boundary: `unused = 200 MiB < 256 MiB` MUST NOT defragment.
-    defrag_calls.clear()
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: int((pt_cap_mib - 800.0) * MIB))
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: int((pt_cap_mib - 1000.0) * MIB))
-    assert ad._quota_defrag_pytorch(unused_thresh_bytes=1024 * MIB, cap_headroom_bytes=1280 * MIB) is False
-    assert defrag_calls == []
-
-    # `_has_mid_dit_vmm_headroom_for_ar`: enforces PyTorch headroom under `_quota_constrained` even with guard OFF.
-    ad.policy.enable_graceful_admission_control = False
-    ad._available_mid_dit_vmm_bytes = lambda **_kw: 4096 * MIB  # type: ignore[method-assign]
-    ad._estimate_preempt_ar_vmm_demand_bytes = lambda _m: 256 * MIB  # type: ignore[method-assign]
-    ad.reported_pt_free_bytes = lambda: 512 * MIB  # type: ignore[method-assign]
-    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "ar0", "image_paths": ["a.png"]}, enclosing_ctx_id="dit0") is False
-    assert ad._has_mid_dit_vmm_headroom_for_ar({"ctx_id": "ar0", "prompt": "hi"}, enclosing_ctx_id="dit0") is True
+        # `has_mid_dit_headroom_for_ar`: enforces PyTorch headroom (`768 MiB` image / `384 MiB` text) under quota!
+        coord.available_mid_dit_vmm_bytes = lambda **_kw: 4096 * MIB  # type: ignore[method-assign]
+        probe.set_memory_state(reserved_mib=pt_cap_mib - 512.0, allocated_mib=pt_cap_mib - 512.0)
+        assert (
+            coord.has_mid_dit_headroom_for_ar(
+                {"ctx_id": "ar0", "image_paths": ["a.png"]},
+                enclosing_ctx_id="dit0",
+                demand_bytes=256 * MIB,
+            )
+            is False
+        )
+        assert (
+            coord.has_mid_dit_headroom_for_ar(
+                {"ctx_id": "ar0", "prompt": "hi"},
+                enclosing_ctx_id="dit0",
+                demand_bytes=256 * MIB,
+            )
+            is True
+        )
+    finally:
+        if vmm is not None:
+            vmm.shutdown()
 
 
 # ---------------------------------------------------------------------------

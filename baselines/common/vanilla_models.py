@@ -30,8 +30,8 @@ class StockNaiveCache:
 
     def __init__(self, num_layers: int) -> None:
         self.num_layers = int(num_layers)
-        self.key_cache: dict[int, Any] = {l: None for l in range(self.num_layers)}
-        self.value_cache: dict[int, Any] = {l: None for l in range(self.num_layers)}
+        self.key_cache: list[Any] = [None] * self.num_layers
+        self.value_cache: list[Any] = [None] * self.num_layers
         self.key_values_lens: list[int] | None = None
 
     @staticmethod

@@ -69,8 +69,8 @@ class KvcachedNaiveCache:
         self.num_layers = int(num_layers)
         self.ctx_id = str(ctx_id)
         self.pool = pool
-        self.key_cache: dict[int, Any] = {l: None for l in range(self.num_layers)}
-        self.value_cache: dict[int, Any] = {l: None for l in range(self.num_layers)}
+        self.key_cache: list[Any] = [None] * self.num_layers
+        self.value_cache: list[Any] = [None] * self.num_layers
         self.key_values_lens: list[int] | None = None
 
     @staticmethod
@@ -79,7 +79,7 @@ class KvcachedNaiveCache:
 
     @property
     def seq_lens(self) -> list[int]:
-        k0 = self.key_cache.get(0)
+        k0 = self.key_cache[0] if self.key_cache else None
         if k0 is not None and hasattr(k0, "shape") and len(k0.shape) >= 1:
             return [int(k0.shape[0])]
         return [0]
@@ -92,8 +92,8 @@ class KvcachedNaiveCache:
         cloned = cls(self.num_layers)
         memo[id(self)] = cloned
         for lidx in range(self.num_layers):
-            k = self.key_cache.get(lidx)
-            v = self.value_cache.get(lidx)
+            k = self.key_cache[lidx]
+            v = self.value_cache[lidx]
             cloned.key_cache[lidx] = k.clone() if hasattr(k, "clone") else copy.deepcopy(k, memo)
             cloned.value_cache[lidx] = v.clone() if hasattr(v, "clone") else copy.deepcopy(v, memo)
         if hasattr(cloned, "key_values_lens"):
@@ -337,7 +337,7 @@ class KvcachedBalloonPool:
         if self.simulated:
             for lidx in range(cache.num_layers):
                 for kind, cont in (("k", cache.key_cache), ("v", cache.value_cache)):
-                    val = cont.get(lidx)
+                    val = cont[lidx] if lidx < len(cont) else None
                     if val is None:
                         continue
                     if isinstance(val, (bytes, bytearray)):
@@ -357,7 +357,7 @@ class KvcachedBalloonPool:
 
             for lidx in range(cache.num_layers):
                 for kind, cont in (("k", cache.key_cache), ("v", cache.value_cache)):
-                    t = cont.get(lidx)
+                    t = cont[lidx] if lidx < len(cont) else None
                     if t is None or not torch.is_tensor(t):
                         continue
                     nbytes = int(t.numel()) * int(t.element_size())

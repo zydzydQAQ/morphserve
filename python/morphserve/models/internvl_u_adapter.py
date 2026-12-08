@@ -17,7 +17,9 @@ from morphserve.vmm import (
     TriPoolVMM,
 )
 
+from .backend_seam import BackendManifest, RuntimeMemoryHooks, TransferViewLease
 from .base import GpuCPTGAdapterMixin, PackedTransferState, compute_vmm_available_kv_bytes, is_oom_exception
+from .device_probe import GpuDeviceProbe
 from .internvl_u_loader import (
     build_internvlu_decoder_partition,
     build_internvlu_vlm_partition,
@@ -307,20 +309,27 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         pipeline: Any | None = None,
         device: Any | None = None,
         device_index: int | None = None,
+        cuda_probe: GpuDeviceProbe | None = None,
+        _skip_partition_init: bool = False,
     ) -> None:
         self.rank = int(rank)
-        self.cuda_device_index = int(self.rank if device_index is None else device_index)
+        eff_dev_idx = self.rank if device_index is None else device_index
+        if device_index is None and cuda_probe is not None:
+            eff_dev_idx = int(cuda_probe.device_index)
+        self.cuda_device_index = int(eff_dev_idx)
         self.policy = policy
         self.model_dir = Path(model_dir) if model_dir is not None else Path(".")
         self.bench_root = Path(bench_root) if bench_root is not None else Path(".")
         self.numa_node = int(numa_node)
         self.role = policy.role_of(self.rank)
         self._init_gpu_lifecycle_state()
+        self._cuda_probe = cuda_probe
         self.vlm_pager: LayerExpertPager | None = None
         self.vlm_naive_offloader: NaiveHostOffloader | None = None
         self._transient_expert_reloads = 0
         self._transient_expert_reload_layers = 0
-        self.device = self._resolve_gpu_device(device, pipeline)
+        eff_device = cuda_probe.device if (device is None and cuda_probe is not None) else device
+        self.device = self._resolve_gpu_device(eff_device, pipeline)
 
         is_static_fission = policy.routing_mode in ("static_nccl_fission", "twostage_shm")
         raw_frac = getattr(policy, "gpu_memory_fraction", None)
@@ -349,7 +358,7 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
                 drop_vae_on_load=bool(is_static_fission and self.role == "und"),
             )
 
-        if getattr(self.pipe, "generation_decoder", None) is not None:
+        if (not _skip_partition_init) and getattr(self.pipe, "generation_decoder", None) is not None:
             dec_spec = build_internvlu_decoder_partition(
                 self.pipe,
                 super_handle_mib=policy.super_handle_mib,
@@ -1351,3 +1360,272 @@ class InternVLUCPTGAdapter(GpuCPTGAdapterMixin):
         vlm_pgr, self.vlm_pager = self.vlm_pager, None
         vlm_off, self.vlm_naive_offloader = self.vlm_naive_offloader, None
         self._close_gpu_resources((vlm_pgr, vlm_off))
+
+
+class InternVLUAdapter:
+    """Narrow `ModelBackendAdapter` for `InternVL-U` (`bridge_mllm_dit`) plugged into `UnifiedModelRuntime`."""
+
+    def __init__(
+        self,
+        rank: int,
+        policy: Any,
+        model_dir: Path | str | None = None,
+        bench_root: Path | str | None = None,
+        numa_node: int = 0,
+        *,
+        pipeline: Any | None = None,
+        device: Any | None = None,
+        device_index: int | None = None,
+        cuda_probe: GpuDeviceProbe | None = None,
+    ) -> None:
+        self._inner = InternVLUCPTGAdapter(
+            rank=rank,
+            policy=policy,
+            model_dir=model_dir,
+            bench_root=bench_root,
+            numa_node=numa_node,
+            pipeline=pipeline,
+            device=device,
+            device_index=device_index,
+            cuda_probe=cuda_probe,
+            _skip_partition_init=True,
+        )
+        self._manifest = BackendManifest(
+            architecture="bridge_mllm_dit",
+            model_family="internvl_u",
+            num_expert_layers=int(self._inner.num_expert_layers),
+            supports_vmm_kv_cache=False,
+            supports_stream_transfer=False,
+            supports_cow_cfg=False,
+            supports_gpu_loopback=False,
+            quota_reserve_kind="internvl_u",
+        )
+        self._hooks: RuntimeMemoryHooks | None = None
+
+    @property
+    def manifest(self) -> BackendManifest:
+        return self._manifest
+
+    @property
+    def pipe(self) -> Any:
+        return self._inner.pipe
+
+    def build_partition_specs(self, policy: Any, role: str) -> tuple[Any, ...]:
+        inner = self._inner
+        if getattr(inner.pipe, "generation_decoder", None) is None:
+            return ()
+        is_static_fission = getattr(policy, "routing_mode", "") in ("static_nccl_fission", "twostage_shm")
+        raw_frac = getattr(policy, "gpu_memory_fraction", None)
+        raw_quota = getattr(policy, "gpu_memory_quota_mib", None)
+        quota_constrained = bool(
+            (raw_quota is not None and float(raw_quota) > 0.0)
+            or (raw_frac is not None and float(raw_frac) < 0.999)
+        )
+        dec_spec = build_internvlu_decoder_partition(
+            inner.pipe,
+            super_handle_mib=policy.super_handle_mib,
+            wrap_vae=bool(policy.use_scoped_vae and quota_constrained),
+            install_module_hooks=bool(quota_constrained),
+            vae_encode_restore="none",
+            vae_output_cloner=_clone_diffusers_output,
+        )
+        inner.num_expert_layers = dec_spec.num_layers
+        self._manifest = BackendManifest(
+            architecture="bridge_mllm_dit",
+            model_family="internvl_u",
+            num_expert_layers=int(dec_spec.num_layers),
+            supports_vmm_kv_cache=False,
+            supports_stream_transfer=False,
+            supports_cow_cfg=False,
+            supports_gpu_loopback=False,
+            quota_reserve_kind="internvl_u",
+        )
+        copage_vlm = bool((not is_static_fission) and policy.use_tripool_vmm and policy.use_expert_pager and quota_constrained)
+        naive_offload_vlm = bool((not is_static_fission) and policy.use_naive_offload and quota_constrained)
+        if (copage_vlm or naive_offload_vlm) and getattr(inner.pipe, "vlm", None) is not None:
+            use_topo_vlm = bool(
+                copage_vlm
+                and str(policy.routing_mode) == "dual_path"
+                and (
+                    getattr(policy, "enable_topological_copaging", None) is True
+                    or (
+                        getattr(policy, "enable_topological_copaging", None) is None
+                        and os.environ.get("MORPHSERVE_ENABLE_TOPOLOGICAL_COPAGING", "1").strip().lower()
+                        not in ("0", "false", "no")
+                    )
+                )
+            )
+            vlm_spec = build_internvlu_vlm_partition(
+                inner.pipe,
+                super_handle_mib=policy.super_handle_mib,
+                install_module_hooks=False,
+                topological_variable_stride=use_topo_vlm,
+            )
+            return (dec_spec, vlm_spec)
+        return (dec_spec,)
+
+    def bind(self, hooks: RuntimeMemoryHooks, policy: Any) -> None:
+        self._hooks = hooks
+        inner = self._inner
+        inner.policy = policy
+        inner.device = hooks.device
+        inner._cuda_probe = hooks.device_probe
+        inner.vmm = hooks.vmm
+        inner.pager = hooks.pager
+        inner.vlm_pager = hooks.secondary_pager
+        inner.naive_offloader = hooks.naive_offloader
+        inner.pacer = hooks.pacer
+        inner._quota_constrained = bool(hooks.quota_constrained)
+        inner._memory_plan = dict(hooks.memory_plan)
+        inner._vmm_initial_pool_mib = float(hooks.memory_plan.get("vmm_physical_pool_mib", 0.0) or 0.0)
+
+    def warmup(self) -> None:
+        self._inner.warmup()
+
+    def prepare_turn(self, ctx_id: str, cmd: dict[str, Any]) -> int:
+        return self._inner.prepare_turn(ctx_id, cmd)
+
+    def decode_ar_batch(self, batch_cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return self._inner.decode_ar_batch(batch_cmds)
+
+    def execute_dit(
+        self,
+        ctx_id: str,
+        cmd: dict[str, Any],
+        *,
+        poll_preempt_cmds: Callable[[], list[dict[str, Any]]] | None = None,
+        emit_preempt_ack: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._inner.generate_dit(
+            ctx_id,
+            cmd,
+            poll_preempt_cmds=poll_preempt_cmds,
+            emit_preempt_ack=emit_preempt_ack,
+        )
+
+    def export_transfer_views(
+        self,
+        ctx_id: str,
+        *,
+        include_cfg_dup: bool,
+        streaming: bool,
+    ) -> TransferViewLease:
+        inner = self._inner
+        entry = inner._ctx_store[ctx_id]
+        if entry.get("packed_flat") is not None:
+            meta, flat = dict(entry["packed_meta"], gh=entry["gh"], gw=entry["gw"]), entry.pop("packed_flat")
+        else:
+            raw_meta, flat = pack_internvlu_bridge_state(entry["diff_inp"], device=inner.device)
+            meta = dict(raw_meta, gh=entry["gh"], gw=entry["gw"])
+        total_b = int(meta["total_bytes"])
+        meta.update({
+            "logical_bytes": total_b,
+            "prompt": str(entry.get("prompt", "")),
+            "history": [[str(q), str(a)] for q, a in (entry.get("history") or [])],
+        })
+        views = [flat] if int(flat.numel()) > 0 else []
+        return TransferViewLease(meta=meta, views=views, is_host_swapped=False)
+
+    def import_transfer_views(
+        self,
+        new_ctx_id: str,
+        meta: dict[str, Any],
+        raw_payload: Any = None,
+        *,
+        streaming: bool,
+    ) -> TransferViewLease:
+        inner = self._inner
+        total_b = int(meta.get("total_bytes", 0))
+        if raw_payload is not None and not streaming:
+            diff_inp = unpack_internvlu_bridge_state(meta, raw_payload)
+
+            def _commit_packed() -> int:
+                inner._ctx_store[new_ctx_id] = {
+                    "prompt": str(meta.get("prompt", "")),
+                    "history": [
+                        (str(p[0]), str(p[1]))
+                        for p in (meta.get("history") or [])
+                        if isinstance(p, (list, tuple)) and len(p) >= 2
+                    ],
+                    "images": [],
+                    "diff_inp": diff_inp,
+                    "gh": int(meta["gh"]),
+                    "gw": int(meta["gw"]),
+                    "bridge_bytes": total_b,
+                }
+                return total_b
+
+            return TransferViewLease(meta=dict(meta), views=[], commit=_commit_packed, abort=lambda: None)
+
+        import torch
+
+        buf = torch.empty((total_b,), dtype=torch.uint8, device=inner.device)
+
+        def _commit_stream() -> int:
+            diff_inp = unpack_internvlu_bridge_state(meta, buf)
+            inner._ctx_store[new_ctx_id] = {
+                "prompt": str(meta.get("prompt", "")),
+                "history": [
+                    (str(p[0]), str(p[1]))
+                    for p in (meta.get("history") or [])
+                    if isinstance(p, (list, tuple)) and len(p) >= 2
+                ],
+                "images": [],
+                "diff_inp": diff_inp,
+                "gh": int(meta["gh"]),
+                "gw": int(meta["gw"]),
+                "bridge_bytes": total_b,
+            }
+            return total_b
+
+        return TransferViewLease(
+            meta=dict(meta),
+            views=[buf] if total_b > 0 else [],
+            commit=_commit_stream,
+            abort=lambda: None,
+        )
+
+    def evict_context(self, ctx_id: str, *, mode: str) -> tuple[int, bool]:
+        return 0, False
+
+    def restore_context(self, ctx_id: str) -> bool:
+        return False
+
+    def release_context(self, ctx_id: str, *, stream_ptr: int | None = None) -> int:
+        self._inner._ctx_store.pop(ctx_id, None)
+        return 0
+
+    def has_context(self, ctx_id: str) -> bool:
+        return ctx_id in self._inner._ctx_store
+
+    def context_ids(self) -> list[str]:
+        return list(self._inner._ctx_store.keys())
+
+    def context_logical_bytes(self, ctx_id: str) -> int:
+        entry = self._inner._ctx_store.get(ctx_id)
+        return int(entry.get("bridge_bytes", 0)) if entry is not None else 0
+
+    def context_is_swapped(self, ctx_id: str) -> bool:
+        return False
+
+    def extra_stats(self) -> dict[str, Any]:
+        inner = self._inner
+        return {
+            "transient_expert_reloads": int(inner._transient_expert_reloads),
+            "vmm_expert_reloads_after_eviction": int(inner._transient_expert_reloads),
+            "vmm_expert_reload_layers": int(inner._transient_expert_reload_layers),
+        }
+
+    def reset_extra_stats(self) -> None:
+        self._inner._transient_expert_reloads = 0
+        self._inner._transient_expert_reload_layers = 0
+
+    def close(self) -> None:
+        inner = self._inner
+        inner._ctx_store.clear()
+        inner.pager = None
+        inner.vlm_pager = None
+        inner.naive_offloader = None
+        inner.vlm_naive_offloader = None
+        inner.fission_dropper = None
+        inner.vmm = None

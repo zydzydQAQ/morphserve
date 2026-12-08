@@ -684,14 +684,16 @@ def test_internvlu_quota_cuda_reserve_mib_and_available_kv_bytes(monkeypatch: py
     assert cfg_mod.internvlu_quota_cuda_reserve_mib(8, use_tripool_vmm=True) == 1408.0
     assert cfg_mod.internvlu_quota_cuda_reserve_mib(16, use_tripool_vmm=True) == 1664.0
 
+    import morphserve._core as core_mod
+
     called: list[tuple[int, bool]] = []
-    orig_fn = cfg_mod.internvlu_quota_cuda_reserve_mib
+    orig_fn = core_mod.internvlu_quota_cuda_reserve_mib
 
     def _spy_reserve(num_gpus: int, *, use_tripool_vmm: bool = False) -> float:
         called.append((int(num_gpus), bool(use_tripool_vmm)))
         return orig_fn(num_gpus, use_tripool_vmm=use_tripool_vmm)
 
-    monkeypatch.setattr(cfg_mod, "internvlu_quota_cuda_reserve_mib", _spy_reserve)
+    monkeypatch.setattr(core_mod, "internvlu_quota_cuda_reserve_mib", _spy_reserve)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (20000 * MIB, 40442 * MIB))
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: 8000 * MIB)
 

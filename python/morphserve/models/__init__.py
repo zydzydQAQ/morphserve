@@ -1,6 +1,15 @@
 """MorphServe unified CPTGModelAdapter implementations (`BAGEL-7B-MoT`, `InternVL-U`, `Synthetic`)."""
 
-from .bagel_adapter import BagelCPTGAdapter
+from .backend_seam import (
+    BackendManifest,
+    ModelBackendAdapter,
+    RuntimeMemoryHooks,
+    SessionSlot,
+    StreamTransferBackend,
+    SyntheticModelAdapter,
+    TransferViewLease,
+)
+from .bagel_adapter import BagelCPTGAdapter, VllmOmniBagelAdapter
 from .bagel_context import (
     BagelSessionContext,
     PendingDitDeferral,
@@ -30,7 +39,13 @@ from .base import (
     copy_views_to_chunk,
     is_oom_exception,
 )
+from .device_probe import (
+    CudaGpuDeviceProbe,
+    FakeGpuDeviceProbe,
+    GpuDeviceProbe,
+)
 from .internvl_u_adapter import (
+    InternVLUAdapter,
     InternVLUCPTGAdapter,
     compute_internvlu_memory_plan,
     pack_internvlu_bridge_state,
@@ -41,19 +56,33 @@ from .internvl_u_loader import (
     build_internvlu_vlm_partition,
     load_internvlu_pipeline,
 )
+from .runtime import UnifiedModelRuntime
 
 __all__ = [
+    "BackendManifest",
     "BagelCPTGAdapter",
     "BagelSessionContext",
     "CPTGModelAdapter",
+    "CudaGpuDeviceProbe",
+    "FakeGpuDeviceProbe",
     "GpuCPTGAdapterMixin",
+    "GpuDeviceProbe",
+    "InternVLUAdapter",
     "InternVLUCPTGAdapter",
+    "ModelBackendAdapter",
     "NeedsMainThreadRecomputeError",
     "PackedTransferState",
     "PendingDitDeferral",
+    "RuntimeMemoryHooks",
+    "SessionSlot",
     "SpeculativeLoopbackCache",
+    "StreamTransferBackend",
     "SyntheticCPTGAdapter",
+    "SyntheticModelAdapter",
     "SyntheticOutOfMemoryError",
+    "TransferViewLease",
+    "UnifiedModelRuntime",
+    "VllmOmniBagelAdapter",
     "bagel_ctx_nbytes",
     "build_bagel_expert_partition",
     "build_internvlu_decoder_partition",

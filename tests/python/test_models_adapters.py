@@ -3142,8 +3142,12 @@ def test_bagel_update_image_ctx_cuda_headroom_inside_generation_mode(
 
     # Fix 5 double-thrashing regression: when `vae.encode` and `padded_images` are present,
     # `vae.encode()` MUST execute BEFORE `generation_mode(prefetch_all=True)`!
+    # Use `FakeGpuDeviceProbe(is_cuda=True, device=cpu)` so CPU-only hosts never call `torch._C._cuda_init()`.
+    from morphserve.models.device_probe import FakeGpuDeviceProbe
+
     events.clear()
-    ad_ctx.device = torch.device("cuda:0")
+    ad_ctx.device = torch.device("cpu")
+    ad_ctx._cuda_probe = FakeGpuDeviceProbe(is_cuda=True, device=torch.device("cpu"))
 
     class _RealVae:
         def encode(self, x: Any) -> str:

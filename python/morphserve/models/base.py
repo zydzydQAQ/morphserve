@@ -181,7 +181,8 @@ class CPTGModelAdapter(ABC):
             cid = str(cmd["ctx_id"])
             enq_s = self.normalized_enqueue_time_s(cmd)
             t_start = time.perf_counter()
-            self.prepare_turn(cid, cmd)
+            if not cmd.get("_skip_prepare", False):
+                self.prepare_turn(cid, cmd)
             out = dict(self.decode_ar(cid, int(cmd.get("max_ar_tokens", 32))))
             q_wait_ms = max(0.0, (t_start - enq_s) * 1000.0) if enq_s > 0.0 else 0.0
             out["ttft_ms"] = round(q_wait_ms + float(out.get("ttft_ms", 0.0)), 2)
@@ -573,6 +574,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
     _effective_hbm_util_samples: int
     _quota_constrained: bool
     _memory_plan: dict[str, Any]
+    _cuda_probe: Any
 
     def _init_gpu_lifecycle_state(self) -> None:
         self.pager = None
@@ -588,6 +590,7 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         self._nvml_poller = None
         self._quota_constrained = False
         self._memory_plan = {}
+        self._cuda_probe = None
         self._reset_nvml_util_accumulators()
 
     def _reset_nvml_util_accumulators(self) -> None:
@@ -617,23 +620,33 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         return resolved
 
     def _is_cuda_device(self) -> bool:
+        probe = getattr(self, "_cuda_probe", None)
+        if probe is not None:
+            return bool(probe.is_cuda)
         import torch
 
         return bool(torch.cuda.is_available() and getattr(self.device, "type", "cuda") == "cuda")
 
     def _cuda_unused_reserved_bytes(self) -> int:
+        probe = getattr(self, "_cuda_probe", None)
+        if probe is not None:
+            return max(0, int(probe.memory_reserved()) - int(probe.memory_allocated()))
         import torch
 
         return max(0, int(torch.cuda.memory_reserved(self.device)) - int(torch.cuda.memory_allocated(self.device)))
 
     def _maybe_empty_cache(self, *, min_unused_mib: int = 256, require_quota: bool = True) -> None:
-        import torch
-
         if (require_quota and not self._quota_constrained) or not self._is_cuda_device():
             return
         if self._cuda_unused_reserved_bytes() >= int(min_unused_mib) * MIB:
             self._update_hwm()
-            torch.cuda.empty_cache()
+            probe = getattr(self, "_cuda_probe", None)
+            if probe is not None:
+                probe.empty_cache()
+            else:
+                import torch
+
+                torch.cuda.empty_cache()
 
     def _load_pil_from_disk(self, rel_or_abs: str, *, allow_missing: bool = False) -> Any:
         from PIL import Image
@@ -882,8 +895,6 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         self.reset_peak_memory_stats()
 
     def reset_peak_memory_stats(self) -> None:
-        import torch
-
         gc.collect()
         if self.vmm is not None:
             self._sync_vmm_async_barriers()
@@ -897,13 +908,24 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
             self._max_driver_used_mib = self._vmm_physical_pool_mib()
             self._max_reserved_mib = self._max_driver_used_mib
             return
-        torch.cuda.synchronize(self.device)
-        torch.cuda.empty_cache()
-        torch.cuda.reset_peak_memory_stats(self.device)
-        poller = self._ensure_nvml_poller()
-        poller_base = poller.reset() if poller is not None else 0.0
-        pt_mib = float(torch.cuda.memory_reserved(self.device) / MIB)
-        free_drv, total_drv = torch.cuda.mem_get_info(self.device)
+        probe = getattr(self, "_cuda_probe", None)
+        if probe is not None:
+            probe.synchronize_device()
+            probe.empty_cache()
+            probe.reset_peak_memory_stats()
+            pt_mib = float(probe.memory_reserved() / MIB)
+            free_drv, total_drv = probe.mem_get_info()
+            poller_base = 0.0
+        else:
+            import torch
+
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats(self.device)
+            poller = self._ensure_nvml_poller()
+            poller_base = poller.reset() if poller is not None else 0.0
+            pt_mib = float(torch.cuda.memory_reserved(self.device) / MIB)
+            free_drv, total_drv = torch.cuda.mem_get_info(self.device)
         drv_used_mib = (
             float((int(total_drv) - int(free_drv)) / MIB)
             if int(total_drv) > 0
@@ -915,23 +937,30 @@ class GpuCPTGAdapterMixin(CPTGModelAdapter):
         self._max_reserved_mib = base_phys
 
     def _update_hwm(self) -> None:
-        import torch
-
         if not self._is_cuda_device():
             return
-        cur = float(torch.cuda.memory_reserved(self.device) / MIB)
-        pk = float(torch.cuda.max_memory_reserved(self.device) / MIB)
+        probe = getattr(self, "_cuda_probe", None)
+        if probe is not None:
+            cur = float(probe.memory_reserved() / MIB)
+            pk = float(probe.max_memory_reserved() / MIB)
+            free_drv, total_drv = probe.mem_get_info()
+            poller_peak = 0.0
+        else:
+            import torch
+
+            cur = float(torch.cuda.memory_reserved(self.device) / MIB)
+            pk = float(torch.cuda.max_memory_reserved(self.device) / MIB)
+            poller_peak = 0.0
+            poller = getattr(self, "_nvml_poller", None)
+            if poller is not None:
+                sample_used = poller.sample_once()
+                poller_peak = max(self._sync_poller_snapshot(poller), sample_used)
+            free_drv, total_drv = torch.cuda.mem_get_info(self.device)
         vmm_scope_pk = (
             float(getattr(self.vmm, "last_scope_default_peak_bytes", 0) or 0) / MIB if self.vmm is not None else 0.0
         )
         pt_peak = max(cur, pk, vmm_scope_pk)
         self._max_pytorch_reserved_mib = max(self._max_pytorch_reserved_mib, pt_peak)
-        poller_peak = 0.0
-        poller = getattr(self, "_nvml_poller", None)
-        if poller is not None:
-            sample_used = poller.sample_once()
-            poller_peak = max(self._sync_poller_snapshot(poller), sample_used)
-        free_drv, total_drv = torch.cuda.mem_get_info(self.device)
         vmm_pool_mib = self._vmm_physical_pool_mib()
         if int(total_drv) > 0:
             drv_used_mib = float((int(total_drv) - int(free_drv)) / MIB)

@@ -31,6 +31,7 @@ from morphserve.worker import (
     UnifiedPreemptiveScheduler,
 )
 
+from .backend_seam import BackendManifest, RuntimeMemoryHooks, TransferViewLease
 from .bagel_context import (
     BagelSessionContext,
     PendingDitDeferral,
@@ -71,6 +72,8 @@ from .base import (
     is_oom_exception,
 )
 
+from .device_probe import GpuDeviceProbe
+
 MIB = 1024**2
 GIB = 1024**3
 
@@ -94,15 +97,21 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         naive_cache_cls: type | None = None,
         device: Any | None = None,
         device_index: int | None = None,
+        cuda_probe: GpuDeviceProbe | None = None,
+        _skip_partition_init: bool = False,
     ) -> None:
         self.rank = int(rank)
-        self.cuda_device_index = int(self.rank if device_index is None else device_index)
+        eff_dev_idx = self.rank if device_index is None else device_index
+        if device_index is None and cuda_probe is not None:
+            eff_dev_idx = int(cuda_probe.device_index)
+        self.cuda_device_index = int(eff_dev_idx)
         self.policy = policy
         self.model_dir = Path(model_dir) if model_dir is not None else Path(".")
         self.bench_root = Path(bench_root) if bench_root is not None else Path(".")
         self.numa_node = int(numa_node)
         self.role = policy.role_of(self.rank)
         self._init_gpu_lifecycle_state()
+        self._cuda_probe = cuda_probe
 
         from .vllm_omni_quarantine import ensure_cfg_attn_providers_registered, resolve_bagel_types
 
@@ -117,7 +126,8 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
                 else getattr(pipeline, "naive_cache_cls", _FallbackNaiveCache)
             )
 
-        self.device = self._resolve_gpu_device(device, pipeline)
+        eff_device = cuda_probe.device if (device is None and cuda_probe is not None) else device
+        self.device = self._resolve_gpu_device(eff_device, pipeline)
 
         if pipeline is not None:
             self.pipeline = pipeline
@@ -179,7 +189,7 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self._suppress_oom_overflow_trim = False
         self._default_vae_batch_size: int | None = None
 
-        if getattr(self.pipeline.bagel, "language_model", None) is not None:
+        if (not _skip_partition_init) and getattr(self.pipeline.bagel, "language_model", None) is not None:
             is_static_fission = policy.routing_mode in ("static_nccl_fission", "twostage_shm")
             gen_spec = build_bagel_expert_partition(
                 self.pipeline,
@@ -3178,5 +3188,396 @@ class BagelCPTGAdapter(GpuCPTGAdapterMixin):
         self._release_naive_hold(force=True)
         for cid in list(self._ctx_store.keys()):
             self.release_context(cid)
-        self.interceptor.uninstall()
+        if self.interceptor is not None:
+            self.interceptor.uninstall()
         self._close_gpu_resources()
+
+
+class VllmOmniBagelAdapter:
+    """Narrow `ModelBackendAdapter` + `StreamTransferBackend` for `BAGEL-7B-MoT` plugged into `UnifiedModelRuntime`.
+
+    Hot AR (`decode_ar_batch`) and DiT (`execute_dit`) paths bind directly to the underlying BAGEL execution
+    methods with zero extra per-layer or per-token Python call frames.
+    """
+
+    def __init__(
+        self,
+        rank: int,
+        policy: Any,
+        model_dir: Path | str | None = None,
+        bench_root: Path | str | None = None,
+        numa_node: int = 0,
+        *,
+        pipeline: Any | None = None,
+        naive_cache_cls: type | None = None,
+        device: Any | None = None,
+        device_index: int | None = None,
+        cuda_probe: GpuDeviceProbe | None = None,
+    ) -> None:
+        self._inner = BagelCPTGAdapter(
+            rank=rank,
+            policy=policy,
+            model_dir=model_dir,
+            bench_root=bench_root,
+            numa_node=numa_node,
+            pipeline=pipeline,
+            naive_cache_cls=naive_cache_cls,
+            device=device,
+            device_index=device_index,
+            cuda_probe=cuda_probe,
+            _skip_partition_init=True,
+        )
+        self._manifest = BackendManifest(
+            architecture="tight_mot",
+            model_family="bagel",
+            num_expert_layers=int(self._inner.num_expert_layers),
+            supports_vmm_kv_cache=True,
+            supports_stream_transfer=True,
+            supports_cow_cfg=True,
+            supports_gpu_loopback=True,
+            quota_reserve_kind="bagel",
+        )
+        self._hooks: RuntimeMemoryHooks | None = None
+
+    @property
+    def manifest(self) -> BackendManifest:
+        return self._manifest
+
+    @property
+    def pipeline(self) -> Any:
+        return self._inner.pipeline
+
+    @property
+    def interceptor(self) -> Any:
+        return self._inner.interceptor
+
+    def build_partition_specs(self, policy: Any, role: str) -> tuple[Any, ...]:
+        if getattr(self._inner.pipeline.bagel, "language_model", None) is None:
+            return ()
+        gen_spec = build_bagel_expert_partition(
+            self._inner.pipeline,
+            role="generation",
+            super_handle_mib=policy.super_handle_mib,
+            wrap_vae=policy.use_scoped_vae,
+            vae_encode_restore="sync",
+        )
+        is_static_fission = getattr(policy, "routing_mode", "") in ("static_nccl_fission", "twostage_shm")
+        if is_static_fission and role == "gen":
+            self._inner._drop_unused_gen_rank_modules()
+        return (gen_spec,)
+
+    def bind(self, hooks: RuntimeMemoryHooks, policy: Any) -> None:
+        self._hooks = hooks
+        inner = self._inner
+        inner.policy = policy
+        inner.device = hooks.device
+        inner._cuda_probe = hooks.device_probe
+        inner.vmm = hooks.vmm
+        inner.pager = hooks.pager
+        inner.naive_offloader = hooks.naive_offloader
+        inner.pacer = hooks.pacer
+        inner._quota_constrained = bool(hooks.quota_constrained)
+        inner._memory_plan = dict(hooks.memory_plan)
+        inner._vmm_initial_pool_mib = float(hooks.memory_plan.get("vmm_physical_pool_mib", 0.0) or 0.0)
+        inner._release_drain_cb = hooks.drain_pending_releases
+
+        if inner.interceptor is not None:
+            if hooks.pager is not None:
+                inner.interceptor.bind_pager(hooks.pager)
+            if inner._eff_use_cow_cfg():
+                inner.interceptor.enable_shared_prefix_cfg(
+                    min_shared_tokens=32,
+                    allow_cascade_split=bool(getattr(policy, "allow_cascade_cfg_split", False)),
+                )
+            if bool(getattr(policy, "batch_invariant_decode", False)) or bool(getattr(policy, "strict_lossless", False)):
+                inner.interceptor.set_batch_invariant_decode(True)
+
+        if getattr(policy, "preemption_mode", "non_preemptive") != "non_preemptive":
+            init_ar_ms = max(51.0, float(policy.ar_tpot_slo_ms) / max(float(policy.slo_scale_k), 1.0))
+            inner.sched = UnifiedPreemptiveScheduler(
+                inner.pipeline,
+                mode=policy.preemption_mode,
+                tpot_slo_ms=policy.ar_tpot_slo_ms,
+                guard_ms=22.0,
+                init_layer_ms=10.5,
+                init_ar_step_ms=init_ar_ms,
+                pager=hooks.pager,
+                max_microbatch_cap=max(1, int(getattr(policy, "max_ar_batch_size", 8))),
+            )
+
+        if hooks.pager is not None and hooks.vmm is not None and bool(getattr(policy, "use_scoped_vae", False)) and hasattr(hooks.pager, "set_scope_vae_gate"):
+            inner._active_vae_resolution = 512
+            inner._active_vae_batch_size = 1
+            enable_40gb_arena2_vae = bool(hooks.memory_plan.get("arena2_40gb_scoped_vae", False))
+            probe = hooks.device_probe
+
+            def _should_scope_vae(
+                is_decode: bool,
+                *,
+                height: int | None = None,
+                width: int | None = None,
+                batch_size: int | None = None,
+            ) -> bool:
+                if enable_40gb_arena2_vae or not probe.is_cuda or getattr(inner, "_force_scoped_vae_once", False):
+                    return True
+                eff_res = (
+                    max(int(height or 0), int(width or 0))
+                    if (height is not None or width is not None)
+                    else int(getattr(inner, "_active_vae_resolution", 512) or 512)
+                )
+                eff_batch = max(
+                    1,
+                    int(batch_size) if batch_size is not None else int(getattr(inner, "_active_vae_batch_size", 1) or 1),
+                )
+                if inner._quota_constrained:
+                    if eff_batch >= 2:
+                        return True
+                    pt_cap_mib = float(inner._memory_plan.get("pytorch_cap_mib") or 0.0)
+                    if pt_cap_mib <= 0.0:
+                        return True
+                    pt_cap_b = int(pt_cap_mib * MIB)
+                    thresh_b = ((4480 if eff_res >= 1024 else 3584) if is_decode else (3072 if eff_res >= 1024 else 2304)) * MIB
+                    res_b = int(probe.memory_reserved())
+                    if (pt_cap_b - res_b) >= thresh_b:
+                        return False
+                    alloc_b = int(probe.memory_allocated())
+                    if (pt_cap_b - alloc_b) >= thresh_b:
+                        if (res_b - alloc_b) >= 128 * MIB:
+                            hooks.update_hwm()
+                            probe.empty_cache()
+                        return (pt_cap_b - int(probe.memory_reserved())) < thresh_b
+                    return True
+                thresh_b = (3072 if not is_decode else (7680 if eff_batch >= 2 else (5632 if eff_res >= 1024 else 3584))) * MIB
+                free_d = int(probe.mem_get_info()[0])
+                unused_b = max(0, int(probe.memory_reserved()) - int(probe.memory_allocated()))
+                return (free_d + unused_b) < thresh_b
+
+            _should_scope_vae._accepts_vae_shape = True  # type: ignore[attr-defined]
+            inner._should_scope_vae_fn = _should_scope_vae
+            hooks.pager.set_scope_vae_gate(_should_scope_vae)
+
+    def warmup(self) -> None:
+        self._inner.warmup()
+
+    def prepare_turn(self, ctx_id: str, cmd: dict[str, Any]) -> int:
+        return self._inner.prepare_turn(ctx_id, cmd)
+
+    def decode_ar_batch(self, batch_cmds: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return self._inner.decode_ar_batch(batch_cmds)
+
+    def execute_dit(
+        self,
+        ctx_id: str,
+        cmd: dict[str, Any],
+        *,
+        poll_preempt_cmds: Callable[[], list[dict[str, Any]]] | None = None,
+        emit_preempt_ack: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
+        return self._inner.generate_dit(
+            ctx_id,
+            cmd,
+            poll_preempt_cmds=poll_preempt_cmds,
+            emit_preempt_ack=emit_preempt_ack,
+        )
+
+    def export_transfer_views(
+        self,
+        ctx_id: str,
+        *,
+        include_cfg_dup: bool,
+        streaming: bool,
+    ) -> TransferViewLease:
+        inner = self._inner
+        session = inner._ctx_store.get(ctx_id)
+        if streaming:
+            if session is not None and session.is_dropped_for_recompute:
+                raise NeedsMainThreadRecomputeError(ctx_id)
+            if session is not None and session.is_swapped:
+                allow_direct = bool(
+                    inner.vmm is not None
+                    and session._swapped_host_bundle is None
+                    and session.main_ctx is not None
+                    and callable(getattr(session.main_pkv, "collect_direct_stream_views", None))
+                    and callable(getattr(session.main_pkv, "pin_without_swap_in", None))
+                )
+                if not allow_direct:
+                    raise NeedsMainThreadRecomputeError(ctx_id)
+                assert session.main_pkv is not None
+                pkv = session.main_pkv
+                pkv.pin_without_swap_in(True)
+                try:
+                    meta, views = collect_bagel_stream_views(
+                        session,
+                        include_cfg_text_dup=bool(include_cfg_dup),
+                        device=inner.device,
+                        allow_vmm_host_swapped=True,
+                    )
+                except BaseException:
+                    pkv.pin_without_swap_in(False)
+                    raise
+                return TransferViewLease(
+                    meta=meta,
+                    views=views,
+                    is_host_swapped=True,
+                    abort=lambda: pkv.pin_without_swap_in(False),
+                )
+        res_session = inner._ensure_ctx_resident(ctx_id)
+        meta, views = collect_bagel_stream_views(
+            res_session,
+            include_cfg_text_dup=bool(include_cfg_dup),
+            device=inner.device,
+        )
+        return TransferViewLease(meta=meta, views=views, is_host_swapped=False)
+
+    def import_transfer_views(
+        self,
+        new_ctx_id: str,
+        meta: dict[str, Any],
+        raw_payload: Any = None,
+        *,
+        streaming: bool,
+    ) -> TransferViewLease:
+        inner = self._inner
+        if streaming or raw_payload is None:
+            partial, views = prealloc_bagel_stream_recv(
+                meta,
+                inner._main_cache_factory(),
+                inner._aux_cache_factory(),
+                inner.device,
+            )
+
+            def _commit_stream() -> int:
+                session = finalize_bagel_stream_recv(
+                    partial,
+                    meta,
+                    aux_cache_factory=inner._aux_cache_factory(),
+                    use_cow_rebind=inner._eff_use_cow_cfg(),
+                )
+                if bool(getattr(inner, "_quota_constrained", False)) and session.last_img_u8 is not None and getattr(session.last_img_u8, "is_cuda", False):
+                    session.last_img_u8 = session.last_img_u8.detach().cpu()
+                inner._ctx_store[new_ctx_id] = session
+                return int(session.logical_bytes())
+
+            def _abort_stream() -> None:
+                for k in ("main_ctx", "cfg_text_ctx", "cfg_img_ctx"):
+                    _close_ctx_vmm_if_any(partial.get(k))
+
+            return TransferViewLease(meta=dict(meta), views=views, commit=_commit_stream, abort=_abort_stream)
+
+        session = unpack_bagel_multi_context(
+            meta,
+            raw_payload,
+            main_cache_factory=inner._main_cache_factory(),
+            aux_cache_factory=inner._aux_cache_factory(),
+            use_cow_rebind=inner._eff_use_cow_cfg(),
+        )
+
+        def _commit_packed() -> int:
+            if bool(getattr(inner, "_quota_constrained", False)) and session.last_img_u8 is not None and getattr(session.last_img_u8, "is_cuda", False):
+                session.last_img_u8 = session.last_img_u8.detach().cpu()
+            inner._ctx_store[new_ctx_id] = session
+            return int(session.logical_bytes())
+
+        def _abort_packed() -> None:
+            session.close()
+
+        return TransferViewLease(meta=dict(meta), views=[], commit=_commit_packed, abort=_abort_packed)
+
+    def evict_context(self, ctx_id: str, *, mode: str) -> tuple[int, bool]:
+        inner = self._inner
+        session = inner._ctx_store.get(ctx_id)
+        if session is None or not session.has_live_main_kv():
+            return 0, False
+        if mode == "recompute":
+            reclaimed = int(session.drop_for_recompute(device=inner.device))
+            if reclaimed > 0:
+                inner._kv_recompute_evictions += 1
+            return reclaimed, False
+        reclaimed, used_bundle = session.swap_out(vmm=inner.vmm, use_cow=inner._eff_use_cow_cfg())
+        return int(reclaimed), bool(used_bundle)
+
+    def restore_context(self, ctx_id: str) -> bool:
+        inner = self._inner
+        session = inner._ctx_store.get(ctx_id)
+        if session is None or (not session.is_swapped and not session.is_dropped_for_recompute):
+            return False
+        inner._ensure_ctx_resident(ctx_id)
+        return True
+
+    def release_context(self, ctx_id: str, *, stream_ptr: int | None = None) -> int:
+        inner = self._inner
+        with inner._ctx_lock:
+            inner._active_ctx_pins.pop(ctx_id, None)
+            inner._direct_swapped_stream_pins.pop(ctx_id, None)
+            inner._ctx_last_used_s.pop(ctx_id, None)
+            inner._clear_pending_for_ctx(ctx_id)
+            if ctx_id in inner._naive_offload_held_ctx_ids:
+                inner._release_naive_hold(ctx_id)
+            old = inner._ctx_store.pop(ctx_id, None)
+        if old is None:
+            return 0
+        return int(old.close(stream_ptr=stream_ptr))
+
+    def has_context(self, ctx_id: str) -> bool:
+        return ctx_id in self._inner._ctx_store
+
+    def context_ids(self) -> list[str]:
+        return list(self._inner._ctx_store.keys())
+
+    def context_logical_bytes(self, ctx_id: str) -> int:
+        session = self._inner._ctx_store.get(ctx_id)
+        return int(session.logical_bytes()) if session is not None else 0
+
+    def context_is_swapped(self, ctx_id: str) -> bool:
+        session = self._inner._ctx_store.get(ctx_id)
+        return bool(session.is_swapped) if session is not None else False
+
+    def clear_all_speculative_loopback_caches(self, exclude_ctx_ids: Iterable[str] = ()) -> int:
+        return int(self._inner.clear_all_speculative_loopback_caches(exclude_ctx_ids=exclude_ctx_ids))
+
+    def speculative_prewarm_loopback(
+        self,
+        ctx_id: str,
+        *,
+        abort_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        return self._inner.speculative_prewarm_loopback(ctx_id, abort_check=abort_check)
+
+    def extra_stats(self) -> dict[str, Any]:
+        inner = self._inner
+        return {
+            "kv_recompute_evictions": int(inner._kv_recompute_evictions),
+            "kv_recompute_restores": int(inner._kv_recompute_restores),
+            "kv_recompute_total_ms": round(float(inner._kv_recompute_total_ms), 2),
+            "spec_loopback_prewarms": int(inner._spec_loopback_prewarms),
+            "spec_loopback_aborts": int(inner._spec_loopback_aborts),
+            "spec_loopback_vae_hits": int(inner._spec_loopback_vae_hits),
+            "spec_loopback_vit_hits": int(inner._spec_loopback_vit_hits),
+            "spec_loopback_evictions": int(inner._spec_loopback_evictions),
+            "transient_expert_reloads": int(inner._transient_expert_reloads),
+            "vmm_expert_reloads_after_eviction": int(inner._transient_expert_reloads),
+            "vmm_expert_reload_layers": int(inner._transient_expert_reload_layers),
+        }
+
+    def reset_extra_stats(self) -> None:
+        inner = self._inner
+        inner._kv_host_swap_outs = inner._kv_host_swap_ins = 0
+        inner._kv_recompute_evictions = inner._kv_recompute_restores = 0
+        inner._kv_recompute_total_ms = 0.0
+        inner._spec_loopback_prewarms = inner._spec_loopback_aborts = 0
+        inner._spec_loopback_vae_hits = inner._spec_loopback_vit_hits = inner._spec_loopback_evictions = 0
+        inner._transient_expert_reloads = 0
+        inner._transient_expert_reload_layers = 0
+
+    def close(self) -> None:
+        inner = self._inner
+        inner._clear_all_pending()
+        inner._release_naive_hold(force=True)
+        for cid in list(inner._ctx_store.keys()):
+            self.release_context(cid)
+        if inner.interceptor is not None:
+            inner.interceptor.uninstall()
+        inner.pager = None
+        inner.naive_offloader = None
+        inner.fission_dropper = None
+        inner.vmm = None

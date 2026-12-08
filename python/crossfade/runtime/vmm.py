@@ -233,6 +233,9 @@ class TriPoolVmm:
         want_lift = bool(ctrl is not None and getattr(ctrl, "baseline_pt_fraction", None) is not None)
         alloc_cm = ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift) if ctrl is not None else nullcontext()
 
+        if self.config.allow_overflow and not self.is_simulated and ctrl is not None:
+            ctrl.release_torch_cache()
+
         with alloc_cm:
             self.maybe_evict_watermark(sync=False, stream_ptr=eff_s)
             pool = None
@@ -258,9 +261,12 @@ class TriPoolVmm:
             finally:
                 with self._lock:
                     self._scope_depth = max(0, self._scope_depth - 1)
+                    at_root = self._scope_depth == 0
                 del pool
                 end_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
                 rc = int(self._lib.cf_vmm_scope_end(self._handle, ctypes.c_void_p(end_s)))
+                if self.config.allow_overflow and not self.is_simulated and at_root:
+                    self.release_free_overflow(64 * 1024 * MIB)
                 if rc != CF_OK and not unwinding:
                     check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
 
@@ -278,6 +284,9 @@ class TriPoolVmm:
         ctrl = self._allocator_ctrl
         want_lift = bool(ctrl is not None and getattr(ctrl, "baseline_pt_fraction", None) is not None)
         alloc_cm = ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift) if ctrl is not None else nullcontext()
+
+        if self.config.allow_overflow and not self.is_simulated and ctrl is not None:
+            ctrl.release_torch_cache()
 
         with alloc_cm:
             self.maybe_evict_watermark(sync=False, stream_ptr=eff_s)
@@ -312,9 +321,12 @@ class TriPoolVmm:
                 raw_out = None
                 with self._lock:
                     self._scope_depth = max(0, self._scope_depth - 1)
+                    at_root = self._scope_depth == 0
                 del pool
                 end_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
                 rc = int(self._lib.cf_vmm_scope_end(self._handle, ctypes.c_void_p(end_s)))
+                if self.config.allow_overflow and not self.is_simulated and at_root:
+                    self.release_free_overflow(64 * 1024 * MIB)
                 if rc != CF_OK and not unwinding:
                     check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
 

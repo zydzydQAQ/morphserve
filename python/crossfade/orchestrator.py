@@ -1487,5 +1487,6 @@ class CrossfadeOrchestrator:
             "work_steals_total": self._work_steals_total,
             "queue_stats": queue_stats,
             "worker_stats": [dict(ws) if isinstance(ws, Mapping) else {"error": str(ws)} for ws in worker_stats],
+            "sample_errors": [f"{o.session_id}:{o.status}:{o.error}" for o in outcomes if o.status != "ok"][:10],
         }
         return outcomes, meta

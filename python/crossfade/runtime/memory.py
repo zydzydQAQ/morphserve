@@ -11,6 +11,7 @@ import time
 from typing import Any, Iterator
 
 from ..config import MIB, VmmConfig
+from ..telemetry import is_oom_exception
 from .vmm import ExpertPager, TriPoolVmm, VmmKvCache
 
 
@@ -218,10 +219,10 @@ def compute_vmm_max_pool_bytes(
 
         if torch.cuda.is_available():
             free_b, _total_b = torch.cuda.mem_get_info(int(device_index))
-            # Keep guaranteed HBM headroom for PyTorch transient activations (1024^2 DiT/CFG/VAE),
-            # NCCL communicator buffers, and streaming transfer staging so VMM overflow never
-            # starves PyTorch's CUDACachingAllocator on 40 GB GPUs.
-            reserve_b = int((4608.0 + float(profile.cuda_nccl_reserve_mib)) * MIB)
+            # Keep guaranteed HBM headroom for PyTorch + NCCL while still giving Arena-2
+            # Scoped-VAE enough temporary ceiling (~19.5 GiB on 40 GB BAGEL) before
+            # `release_free_overflow` snaps the pool back to base size on ScopeEnd.
+            reserve_b = int((2048.0 + float(profile.cuda_nccl_reserve_mib)) * MIB)
             return int(max(int(base_pool_mib * MIB), max(0, int(free_b) - reserve_b)))
     except Exception:
         pass
@@ -444,6 +445,15 @@ class HbmBudgetManager:
                 reclaimed += freed
                 self.kv_reclaims += 1
 
+        if (
+            reclaimed < needed_bytes
+            and self.pager is not None
+            and getattr(self.pager, "_lazy_pinned_no_mirror", False)
+        ):
+            try:
+                self.pager.materialize_host_mirror_from_vmm()
+            except Exception:
+                pass
         if self.vmm is not None:
             reclaimed += self.vmm.release_free_overflow(max(int(needed_bytes), 64 * MIB))
         self.flush_torch_cache()
@@ -475,14 +485,28 @@ class HbmBudgetManager:
         assert self.vmm is not None
         self.vae_scope_calls += 1
         cloner = self.profile.clone_output_fn or _default_clone_output
-        if hasattr(self.vmm, "run_in_transient_scope"):
-            return self.vmm.run_in_transient_scope(fn, *args, clone_fn=cloner, **kwargs)
-        with self.vmm.transient_scope():
-            raw_out = fn(*args, **kwargs)
-            cloned = cloner(raw_out)
-            del raw_out
-            gc.collect()
-            return cloned
+
+        def _invoke() -> Any:
+            assert self.vmm is not None
+            if hasattr(self.vmm, "run_in_transient_scope"):
+                return self.vmm.run_in_transient_scope(fn, *args, clone_fn=cloner, **kwargs)
+            with self.vmm.transient_scope():
+                raw_out = fn(*args, **kwargs)
+                cloned = cloner(raw_out)
+                del raw_out
+                gc.collect()
+                return cloned
+
+        for attempt in range(2):
+            try:
+                return _invoke()
+            except Exception as exc:
+                if not is_oom_exception(exc) or attempt == 1:
+                    raise
+                if self.pager is not None and getattr(self.pager, "_lazy_pinned_no_mirror", False):
+                    self.pager.materialize_host_mirror_from_vmm()
+                self.reclaim_headroom(1024 * MIB)
+        raise RuntimeError("scoped_vae_call unreachable")
 
     def compute_quota_summary(self) -> dict[str, float]:
         quota_mib = float(self.vmm_cfg.gpu_memory_quota_mib or 0.0)

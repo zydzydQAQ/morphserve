@@ -12,6 +12,7 @@ from __future__ import annotations
 import atexit
 from dataclasses import dataclass, field
 import gc
+import importlib.machinery
 import inspect
 import os
 from pathlib import Path
@@ -220,6 +221,8 @@ def install_stock_internvlu_shims(vendor_dir: Path | None = None) -> None:
                 return x
 
         t_mod, l_mod = types.ModuleType("timm"), types.ModuleType("timm.layers")
+        t_mod.__spec__ = importlib.machinery.ModuleSpec("timm", loader=None)
+        l_mod.__spec__ = importlib.machinery.ModuleSpec("timm.layers", loader=None)
         l_mod.DropPath = DropPath
         t_mod.layers = l_mod
         sys.modules.setdefault("timm", t_mod)
@@ -260,6 +263,7 @@ def install_stock_internvlu_shims(vendor_dir: Path | None = None) -> None:
                 mod = __import__(mod_name, fromlist=["_"])
             except ImportError:
                 mod = types.ModuleType(mod_name)
+                mod.__spec__ = importlib.machinery.ModuleSpec(mod_name, loader=None)
                 sys.modules[mod_name] = mod
             for k, v in attrs.items():
                 if not hasattr(mod, k):

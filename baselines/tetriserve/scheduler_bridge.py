@@ -13,6 +13,7 @@ upstream DP and bubble-filler naturally select only empirically supported SP deg
 from __future__ import annotations
 
 from dataclasses import dataclass
+import importlib.machinery
 import json
 import os
 from pathlib import Path
@@ -68,7 +69,9 @@ def _ensure_tetriserve_importable() -> None:
         try:
             import pandas  # noqa: F401
         except ImportError:
-            sys.modules["pandas"] = types.ModuleType("pandas")
+            pd_stub = types.ModuleType("pandas")
+            pd_stub.__spec__ = importlib.machinery.ModuleSpec("pandas", loader=None)
+            sys.modules["pandas"] = pd_stub
 
     # Upstream `tetriserve.xfuser.envs` inspects torch; only needed if torch is absent in a pure-Python test env.
     if "torch" not in sys.modules:

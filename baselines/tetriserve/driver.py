@@ -530,8 +530,8 @@ async def _run_tetriserve_async(
                     tm.image_res = max(turn.height, turn.width)
                     dit_slo_s = (
                         profile.dit_turn_slo_ms(
-                            max(turn.height, turn.width),
-                            turn.dit_steps,
+                            height=max(turn.height, turn.width),
+                            steps=turn.dit_steps,
                             model_family=model_fam,
                             k=cfg.dit_k,
                         )

@@ -491,6 +491,7 @@ class LocalNodeHost:
                     os.environ["CUDA_VISIBLE_DEVICES"] = prev_vis
 
         leaders: dict[str, dict[str, Any]] = {}
+        sent_mirror_attach = False
         ready_mesh: set[int] = set()
         mirror_pending = set(self.global_ranks)
         deadline = time.monotonic() + 900.0
@@ -507,9 +508,12 @@ class LocalNodeHost:
                 mirror_pending.discard(int(msg["rank"]))
             elif op == "READY_FOR_MESH":
                 ready_mesh.add(int(msg["rank"]))
-            if not mirror_pending and leaders:
+            if not sent_mirror_attach and not mirror_pending and leaders:
+                # Snapshot before clearing: mp.Queue.put() pickles asynchronously on a feeder thread.
+                leaders_snap = dict(leaders)
+                sent_mirror_attach = True
                 for r in self.global_ranks:
-                    self._cmd_qs[r].put({"op": "ATTACH_SHARED_MIRROR", "leaders": leaders})
+                    self._cmd_qs[r].put({"op": "ATTACH_SHARED_MIRROR", "leaders": leaders_snap})
                 leaders.clear()
         return {"tcp_endpoints": {}}
 

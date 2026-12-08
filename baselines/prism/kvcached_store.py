@@ -167,11 +167,7 @@ class KvcachedBalloonPool:
         import kvcached.vmm_ops as vmm_ops  # type: ignore
 
         dev_str = f"cuda:{self.device_index}"
-        if self.budget_limit_bytes > 0 and torch.cuda.is_available():
-            total_b = int(torch.cuda.get_device_properties(self.device_index).total_memory)
-            # Keep kvcached's internal ceiling consistent with constrained GPU quota.
-            os.environ.setdefault("KVCACHED_GPU_UTILIZATION", "0.95")
-            del total_b
+        os.environ.setdefault("KVCACHED_GPU_UTILIZATION", "0.95")
 
         instance_name = f"prism_r{self.rank}_p{os.getpid()}"
         vmm_ops.init_kvcached(
@@ -278,16 +274,31 @@ class KvcachedBalloonPool:
             return
 
         offsets = [(start_page + i) * self.page_bytes for i in range(count)]
-        ok, _newly = self._vmm_ops.map_to_kv_tensors_with_result(offsets, 0)
-        if not ok:
-            # Local Prism balloon deflation under physical CUDA memory pressure, then retry once.
-            self._reclaim_lru_pages(max(count, 16), exclude_ctx_id=exclude_ctx_id)
-            ok, _newly = self._vmm_ops.map_to_kv_tensors_with_result(offsets, 0)
-        if not ok:
-            import torch
+        import torch
 
+        def _try_map() -> tuple[bool, str]:
+            try:
+                ok_r, _newly = self._vmm_ops.map_to_kv_tensors_with_result(offsets, 0)
+                return bool(ok_r), ""
+            except RuntimeError as exc:
+                msg = str(exc)
+                if "capacity_exhausted" in msg or "out of memory" in msg.lower():
+                    return False, msg
+                raise
+
+        ok, err_msg = _try_map()
+        if not ok:
+            # Return idle PyTorch cached blocks to CUDA driver + deflate LRU kvcached pages, then retry once.
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            self._reclaim_lru_pages(max(count, 64), exclude_ctx_id=exclude_ctx_id)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            ok, err_msg = _try_map()
+        if not ok:
+            detail = f": {err_msg}" if err_msg else ""
             raise torch.cuda.OutOfMemoryError(
-                f"kvcached.vmm_ops.map_to_kv_tensors_with_result refused {count}x2MiB pages on rank {self.rank}"
+                f"kvcached.vmm_ops.map_to_kv_tensors_with_result refused {count}x2MiB pages on rank {self.rank}{detail}"
             )
         self.mapped_pages_current += count
         self.mapped_pages_peak = max(self.mapped_pages_peak, self.mapped_pages_current)

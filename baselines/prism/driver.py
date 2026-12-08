@@ -186,6 +186,8 @@ def _prism_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str, Any]) ->
                             exclude_ctx_id=ctx_id,
                         )
                         if ctx_id in kv_caches:
+                            if has_cuda and kv_pool._slabs.get(ctx_id) is not None and kv_pool._slabs[ctx_id].ballooned_out:
+                                torch.cuda.empty_cache()
                             kv_caches[ctx_id].balloon_in()
 
                         if op == "RUN_AR":
@@ -217,13 +219,20 @@ def _prism_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str, Any]) ->
                                 sessions.pop(ctx_id, None)
                                 c = kv_caches.pop(ctx_id, None)
                                 kv_pool.release_session(ctx_id, c)
+                                if has_cuda:
+                                    torch.cuda.empty_cache()
                             else:
+                                # Flush idle PyTorch activation blocks before kvcached maps 2 MiB physical pages.
+                                if has_cuda:
+                                    torch.cuda.empty_cache()
                                 committed_b = kv_caches[ctx_id].commit_to_vmm()
                                 res["kv_bytes"] = max(int(res.get("kv_bytes", 0)), committed_b)
                                 if has_cuda:
                                     torch.cuda.empty_cache()
                         elif op == "RUN_DIT" and msg.get("release_after_dit"):
                             sessions.pop(ctx_id, None)
+                            if has_cuda:
+                                torch.cuda.empty_cache()
                     finally:
                         kv_pool.unpin(ctx_id)
 
@@ -274,11 +283,12 @@ async def _run_prism_async(
     think_fn = make_think_time_fn(cfg)
 
     def _pick_kvpr_gpu() -> int:
-        """Faithful OSDI '26 Prism global KVPR placement: minimize (active_kv + est) / avail_kv."""
+        """Faithful OSDI '26 Prism global KVPR placement: minimize total assigned KV demand / avail HBM."""
         cur = rr[0]
 
         def _score(g: int) -> tuple[float, int, int, int]:
-            kvpr = float(active_kv_bytes[g] + _EST_SESSION_KV_BYTES) / float(max(MIB, avail_kv_bytes[g]))
+            demand_b = max(active_kv_bytes[g], active_sessions[g] * _EST_SESSION_KV_BYTES) + _EST_SESSION_KV_BYTES
+            kvpr = float(demand_b) / float(max(MIB, avail_kv_bytes[g]))
             return (round(kvpr, 4), 1 if gpu_locks[g].locked() else 0, active_sessions[g], (g - cur) % n)
 
         best = min(range(n), key=_score)
@@ -395,6 +405,8 @@ async def _run_prism_async(
                 res.turns.append(tm)
         finally:
             active_sessions[gpu] = max(0, active_sessions[gpu] - 1)
+            if active_sessions[gpu] == 0:
+                active_kv_bytes[gpu] = 0
             pool.send_nowait(gpu, {"op": "RELEASE_CTX", "ctx_id": ctx_id, "expect_ack": False})
 
         res.e2e_ms = round((time.perf_counter() - t_s0) * 1000.0, 2)
@@ -445,8 +457,8 @@ def run_prism_baseline(
         },
         in_memory=sim,
     )
-    pool.start()
     try:
+        pool.start()
         outcomes, meta = asyncio.run(_run_prism_async(cfg, suite, pool))
     finally:
         pool.shutdown()

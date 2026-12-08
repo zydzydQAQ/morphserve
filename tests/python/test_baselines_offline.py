@@ -222,23 +222,26 @@ def test_prism_kvcached_simulated_2mib_balloon_and_eviction() -> None:
 
 
 def test_prism_driver_offline_kvpr_placement() -> None:
-    suite = _make_mini_suite(4)
+    suite = _make_mini_suite(8, arrival_gap_s=0.0)
+    pipes = [_FakeStockPipeline(step_sleep_s=0.005) for _ in range(4)]
     cfg = BaselineRunConfig(
         policy_name="prism",
         model_family="synthetic",
-        num_gpus=2,
-        gpus_per_node=2,
+        num_gpus=4,
+        gpus_per_node=4,
         think_range_s=(0.02, 0.02),
     )
     rep = run_isolated_baseline(
-        cfg, suite, in_memory=True, pipeline_factory=lambda _r: _FakeStockPipeline()
+        cfg, suite, in_memory=True, pipeline_factory=lambda r: pipes[r]
     )
     assert rep.policy_name == "prism"
     assert rep.oom_sessions == 0 and rep.error_sessions == 0
-    assert rep.completed_sessions == 4 and rep.total_sessions == 4
+    assert rep.completed_sessions == 8 and rep.total_sessions == 8
     w_stats = rep.meta.get("worker_stats") or []
     assert w_stats and all(float(w.get("kvcached_slot_va_mib", 0.0)) >= 2048.0 for w in w_stats)
     assert all(int(w.get("kvcached_num_slots", 0)) >= 8 for w in w_stats)
+    # KVPR must balance concurrent sessions across all 4 GPUs instead of herding onto one rank.
+    assert all(p.ar_calls >= 1 for p in pipes)
 
 
 def test_tetriserve_real_dyn_step_scheduler_and_step_yield_offline() -> None:

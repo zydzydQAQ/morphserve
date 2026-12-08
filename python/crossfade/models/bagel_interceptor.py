@@ -697,40 +697,27 @@ class BagelExecutionInterceptor:
 
         if callable(self._orig_lm_forward):
 
-            def _intercepted_lm_forward(
-                packed_query_sequence=None,
-                query_lens=None,
-                packed_query_position_ids=None,
-                past_key_values=None,
-                update_past_key_values=True,
-                is_causal=True,
-                mode="und",
-                packed_vae_token_indexes=None,
-                packed_text_indexes=None,
-                packed_text_ids=None,
-                return_embeddings_only=False,
-            ):
-                call_kw = dict(
-                    packed_query_sequence=packed_query_sequence,
-                    query_lens=query_lens,
-                    packed_query_position_ids=packed_query_position_ids,
-                    past_key_values=past_key_values,
-                    update_past_key_values=update_past_key_values,
-                    is_causal=is_causal,
-                    mode=mode,
-                    packed_vae_token_indexes=packed_vae_token_indexes,
-                    packed_text_indexes=packed_text_indexes,
-                    packed_text_ids=packed_text_ids,
-                    return_embeddings_only=return_embeddings_only,
-                )
+            def _intercepted_lm_forward(*args: Any, **kwargs: Any) -> Any:
+                mode = kwargs.get("mode", "und")
+                return_embeddings_only = bool(kwargs.get("return_embeddings_only", False))
                 preempt = ic._active_preempt
                 if mode != "gen" or return_embeddings_only or (preempt is not None and preempt.in_ar_yield):
-                    return ic._orig_lm_forward(**call_kw)
+                    return ic._orig_lm_forward(*args, **kwargs)
 
                 ic._gen_depth += 1
                 try:
                     if preempt is None or preempt.config.mode != "layer_chunk":
-                        return ic._orig_lm_forward(**call_kw)
+                        return ic._orig_lm_forward(*args, **kwargs)
+
+                    packed_query_sequence = kwargs.get("packed_query_sequence")
+                    query_lens = kwargs.get("query_lens")
+                    packed_query_position_ids = kwargs.get("packed_query_position_ids")
+                    past_key_values = kwargs.get("past_key_values")
+                    update_past_key_values = kwargs.get("update_past_key_values", True)
+                    is_causal = kwargs.get("is_causal", True)
+                    packed_vae_token_indexes = kwargs.get("packed_vae_token_indexes")
+                    packed_text_indexes = kwargs.get("packed_text_indexes")
+                    packed_text_ids = kwargs.get("packed_text_ids")
 
                     lm = ic.lm_model
                     if packed_query_sequence is None:

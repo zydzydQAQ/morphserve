@@ -157,7 +157,7 @@ void cf_vmm_reset_suite_stats(cf_vmm_t* h) {
 
 int cf_vmm_quick_pool_bytes(cf_vmm_t* h, uint64_t* pool_total,
                             uint64_t* pool_free, uint64_t* kv_free) {
-  return GuardStatus([&]() {
+  return GuardStatus([&]() -> int {
     if (!h || !h->impl) return RecordStatus(Status::InvalidArg("null vmm"));
     h->impl->QuickPoolBytes(pool_total, pool_free, kv_free);
     return CF_OK;
@@ -580,7 +580,7 @@ void cf_mirror_destroy(cf_mirror_t* m) {
 }
 
 int cf_mirror_info(const cf_mirror_t* m, CfMirrorInfoC* out) {
-  return GuardStatus([&]() {
+  return GuardStatus([&]() -> int {
     if (!m || !m->impl || !out) {
       return RecordStatus(Status::InvalidArg("null mirror or out"));
     }
@@ -766,7 +766,7 @@ cf_transport_t* cf_mem_bus_endpoint(cf_mem_bus_t* b, int rank) {
 
 int cf_mem_bus_put_shm(cf_mem_bus_t* b, const char* name, const void* data,
                        size_t nbytes) {
-  return GuardStatus([&]() {
+  return GuardStatus([&]() -> int {
     if (!b || !b->impl || !name) {
       return RecordStatus(Status::InvalidArg("null mem_bus or name"));
     }

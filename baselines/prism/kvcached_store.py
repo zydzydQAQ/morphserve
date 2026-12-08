@@ -125,7 +125,7 @@ class KvcachedBalloonPool:
         *,
         device_index: int = 0,
         rank: int = 0,
-        max_va_gib: float = 128.0,
+        max_va_gib: float = 16.0,
         slot_va_mib: int = 2048,
         budget_limit_mib: float | None = None,
         simulated: bool = False,
@@ -198,18 +198,44 @@ class KvcachedBalloonPool:
             self._budget_rev += 1
             vmm_ops.set_instance_budget_limit(self.budget_limit_bytes, self._budget_rev, 0)
 
+    def _acquire_slot(self, slab: _SessionSlab) -> int:
+        if slab.slot_idx >= 0:
+            return slab.slot_idx
+        if not self._free_slots:
+            self._reclaim_lru_pages(1, exclude_ctx_id=slab.ctx_id)
+        if not self._free_slots:
+            # Fallback: detach any unpinned zero-page slab still holding a slot.
+            for cid, other in list(self._slabs.items()):
+                if cid == slab.ctx_id or other.pinned or other.slot_idx < 0:
+                    continue
+                if other.mapped_pages > 0:
+                    self.balloon_out(cid)
+                else:
+                    self._free_slots.append(other.slot_idx)
+                    other.slot_idx = -1
+                    other.start_page = -1
+                if self._free_slots:
+                    break
+        if not self._free_slots:
+            raise RuntimeError(f"kvcached virtual slot table exhausted ({self.num_slots} resident slots)")
+        slot_idx = self._free_slots.pop()
+        slab.slot_idx = slot_idx
+        slab.start_page = slot_idx * self.slot_pages
+        return slot_idx
+
+    def _release_slot(self, slab: _SessionSlab) -> None:
+        if slab.slot_idx >= 0:
+            self._free_slots.append(slab.slot_idx)
+            slab.slot_idx = -1
+            slab.start_page = -1
+
     def create_cache(self, ctx_id: str, num_layers: int) -> KvcachedNaiveCache:
         if ctx_id in self._caches:
             return self._caches[ctx_id]
-        if not self._free_slots:
-            self._reclaim_lru_pages(self.slot_pages, exclude_ctx_id=ctx_id)
-        if not self._free_slots:
-            raise RuntimeError(f"kvcached virtual slot table exhausted ({self.num_slots} slots)")
-        slot_idx = self._free_slots.pop()
         slab = _SessionSlab(
             ctx_id=ctx_id,
-            slot_idx=slot_idx,
-            start_page=slot_idx * self.slot_pages,
+            slot_idx=-1,
+            start_page=-1,
             max_pages=self.slot_pages,
         )
         self._slabs[ctx_id] = slab
@@ -366,9 +392,10 @@ class KvcachedBalloonPool:
                     offset = aligned + nbytes
 
         if offset == 0:
-            if slab.mapped_pages > 0:
+            if slab.mapped_pages > 0 and slab.slot_idx >= 0:
                 self._unmap_page_range(slab.start_page, slab.mapped_pages)
                 slab.mapped_pages = 0
+            self._release_slot(slab)
             slab.used_bytes = 0
             slab.tensors_meta = []
             return 0
@@ -379,8 +406,19 @@ class KvcachedBalloonPool:
                 f"kvcached session {ctx_id} exceeded slot VA limit ({need_pages * 2} MiB > {slab.max_pages * 2} MiB)"
             )
         if need_pages > slab.mapped_pages:
-            self._map_page_range(slab.start_page + slab.mapped_pages, need_pages - slab.mapped_pages, exclude_ctx_id=ctx_id)
+            prev_slot = slab.slot_idx
+            self._acquire_slot(slab)
+            try:
+                self._map_page_range(
+                    slab.start_page + slab.mapped_pages, need_pages - slab.mapped_pages, exclude_ctx_id=ctx_id
+                )
+            except BaseException:
+                if prev_slot < 0 and slab.mapped_pages == 0:
+                    self._release_slot(slab)
+                raise
             slab.mapped_pages = need_pages
+        else:
+            self._acquire_slot(slab)
 
         meta_list: list[_TensorSlotMeta] = []
         if self.simulated:
@@ -419,7 +457,7 @@ class KvcachedBalloonPool:
     def balloon_out(self, ctx_id: str, cache: KvcachedNaiveCache | None = None) -> int:
         """Deflate session's `kvcached` 2 MiB VMM pages back to CUDA driver (saving bytes in CPU RAM)."""
         slab = self._slabs.get(ctx_id)
-        if slab is None or slab.pinned or slab.ballooned_out or slab.mapped_pages <= 0:
+        if slab is None or slab.pinned or slab.ballooned_out or slab.mapped_pages <= 0 or slab.slot_idx < 0:
             return 0
         c = cache or self._caches.get(ctx_id)
 
@@ -443,6 +481,7 @@ class KvcachedBalloonPool:
 
         freed = self._unmap_page_range(slab.start_page, slab.mapped_pages)
         slab.mapped_pages = 0
+        self._release_slot(slab)
         slab.ballooned_out = True
         self.balloon_out_count += 1
         return freed
@@ -454,7 +493,12 @@ class KvcachedBalloonPool:
             return 0
         c = cache or self._caches.get(ctx_id)
         need_pages = int(math.ceil(slab.used_bytes / float(self.page_bytes)))
-        self._map_page_range(slab.start_page, need_pages, exclude_ctx_id=ctx_id)
+        self._acquire_slot(slab)
+        try:
+            self._map_page_range(slab.start_page, need_pages, exclude_ctx_id=ctx_id)
+        except BaseException:
+            self._release_slot(slab)
+            raise
         slab.mapped_pages = need_pages
 
         if self.simulated:
@@ -510,11 +554,11 @@ class KvcachedBalloonPool:
         if slab is None:
             return 0
         freed = 0
-        if slab.mapped_pages > 0:
+        if slab.mapped_pages > 0 and slab.slot_idx >= 0:
             freed = self._unmap_page_range(slab.start_page, slab.mapped_pages)
             slab.mapped_pages = 0
         slab.cpu_backup = None
-        self._free_slots.append(slab.slot_idx)
+        self._release_slot(slab)
         return freed
 
     @property

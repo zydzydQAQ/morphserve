@@ -197,6 +197,29 @@ def test_prism_kvcached_simulated_2mib_balloon_and_eviction() -> None:
     finally:
         pool.shutdown()
 
+    # Verify lazy VA slot recycling supports many more live sessions than physical resident slots.
+    pool2 = KvcachedBalloonPool(device_index=0, rank=0, max_va_gib=0.0625, slot_va_mib=16, simulated=True)
+    try:
+        assert pool2.num_slots == 4
+        caches = []
+        payloads = []
+        for i in range(12):
+            c = pool2.create_cache(f"many_{i}", num_layers=1)
+            data = bytes([i + 1]) * (300 * 1024)
+            c.key_cache[0] = data
+            c.commit_to_vmm()
+            caches.append(c)
+            payloads.append(data)
+        assert pool2.evictions_pressure >= 8
+        # Ballooning back in the earliest evicted session restores exact bytes cleanly.
+        caches[0].balloon_in()
+        assert caches[0].key_cache[0] == payloads[0]
+        for c in caches:
+            c.release()
+        assert pool2.mapped_pages_current == 0
+    finally:
+        pool2.shutdown()
+
 
 def test_prism_driver_offline_kvpr_placement() -> None:
     suite = _make_mini_suite(4)
@@ -215,7 +238,7 @@ def test_prism_driver_offline_kvpr_placement() -> None:
     assert rep.completed_sessions == 4 and rep.total_sessions == 4
     w_stats = rep.meta.get("worker_stats") or []
     assert w_stats and all(float(w.get("kvcached_slot_va_mib", 0.0)) >= 2048.0 for w in w_stats)
-    assert all(int(w.get("kvcached_num_slots", 0)) >= 64 for w in w_stats)
+    assert all(int(w.get("kvcached_num_slots", 0)) >= 8 for w in w_stats)
 
 
 def test_tetriserve_real_dyn_step_scheduler_and_step_yield_offline() -> None:

@@ -98,7 +98,7 @@ def _prism_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str, Any]) ->
         kv_pool = KvcachedBalloonPool(
             device_index=dev_idx,
             rank=rank,
-            max_va_gib=float(kw.get("kvcached_va_gib", 128.0)),
+            max_va_gib=float(kw.get("kvcached_va_gib", 16.0)),
             slot_va_mib=int(kw.get("kvcached_slot_va_mib", 2048)),
             budget_limit_mib=kvcached_budget_mib,
             simulated=not has_cuda,
@@ -440,7 +440,7 @@ def run_prism_baseline(
             "pipeline_factory": pipeline_factory,
             "simulated_vmm": sim,
             "watermark_free_mib": float(cfg.extra.get("watermark_free_mib", 4096.0)),
-            "kvcached_va_gib": float(cfg.extra.get("kvcached_va_gib", 128.0)),
+            "kvcached_va_gib": float(cfg.extra.get("kvcached_va_gib", 16.0)),
             "kvcached_slot_va_mib": int(cfg.extra.get("kvcached_slot_va_mib", 2048)),
         },
         in_memory=sim,

@@ -309,6 +309,7 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   std::thread streamer_thread_;
   bool stop_streamer_ = false;
   bool initialized_ = false;
+  int active_h2d_syncs_ = 0;
   int scope_depth_ = 0;
 
   void* h2d_stream_ = nullptr;
@@ -344,6 +345,7 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   uint64_t evictable_clock_ = 0;
   uint64_t kv_mapped_pages_ = 0;
   uint64_t kv_swapped_pages_ = 0;
+  std::atomic<uint64_t> kv_swapped_regions_total_{0};
 
   // Arena 2 Transient state (guarded by mu_).
   uint64_t transient_va_ = 0;

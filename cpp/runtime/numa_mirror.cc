@@ -22,13 +22,24 @@ namespace {
 
 constexpr size_t kPrefaultStride = 2ULL << 20;
 
+template <typename Fn>
+Fn LoadFnSym(void* handle, const char* name) noexcept {
+  void* sym = dlsym(handle, name);
+  Fn fn = nullptr;
+  if (sym) {
+    static_assert(sizeof(Fn) == sizeof(void*),
+                  "POSIX dlsym requires function pointer size == void*");
+    std::memcpy(&fn, &sym, sizeof(fn));
+  }
+  return fn;
+}
+
 Status CreateLinuxMemfd(const std::string& name, int* out_fd) {
   if (name.empty() || name.find('\0') != std::string::npos) {
     return Status::InvalidArg("invalid memfd name");
   }
   using MemfdFn = int (*)(const char*, unsigned int);
-  static auto libc_memfd =
-      reinterpret_cast<MemfdFn>(dlsym(RTLD_DEFAULT, "memfd_create"));
+  static const MemfdFn libc_memfd = LoadFnSym<MemfdFn>(RTLD_DEFAULT, "memfd_create");
   int fd = -1;
   errno = 0;
   if (libc_memfd) {
@@ -63,9 +74,8 @@ struct LibNumaApi {
   LibNumaApi() noexcept {
     handle = dlopen("libnuma.so.1", RTLD_LAZY | RTLD_LOCAL);
     if (!handle) return;
-    numa_available = reinterpret_cast<AvailFn>(dlsym(handle, "numa_available"));
-    numa_tonode_memory =
-        reinterpret_cast<ToNodeFn>(dlsym(handle, "numa_tonode_memory"));
+    numa_available = LoadFnSym<AvailFn>(handle, "numa_available");
+    numa_tonode_memory = LoadFnSym<ToNodeFn>(handle, "numa_tonode_memory");
     available =
         (numa_available && numa_tonode_memory && numa_available() >= 0);
   }

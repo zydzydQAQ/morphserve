@@ -9,6 +9,8 @@
 #include "test_harness.h"
 #include "tripool_vmm.h"
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <memory>
 #include <thread>
@@ -85,7 +87,13 @@ class ForwardingPageBackend : public PageBackend {
   Status StreamWaitEvent(void* s, void* e) override {
     return inner_->StreamWaitEvent(s, e);
   }
-  Status SyncEvent(void* e) override { return inner_->SyncEvent(e); }
+  Status SyncEvent(void* e) override {
+    if (sync_event_delay_ms_ > 0) {
+      sync_event_entered_.store(true, std::memory_order_release);
+      std::this_thread::sleep_for(std::chrono::milliseconds(sync_event_delay_ms_));
+    }
+    return inner_->SyncEvent(e);
+  }
   Status AllocHostPinned(size_t b, void** p) override {
     return inner_->AllocHostPinned(b, p);
   }
@@ -99,11 +107,17 @@ class ForwardingPageBackend : public PageBackend {
   }
 
   void SetFailCreateAfter(int limit) { fail_create_after_ = limit; }
+  void SetSyncEventDelayMs(int ms) { sync_event_delay_ms_ = ms; }
+  bool SyncEventEntered() const {
+    return sync_event_entered_.load(std::memory_order_acquire);
+  }
 
  private:
   std::unique_ptr<PageBackend> inner_;
   int fail_create_after_ = -1;
   int created_ = 0;
+  int sync_event_delay_ms_ = 0;
+  std::atomic<bool> sync_event_entered_{false};
 };
 
 TEST(TriPoolVmm, CarveCoalesceAndScopedTransient) {
@@ -306,6 +320,93 @@ TEST(RuntimeCApi, BinaryAbiErrorCodesAndHandles) {
   EXPECT_EQ(cf_last_error_code(), CF_ERR_INVALID_ARG);
 
   cf_vmm_destroy(vmm);
+}
+
+TEST(TriPoolVmm, HardeningOverflowBudgetAndConcurrentShutdown) {
+  // 1. ReleaseFreeOverflow is a no-op when allow_overflow=false, and
+  // KvFreeBytes(for_dit=true) deducts missing evicted expert bytes.
+  {
+    std::shared_ptr<TriPoolVMM> vmm;
+    ASSERT_TRUE(
+        TriPoolVMM::Create(MakeTestVmmConfig(64, 8, 16, false, true), &vmm).ok());
+    EXPECT_EQ(vmm->ReleaseFreeOverflow(16ULL << 20), 0U);
+
+    std::vector<uint8_t> mirror(4 * (16ULL << 20), 0x3C);
+    const size_t strides_mib[4] = {16, 16, 16, 16};
+    int eid = -1;
+    ASSERT_TRUE(
+        vmm->ExpertRegister(4, strides_mib, mirror.data(), mirror.size(), &eid)
+            .ok());
+    const uint64_t ar_free = vmm->KvFreeBytes(/*for_dit=*/false, 0);
+    const uint64_t dit_free = vmm->KvFreeBytes(/*for_dit=*/true, 0);
+    EXPECT_GT(ar_free, dit_free);
+
+    // QuickPoolBytes reports 0 after explicit Shutdown().
+    ASSERT_TRUE(vmm->Shutdown().ok());
+    uint64_t pt = 1, pf = 1, kf = 1;
+    vmm->QuickPoolBytes(&pt, &pf, &kf);
+    EXPECT_EQ(pt, 0U);
+    EXPECT_EQ(pf, 0U);
+    EXPECT_EQ(kf, 0U);
+  }
+
+  // 2. KvRegionEnsure restores a swapped region and clears swapped flags.
+  {
+    std::shared_ptr<TriPoolVMM> vmm;
+    ASSERT_TRUE(
+        TriPoolVMM::Create(MakeTestVmmConfig(32, 8, 16, false, true), &vmm).ok());
+    const uint64_t sid = vmm->KvSessionCreate();
+    int32_t rid = -1;
+    ASSERT_TRUE(vmm->KvRegionAlloc(16ULL << 20, sid, &rid).ok());
+    uint64_t va = 0;
+    ASSERT_TRUE(vmm->KvRegionEnsure(rid, 2ULL << 20, nullptr, &va).ok());
+    auto* p = reinterpret_cast<uint8_t*>(va);
+    p[0] = 0xAB;
+    p[1023] = 0xCD;
+    ASSERT_TRUE(vmm->KvRegionSwapOutAsync(rid, 1024, nullptr).ok());
+    ASSERT_TRUE(vmm->KvFlushSwaps().ok());
+    EXPECT_TRUE(vmm->KvRegionIsSwapped(rid));
+    EXPECT_TRUE(vmm->KvSessionAnySwapped(sid));
+    uint64_t va2 = 0;
+    ASSERT_TRUE(vmm->KvRegionEnsure(rid, 2ULL << 20, nullptr, &va2).ok());
+    EXPECT_FALSE(vmm->KvRegionIsSwapped(rid));
+    EXPECT_FALSE(vmm->KvSessionAnySwapped(sid));
+    const auto* p2 = reinterpret_cast<const uint8_t*>(va2);
+    EXPECT_EQ(p2[0], 0xAB);
+    EXPECT_EQ(p2[1023], 0xCD);
+    ASSERT_TRUE(vmm->KvRegionsFreeBatch(&rid, 1, nullptr).ok());
+    vmm->KvSessionDestroy(sid);
+  }
+
+  // 3. Concurrent ExpertSyncH2d vs Shutdown must wait cleanly without UAF.
+  {
+    auto raw = std::make_unique<HostMmapPageAdapter>(0, 2ULL << 20, true);
+    auto fault = std::make_unique<ForwardingPageBackend>(std::move(raw));
+    auto* fault_ptr = fault.get();
+    std::shared_ptr<TriPoolVMM> vmm;
+    ASSERT_TRUE(TriPoolVMM::CreateWithBackend(
+                    MakeTestVmmConfig(64, 4, 16, false, true), std::move(fault),
+                    &vmm)
+                    .ok());
+
+    std::vector<uint8_t> mirror(2 * (16ULL << 20), 0x7E);
+    const size_t strides_mib[2] = {16, 16};
+    int eid = -1;
+    ASSERT_TRUE(
+        vmm->ExpertRegister(2, strides_mib, mirror.data(), mirror.size(), &eid)
+            .ok());
+    ASSERT_TRUE(vmm->ExpertPrefetchAsync(eid, 0, 2).ok());
+
+    fault_ptr->SetSyncEventDelayMs(60);
+    Status sync_st;
+    std::thread sync_th([&]() { sync_st = vmm->ExpertSyncH2d(eid); });
+    while (!fault_ptr->SyncEventEntered()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    ASSERT_TRUE(vmm->Shutdown().ok());
+    sync_th.join();
+    EXPECT_TRUE(sync_st.ok());
+  }
 }
 
 }  // namespace

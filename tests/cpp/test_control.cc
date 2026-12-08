@@ -237,6 +237,42 @@ TEST(ControlCApi, BinaryAbiSmoke) {
   cf_queue_destroy(q);
 }
 
+TEST(ControlCApi, SingleTableAtlasReplacementAndWideNodeHalfGroup) {
+  // Replacing only morph anchors preserves default A100 coloc stretch anchors,
+  // and vice versa.
+  PerformanceAtlas a1 = PerformanceAtlas::A100Default();
+  a1.ReplaceMorphAnchors({MorphAnchor{ModelFamily::kBagel, 1024, 0.0, false,
+                                      500.0, 42.0, 10.0}});
+  const auto m1 = a1.EstimateMorphStall(
+      ModelFamily::kBagel, 1024, 0.0, false, 12446LL * kMiB, 11.04, 1149.0,
+      11.41, 0.90, 28);
+  EXPECT_TRUE(m1.from_atlas);
+  EXPECT_NEAR(m1.exposed_stall_ms, 42.0, 1e-6);
+  EXPECT_GT(a1.DitStepStretchFactor(ModelFamily::kBagel, 512, 4), 1.5);
+
+  PerformanceAtlas a2 = PerformanceAtlas::A100Default();
+  a2.ReplaceColocAnchors({ColocStretchAnchor{ModelFamily::kBagel, 512, 4, 2.75}});
+  EXPECT_NEAR(a2.DitStepStretchFactor(ModelFamily::kBagel, 512, 4), 2.75, 1e-6);
+  const auto m2 = a2.EstimateMorphStall(
+      ModelFamily::kBagel, 1024, 0.0, false, 12446LL * kMiB, 11.04, 1149.0,
+      11.41, 0.90, 28);
+  EXPECT_TRUE(m2.from_atlas);
+  EXPECT_NEAR(m2.exposed_stall_ms, 194.30, 1.0);
+
+  // 16-GPU single node splits cleanly into two 8-GPU halves (matching Python).
+  const auto wide = ClusterTopology::FromMeasurements(
+      16, 16, 10.6, 9.55, 1.12, 12.32, 11.07, 3.0, 8.0);
+  EXPECT_EQ(wide.Tier(0, 7), FabricTier::kIntraHalf);
+  EXPECT_EQ(wide.Tier(0, 8), FabricTier::kInterSocket);
+
+  // C API single-table morph override does not crash or wipe coloc defaults.
+  CfTopologyC topo{8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0};
+  CfAtlasMorphC mp{0, 1024, 0.0, 0, 500.0, 42.0, 10.0};
+  cf_router_t* r = cf_router_create(&topo, nullptr, &mp, 1, nullptr, 0);
+  ASSERT_TRUE(r != nullptr);
+  cf_router_destroy(r);
+}
+
 }  // namespace
 
 #if !defined(CROSSFADE_USE_GTEST)

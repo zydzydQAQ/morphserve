@@ -739,36 +739,35 @@ class StateShipper:
 
         # Compact / packed single-shot NCCL path.
         t0 = time.perf_counter()
-        if holding_dst and self._gpu_locks[src_gpu].locked():
-            self._gpu_locks[dst_gpu].release()
-            holding_dst = False
-        await self._gpu_locks[src_gpu].acquire(op_priority=0)
-        try:
-            pack_res = await self._rpc(
-                src_gpu,
-                TransferCmd(
-                    self._next_cmd_id(),
-                    "PACK_CTX",
-                    {"ctx_id": ctx_id, "include_cfg_dup": include_cfg_dup, "release_after_pack": bool(release_src)},
-                ).to_wire(),
-            )
-        finally:
-            self._gpu_locks[src_gpu].release()
-
-        if pack_res.get("status") != "ok":
-            if holding_dst:
-                self._gpu_locks[dst_gpu].release()
-            yield {"status": pack_res.get("status", "error"), "error": pack_res.get("error", "pack_failed")}
-            return
-
-        packed_id, meta = str(pack_res["packed_id"]), pack_res["meta"]
-        wire_bytes = int(meta.get("total_bytes", 0))
+        packed_id: str | None = None
         recv_id = None
         consumed = False
         holding_sem = False
         settled = {"send": True, "recv": True}
         sem = self._staging_sems[dst_gpu]
         try:
+            if holding_dst and self._gpu_locks[src_gpu].locked():
+                self._gpu_locks[dst_gpu].release()
+                holding_dst = False
+            await self._gpu_locks[src_gpu].acquire(op_priority=0)
+            try:
+                pack_res = await self._rpc(
+                    src_gpu,
+                    TransferCmd(
+                        self._next_cmd_id(),
+                        "PACK_CTX",
+                        {"ctx_id": ctx_id, "include_cfg_dup": include_cfg_dup, "release_after_pack": bool(release_src)},
+                    ).to_wire(),
+                )
+            finally:
+                self._gpu_locks[src_gpu].release()
+
+            if pack_res.get("status") != "ok":
+                yield {"status": pack_res.get("status", "error"), "error": pack_res.get("error", "pack_failed")}
+                return
+
+            packed_id, meta = str(pack_res["packed_id"]), pack_res["meta"]
+            wire_bytes = int(meta.get("total_bytes", 0))
             if holding_dst and sem.locked():
                 self._gpu_locks[dst_gpu].release()
                 holding_dst = False
@@ -820,7 +819,7 @@ class StateShipper:
                 "telemetry_seq": unpack.get("telemetry_seq"),
             }
         finally:
-            if not consumed and settled["send"]:
+            if packed_id is not None and not consumed and settled["send"]:
                 try:
                     await self._rpc(src_gpu, TransferCmd(self._next_cmd_id(), "DROP_PACKED_CTX", {"packed_id": packed_id}).to_wire())
                 except Exception:
@@ -1182,6 +1181,7 @@ class CrossfadeOrchestrator:
         ctx_id = f"{session.session_id}_g{cur_gpu}"
         kv_bytes = 0
         bridge_bytes = 0
+        has_src_ctx = False
 
         try:
             for idx, turn in enumerate(session.turns):
@@ -1234,6 +1234,7 @@ class CrossfadeOrchestrator:
                     kv_bytes = int(ar_res.get("kv_bytes", kv_bytes))
                     bridge_bytes = int(ar_res.get("bridge_bytes", bridge_bytes))
                     tm.kv_bytes = kv_bytes
+                    has_src_ctx = True
                     if ar_res.get("text"):
                         result.ar_texts.append(str(ar_res["text"]))
                     if was_preempt:
@@ -1243,13 +1244,14 @@ class CrossfadeOrchestrator:
 
                 # Step 2: DiT phase if required.
                 if plan in ("cot_then_dit", "dit_edit", "dit_t2i"):
+                    tm.image_res = max(turn.height, turn.width)
                     step_ms, est_dit_ms = self._est_dit_ms(turn)
                     req_c = CfRouteRequestC(
                         src_gpu=cur_gpu,
                         arch=CPTG_ARCH_IDS.get(self.config.resolved_arch, 0),
                         model_family=MODEL_FAMILY_IDS.get(self.config.model_family, 0),
-                        kv_bytes=kv_bytes,
-                        bridge_bytes=bridge_bytes,
+                        kv_bytes=kv_bytes if has_src_ctx else 0,
+                        bridge_bytes=bridge_bytes if has_src_ctx else 0,
                         gen_expert_bytes=_DEFAULT_EXPERT_BYTES.get(self.config.model_family, 512 * MIB),
                         dit_step1_ms=step_ms,
                         dit_total_steps=max(1, int(turn.dit_steps)),
@@ -1265,39 +1267,45 @@ class CrossfadeOrchestrator:
                     self.router.observe_dit(session.session_id, is_edit=(plan == "dit_edit"))
 
                     dst_gpu = dec.dst_gpu
-                    dit_lock_acquired = False
+                    queue_reserved_gpu = dst_gpu
+                    kv_reserved_gpu = dst_gpu
+                    locked_gpu: int | None = None
                     try:
                         if dec.path == "state_ship" and dst_gpu != cur_gpu:
                             new_ctx_id = f"{session.session_id}_t{idx}_g{dst_gpu}"
-                            assert self._shipper is not None
-                            if dec.ship_mode == "shm_static":
-                                ship_res = await self._shipper.ship_shm(
-                                    cur_gpu, dst_gpu, ctx_id, new_ctx_id, release_src=True
-                                )
+                            if not has_src_ctx:
+                                # Stateless Turn-0 T2I relocation: no context exists on `cur_gpu` yet.
+                                cur_gpu, ctx_id = dst_gpu, new_ctx_id
                             else:
-                                async with self._shipper.ship_nccl(
-                                    cur_gpu,
-                                    dst_gpu,
-                                    ctx_id,
-                                    new_ctx_id,
-                                    est_state_bytes=max(kv_bytes, bridge_bytes),
-                                    release_src=True,
-                                ) as ship_res:
-                                    pass
-                            if ship_res.get("status") != "ok":
-                                result.status = "oom" if ship_res.get("status") == "oom" else "error"
-                                result.error = str(ship_res.get("error", "state_ship_failed"))
-                                tm.status = result.status
-                                result.turns.append(tm)
-                                break
-                            tm.shipped = True
-                            tm.kv_transfer_ms += float(ship_res.get("kv_transfer_ms", 0.0))
-                            result.path_a_ships += 1
-                            if dec.hop_tier == 3:
-                                result.cross_node_ships += 1
-                            result.ship_bytes_list.append(int(ship_res.get("bytes", 0)))
-                            result.ship_ms_list.append(float(ship_res.get("ship_ms", 0.0)))
-                            cur_gpu, ctx_id = dst_gpu, new_ctx_id
+                                assert self._shipper is not None
+                                if dec.ship_mode == "shm_static":
+                                    ship_res = await self._shipper.ship_shm(
+                                        cur_gpu, dst_gpu, ctx_id, new_ctx_id, release_src=True
+                                    )
+                                else:
+                                    async with self._shipper.ship_nccl(
+                                        cur_gpu,
+                                        dst_gpu,
+                                        ctx_id,
+                                        new_ctx_id,
+                                        est_state_bytes=max(kv_bytes, bridge_bytes),
+                                        release_src=True,
+                                    ) as ship_res:
+                                        pass
+                                if ship_res.get("status") != "ok":
+                                    result.status = "oom" if ship_res.get("status") == "oom" else "error"
+                                    result.error = str(ship_res.get("error", "state_ship_failed"))
+                                    tm.status = result.status
+                                    result.turns.append(tm)
+                                    break
+                                tm.shipped = True
+                                tm.kv_transfer_ms += float(ship_res.get("kv_transfer_ms", 0.0))
+                                result.path_a_ships += 1
+                                if dec.hop_tier == 3:
+                                    result.cross_node_ships += 1
+                                result.ship_bytes_list.append(int(ship_res.get("bytes", 0)))
+                                result.ship_ms_list.append(float(ship_res.get("ship_ms", 0.0)))
+                                cur_gpu, ctx_id = dst_gpu, new_ctx_id
                         else:
                             tm.morphed = True
                             result.path_b_morphs += 1
@@ -1311,7 +1319,7 @@ class CrossfadeOrchestrator:
                         steal_meta = {
                             "stealable": self.config.enable_work_stealing and self.config.routing_mode == "dual_path",
                             "origin_gpu": cur_gpu,
-                            "state_bytes": max(kv_bytes, bridge_bytes),
+                            "state_bytes": max(kv_bytes, bridge_bytes) if has_src_ctx else 0,
                             "gen_expert_bytes": _DEFAULT_EXPERT_BYTES.get(self.config.model_family, 512 * MIB),
                             "dit_step1_ms": step_ms,
                             "resolution": max(turn.height, turn.width),
@@ -1319,39 +1327,47 @@ class CrossfadeOrchestrator:
                             "model_family": self.config.model_family,
                         }
                         exec_gpu = await self._gpu_locks[cur_gpu].acquire(
-                            est_mem_bytes=max(kv_bytes, bridge_bytes),
+                            est_mem_bytes=max(kv_bytes, bridge_bytes) if has_src_ctx else 0,
                             est_exec_ms=est_dit_ms,
                             op_priority=1,
                             completed_turns=idx,
                             steal_meta=steal_meta,
                         )
-                        dit_lock_acquired = True
+                        locked_gpu = exec_gpu
                         tm.queue_ms += max(0.0, (time.perf_counter() - t_dq0) * 1000.0)
 
-                        # If late-binding work-stealing redirected us to `exec_gpu`, ship state first.
+                        # If late-binding work-stealing redirected us to `exec_gpu`, update reservation & ship state.
                         if exec_gpu != cur_gpu:
+                            queue_reserved_gpu = exec_gpu
                             new_ctx_id = f"{session.session_id}_ws{idx}_g{exec_gpu}"
-                            assert self._shipper is not None
-                            async with self._shipper.ship_nccl(
-                                cur_gpu,
-                                exec_gpu,
-                                ctx_id,
-                                new_ctx_id,
-                                est_state_bytes=max(kv_bytes, bridge_bytes),
-                                release_src=True,
-                                dst_lock_held=True,
-                            ) as ship_res:
-                                dit_lock_acquired = False  # `ship_nccl` releases dst lock on exit
-                                if ship_res.get("status") != "ok":
-                                    result.status = "error"
-                                    result.error = str(ship_res.get("error", "work_steal_ship_failed"))
-                                    break
-                                tm.shipped = True
-                                tm.kv_transfer_ms += float(ship_res.get("kv_transfer_ms", 0.0))
-                                result.path_a_ships += 1
+                            if not has_src_ctx:
                                 cur_gpu, ctx_id = exec_gpu, new_ctx_id
-                            await self._gpu_locks[cur_gpu].acquire(est_exec_ms=est_dit_ms, op_priority=1)
-                            dit_lock_acquired = True
+                            else:
+                                assert self._shipper is not None
+                                # Transfer ownership of `exec_gpu` lock to `ship_nccl` BEFORE entry so
+                                # any exception before `yield` releases `exec_gpu` (never `cur_gpu`).
+                                locked_gpu = None
+                                async with self._shipper.ship_nccl(
+                                    cur_gpu,
+                                    exec_gpu,
+                                    ctx_id,
+                                    new_ctx_id,
+                                    est_state_bytes=max(kv_bytes, bridge_bytes),
+                                    release_src=True,
+                                    dst_lock_held=True,
+                                ) as ship_res:
+                                    if ship_res.get("status") != "ok":
+                                        result.status = "oom" if ship_res.get("status") == "oom" else "error"
+                                        result.error = str(ship_res.get("error", "work_steal_ship_failed"))
+                                        tm.status = result.status
+                                        result.turns.append(tm)
+                                        break
+                                    tm.shipped = True
+                                    tm.kv_transfer_ms += float(ship_res.get("kv_transfer_ms", 0.0))
+                                    result.path_a_ships += 1
+                                    cur_gpu, ctx_id = exec_gpu, new_ctx_id
+                                await self._gpu_locks[cur_gpu].acquire(est_exec_ms=est_dit_ms, op_priority=1)
+                                locked_gpu = cur_gpu
 
                         save_path = f"{save_dir}/{session.session_id}_t{idx}.png" if save_dir else ""
                         is_last_turn = idx == len(session.turns) - 1
@@ -1388,6 +1404,7 @@ class CrossfadeOrchestrator:
                             result.turns.append(tm)
                             break
 
+                        has_src_ctx = not is_last_turn
                         tm.dit_ms = float(dit_res.get("dit_ms", 0.0))
                         tm.h2d_weight_ms = float(dit_res.get("h2d_weight_ms", 0.0))
                         tm.vae_ms = float(dit_res.get("vae_ms", 0.0))
@@ -1398,11 +1415,11 @@ class CrossfadeOrchestrator:
                         if dit_res.get("image_path"):
                             result.image_paths_out.append(str(dit_res["image_path"]))
                     finally:
-                        if dit_lock_acquired:
-                            self._gpu_locks[cur_gpu].release()
-                        self.router.release_queue(dec.dst_gpu, est_dit_ms)
+                        if locked_gpu is not None:
+                            self._gpu_locks[locked_gpu].release()
+                        self.router.release_queue(queue_reserved_gpu, est_dit_ms)
                         if dec.reserved_kv_bytes > 0:
-                            self.router.release_kv(dec.dst_gpu, dec.reserved_kv_bytes)
+                            self.router.release_kv(kv_reserved_gpu, dec.reserved_kv_bytes)
 
                 result.turns.append(tm)
         finally:

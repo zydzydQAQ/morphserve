@@ -98,6 +98,18 @@ uint64_t Be64ToHost(uint64_t net) noexcept {
   return out;
 }
 
+template <typename Fn>
+Fn LoadNcclSym(void* handle, const char* name) noexcept {
+  void* sym = dlsym(handle, name);
+  Fn fn = nullptr;
+  if (sym) {
+    static_assert(sizeof(Fn) == sizeof(void*),
+                  "POSIX dlsym requires function pointer size == void*");
+    std::memcpy(&fn, &sym, sizeof(fn));
+  }
+  return fn;
+}
+
 }  // namespace
 
 // ==================== NcclPeerAdapter ====================
@@ -109,7 +121,7 @@ Status NcclPeerAdapter::GenerateUniqueId(
   Status st = OpenLibNccl(hint_lib_path, &lib);
   if (!st.ok()) return st;
   using GetUidFn = int (*)(RawNcclUniqueId*);
-  auto fn = reinterpret_cast<GetUidFn>(dlsym(lib, "ncclGetUniqueId"));
+  const GetUidFn fn = LoadNcclSym<GetUidFn>(lib, "ncclGetUniqueId");
   if (!fn) return Status::Runtime("missing ncclGetUniqueId symbol");
   RawNcclUniqueId uid = {};
   const int rc = fn(&uid);
@@ -154,16 +166,13 @@ Status NcclPeerAdapter::Create(int rank, int world_size, const uint8_t* uid_128,
   st = OpenLibNccl(hint_lib_path, &adapter->nccl_lib_);
   if (!st.ok()) return st;
   using InitRankFn = int (*)(void**, int, RawNcclUniqueId, int);
-  auto init_fn =
-      reinterpret_cast<InitRankFn>(dlsym(adapter->nccl_lib_, "ncclCommInitRank"));
-  adapter->nccl_comm_destroy_ = reinterpret_cast<int (*)(void*)>(
-      dlsym(adapter->nccl_lib_, "ncclCommDestroy"));
-  adapter->nccl_send_ =
-      reinterpret_cast<int (*)(const void*, size_t, int, int, void*, void*)>(
-          dlsym(adapter->nccl_lib_, "ncclSend"));
-  adapter->nccl_recv_ =
-      reinterpret_cast<int (*)(void*, size_t, int, int, void*, void*)>(
-          dlsym(adapter->nccl_lib_, "ncclRecv"));
+  using CommDestroyFn = int (*)(void*);
+  using SendFn = int (*)(const void*, size_t, int, int, void*, void*);
+  using RecvFn = int (*)(void*, size_t, int, int, void*, void*);
+  const InitRankFn init_fn = LoadNcclSym<InitRankFn>(adapter->nccl_lib_, "ncclCommInitRank");
+  adapter->nccl_comm_destroy_ = LoadNcclSym<CommDestroyFn>(adapter->nccl_lib_, "ncclCommDestroy");
+  adapter->nccl_send_ = LoadNcclSym<SendFn>(adapter->nccl_lib_, "ncclSend");
+  adapter->nccl_recv_ = LoadNcclSym<RecvFn>(adapter->nccl_lib_, "ncclRecv");
   if (!init_fn || !adapter->nccl_comm_destroy_ || !adapter->nccl_send_ ||
       !adapter->nccl_recv_) {
     return Status::Runtime("missing required NCCL symbols");

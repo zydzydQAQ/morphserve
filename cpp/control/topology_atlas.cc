@@ -50,7 +50,7 @@ ClusterTopology ClusterTopology::FromMeasurements(
     double agg_h2d_gbps, double intra_handoff_ms, double inter_handoff_ms) {
   const int n = std::max(1, world_size);
   const int gpn = std::max(1, gpus_per_node);
-  const int half_sz = std::max(1, std::min(4, (gpn >= 2) ? (gpn / 2) : 1));
+  const int half_sz = std::max(1, (gpn >= 2) ? (gpn / 2) : 1);
   const int n_groups = std::max(1, (n + half_sz - 1) / half_sz);
 
   ClusterTopology out;
@@ -269,6 +269,18 @@ void PerformanceAtlas::ReplaceAnchors(
     std::vector<MorphAnchor> morph_anchors,
     std::vector<ColocStretchAnchor> coloc_anchors) {
   morph_anchors_ = std::move(morph_anchors);
+  coloc_anchors_ = std::move(coloc_anchors);
+  RebuildIndex();
+}
+
+void PerformanceAtlas::ReplaceMorphAnchors(
+    std::vector<MorphAnchor> morph_anchors) {
+  morph_anchors_ = std::move(morph_anchors);
+  RebuildIndex();
+}
+
+void PerformanceAtlas::ReplaceColocAnchors(
+    std::vector<ColocStretchAnchor> coloc_anchors) {
   coloc_anchors_ = std::move(coloc_anchors);
   RebuildIndex();
 }

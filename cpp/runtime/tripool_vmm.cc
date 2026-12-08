@@ -237,13 +237,15 @@ Status TriPoolVMM::Shutdown() {
   cv_ready_.notify_all();
   if (to_join.joinable()) to_join.join();
 
-  std::lock_guard<std::mutex> lock(mu_);
+  std::unique_lock<std::mutex> lock(mu_);
+  cv_ready_.wait(lock, [&] { return active_h2d_syncs_ == 0; });
   if (backend_) {
     (void)backend_->EnsureContext();
     if (h2d_stream_) (void)backend_->SyncStream(h2d_stream_);
     if (swap_stream_) (void)backend_->SyncStream(swap_stream_);
     ReleaseBackendPrimitivesLocked();
   }
+  kv_swapped_regions_total_.store(0, std::memory_order_relaxed);
   return Status::Ok();
 }
 
@@ -259,10 +261,15 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
   b.active_kv_bytes = kv_mapped_pages_ * min_gran_;
   uint64_t unpinned = 0;
   uint64_t pinned = 0;
+  uint64_t missing_expert_bytes = 0;
   for (const auto& bank : experts_) {
     uint64_t res_b = 0;
     for (const auto& lyr : bank.layers) {
-      if (lyr.state == LayerState::kResident) res_b += lyr.stride_bytes;
+      if (lyr.state == LayerState::kResident) {
+        res_b += lyr.stride_bytes;
+      } else {
+        missing_expert_bytes += lyr.stride_bytes;
+      }
     }
     if (bank.pinned) {
       pinned += res_b;
@@ -287,6 +294,9 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
   if (!for_dit && !cfg_.prefer_kv_swap_over_expert_evict) avail += unpinned;
   if (cfg_.allow_overflow && cfg_.max_pool_bytes > b.pool_total_bytes) {
     avail += (cfg_.max_pool_bytes - b.pool_total_bytes);
+  }
+  if (for_dit && missing_expert_bytes > 0) {
+    avail = (avail > missing_expert_bytes) ? (avail - missing_expert_bytes) : 0ULL;
   }
   b.kv_free_bytes = avail;
   return b;
@@ -345,6 +355,12 @@ void TriPoolVMM::ResetSuiteStats() {
 void TriPoolVMM::QuickPoolBytes(uint64_t* pool_total, uint64_t* pool_free,
                                 uint64_t* kv_free) {
   std::lock_guard<std::mutex> lock(mu_);
+  if (!initialized_) {
+    if (pool_total) *pool_total = 0;
+    if (pool_free) *pool_free = 0;
+    if (kv_free) *kv_free = 0;
+    return;
+  }
   const BudgetSnapshot b = ComputeBudgetLocked(false);
   if (pool_total) *pool_total = b.pool_total_bytes;
   if (pool_free) *pool_free = b.pool_free_bytes;
@@ -472,7 +488,9 @@ size_t TriPoolVMM::CoalesceFineToSuper(size_t max_super) {
 
 size_t TriPoolVMM::ReleaseFreeOverflow(size_t target_bytes) {
   std::lock_guard<std::mutex> lock(mu_);
-  if (!initialized_ || !backend_->EnsureContext().ok()) return 0;
+  if (!initialized_ || !cfg_.allow_overflow || !backend_->EnsureContext().ok()) {
+    return 0;
+  }
   size_t released = 0;
   while (released < target_bytes && !free_fine_handles_.empty() &&
          fine_pool_total_ > base_fine_pages_) {
@@ -953,15 +971,26 @@ Status TriPoolVMM::WaitRegionSwapFinishingLocked(
 
 void TriPoolVMM::SetRegionStateLocked(KvRegion& reg,
                                       KvState new_state) noexcept {
-  const bool was_swapped = (reg.state == KvState::kSwapped);
-  const bool is_swapped = (new_state == KvState::kSwapped);
+  const bool was_non_res = (reg.state != KvState::kResident);
+  const bool is_non_res = (new_state != KvState::kResident);
   reg.state = new_state;
-  if (was_swapped != is_swapped && reg.session_id != 0) {
-    if (auto it = kv_sessions_.find(reg.session_id); it != kv_sessions_.end()) {
-      if (is_swapped) {
-        ++it->second.swapped_region_count;
-      } else if (it->second.swapped_region_count > 0) {
-        --it->second.swapped_region_count;
+  if (was_non_res != is_non_res) {
+    if (is_non_res) {
+      kv_swapped_regions_total_.fetch_add(1, std::memory_order_release);
+    } else {
+      uint64_t cur = kv_swapped_regions_total_.load(std::memory_order_relaxed);
+      while (cur > 0 && !kv_swapped_regions_total_.compare_exchange_weak(
+                            cur, cur - 1, std::memory_order_release,
+                            std::memory_order_relaxed)) {
+      }
+    }
+    if (reg.session_id != 0) {
+      if (auto it = kv_sessions_.find(reg.session_id); it != kv_sessions_.end()) {
+        if (is_non_res) {
+          ++it->second.swapped_region_count;
+        } else if (it->second.swapped_region_count > 0) {
+          --it->second.swapped_region_count;
+        }
       }
     }
   }
@@ -1044,6 +1073,7 @@ Status TriPoolVMM::SubmitSwapOutLocked(int32_t region_id, KvRegion& reg,
 
   if (!reg.swap_host_pinned || reg.swap_cap_bytes < copy_b) {
     if (reg.swap_host_pinned) {
+      if (reg.swap_event) (void)backend_->SyncEvent(reg.swap_event);
       ReleaseHostPinnedLocked(reg.swap_host_pinned, reg.swap_cap_bytes);
       reg.swap_host_pinned = nullptr;
       reg.swap_cap_bytes = 0;
@@ -1056,15 +1086,26 @@ Status TriPoolVMM::SubmitSwapOutLocked(int32_t region_id, KvRegion& reg,
     Status st = backend_->CreateEvent(&reg.swap_event);
     if (!st.ok()) return st;
   }
-  if (compute_stream) {
+  auto bridge_stream = [&](void* src_stream) -> Status {
+    if (!src_stream) return Status::Ok();
     if (!compute_bridge_event_) {
-      Status st = backend_->CreateEvent(&compute_bridge_event_);
-      if (!st.ok()) return st;
+      Status bst = backend_->CreateEvent(&compute_bridge_event_);
+      if (!bst.ok()) return bst;
     }
-    Status st = backend_->RecordEvent(compute_bridge_event_, compute_stream);
-    if (!st.ok()) return st;
-    st = backend_->StreamWaitEvent(swap_stream_, compute_bridge_event_);
-    if (!st.ok()) return st;
+    Status bst = backend_->RecordEvent(compute_bridge_event_, src_stream);
+    if (!bst.ok()) return bst;
+    return backend_->StreamWaitEvent(swap_stream_, compute_bridge_event_);
+  };
+  {
+    Status bst = bridge_stream(compute_stream);
+    if (!bst.ok()) return bst;
+    void* evict_stream = reg.evictable_stream_u64
+                             ? reinterpret_cast<void*>(reg.evictable_stream_u64)
+                             : nullptr;
+    if (evict_stream && evict_stream != compute_stream) {
+      bst = bridge_stream(evict_stream);
+      if (!bst.ok()) return bst;
+    }
   }
   Status st = backend_->MemcpyD2hAsync(reg.swap_host_pinned, reg.va_base, copy_b,
                                        swap_stream_);
@@ -1262,16 +1303,37 @@ size_t TriPoolVMM::ReclaimThinkingKvLocked(
   if (exclude_sessions) {
     excludes.insert(exclude_sessions, exclude_sessions + n_excludes);
   }
-  std::vector<std::pair<uint64_t, uint64_t>> candidates;
+  struct ReclaimCand {
+    int tier;
+    uint64_t last_access_ns;
+    uint64_t sid;
+  };
+  const uint64_t now_ns = MonoNowNs();
+  const uint64_t min_idle_ns = static_cast<uint64_t>(
+      std::max(0.0, cfg_.kv_swap_min_idle_s) * 1e9);
+  std::vector<ReclaimCand> candidates;
+  candidates.reserve(kv_sessions_.size());
   for (const auto& [sid, sess] : kv_sessions_) {
     if (sess.pinned_active || excludes.count(sid)) continue;
-    candidates.push_back({sess.last_access_ns, sid});
+    const bool idle_ok =
+        (min_idle_ns == 0) ||
+        (now_ns >= sess.last_access_ns &&
+         (now_ns - sess.last_access_ns) >= min_idle_ns);
+    const int tier = (sess.thinking && idle_ok) ? 0 : (sess.thinking ? 1 : 2);
+    candidates.push_back(ReclaimCand{tier, sess.last_access_ns, sid});
   }
-  std::sort(candidates.begin(), candidates.end());
+  std::sort(candidates.begin(), candidates.end(),
+            [](const ReclaimCand& a, const ReclaimCand& b) {
+              if (a.tier != b.tier) return a.tier < b.tier;
+              if (a.last_access_ns != b.last_access_ns) {
+                return a.last_access_ns < b.last_access_ns;
+              }
+              return a.sid < b.sid;
+            });
 
   size_t reclaimed = 0;
-  for (const auto& [ts, sid] : candidates) {
-    (void)ts;
+  for (const auto& cand : candidates) {
+    const uint64_t sid = cand.sid;
     if (reclaimed >= target_bytes) break;
     auto sit = kv_sessions_.find(sid);
     if (sit == kv_sessions_.end()) continue;
@@ -1372,11 +1434,20 @@ Status TriPoolVMM::KvSessionMarkActive(uint64_t session_id, void* stream) {
 
   std::sort(targets.begin(), targets.end(),
             [](const Target& a, const Target& b) { return a.rid < b.rid; });
+  struct Restored {
+    int32_t rid;
+    uint64_t alloc_seq;
+    size_t prev_valid;
+  };
   bool any_h2d = false;
-  std::vector<std::pair<int32_t, size_t>> restored;
+  std::vector<Restored> restored;
   for (const auto& t : targets) {
     st = WaitRegionSwapFinishingLocked(t.rid, t.alloc_seq, lock);
     if (!st.ok()) break;
+    if (!initialized_ || stop_streamer_ || !backend_) {
+      st = Status::Runtime("shutting down");
+      break;
+    }
     auto& reg = kv_regions_[static_cast<size_t>(t.rid)];
     if (!reg.active || reg.alloc_seq != t.alloc_seq) continue;
     if (reg.state == KvState::kSwapQueued) {
@@ -1395,15 +1466,18 @@ Status TriPoolVMM::KvSessionMarkActive(uint64_t session_id, void* stream) {
       }
       if (!st.ok()) break;
       if (did_h2d) any_h2d = true;
-      restored.push_back({t.rid, prev_valid});
+      restored.push_back(Restored{t.rid, t.alloc_seq, prev_valid});
     }
   }
   if (!st.ok()) {
     if (any_h2d && backend_ && swap_stream_) (void)backend_->SyncStream(swap_stream_);
-    for (const auto& [rid, vb] : restored) {
-      if (static_cast<size_t>(rid) < kv_regions_.size()) {
-        (void)SubmitSwapOutLocked(rid, kv_regions_[static_cast<size_t>(rid)], vb,
-                                  stream);
+    for (const auto& r : restored) {
+      if (r.rid >= 0 && static_cast<size_t>(r.rid) < kv_regions_.size()) {
+        auto& reg_r = kv_regions_[static_cast<size_t>(r.rid)];
+        if (reg_r.active && reg_r.alloc_seq == r.alloc_seq &&
+            reg_r.session_id == session_id) {
+          (void)SubmitSwapOutLocked(r.rid, reg_r, r.prev_valid, stream);
+        }
       }
     }
     if (auto it = kv_sessions_.find(session_id); it != kv_sessions_.end()) {
@@ -1448,11 +1522,14 @@ size_t TriPoolVMM::KvSessionMarkThinking(
   }
   if (!trigger_watermark) return 0;
   const size_t wm = WatermarkReclaimTargetLocked(false, 0);
-  return (wm > 0) ? ReclaimThinkingKvLocked(wm, false, nullptr, 0, stream, lock)
-                  : 0;
+  if (wm == 0 || !backend_->EnsureContext().ok()) return 0;
+  return ReclaimThinkingKvLocked(wm, false, nullptr, 0, stream, lock);
 }
 
 bool TriPoolVMM::KvSessionAnySwapped(uint64_t session_id) {
+  if (kv_swapped_regions_total_.load(std::memory_order_acquire) == 0) {
+    return false;
+  }
   std::lock_guard<std::mutex> lock(mu_);
   auto it = kv_sessions_.find(session_id);
   return it != kv_sessions_.end() && it->second.swapped_region_count > 0;
@@ -1527,49 +1604,86 @@ Status TriPoolVMM::KvRegionEnsure(int32_t region_id, size_t needed_bytes,
   const uint64_t alloc_seq = kv_regions_[static_cast<size_t>(region_id)].alloc_seq;
   Status st = backend_->EnsureContext();
   if (!st.ok()) return st;
-  st = WaitRegionSwapFinishingLocked(region_id, alloc_seq, lock);
-  if (!st.ok()) return st;
 
-  auto& reg = kv_regions_[static_cast<size_t>(region_id)];
-  if (!reg.active || reg.alloc_seq != alloc_seq) {
-    return Status::InvalidArg("kv region freed concurrently");
-  }
-  if (reg.state == KvState::kSwapQueued) {
-    CancelQueuedSwapOutLocked(reg, stream);
-  } else if (reg.state == KvState::kSwapped) {
-    st = SwapInRegionLocked(region_id, stream, &lock, false, nullptr);
-    if (!st.ok()) return st;
-  }
-  auto& reg2 = kv_regions_[static_cast<size_t>(region_id)];
   const size_t target_pages =
       (needed_bytes == 0) ? 0 : ((needed_bytes + min_gran_ - 1) / min_gran_);
-  if (target_pages * min_gran_ > reg2.cap_bytes) {
-    return Status::InvalidArg("KvRegionEnsure exceeds reserved VA capacity");
-  }
-  const size_t cur_pages = reg2.handles.size();
-  if (target_pages > cur_pages) {
+
+  while (true) {
+    st = WaitRegionSwapFinishingLocked(region_id, alloc_seq, lock);
+    if (!st.ok()) return st;
+    if (!initialized_ || stop_streamer_ || !backend_) {
+      return Status::Runtime("shutting down");
+    }
+    auto& reg = kv_regions_[static_cast<size_t>(region_id)];
+    if (!reg.active || reg.alloc_seq != alloc_seq) {
+      return Status::InvalidArg("kv region freed concurrently");
+    }
+    if (reg.state == KvState::kSwapQueued) {
+      CancelQueuedSwapOutLocked(reg, stream);
+      continue;
+    }
+    if (reg.state == KvState::kSwapped) {
+      st = SwapInRegionLocked(region_id, stream, &lock, false, nullptr);
+      if (!st.ok()) return st;
+      continue;
+    }
+    if (target_pages * min_gran_ > reg.cap_bytes) {
+      return Status::InvalidArg("KvRegionEnsure exceeds reserved VA capacity");
+    }
+    const size_t cur_pages = reg.handles.size();
+    if (target_pages <= cur_pages) {
+      if (out_va) *out_va = reg.va_base;
+      return Status::Ok();
+    }
+
     const size_t add = target_pages - cur_pages;
+    const uint64_t excl_sid = reg.session_id;
     std::vector<uint64_t> added;
     added.reserve(add);
+    st = Status::Ok();
     for (size_t i = 0; i < add; ++i) {
       uint64_t fh = 0;
       st = PopFineHandleLocked(stream, &lock, region_id, &fh);
       if (st.is_oom()) {
-        const uint64_t excl = reg2.session_id;
         ReclaimThinkingKvLocked((add - i) * min_gran_, true,
-                                excl ? &excl : nullptr, excl ? 1 : 0, stream,
-                                lock);
+                                excl_sid ? &excl_sid : nullptr,
+                                excl_sid ? 1 : 0, stream, lock);
         st = PopFineHandleLocked(stream, &lock, region_id, &fh);
       }
       if (!st.ok()) break;
       added.push_back(fh);
     }
-    if (!st.ok() || !initialized_ || stop_streamer_) {
+    if (!st.ok() || !initialized_ || stop_streamer_ || !backend_) {
       for (uint64_t fh : added) free_fine_handles_.push_back(fh);
       return st.ok() ? Status::Runtime("shutting down") : st;
     }
+
     auto& reg3 = kv_regions_[static_cast<size_t>(region_id)];
+    if (!reg3.active || reg3.alloc_seq != alloc_seq) {
+      for (uint64_t fh : added) free_fine_handles_.push_back(fh);
+      return Status::InvalidArg("kv region freed concurrently");
+    }
+    if (reg3.state != KvState::kResident) {
+      for (uint64_t fh : added) free_fine_handles_.push_back(fh);
+      continue;
+    }
     const size_t start_p = reg3.handles.size();
+    if (target_pages <= start_p) {
+      for (uint64_t fh : added) free_fine_handles_.push_back(fh);
+      if (out_va) *out_va = reg3.va_base;
+      return Status::Ok();
+    }
+    const size_t need_now = target_pages - start_p;
+    if (need_now < added.size()) {
+      for (size_t i = need_now; i < added.size(); ++i) {
+        free_fine_handles_.push_back(added[i]);
+      }
+      added.resize(need_now);
+    }
+    if ((start_p + added.size()) * min_gran_ > reg3.cap_bytes) {
+      for (uint64_t fh : added) free_fine_handles_.push_back(fh);
+      return Status::InvalidArg("KvRegionEnsure exceeds reserved VA capacity");
+    }
     size_t mapped = 0;
     for (size_t i = 0; i < added.size(); ++i) {
       st = backend_->MapRange(reg3.va_base + (start_p + i) * min_gran_,
@@ -1591,9 +1705,11 @@ Status TriPoolVMM::KvRegionEnsure(int32_t region_id, size_t needed_bytes,
     }
     for (uint64_t fh : added) reg3.handles.push_back(fh);
     kv_mapped_pages_ += added.size();
+    if (reg3.handles.size() >= target_pages) {
+      if (out_va) *out_va = reg3.va_base;
+      return Status::Ok();
+    }
   }
-  if (out_va) *out_va = kv_regions_[static_cast<size_t>(region_id)].va_base;
-  return Status::Ok();
 }
 
 uint64_t TriPoolVMM::KvRegionVa(int32_t region_id) {
@@ -1706,7 +1822,13 @@ Status TriPoolVMM::KvRegionSwapInAsync(int32_t region_id, void* target_stream) {
   if (!st.ok()) return st;
   st = WaitRegionSwapFinishingLocked(region_id, seq, lock);
   if (!st.ok()) return st;
+  if (!initialized_ || stop_streamer_ || !backend_) {
+    return Status::Runtime("shutting down");
+  }
   auto& reg = kv_regions_[static_cast<size_t>(region_id)];
+  if (!reg.active || reg.alloc_seq != seq) {
+    return Status::InvalidArg("kv region freed concurrently");
+  }
   if (reg.state == KvState::kSwapQueued) {
     CancelQueuedSwapOutLocked(reg, target_stream);
     return Status::Ok();
@@ -1720,7 +1842,7 @@ bool TriPoolVMM::KvRegionIsSwapped(int32_t region_id) {
       !kv_regions_[static_cast<size_t>(region_id)].active) {
     return false;
   }
-  return kv_regions_[static_cast<size_t>(region_id)].state == KvState::kSwapped;
+  return kv_regions_[static_cast<size_t>(region_id)].state != KvState::kResident;
 }
 
 Status TriPoolVMM::KvRegionHostSwapView(int32_t region_id,
@@ -1736,9 +1858,17 @@ Status TriPoolVMM::KvRegionHostSwapView(int32_t region_id,
     return Status::InvalidArg("invalid kv region_id");
   }
   const uint64_t seq = kv_regions_[static_cast<size_t>(region_id)].alloc_seq;
-  Status st = WaitRegionSwapFinishingLocked(region_id, seq, lock);
+  Status st = backend_->EnsureContext();
   if (!st.ok()) return st;
+  st = WaitRegionSwapFinishingLocked(region_id, seq, lock);
+  if (!st.ok()) return st;
+  if (!initialized_ || stop_streamer_ || !backend_) {
+    return Status::Runtime("shutting down");
+  }
   auto& reg = kv_regions_[static_cast<size_t>(region_id)];
+  if (!reg.active || reg.alloc_seq != seq) {
+    return Status::InvalidArg("kv region freed concurrently");
+  }
   if (reg.state == KvState::kSwapQueued) {
     if (reg.swap_event) {
       st = backend_->SyncEvent(reg.swap_event);
@@ -2189,15 +2319,39 @@ Status TriPoolVMM::ExpertSyncH2d(int expert_id) {
   if (expert_id < 0 || static_cast<size_t>(expert_id) >= experts_.size()) {
     return Status::InvalidArg("invalid expert_id");
   }
-  auto& bank = experts_[static_cast<size_t>(expert_id)];
   cv_ready_.wait(lock, [&] {
-    return !initialized_ || stop_streamer_ || !BankHasInflightLoadLocked(bank);
+    return !initialized_ || stop_streamer_ ||
+           static_cast<size_t>(expert_id) >= experts_.size() ||
+           !BankHasInflightLoadLocked(experts_[static_cast<size_t>(expert_id)]);
   });
-  if (!initialized_ || stop_streamer_) return Status::Runtime("shutting down");
-  if (!bank.last_async_status.ok()) return bank.last_async_status;
+  if (!initialized_ || stop_streamer_ || !backend_) {
+    return Status::Runtime("shutting down");
+  }
+  if (static_cast<size_t>(expert_id) >= experts_.size()) {
+    return Status::InvalidArg("invalid expert_id");
+  }
+  auto& bank = experts_[static_cast<size_t>(expert_id)];
+  if (!bank.last_async_status.ok()) {
+    Status err = bank.last_async_status;
+    bank.last_async_status = Status::Ok();
+    return err;
+  }
   void* ev = bank.last_h2d_event;
+  if (!ev) return Status::Ok();
+  Status ctx_st = backend_->EnsureContext();
+  if (!ctx_st.ok()) return ctx_st;
+  bank.last_h2d_event = nullptr;
+  ++active_h2d_syncs_;
+  struct SyncGuard {
+    TriPoolVMM* self;
+    ~SyncGuard() noexcept {
+      std::lock_guard<std::mutex> g(self->mu_);
+      if (self->active_h2d_syncs_ > 0) --self->active_h2d_syncs_;
+      if (self->active_h2d_syncs_ == 0) self->cv_ready_.notify_all();
+    }
+  } guard{this};
   lock.unlock();
-  return ev ? backend_->SyncEvent(ev) : Status::Ok();
+  return backend_->SyncEvent(ev);
 }
 
 Status TriPoolVMM::ExpertEvictRange(int expert_id, int start_layer,

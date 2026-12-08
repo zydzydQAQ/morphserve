@@ -247,3 +247,135 @@ def test_multinode_tcp_fleet_two_nodes_loopback() -> None:
         th.join(timeout=10.0)
     assert daemon_res.get("status") == "ok"
     assert daemon_res.get("fleets_served") == 1
+
+
+def test_orchestrator_stateless_t2i_skips_empty_ship_and_work_steal_releases_reservations() -> None:
+    cfg = ClusterConfig(
+        name="ws_accounting_test",
+        num_gpus=2,
+        gpus_per_node=2,
+        model_family="synthetic",
+        routing_mode="dual_path",
+        enable_work_stealing=True,
+        initial_alphas=((0, 0.0), (1, 1.0)),
+    )
+    workers: dict[int, _ScriptedWorker] = {}
+
+    def _factory(rank: int, c: ClusterConfig, tr: Any, ack: Any) -> _ScriptedWorker:
+        w = _ScriptedWorker(rank, c, tr, ack)
+        workers[rank] = w
+        return w
+
+    fleet = InMemoryFleet(cfg, worker_factory=_factory, use_mem_bus=False)
+    orch = CrossfadeOrchestrator(cfg, fleet, topology=TopologySpec.a100_default(2, 2))
+    orch.start()
+    try:
+        # 1. Stateless Turn-0 dit_t2i placed on cold GPU 0 should relocate to GPU 1
+        # without invoking PACK_CTX on a nonexistent context.
+        s_t2i = SessionSpec(
+            session_id="t2i_only",
+            quadrant="t2i",
+            turns=(TurnSpec(0, "dit_t2i", "sunrise", height=512, width=512, dit_steps=2),),
+        )
+        outcomes, _meta = asyncio.run(orch.run_sessions([s_t2i], respect_arrivals=False))
+        assert outcomes[0].status == "ok"
+        assert outcomes[0].turns[0].image_res == 512
+        assert "PACK_CTX" not in workers[0].ops_seen
+        assert "PACK_CTX" not in workers[1].ops_seen
+
+        # 2. Simulate late-binding work-stealing (GPU 0 -> GPU 1) and verify
+        # queue_wait_ms on BOTH GPUs returns to 0 and locks are not leaked.
+        async def _run_work_steal_case() -> None:
+            orig_acquire = orch._gpu_locks[0].acquire
+
+            async def _fake_steal_acquire(*args: Any, **kwargs: Any) -> int:
+                if kwargs.get("steal_meta"):
+                    est_ms = float(kwargs.get("est_exec_ms", 0.0))
+                    assert orch._gpu_locks[1].claim_immediately(est_ms)
+                    orch.router.reassign_dit(0, 1, est_ms)
+                    return 1
+                return await orig_acquire(*args, **kwargs)
+
+            orch._gpu_locks[0].acquire = _fake_steal_acquire  # type: ignore[method-assign]
+            try:
+                # Force both GPUs warm so Path B stays on GPU 0 initially, then gets stolen to GPU 1.
+                orch.router.update_worker(0, expert_alpha=1.0)
+                orch.router.update_worker(1, expert_alpha=1.0)
+                sess = SessionSpec(
+                    session_id="ws_sess",
+                    quadrant="interleaved",
+                    turns=(TurnSpec(0, "cot_then_dit", "steal me", height=512, width=512, dit_steps=2),),
+                )
+                res = await orch.execute_session(sess)
+                assert res.status == "ok"
+                assert res.path_a_ships == 1
+            finally:
+                orch._gpu_locks[0].acquire = orig_acquire  # type: ignore[method-assign]
+
+        asyncio.run(_run_work_steal_case())
+        assert not orch._gpu_locks[0].locked()
+        assert not orch._gpu_locks[1].locked()
+        assert orch.router.get_worker(0).queue_wait_ms == 0.0
+        assert orch.router.get_worker(1).queue_wait_ms == 0.0
+    finally:
+        orch.shutdown()
+
+
+def test_orchestrator_work_steal_ship_exception_does_not_release_src_lock() -> None:
+    cfg = ClusterConfig(
+        name="ws_exc_test",
+        num_gpus=2,
+        gpus_per_node=2,
+        model_family="synthetic",
+        routing_mode="dual_path",
+        enable_work_stealing=True,
+        initial_alphas=((0, 1.0), (1, 1.0)),
+    )
+    fleet = InMemoryFleet(cfg, worker_factory=lambda r, c, t, a: _ScriptedWorker(r, c, t, a), use_mem_bus=False)
+    orch = CrossfadeOrchestrator(cfg, fleet, topology=TopologySpec.a100_default(2, 2))
+    orch.start()
+    try:
+        async def _run_exc_case() -> None:
+            orig_acquire = orch._gpu_locks[0].acquire
+            orig_rpc = orch._rpc
+
+            async def _fake_steal_acquire(*args: Any, **kwargs: Any) -> int:
+                if kwargs.get("steal_meta"):
+                    est_ms = float(kwargs.get("est_exec_ms", 0.0))
+                    assert orch._gpu_locks[1].claim_immediately(est_ms)
+                    orch.router.reassign_dit(0, 1, est_ms)
+                    return 1
+                return await orig_acquire(*args, **kwargs)
+
+            async def _boom_on_pack(rank: int, payload: dict[str, Any], *, timeout_s: float = 600.0) -> dict[str, Any]:
+                if payload.get("op") == "PACK_CTX":
+                    raise RuntimeError("injected pack transport error")
+                return await orig_rpc(rank, payload, timeout_s=timeout_s)
+
+            orch._gpu_locks[0].acquire = _fake_steal_acquire  # type: ignore[method-assign]
+            orch._rpc = _boom_on_pack  # type: ignore[method-assign]
+            assert orch._shipper is not None
+            orch._shipper._rpc = _boom_on_pack  # type: ignore[method-assign]
+            try:
+                sess = SessionSpec(
+                    session_id="ws_exc",
+                    quadrant="interleaved",
+                    turns=(TurnSpec(0, "cot_then_dit", "boom", height=512, width=512, dit_steps=2),),
+                )
+                try:
+                    await orch.execute_session(sess)
+                    assert False, "expected RuntimeError"
+                except RuntimeError as exc:
+                    assert "injected pack transport error" in str(exc)
+            finally:
+                orch._gpu_locks[0].acquire = orig_acquire  # type: ignore[method-assign]
+                orch._rpc = orig_rpc  # type: ignore[method-assign]
+                orch._shipper._rpc = orig_rpc  # type: ignore[method-assign]
+
+        asyncio.run(_run_exc_case())
+        assert not orch._gpu_locks[0].locked()
+        assert not orch._gpu_locks[1].locked()
+        assert orch.router.get_worker(0).queue_wait_ms == 0.0
+        assert orch.router.get_worker(1).queue_wait_ms == 0.0
+    finally:
+        orch.shutdown()

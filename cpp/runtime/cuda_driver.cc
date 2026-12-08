@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <dlfcn.h>
 
 namespace crossfade::runtime {
@@ -19,7 +20,9 @@ Status LoadSym(void* lib, Fn& out, const char* primary,
     return Status::Runtime(std::string("missing CUDA driver symbol: ") +
                            primary);
   }
-  out = reinterpret_cast<Fn>(sym);
+  static_assert(sizeof(Fn) == sizeof(void*),
+                "POSIX dlsym requires function pointer size == void*");
+  std::memcpy(&out, &sym, sizeof(out));
   return Status::Ok();
 }
 
@@ -250,6 +253,35 @@ Status HostCudaPinner::StreamH2dChunksGbps(uint64_t dst_dev_ptr,
   Status st;
   CudaDriver* drv = CudaDriver::Get(&st);
   if (!drv) return st;
+  CUcontext cur_ctx = nullptr;
+  CUcontext retained_temp = nullptr;
+  CUdevice temp_dev = 0;
+  if (drv->cuCtxGetCurrent(&cur_ctx) != CUDA_SUCCESS || !cur_ctx) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (retained_ctx_) {
+      st = drv->Check(drv->cuCtxSetCurrent(retained_ctx_), "stream_h2d set retained ctx");
+      if (!st.ok()) return st;
+    } else if (drv->cuInit(0) == CUDA_SUCCESS &&
+               drv->cuDeviceGet(&temp_dev, 0) == CUDA_SUCCESS &&
+               drv->cuDevicePrimaryCtxRetain(&retained_temp, temp_dev) == CUDA_SUCCESS) {
+      st = drv->Check(drv->cuCtxSetCurrent(retained_temp), "stream_h2d set temp ctx");
+      if (!st.ok()) {
+        drv->cuDevicePrimaryCtxRelease(temp_dev);
+        return st;
+      }
+    }
+  }
+  struct TempCtxGuard {
+    CudaDriver* drv;
+    CUdevice dev;
+    CUcontext retained;
+    ~TempCtxGuard() noexcept {
+      if (retained) {
+        drv->cuCtxSetCurrent(nullptr);
+        drv->cuDevicePrimaryCtxRelease(dev);
+      }
+    }
+  } temp_guard{drv, temp_dev, retained_temp};
   CUstream stream = reinterpret_cast<CUstream>(cuda_stream);
   st = drv->Check(drv->cuStreamSynchronize(stream), "pre-stream_h2d sync");
   if (!st.ok()) return st;

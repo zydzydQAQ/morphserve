@@ -117,6 +117,8 @@ class PerformanceAtlas {
   void SetRefExpertBytes(ModelFamily family, int64_t bytes);
   void ReplaceAnchors(std::vector<MorphAnchor> morph_anchors,
                       std::vector<ColocStretchAnchor> coloc_anchors);
+  void ReplaceMorphAnchors(std::vector<MorphAnchor> morph_anchors);
+  void ReplaceColocAnchors(std::vector<ColocStretchAnchor> coloc_anchors);
 
   int RefNumLayers() const noexcept { return ref_num_layers_; }
   double RefSoloH2dGbps() const noexcept { return ref_solo_h2d_gbps_; }

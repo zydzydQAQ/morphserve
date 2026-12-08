@@ -125,8 +125,8 @@ class KvcachedBalloonPool:
         *,
         device_index: int = 0,
         rank: int = 0,
-        max_va_gib: float = 16.0,
-        slot_va_mib: int = 512,
+        max_va_gib: float = 128.0,
+        slot_va_mib: int = 2048,
         budget_limit_mib: float | None = None,
         simulated: bool = False,
     ) -> None:

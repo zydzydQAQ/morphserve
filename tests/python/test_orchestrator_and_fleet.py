@@ -379,3 +379,38 @@ def test_orchestrator_work_steal_ship_exception_does_not_release_src_lock() -> N
         assert orch.router.get_worker(1).queue_wait_ms == 0.0
     finally:
         orch.shutdown()
+
+
+def test_paired_nccl_oom_dict_does_not_deadlock_peer() -> None:
+    """When one NCCL peer returns status='oom' (normal dict, not exception), peer settles with bounded timeout."""
+    from crossfade.orchestrator import StateShipper
+
+    faults: list[tuple[list[int], str]] = []
+
+    async def _fake_rpc(rank: int, payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("op") == "STREAM_RECV_NCCL":
+            return {"status": "oom", "error": "injected_oom"}
+        await asyncio.sleep(30.0)
+        return {"status": "ok"}
+
+    shipper = StateShipper(
+        rpc=_fake_rpc,
+        gpu_locks=[],
+        xfer_locks=[],
+        staging_sems=[],
+        topology=TopologySpec.a100_default(2, 2),
+        supports_stream_fn=lambda _a, _b: True,
+        next_cmd_id=lambda: "c1",
+        cptg_arch="tight_mot",
+        on_fault=lambda ranks, reason: faults.append((list(ranks), str(reason))),
+        peer_settle_timeout_s=0.1,
+    )
+    settled = {"send": True, "recv": True}
+    s_res, r_res = asyncio.run(
+        shipper._paired_nccl(0, 1, "STREAM_SEND_NCCL", {}, "STREAM_RECV_NCCL", {}, settled)
+    )
+    assert r_res["status"] == "oom"
+    assert s_res["status"] == "error"
+    assert settled["recv"] is True
+    assert settled["send"] is False
+    assert faults and faults[0][0] == [0]

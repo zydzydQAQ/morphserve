@@ -589,9 +589,18 @@ class StateShipper:
         s_task = asyncio.create_task(self._rpc(src_gpu, TransferCmd(self._next_cmd_id(), send_op, send_kw).to_wire()))
         r_task = asyncio.create_task(self._rpc(dst_gpu, TransferCmd(self._next_cmd_id(), recv_op, recv_kw).to_wire()))
         try:
-            _done, pending = await asyncio.wait({s_task, r_task}, return_when=asyncio.FIRST_EXCEPTION)
+            done, pending = await asyncio.wait({s_task, r_task}, return_when=asyncio.FIRST_COMPLETED)
+            first_failed = False
+            for t in done:
+                if t.cancelled() or t.exception() is not None:
+                    first_failed = True
+                else:
+                    val = t.result()
+                    if isinstance(val, dict) and val.get("status") != "ok":
+                        first_failed = True
             if pending:
-                _done2, still = await asyncio.wait(pending, timeout=self._peer_settle_timeout_s)
+                wait_s = self._peer_settle_timeout_s if first_failed else max(60.0, self._peer_settle_timeout_s * 4.0)
+                _done2, still = await asyncio.wait(pending, timeout=wait_s)
                 if still:
                     hung = [src_gpu if t is s_task else dst_gpu for t in still]
                     for t in still:
@@ -611,6 +620,10 @@ class StateShipper:
         s_res, r_res = await asyncio.gather(s_task, r_task, return_exceptions=True)
         settled["send"] = not s_task.cancelled()
         settled["recv"] = not r_task.cancelled()
+        if isinstance(s_res, asyncio.CancelledError):
+            s_res = {"status": "error", "error": "peer_settle_timeout"}
+        if isinstance(r_res, asyncio.CancelledError):
+            r_res = {"status": "error", "error": "peer_settle_timeout"}
         if isinstance(s_res, BaseException):
             raise s_res
         if isinstance(r_res, BaseException):

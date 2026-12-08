@@ -97,7 +97,9 @@ class ModelWorker:
             if callable(prep_vmm):
                 prep_vmm()
             simulated = config.model_family == "synthetic"
-            max_pool_bytes = compute_vmm_max_pool_bytes(config.vmm, mem_profile)
+            max_pool_bytes = compute_vmm_max_pool_bytes(
+                config.vmm, mem_profile, device_index=self.device_index, simulated=simulated
+            )
             self.vmm = TriPoolVmm(
                 config.vmm,
                 device=self.device_index,
@@ -166,6 +168,41 @@ class ModelWorker:
             return torch.device(f"cuda:{self.device_index}")
         return torch.device("cpu")
 
+    def _ensure_thread_cuda_device(self) -> None:
+        if self.config.model_family == "synthetic":
+            return
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                torch.cuda.set_device(self.device_index)
+        except Exception:
+            pass
+
+    def _ensure_xfer_buf(self, kind: str, need_cap: int) -> None:
+        """Pre-allocate reusable streaming transfer buffer BEFORE paired NCCL begins."""
+        if need_cap <= 0 or self.transport is None:
+            return
+        use_gpu_wire = self._use_gpu_tensor_wire()
+        if kind == "recv" and not use_gpu_wire:
+            return
+        import torch
+
+        dev = self._cuda_device() if use_gpu_wire else torch.device("cpu")
+        attr = "_xfer_send_buf" if kind == "send" else "_xfer_recv_buf"
+        with self._xfer_buf_lock:
+            cur = getattr(self, attr)
+            if cur is not None and int(cur.numel()) >= need_cap and cur.device == dev:
+                return
+            for attempt in range(2):
+                try:
+                    setattr(self, attr, torch.empty((need_cap,), dtype=torch.uint8, device=dev))
+                    return
+                except Exception as exc:
+                    if not is_oom_exception(exc) or attempt == 1:
+                        raise
+                    self.budget.reclaim_headroom(max(need_cap, 256 * MIB))
+
     def _use_gpu_tensor_wire(self) -> bool:
         return bool(self.transport is not None and getattr(self.transport, "is_nccl", False))
 
@@ -221,6 +258,7 @@ class ModelWorker:
         return {"status": "oom", "error": "oom_exhausted"}
 
     def _handle_ar(self, msg: dict[str, Any]) -> None:
+        self._ensure_thread_cuda_device()
         cid, ctx_id = str(msg.get("cmd_id", "")), str(msg.get("ctx_id", ""))
         if msg.get("preemptive") and self.config.preempt.enabled:
             # Pin `ctx_id` for the full preemptive AR lifecycle and run prepare/step/finalize strictly on the
@@ -297,6 +335,7 @@ class ModelWorker:
         self._emit_ack(cid, res)
 
     def _handle_preempt_loop(self) -> None:
+        self._ensure_thread_cuda_device()
         while not self._stop.is_set():
             try:
                 msg = self._preempt_q.get(timeout=0.05)
@@ -485,12 +524,21 @@ class ModelWorker:
                 self._emit_ack(cid, {"status": "ok"})
             elif op == "PIN_STREAM_CTX":
                 ctx_id = str(msg["ctx_id"])
+                chunk_bytes = max(1024, int(msg.get("chunk_bytes", 64 * MIB)))
                 prep_fn = getattr(self.backend, "prepare_stream_send", None)
                 if not callable(prep_fn):
                     self._emit_ack(cid, {"status": "error", "error": "stream_send_unsupported"})
                     return
                 meta, views = prep_fn(ctx_id, include_cfg_dup=bool(msg.get("include_cfg_dup", False)))
                 total_b = int(meta.get("total_bytes", 0))
+                try:
+                    if total_b > 0:
+                        self._ensure_xfer_buf("send", min(chunk_bytes, total_b))
+                except BaseException:
+                    fin_fn = getattr(self.backend, "finish_stream_send", None)
+                    if callable(fin_fn):
+                        fin_fn(ctx_id, release_ctx=False)
+                    raise
                 ready_ev = None
                 first_cuda = next((v for v in views if getattr(v, "is_cuda", False)), None)
                 if first_cuda is not None:
@@ -503,12 +551,22 @@ class ModelWorker:
                 self._emit_ack(cid, {"status": "ok", "stream_id": stream_id, "meta": meta})
             elif op == "PREP_STREAM_RECV":
                 new_ctx_id = str(msg["new_ctx_id"])
+                chunk_bytes = max(1024, int(msg.get("chunk_bytes", 64 * MIB)))
                 meta = msg.get("meta") or {}
                 prep_recv_fn = getattr(self.backend, "prepare_stream_recv", None)
                 if not callable(prep_recv_fn):
                     self._emit_ack(cid, {"status": "error", "error": "stream_recv_unsupported"})
                     return
                 partial, views = prep_recv_fn(new_ctx_id, meta)
+                total_b = int(meta.get("total_bytes", 0))
+                try:
+                    if total_b > 0:
+                        self._ensure_xfer_buf("recv", min(chunk_bytes, total_b))
+                except BaseException:
+                    abort_fn = getattr(self.backend, "abort_stream_recv", None)
+                    if callable(abort_fn):
+                        abort_fn(new_ctx_id, partial)
+                    raise
                 recv_id = f"srv_{self.rank}_{cid}"
                 with self._xfer_store_lock:
                     self._stream_recvs[recv_id] = (new_ctx_id, partial, list(views), meta)
@@ -576,6 +634,7 @@ class ModelWorker:
             self._emit_ack(cid, {"status": "oom" if is_oom_exception(exc) else "error", "error": f"{type(exc).__name__}: {exc}"})
 
     def _handle_xfer_loop(self) -> None:
+        self._ensure_thread_cuda_device()
         while not self._stop.is_set():
             try:
                 msg = self._xfer_q.get(timeout=0.05)

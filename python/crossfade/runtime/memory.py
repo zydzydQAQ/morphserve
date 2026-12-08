@@ -192,16 +192,40 @@ def _default_clone_output(obj: Any) -> Any:
     return obj
 
 
-def compute_vmm_max_pool_bytes(vmm_cfg: VmmConfig, profile: ModelMemoryProfile) -> int:
-    """Compute C++ `TriPoolVMM` max_pool_bytes cap when a GPU memory quota is configured."""
-    quota_mib = float(vmm_cfg.gpu_memory_quota_mib or 0.0)
-    if quota_mib <= 0.0 or not vmm_cfg.use_vmm:
+def compute_vmm_max_pool_bytes(
+    vmm_cfg: VmmConfig,
+    profile: ModelMemoryProfile,
+    *,
+    device_index: int = 0,
+    simulated: bool = False,
+) -> int:
+    """Compute C++ `TriPoolVMM` max_pool_bytes cap for quota or physical GPU PyTorch headroom."""
+    if not vmm_cfg.use_vmm:
         return 0
     base_pool_mib = float(vmm_cfg.super_pool_mib + vmm_cfg.fine_kv_pool_mib)
+    quota_mib = float(vmm_cfg.gpu_memory_quota_mib or 0.0)
+    if quota_mib > 0.0:
+        if not vmm_cfg.allow_overflow:
+            return int(base_pool_mib * MIB)
+        max_vmm_mib = max(base_pool_mib, quota_mib - float(profile.cuda_nccl_reserve_mib))
+        return int(max_vmm_mib * MIB)
+    if simulated:
+        return 0
     if not vmm_cfg.allow_overflow:
         return int(base_pool_mib * MIB)
-    max_vmm_mib = max(base_pool_mib, quota_mib - float(profile.cuda_nccl_reserve_mib))
-    return int(max_vmm_mib * MIB)
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            free_b, _total_b = torch.cuda.mem_get_info(int(device_index))
+            # Keep guaranteed HBM headroom for PyTorch transient activations (1024^2 DiT/CFG/VAE),
+            # NCCL communicator buffers, and streaming transfer staging so VMM overflow never
+            # starves PyTorch's CUDACachingAllocator on 40 GB GPUs.
+            reserve_b = int((4608.0 + float(profile.cuda_nccl_reserve_mib)) * MIB)
+            return int(max(int(base_pool_mib * MIB), max(0, int(free_b) - reserve_b)))
+    except Exception:
+        pass
+    return 0
 
 
 class HbmBudgetManager:
@@ -420,8 +444,8 @@ class HbmBudgetManager:
                 reclaimed += freed
                 self.kv_reclaims += 1
 
-        if self.vmm is not None and reclaimed < needed_bytes:
-            reclaimed += self.vmm.release_free_overflow(needed_bytes - reclaimed)
+        if self.vmm is not None:
+            reclaimed += self.vmm.release_free_overflow(max(int(needed_bytes), 64 * MIB))
         self.flush_torch_cache()
         return reclaimed
 

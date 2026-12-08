@@ -43,9 +43,9 @@ def test_all_baseline_policies_construct_cleanly(policy_name: str) -> None:
 def test_bagel_and_internvlu_quota_budgets() -> None:
     bagel_cfg, b_budget = compute_bagel_quota_config(build_policy("crossfade", num_gpus=8), constrained_gib=35.0)
     assert bagel_cfg.vmm.super_pool_mib == 12544
-    assert bagel_cfg.vmm.fine_kv_pool_mib == 1920
+    assert bagel_cfg.vmm.fine_kv_pool_mib == 1152
     assert not bagel_cfg.vmm.allow_overflow
-    assert verify_quota_budget({"peak_pytorch_reserved_mib": 19000.0, "vmm_physical_pool_mib": 14464.0}, b_budget)["within_quota"]
+    assert verify_quota_budget({"peak_pytorch_reserved_mib": 19500.0, "vmm_physical_pool_mib": 13696.0}, b_budget)["within_quota"]
 
     ivlu_cfg, i_budget = compute_internvlu_quota_config(build_policy("crossfade", num_gpus=8, model_family="internvl_u"), constrained_gib=12.0)
     assert ivlu_cfg.vmm.super_handle_mib == 16

@@ -412,10 +412,45 @@ class BagelBackend:
                         new_token_ids=self.pipeline.new_token_ids,
                     )
                 vi = _to_dev(vi)
-                with torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
-                    ctx["past_key_values"] = self.pipeline.bagel.forward_cache_update_vae(
-                        self.pipeline.vae, ctx["past_key_values"], **vi
+                if self.budget is not None and self.budget.is_quota_constrained:
+                    img_h, img_w = (int(img_or_u8.shape[-2]), int(img_or_u8.shape[-1])) if (is_u8 and img_or_u8.ndim >= 2) else (
+                        int(getattr(img_or_u8, "height", 512)),
+                        int(getattr(img_or_u8, "width", 512)),
                     )
+                    gen_cm: Any = None
+                    budget_ref = self.budget
+                    pager_ref = self.pager
+                    raw_vae = self.pipeline.vae
+
+                    class _ScopedVaeEncodeProxy:
+                        def encode(self, *args: Any, **kwargs: Any) -> Any:
+                            nonlocal gen_cm
+                            out = budget_ref.scoped_vae_call(
+                                raw_vae.encode, *args, is_decode=False, height=img_h, width=img_w, **kwargs
+                            )
+                            # Re-pin/load any evicted moe_gen layers before BAGEL transformer forward runs.
+                            if gen_cm is None:
+                                gen_cm = pager_ref.generation_mode(async_prefetch=False)
+                                gen_cm.__enter__()
+                            return out
+
+                        def __getattr__(self, name: str) -> Any:
+                            return getattr(raw_vae, name)
+
+                    try:
+                        with torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
+                            ctx["past_key_values"] = self.pipeline.bagel.forward_cache_update_vae(
+                                _ScopedVaeEncodeProxy(), ctx["past_key_values"], **vi
+                            )
+                    finally:
+                        if gen_cm is not None:
+                            gen_cm.__exit__(None, None, None)
+                else:
+                    with self.pager.generation_mode():
+                        with torch.autocast(device_type=dev_type, enabled=ac_enabled, dtype=torch.bfloat16):
+                            ctx["past_key_values"] = self.pipeline.bagel.forward_cache_update_vae(
+                                self.pipeline.vae, ctx["past_key_values"], **vi
+                            )
                 ctx["kv_lens"], ctx["ropes"] = nl, nr
 
             if update_vit:
@@ -770,18 +805,16 @@ class BagelBackend:
         if self.budget is not None:
             self.budget.pin_acquire(ctx_id)
         try:
-            # Ensure generation expert weights are resident before VAE image encoding if needed.
+            # Inject conditioning images (handles scoped VAE encode + expert residency inside `_update_image_ctx`).
             if image_paths or use_prev_image:
-                with self.pager.generation_mode() as prep_h2d:
-                    h2d_ms += float(prep_h2d)
-                    self._inject_turn_images(
-                        sess,
-                        main_ctx,
-                        image_paths=image_paths,
-                        use_prev_image=use_prev_image,
-                        update_vae=True,
-                        update_vit=True,
-                    )
+                self._inject_turn_images(
+                    sess,
+                    main_ctx,
+                    image_paths=image_paths,
+                    use_prev_image=use_prev_image,
+                    update_vae=True,
+                    update_vit=True,
+                )
 
             # Fork CFG text branch BEFORE appending this turn's prompt (shares visual/history prefix zero-copy).
             cfg_text_ctx = None
@@ -840,6 +873,8 @@ class BagelBackend:
             )
 
             assert self.interceptor is not None
+            if self.budget is not None and self.budget.is_quota_constrained:
+                self.budget.flush_torch_cache()
             with torch.inference_mode():
                 prep = self.pipeline._forward_single(
                     {"prompt": prompt, "modalities": ["image"]}, sampling, prepare_only=True

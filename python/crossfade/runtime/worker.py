@@ -283,7 +283,9 @@ class ModelWorker:
                 if not done:
                     res_box: dict[str, Any] = {"status": "error", "error": "preemptive AR wait timeout"}
                 elif task.error:
-                    res_box = {"status": "oom" if "oom" in task.error.lower() else "error", "error": task.error}
+                    low_err = task.error.lower()
+                    is_oom = ("oom" in low_err) or ("out of memory" in low_err) or ("outofmemory" in low_err)
+                    res_box = {"status": "oom" if is_oom else "error", "error": task.error}
                 else:
                     res_box = {
                         "status": "ok",

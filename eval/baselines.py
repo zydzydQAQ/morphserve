@@ -142,7 +142,7 @@ def compute_bagel_quota_config(
     is_single = cfg.num_gpus <= 1
     reserve_mib = 1216 if is_single else 1408
     if cfg.vmm.use_vmm:
-        fine_mib = 1152
+        fine_mib = 1408
         super_mib = 12544
         vmm = replace(
             cfg.vmm,

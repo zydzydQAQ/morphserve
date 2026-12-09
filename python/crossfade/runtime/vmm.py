@@ -925,6 +925,7 @@ class VmmKvCache:
         self._trailing_shapes: dict[tuple[str, int], tuple[int, ...]] = {}
         self._valid_bytes: dict[tuple[str, int], int] = {}
         self._swapped = False
+        self._reclaim_cb: Callable[[int], int] | None = None
 
     @property
     def num_layers(self) -> int:
@@ -986,11 +987,18 @@ class VmmKvCache:
         excl = (self._session_id,) if self._session_id > 0 else ()
         try:
             self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
+            return
         except VmmOutOfMemoryError:
-            if self.vmm.reclaim_thinking_kv(max(2 * MIB, needed_bytes), sync=True, exclude_sessions=excl, stream_ptr=stream_ptr) > 0:
+            pass
+        if self.vmm.reclaim_thinking_kv(max(2 * MIB, needed_bytes), sync=True, exclude_sessions=excl, stream_ptr=stream_ptr) > 0:
+            try:
                 self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
-            else:
-                raise
+                return
+            except VmmOutOfMemoryError:
+                pass
+        if callable(self._reclaim_cb):
+            self._reclaim_cb(max(256 * MIB, needed_bytes))
+        self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
 
     def _ensure_capacity_view(
         self,
@@ -1261,13 +1269,26 @@ class VmmKvCache:
     def ensure_resident(self, *, stream_ptr: int = 0) -> None:
         if self.vmm is None or not self.is_swapped:
             return
-        if self._session_id > 0:
-            self.vmm.kv_session_mark_active(self._session_id, stream_ptr=stream_ptr)
-        else:
-            for rid in self._regions.values():
-                if self.vmm.kv_region_is_swapped(rid):
-                    self.vmm.kv_region_swap_in_async(rid, stream_ptr=stream_ptr)
-        self.vmm.kv_flush_swaps()
+        excl = (self._session_id,) if self._session_id > 0 else ()
+
+        def _do_swap_in() -> None:
+            assert self.vmm is not None
+            if self._session_id > 0:
+                self.vmm.kv_session_mark_active(self._session_id, stream_ptr=stream_ptr)
+            else:
+                for rid in self._regions.values():
+                    if self.vmm.kv_region_is_swapped(rid):
+                        self.vmm.kv_region_swap_in_async(rid, stream_ptr=stream_ptr)
+            self.vmm.kv_flush_swaps()
+
+        try:
+            _do_swap_in()
+        except VmmOutOfMemoryError:
+            need_b = max(256 * MIB, self.logical_bytes())
+            self.vmm.reclaim_thinking_kv(need_b, sync=True, exclude_sessions=excl, stream_ptr=stream_ptr)
+            if callable(self._reclaim_cb):
+                self._reclaim_cb(need_b)
+            _do_swap_in()
         self._swapped = False
         # Rebuild zero-copy VA views for all restored layers.
         for key, rid in self._regions.items():

@@ -308,6 +308,7 @@ class HbmBudgetManager:
         with self._lock:
             self._caches[ctx_id] = cache
             self._last_used_s[ctx_id] = time.monotonic()
+            cache._reclaim_cb = lambda need, _cid=ctx_id: self.reclaim_headroom(need, exclude_ctx_ids=(_cid,))
 
     def unregister_cache(self, ctx_id: str) -> None:
         with self._lock:

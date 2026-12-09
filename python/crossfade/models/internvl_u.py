@@ -731,7 +731,7 @@ class InternVLUBackend:
     def memory_profile(self) -> ModelMemoryProfile:
         return ModelMemoryProfile(
             model_family="internvl_u",
-            cuda_nccl_reserve_mib=512.0,
+            cuda_nccl_reserve_mib=1024.0,
             default_ar_demand_bytes=384 * MIB,
             vae_scope_policy=VaeScopePolicy(force_always_scope=True),
             clone_output_fn=clone_diffusers_output,
@@ -768,11 +768,14 @@ class InternVLUBackend:
         )
         if self.vlm_pager is not None:
             vlm_off = self.dit_partition.total_mirror_bytes if mirror is not None else 0
+            # Keep VLM warm from startup on hybrid/understanding ranks (`init_alpha < 0.5`)
+            # while leaving DiT warm on gen ranks (`init_alpha >= 0.5`).
+            vlm_init_alpha = (1.0 if init_alpha < 0.5 else 0.0) if self._copage_vlm else 1.0
             self.vlm_pager.bind(
                 self.vmm,
                 mirror=mirror,
                 populate_mirror=populate,
-                initial_alpha=0.0 if self._copage_vlm else 1.0,
+                initial_alpha=vlm_init_alpha,
                 pacer=eff_pacer,
                 mirror_offset=vlm_off,
             )
@@ -796,7 +799,8 @@ class InternVLUBackend:
             # When decoder weights were deferred to CPU on load, we must materialize a host mirror during bind.
             self.pager.bind(vmm, populate_mirror=True, initial_alpha=init_alpha, pacer=pacer)
             if self.vlm_pager is not None and self.vlm_pager.expert_id < 0:
-                self.vlm_pager.bind(vmm, populate_mirror=True, initial_alpha=0.0, pacer=pacer)
+                vlm_init_alpha = 1.0 if init_alpha < 0.5 else 0.0
+                self.vlm_pager.bind(vmm, populate_mirror=True, initial_alpha=vlm_init_alpha, pacer=pacer)
 
         # Unified yield hook across DiT blocks (active during non-co-paged 1024^2 or mock pipelines).
         def _yield_hook(block_idx: int) -> Any:

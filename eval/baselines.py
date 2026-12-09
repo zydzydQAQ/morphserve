@@ -178,8 +178,12 @@ def compute_internvlu_quota_config(
 ) -> tuple[ClusterConfig, dict[str, float]]:
     """Apply canonical InternVL-U 12 GiB constrained co-paging quota overrides (OSDI '27 §6.5)."""
     quota_mib = round(float(constrained_gib) * 1024.0, 2)
+    reserve_mib = 1024.0
     if cfg.vmm.use_vmm:
-        super_mib = 6656  # 6.5 GiB
+        # 8192 MiB (8.0 GiB) super pool + 32 MiB fine + 3040 MiB PyTorch cap + 1024 MiB CUDA driver = 12288 MiB.
+        # Holds ~95% of VLM (4.4 GiB) + DiT (3.9 GiB) simultaneously while preserving 3.0 GiB PyTorch headroom
+        # for 1024^2 DiT and Arena-2 Scoped-VAE eviction -> 0 OOM and ~11.7 GiB NVML <= 12.00 GiB.
+        super_mib = 8192
         fine_mib = 32
         vmm = replace(
             cfg.vmm,
@@ -204,7 +208,7 @@ def compute_internvlu_quota_config(
         "super_pool_mib": float(super_mib),
         "fine_kv_pool_mib": float(fine_mib),
         "super_handle_mib": 16.0 if cfg.vmm.use_vmm else 0.0,
-        "pt_cap_mib": round(quota_mib - super_mib - fine_mib - 512.0, 2),
+        "pt_cap_mib": round(quota_mib - super_mib - fine_mib - reserve_mib, 2),
     }
     return replace(cfg, vmm=vmm), budget
 

@@ -71,7 +71,7 @@ def _tetriserve_worker_main(rank: int, cmd_q: Any, urgent_ar_q: Any, ack_q: Any,
         device: Any = torch.device(f"cuda:{dev_idx}") if has_cuda else (torch.device("cpu") if torch is not None else "cpu")
         if has_cuda:
             torch.cuda.set_device(device)
-        reserve_mib = 512.0 if model_family == "internvl_u" else 1280.0
+        reserve_mib = 1280.0
         quota_bytes = apply_pytorch_memory_quota(dev_idx, quota_mib, reserve_mib=reserve_mib) if has_cuda else 0
 
         if pipeline_factory is not None:

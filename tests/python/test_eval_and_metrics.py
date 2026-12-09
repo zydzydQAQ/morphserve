@@ -49,9 +49,9 @@ def test_bagel_and_internvlu_quota_budgets() -> None:
 
     ivlu_cfg, i_budget = compute_internvlu_quota_config(build_policy("crossfade", num_gpus=8, model_family="internvl_u"), constrained_gib=12.0)
     assert ivlu_cfg.vmm.super_handle_mib == 16
-    assert ivlu_cfg.vmm.super_pool_mib == 6656
+    assert ivlu_cfg.vmm.super_pool_mib == 8192
     assert len(build_ablation_suite(num_gpus=8)) == 7
-    assert verify_quota_budget({"peak_pytorch_reserved_mib": 4800.0, "vmm_physical_pool_mib": 6688.0}, i_budget)["within_quota"]
+    assert verify_quota_budget({"peak_pytorch_reserved_mib": 3000.0, "vmm_physical_pool_mib": 8224.0}, i_budget)["within_quota"]
 
     # Non-VMM ablation (`no_vmm`) must NOT receive VMM super/fine pool reservations when constrained.
     nv_bagel, nv_b_budget = compute_bagel_quota_config(build_policy("no_vmm", num_gpus=8), constrained_gib=35.0)

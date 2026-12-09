@@ -154,7 +154,7 @@ def _static_fission_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str,
         device: Any = torch.device(f"cuda:{dev_idx}") if has_cuda else (torch.device("cpu") if torch is not None else "cpu")
         if has_cuda:
             torch.cuda.set_device(device)
-        reserve_mib = 512.0 if model_family == "internvl_u" else 1408.0
+        reserve_mib = 1280.0 if model_family == "internvl_u" else 1408.0
         quota_bytes = apply_pytorch_memory_quota(dev_idx, quota_mib, reserve_mib=reserve_mib) if has_cuda else 0
 
         # Plain PyTorch `torch.distributed` NCCL process group (separate from vLLM single-GPU init).

@@ -1,0 +1,2331 @@
+{
+  "schema": "crossfade.interleaved_bench.v2",
+  "name": "internvlu_n48_h1024",
+  "trace_source": "burst_clustered_v2",
+  "base_qps": 0.8,
+  "num_sessions": 48,
+  "warmup_s": 10.362,
+  "steady_s": 41.45,
+  "cooldown_s": 0.0,
+  "arrival_duration_s": 51.812,
+  "phase_schedule": [],
+  "sessions": [
+    {
+      "session_id": "ivlu_000",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 0.0,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_001",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 0.312,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Enhance background depth and subtle realistic reflections without altering the foreground composition.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_002",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 0.625,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_003",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 0.938,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_004",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 4.625,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Increase foreground detail clarity and balance ambient contrast across the entire frame.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_005",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 4.938,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_006",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 5.25,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_007",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 5.562,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Adjust the scene illumination toward golden hour while keeping fine textures sharp.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_008",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 9.25,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_009",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 9.562,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_010",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 9.875,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_011",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 10.188,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Enhance background depth and subtle realistic reflections without altering the foreground composition.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_012",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 13.875,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_013",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 14.188,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_014",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 14.5,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Increase foreground detail clarity and balance ambient contrast across the entire frame.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_015",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 14.812,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_016",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 18.5,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_017",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 18.812,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Adjust the scene illumination toward golden hour while keeping fine textures sharp.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_018",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 19.125,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_019",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 19.438,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_020",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 23.125,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_021",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 23.438,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Enhance background depth and subtle realistic reflections without altering the foreground composition.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_022",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 23.75,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_023",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 24.062,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_024",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 27.75,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Increase foreground detail clarity and balance ambient contrast across the entire frame.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_025",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 28.062,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_026",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 28.375,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_027",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 28.688,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Adjust the scene illumination toward golden hour while keeping fine textures sharp.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_028",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 32.375,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_029",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 32.688,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_030",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 33.0,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_031",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 33.312,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Enhance background depth and subtle realistic reflections without altering the foreground composition.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_032",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 37.0,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_033",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 37.312,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_034",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 37.625,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Increase foreground detail clarity and balance ambient contrast across the entire frame.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_035",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 37.938,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_036",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 41.625,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_037",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 41.938,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Adjust the scene illumination toward golden hour while keeping fine textures sharp.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_038",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 42.25,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_039",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 42.562,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_040",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 46.25,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_041",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 46.562,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Enhance background depth and subtle realistic reflections without altering the foreground composition.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_042",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 46.875,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Watercolor architectural sketch of a coastal lighthouse under dramatic cumulus clouds.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_043",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 47.188,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_044",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 50.875,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "A cinematic minimalist Japanese tea room overlooking a snowy bamboo garden at dusk.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Increase foreground detail clarity and balance ambient contrast across the entire frame.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_045",
+      "quadrant": "interleaved_co_creation",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 51.188,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Plan visual framing concisely: Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "dit_t2i",
+          "prompt": "Macro photograph of a mechanical watch movement with sapphire gears on dark slate.",
+          "image_paths": [],
+          "height": 1024,
+          "width": 1024,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_046",
+      "quadrant": "multi_image_vqa",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 51.5,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "ar_only",
+          "prompt": "Compare compact bridge conditioning vs tight MoT KV shipping.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Explain how sub-step preemption protects interactive AR TPOT.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        }
+      ],
+      "phase_label": ""
+    },
+    {
+      "session_id": "ivlu_047",
+      "quadrant": "multiturn_edit",
+      "source_dataset": "internvlu_multiturn",
+      "arrival_offset_s": 51.812,
+      "turns": [
+        {
+          "turn_idx": 0,
+          "modality_plan": "dit_t2i",
+          "prompt": "Studio product shot of a ceramic pour-over coffee dripper beside roasted beans.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": false
+        },
+        {
+          "turn_idx": 1,
+          "modality_plan": "ar_only",
+          "prompt": "Inspect the generated image carefully: verify object placement, lighting, and suggest one concrete refinement.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 2,
+          "modality_plan": "dit_edit",
+          "prompt": "Adjust the scene illumination toward golden hour while keeping fine textures sharp.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 16,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        },
+        {
+          "turn_idx": 3,
+          "modality_plan": "ar_only",
+          "prompt": "Verify the requested refinement concisely.",
+          "image_paths": [],
+          "height": 512,
+          "width": 512,
+          "dit_steps": 20,
+          "max_ar_tokens": 48,
+          "expected_answer": "",
+          "geneval_meta": {},
+          "use_prev_image": true
+        }
+      ],
+      "phase_label": ""
+    }
+  ]
+}

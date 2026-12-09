@@ -1,0 +1,706 @@
+{
+  "policy_name": "graceful_adm",
+  "suite_name": "main_mix_v2_80",
+  "num_gpus": 8,
+  "offered_qps": 0.4,
+  "wall_seconds": 332.619,
+  "total_sessions": 96,
+  "completed_sessions": 71,
+  "oom_sessions": 11,
+  "error_sessions": 14,
+  "survival_rate_pct": 73.96,
+  "joint_slo_attainment_pct": 32.29,
+  "ar_slo_attainment_pct": 43.75,
+  "dit_slo_attainment_pct": 61.46,
+  "joint_slo_goodput_rps": 0.0932,
+  "steady_state_goodput_rps": 0.12,
+  "steady_state_attainment_pct": 42.86,
+  "ar_ttft_p50_ms": 906.17,
+  "ar_ttft_p95_ms": 12580.76,
+  "ar_ttft_p99_ms": 21614.34,
+  "ar_tpot_p50_ms": 63.68,
+  "ar_tpot_p95_ms": 66.66,
+  "ar_tpot_p99_ms": 69.48,
+  "dit_turn_p50_ms": 10540.42,
+  "dit_turn_p95_ms": 28199.76,
+  "dit_turn_p99_ms": 32052.73,
+  "session_e2e_p50_ms": 45750.13,
+  "session_e2e_p95_ms": 94478.85,
+  "session_e2e_p99_ms": 98333.91,
+  "path_a_ships": 0,
+  "path_b_morphs": 0,
+  "path_b_weight_morphs": 0,
+  "path_b_local_hot": 0,
+  "cross_node_ships": 0,
+  "preempted_ar_count": 0,
+  "total_yields": 0,
+  "oom_retry_count": 0,
+  "work_steals_total": 0,
+  "peak_pytorch_reserved_mib": 34560.0,
+  "peak_nvml_used_mib": 35600.44,
+  "vmm_physical_pool_mib": 0.0,
+  "host_shmem_delta_gib": 0.146,
+  "actual_arrival_cv": 2.5087,
+  "steady_window_start_s": 60.0,
+  "steady_window_end_s": 210.0,
+  "e2e_cdf_points": [
+    {
+      "value_ms": 5490.55,
+      "cdf_pct": 1.41
+    },
+    {
+      "value_ms": 5800.7,
+      "cdf_pct": 2.82
+    },
+    {
+      "value_ms": 6471.12,
+      "cdf_pct": 4.23
+    },
+    {
+      "value_ms": 8842.45,
+      "cdf_pct": 5.63
+    },
+    {
+      "value_ms": 9264.76,
+      "cdf_pct": 7.04
+    },
+    {
+      "value_ms": 10624.37,
+      "cdf_pct": 9.86
+    },
+    {
+      "value_ms": 11100.09,
+      "cdf_pct": 11.27
+    },
+    {
+      "value_ms": 11821.22,
+      "cdf_pct": 12.68
+    },
+    {
+      "value_ms": 12337.43,
+      "cdf_pct": 14.08
+    },
+    {
+      "value_ms": 12995.11,
+      "cdf_pct": 15.49
+    },
+    {
+      "value_ms": 14006.9,
+      "cdf_pct": 16.9
+    },
+    {
+      "value_ms": 20273.32,
+      "cdf_pct": 18.31
+    },
+    {
+      "value_ms": 20538.82,
+      "cdf_pct": 19.72
+    },
+    {
+      "value_ms": 21024.56,
+      "cdf_pct": 21.13
+    },
+    {
+      "value_ms": 24824.13,
+      "cdf_pct": 23.94
+    },
+    {
+      "value_ms": 24896.89,
+      "cdf_pct": 25.35
+    },
+    {
+      "value_ms": 24985.02,
+      "cdf_pct": 26.76
+    },
+    {
+      "value_ms": 27110.98,
+      "cdf_pct": 28.17
+    },
+    {
+      "value_ms": 28230.86,
+      "cdf_pct": 29.58
+    },
+    {
+      "value_ms": 30627.74,
+      "cdf_pct": 30.99
+    },
+    {
+      "value_ms": 30647.43,
+      "cdf_pct": 32.39
+    },
+    {
+      "value_ms": 31808.7,
+      "cdf_pct": 33.8
+    },
+    {
+      "value_ms": 33745.89,
+      "cdf_pct": 35.21
+    },
+    {
+      "value_ms": 36220.96,
+      "cdf_pct": 38.03
+    },
+    {
+      "value_ms": 36623.77,
+      "cdf_pct": 39.44
+    },
+    {
+      "value_ms": 36936.7,
+      "cdf_pct": 40.85
+    },
+    {
+      "value_ms": 39765.42,
+      "cdf_pct": 42.25
+    },
+    {
+      "value_ms": 41088.05,
+      "cdf_pct": 43.66
+    },
+    {
+      "value_ms": 42514.11,
+      "cdf_pct": 45.07
+    },
+    {
+      "value_ms": 45270.5,
+      "cdf_pct": 46.48
+    },
+    {
+      "value_ms": 45521.97,
+      "cdf_pct": 47.89
+    },
+    {
+      "value_ms": 45703.69,
+      "cdf_pct": 49.3
+    },
+    {
+      "value_ms": 47580.32,
+      "cdf_pct": 52.11
+    },
+    {
+      "value_ms": 47838.83,
+      "cdf_pct": 53.52
+    },
+    {
+      "value_ms": 48202.77,
+      "cdf_pct": 54.93
+    },
+    {
+      "value_ms": 48569.63,
+      "cdf_pct": 56.34
+    },
+    {
+      "value_ms": 48991.07,
+      "cdf_pct": 57.75
+    },
+    {
+      "value_ms": 50031.22,
+      "cdf_pct": 59.15
+    },
+    {
+      "value_ms": 52004.56,
+      "cdf_pct": 60.56
+    },
+    {
+      "value_ms": 52597.68,
+      "cdf_pct": 61.97
+    },
+    {
+      "value_ms": 53598.28,
+      "cdf_pct": 63.38
+    },
+    {
+      "value_ms": 62292.96,
+      "cdf_pct": 66.2
+    },
+    {
+      "value_ms": 63522.63,
+      "cdf_pct": 67.61
+    },
+    {
+      "value_ms": 66248.94,
+      "cdf_pct": 69.01
+    },
+    {
+      "value_ms": 67148.62,
+      "cdf_pct": 70.42
+    },
+    {
+      "value_ms": 67279.7,
+      "cdf_pct": 71.83
+    },
+    {
+      "value_ms": 69429.24,
+      "cdf_pct": 73.24
+    },
+    {
+      "value_ms": 72517.12,
+      "cdf_pct": 74.65
+    },
+    {
+      "value_ms": 74075.13,
+      "cdf_pct": 76.06
+    },
+    {
+      "value_ms": 75125.36,
+      "cdf_pct": 77.46
+    },
+    {
+      "value_ms": 78245.17,
+      "cdf_pct": 80.28
+    },
+    {
+      "value_ms": 79402.25,
+      "cdf_pct": 81.69
+    },
+    {
+      "value_ms": 79537.7,
+      "cdf_pct": 83.1
+    },
+    {
+      "value_ms": 80963.56,
+      "cdf_pct": 84.51
+    },
+    {
+      "value_ms": 86812.16,
+      "cdf_pct": 85.92
+    },
+    {
+      "value_ms": 87242.82,
+      "cdf_pct": 87.32
+    },
+    {
+      "value_ms": 90574.96,
+      "cdf_pct": 88.73
+    },
+    {
+      "value_ms": 90713.32,
+      "cdf_pct": 90.14
+    },
+    {
+      "value_ms": 91533.23,
+      "cdf_pct": 91.55
+    },
+    {
+      "value_ms": 93903.09,
+      "cdf_pct": 94.37
+    },
+    {
+      "value_ms": 95054.62,
+      "cdf_pct": 95.77
+    },
+    {
+      "value_ms": 95288.42,
+      "cdf_pct": 97.18
+    },
+    {
+      "value_ms": 97117.99,
+      "cdf_pct": 98.59
+    },
+    {
+      "value_ms": 101171.07,
+      "cdf_pct": 100.0
+    }
+  ],
+  "dit_cdf_points": [
+    {
+      "value_ms": 5018.38,
+      "cdf_pct": 0.95
+    },
+    {
+      "value_ms": 5105.31,
+      "cdf_pct": 2.86
+    },
+    {
+      "value_ms": 5130.85,
+      "cdf_pct": 3.81
+    },
+    {
+      "value_ms": 5262.04,
+      "cdf_pct": 5.71
+    },
+    {
+      "value_ms": 5488.29,
+      "cdf_pct": 7.62
+    },
+    {
+      "value_ms": 5550.56,
+      "cdf_pct": 8.57
+    },
+    {
+      "value_ms": 5637.01,
+      "cdf_pct": 10.48
+    },
+    {
+      "value_ms": 5741.52,
+      "cdf_pct": 12.38
+    },
+    {
+      "value_ms": 6124.65,
+      "cdf_pct": 13.33
+    },
+    {
+      "value_ms": 6350.45,
+      "cdf_pct": 15.24
+    },
+    {
+      "value_ms": 6376.15,
+      "cdf_pct": 17.14
+    },
+    {
+      "value_ms": 6393.15,
+      "cdf_pct": 18.1
+    },
+    {
+      "value_ms": 6501.61,
+      "cdf_pct": 20.0
+    },
+    {
+      "value_ms": 7187.73,
+      "cdf_pct": 20.95
+    },
+    {
+      "value_ms": 7201.45,
+      "cdf_pct": 22.86
+    },
+    {
+      "value_ms": 7601.46,
+      "cdf_pct": 24.76
+    },
+    {
+      "value_ms": 7605.76,
+      "cdf_pct": 25.71
+    },
+    {
+      "value_ms": 7639.27,
+      "cdf_pct": 27.62
+    },
+    {
+      "value_ms": 7758.84,
+      "cdf_pct": 29.52
+    },
+    {
+      "value_ms": 7762.26,
+      "cdf_pct": 30.48
+    },
+    {
+      "value_ms": 7804.35,
+      "cdf_pct": 32.38
+    },
+    {
+      "value_ms": 7935.97,
+      "cdf_pct": 34.29
+    },
+    {
+      "value_ms": 7973.45,
+      "cdf_pct": 35.24
+    },
+    {
+      "value_ms": 8009.8,
+      "cdf_pct": 37.14
+    },
+    {
+      "value_ms": 8493.16,
+      "cdf_pct": 39.05
+    },
+    {
+      "value_ms": 8569.86,
+      "cdf_pct": 40.0
+    },
+    {
+      "value_ms": 8605.2,
+      "cdf_pct": 41.9
+    },
+    {
+      "value_ms": 8662.73,
+      "cdf_pct": 43.81
+    },
+    {
+      "value_ms": 8695.72,
+      "cdf_pct": 44.76
+    },
+    {
+      "value_ms": 8877.5,
+      "cdf_pct": 46.67
+    },
+    {
+      "value_ms": 10070.84,
+      "cdf_pct": 48.57
+    },
+    {
+      "value_ms": 10158.8,
+      "cdf_pct": 49.52
+    },
+    {
+      "value_ms": 10681.23,
+      "cdf_pct": 51.43
+    },
+    {
+      "value_ms": 10865.3,
+      "cdf_pct": 52.38
+    },
+    {
+      "value_ms": 11037.3,
+      "cdf_pct": 54.29
+    },
+    {
+      "value_ms": 11435.58,
+      "cdf_pct": 56.19
+    },
+    {
+      "value_ms": 11520.78,
+      "cdf_pct": 57.14
+    },
+    {
+      "value_ms": 11754.83,
+      "cdf_pct": 59.05
+    },
+    {
+      "value_ms": 12601.53,
+      "cdf_pct": 60.95
+    },
+    {
+      "value_ms": 12634.16,
+      "cdf_pct": 61.9
+    },
+    {
+      "value_ms": 12658.66,
+      "cdf_pct": 63.81
+    },
+    {
+      "value_ms": 12868.27,
+      "cdf_pct": 65.71
+    },
+    {
+      "value_ms": 12930.74,
+      "cdf_pct": 66.67
+    },
+    {
+      "value_ms": 13430.85,
+      "cdf_pct": 68.57
+    },
+    {
+      "value_ms": 13768.7,
+      "cdf_pct": 70.48
+    },
+    {
+      "value_ms": 14000.58,
+      "cdf_pct": 71.43
+    },
+    {
+      "value_ms": 14202.01,
+      "cdf_pct": 73.33
+    },
+    {
+      "value_ms": 14713.12,
+      "cdf_pct": 75.24
+    },
+    {
+      "value_ms": 15615.19,
+      "cdf_pct": 76.19
+    },
+    {
+      "value_ms": 19622.55,
+      "cdf_pct": 78.1
+    },
+    {
+      "value_ms": 19807.98,
+      "cdf_pct": 80.0
+    },
+    {
+      "value_ms": 19892.1,
+      "cdf_pct": 80.95
+    },
+    {
+      "value_ms": 21298.73,
+      "cdf_pct": 82.86
+    },
+    {
+      "value_ms": 22735.77,
+      "cdf_pct": 83.81
+    },
+    {
+      "value_ms": 24525.91,
+      "cdf_pct": 85.71
+    },
+    {
+      "value_ms": 24737.37,
+      "cdf_pct": 87.62
+    },
+    {
+      "value_ms": 25681.4,
+      "cdf_pct": 88.57
+    },
+    {
+      "value_ms": 26102.56,
+      "cdf_pct": 90.48
+    },
+    {
+      "value_ms": 27239.99,
+      "cdf_pct": 92.38
+    },
+    {
+      "value_ms": 27521.34,
+      "cdf_pct": 93.33
+    },
+    {
+      "value_ms": 28247.45,
+      "cdf_pct": 95.24
+    },
+    {
+      "value_ms": 28825.91,
+      "cdf_pct": 97.14
+    },
+    {
+      "value_ms": 29017.14,
+      "cdf_pct": 98.1
+    },
+    {
+      "value_ms": 34280.38,
+      "cdf_pct": 100.0
+    }
+  ],
+  "per_quadrant": {
+    "interleaved_co_creation": {
+      "total": 29,
+      "completed": 21,
+      "joint_slo_pct": 31.03,
+      "e2e_p50_ms": 69429.24,
+      "e2e_p95_ms": 90713.32
+    },
+    "multi_image_vqa": {
+      "total": 24,
+      "completed": 23,
+      "joint_slo_pct": 29.17,
+      "e2e_p50_ms": 30647.43,
+      "e2e_p95_ms": 52341.03
+    },
+    "multiturn_edit": {
+      "total": 24,
+      "completed": 12,
+      "joint_slo_pct": 16.67,
+      "e2e_p50_ms": 91054.1,
+      "e2e_p95_ms": 96111.73
+    },
+    "visual_cot_highres": {
+      "total": 19,
+      "completed": 15,
+      "joint_slo_pct": 57.89,
+      "e2e_p50_ms": 22764.5,
+      "e2e_p95_ms": 39217.79
+    }
+  },
+  "meta": {
+    "wall_seconds": 332.619,
+    "worker_stats": [
+      {
+        "cmd_id": "bl_336",
+        "rank": 0,
+        "status": "ok",
+        "peak_reserved_mib": 34502.0,
+        "peak_nvml_mib": 35542.44,
+        "vmm_pool_mib": 0.0,
+        "cpu_kv_swap_outs": 0,
+        "cpu_kv_swap_ins": 0,
+        "naive_offload_swaps": 0,
+        "naive_offload_host_mib": 0.0
+      },
+      {
+        "cmd_id": "bl_337",
+        "rank": 1,
+        "status": "ok",
+        "peak_reserved_mib": 34560.0,
+        "peak_nvml_mib": 35594.44,
+        "vmm_pool_mib": 0.0,
+        "cpu_kv_swap_outs": 0,
+        "cpu_kv_swap_ins": 0,
+        "naive_offload_swaps": 0,
+        "naive_offload_host_mib": 0.0
+      },
+      {
+        "cmd_id": "bl_338",
+        "rank": 2,
+        "status": "ok",
+        "peak_reserved_mib": 34218.0,
+        "peak_nvml_mib": 35258.44,
+        "vmm_pool_mib": 0.0,
+        "cpu_kv_swap_outs": 0,
+        "cpu_kv_swap_ins": 0,
+        "naive_offload_swaps": 0,
+        "naive_offload_host_mib": 0.0
+      },
+      {
+        "cmd_id": "bl_339",
+        "rank": 3,
+        "status": "ok",
+        "peak_reserved_mib": 33980.0,
+        "peak_nvml_mib": 35020.44,
+        "vmm_pool_mib": 0.0,
+        "cpu_kv_swap_outs": 0,
+        "cpu_kv_swap_ins": 0,
+        "naive_offload_swaps": 0,
+        "naive_offload_host_mib": 0.0
+      },
+      {
+        "cmd_id": "bl_340",
+        "rank": 4,
+        "status": "ok",
+        "peak_reserved_mib": 34496.0,
+        "peak_nvml_mib": 35534.44,
+        "vmm_pool_mib": 0.0,
+        "cpu_kv_swap_outs": 0,
+        "cpu_kv_swap_ins": 0,
+        "naive_offload_swaps": 0,
+        "naive_offload_host_mib": 0.0
+      },
+      {
+        "cmd_id": "bl_341",
+        "rank": 5,
+        "status": "ok",
+        "peak_reserved_mib": 34550.0,
+        "peak_nvml_mib": 35590.44,
+        "vmm_pool_mib": 0.0,
+        "cpu_kv_swap_outs": 0,
+        "cpu_kv_swap_ins": 0,
+        "naive_offload_swaps": 0,
+        "naive_offload_host_mib": 0.0
+      },
+      {
+        "cmd_id": "bl_342",
+        "rank": 6,
+        "status": "ok",
+        "peak_reserved_mib": 34392.0,
+        "peak_nvml_mib": 35358.44,
+        "vmm_pool_mib": 0.0,
+        "cpu_kv_swap_outs": 0,
+        "cpu_kv_swap_ins": 0,
+        "naive_offload_swaps": 0,
+        "naive_offload_host_mib": 0.0
+      },
+      {
+        "cmd_id": "bl_343",
+        "rank": 7,
+        "status": "ok",
+        "peak_reserved_mib": 34560.0,
+        "peak_nvml_mib": 35600.44,
+        "vmm_pool_mib": 0.0,
+        "cpu_kv_swap_outs": 0,
+        "cpu_kv_swap_ins": 0,
+        "naive_offload_swaps": 0,
+        "naive_offload_host_mib": 0.0
+      }
+    ],
+    "work_steals_total": 0,
+    "sample_errors": [
+      "OutOfMemoryError: CUDA out of memory. Tried to allocate 888.00 MiB. GPU 0 has a total capacity of 39.49 GiB of which 5.87 GiB is free. Including non-PyTorch memory, this process has 33.62 GiB memory in use. 33.75 GiB allowed; Of the allocated memory 31.15 GiB is allocated by PyTorch, and 1.96 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+      "OutOfMemoryError: CUDA out of memory. Tried to allocate 48.00 MiB. GPU 0 has a total capacity of 39.49 GiB of which 5.25 GiB is free. Including non-PyTorch memory, this process has 34.23 GiB memory in use. 33.75 GiB allowed; Of the allocated memory 32.75 GiB is allocated by PyTorch, and 1007.52 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+      "OutOfMemoryError: CUDA out of memory. Tried to allocate 1024.00 MiB. GPU 0 has a total capacity of 39.49 GiB of which 5.80 GiB is free. Including non-PyTorch memory, this process has 33.69 GiB memory in use. 33.75 GiB allowed; Of the allocated memory 31.40 GiB is allocated by PyTorch, and 1.79 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+      "OutOfMemoryError: CUDA out of memory. Tried to allocate 48.00 MiB. GPU 0 has a total capacity of 39.49 GiB of which 5.23 GiB is free. Including non-PyTorch memory, this process has 34.25 GiB memory in use. 33.75 GiB allowed; Of the allocated memory 32.74 GiB is allocated by PyTorch, and 1.01 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)",
+      "OutOfMemoryError: CUDA out of memory. Tried to allocate 1024.00 MiB. GPU 0 has a total capacity of 39.49 GiB of which 6.14 GiB is free. Including non-PyTorch memory, this process has 33.34 GiB memory in use. 33.75 GiB allowed; Of the allocated memory 31.87 GiB is allocated by PyTorch, and 989.05 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)"
+    ],
+    "host_shmem_delta_gib": 0.146,
+    "rejected_sessions": 14,
+    "cpu_kv_swap_outs_total": 0,
+    "cpu_kv_swap_ins_total": 0,
+    "naive_offload_host_total_gib": 0.0
+  }
+}

@@ -88,7 +88,7 @@ def resolve_static_fission_ranks(policy_name: str, num_gpus: int) -> tuple[tuple
 
 def _find_free_tcp_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
+        s.bind(("0.0.0.0", 0))
         return int(s.getsockname()[1])
 
 
@@ -126,7 +126,8 @@ def _static_fission_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str,
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
     world_size = int(kw["world_size"])
-    role = str(kw["roles"][rank])  # "und" | "gen"
+    roles_map = kw["roles"]
+    role = str(roles_map.get(rank, roles_map.get(str(rank))))  # "und" | "gen"
     model_family = str(kw["model_family"])
     model_dir = Path(kw["model_dir"])
     bench_root = Path(kw["bench_root"])
@@ -810,34 +811,44 @@ def run_static_fission_baseline(
     in_memory: bool = False,
     pipeline_factory: Callable[[int, str], Any] | None = None,
     profile: OperatorSloProfile | None = None,
+    multinode_hub: Any | None = None,
 ) -> RunReport:
     """Execute standalone Static-Fission (`4U:4G`, `2U:6G`, `6U:2G`) with genuine weight unloading."""
     und_ranks, gen_ranks = resolve_static_fission_ranks(cfg.policy_name, cfg.num_gpus)
-    roles = {r: ("und" if r in und_ranks else "gen") for r in range(cfg.num_gpus)}
+    roles = {str(r): ("und" if r in und_ranks else "gen") for r in range(cfg.num_gpus)}
     is_mem = bool(in_memory or cfg.model_family == "synthetic")
     mem_bus = _InMemoryPeerBus(cfg.num_gpus) if is_mem else None
     nccl_port = _find_free_tcp_port() if not is_mem else 0
-    nccl_init = f"tcp://127.0.0.1:{nccl_port}" if not is_mem else ""
+    nccl_host = str(multinode_hub.advertise_host) if multinode_hub is not None else "127.0.0.1"
+    nccl_init = f"tcp://{nccl_host}:{nccl_port}" if not is_mem else ""
 
-    pool = BaselineRpcPool(
-        cfg.num_gpus,
-        worker_fn=_static_fission_worker_main,
-        worker_kwargs={
-            "world_size": cfg.num_gpus,
-            "roles": roles,
-            "model_family": cfg.model_family,
-            "model_dir": cfg.model_dir,
-            "bench_root": cfg.bench_root,
-            "vendor_dir": cfg.vendor_dir,
-            "gpu_memory_quota_mib": cfg.gpu_memory_quota_mib,
-            "enable_cpu_swap": bool(enable_cpu_swap),
-            "use_nccl": not is_mem,
-            "nccl_init_method": nccl_init,
-            "mem_bus": mem_bus,
-            "pipeline_factory": pipeline_factory,
-        },
-        in_memory=is_mem,
-    )
+    w_kwargs = {
+        "world_size": cfg.num_gpus,
+        "roles": roles,
+        "model_family": cfg.model_family,
+        "model_dir": cfg.model_dir,
+        "bench_root": cfg.bench_root,
+        "vendor_dir": cfg.vendor_dir,
+        "gpu_memory_quota_mib": cfg.gpu_memory_quota_mib,
+        "enable_cpu_swap": bool(enable_cpu_swap),
+        "use_nccl": not is_mem,
+        "nccl_init_method": nccl_init,
+        "mem_bus": mem_bus,
+        "pipeline_factory": pipeline_factory,
+    }
+    if multinode_hub is not None:
+        from ..common.multinode_pool import DistributedBaselineRpcPool
+
+        pool: Any = DistributedBaselineRpcPool(
+            multinode_hub, worker_kind="static_fission", worker_kwargs=w_kwargs, in_memory=is_mem
+        )
+    else:
+        pool = BaselineRpcPool(
+            cfg.num_gpus,
+            worker_fn=_static_fission_worker_main,
+            worker_kwargs=w_kwargs,
+            in_memory=is_mem,
+        )
     pool.start()
     try:
         outcomes, meta = asyncio.run(

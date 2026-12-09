@@ -504,26 +504,36 @@ def run_monolithic_baseline(
     in_memory: bool = False,
     pipeline_factory: Callable[[int], Any] | None = None,
     profile: OperatorSloProfile | None = None,
+    multinode_hub: Any | None = None,
 ) -> RunReport:
     """Execute `mono_dp`, `mono_kvswap`, `naive_offload`, or `graceful_adm` cleanly."""
     if mode not in ("mono_dp", "mono_kvswap", "naive_offload", "graceful_adm"):
         raise ValueError(f"unsupported monolithic mode={mode!r}")
 
-    pool = BaselineRpcPool(
-        cfg.num_gpus,
-        worker_fn=_monolithic_worker_main,
-        worker_kwargs={
-            "mode": mode,
-            "model_family": cfg.model_family,
-            "model_dir": cfg.model_dir,
-            "bench_root": cfg.bench_root,
-            "vendor_dir": cfg.vendor_dir,
-            "gpu_memory_quota_mib": cfg.gpu_memory_quota_mib,
-            "pipeline_factory": pipeline_factory,
-            "watermark_free_mib": float(cfg.extra.get("watermark_free_mib", 4096.0)),
-        },
-        in_memory=bool(in_memory or cfg.model_family == "synthetic"),
-    )
+    w_kwargs = {
+        "mode": mode,
+        "model_family": cfg.model_family,
+        "model_dir": cfg.model_dir,
+        "bench_root": cfg.bench_root,
+        "vendor_dir": cfg.vendor_dir,
+        "gpu_memory_quota_mib": cfg.gpu_memory_quota_mib,
+        "pipeline_factory": pipeline_factory,
+        "watermark_free_mib": float(cfg.extra.get("watermark_free_mib", 4096.0)),
+    }
+    sim = bool(in_memory or cfg.model_family == "synthetic")
+    if multinode_hub is not None:
+        from ..common.multinode_pool import DistributedBaselineRpcPool
+
+        pool: Any = DistributedBaselineRpcPool(
+            multinode_hub, worker_kind="monolithic", worker_kwargs=w_kwargs, in_memory=sim
+        )
+    else:
+        pool = BaselineRpcPool(
+            cfg.num_gpus,
+            worker_fn=_monolithic_worker_main,
+            worker_kwargs=w_kwargs,
+            in_memory=sim,
+        )
     pool.start()
     try:
         outcomes, meta = asyncio.run(_run_monolithic_async(cfg, suite, pool, mode=mode))

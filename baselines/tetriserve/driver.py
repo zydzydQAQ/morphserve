@@ -632,6 +632,7 @@ def run_tetriserve_baseline(
     in_memory: bool = False,
     pipeline_factory: Callable[[int], Any] | None = None,
     profile: OperatorSloProfile | None = None,
+    multinode_hub: Any | None = None,
 ) -> RunReport:
     """Execute faithful TetriServe (`DynStepScheduler` global DP + step-boundary AR pausing)."""
     prof = profile or OperatorSloProfile()
@@ -642,18 +643,31 @@ def run_tetriserve_baseline(
         scaling_efficiency_path=scaling_path,
         schedule_logic=str(cfg.extra.get("schedule_logic", "dyn_slo_schedule_global_dp")),
     )
-    pool = _TetriServeRpcPool(
-        cfg.num_gpus,
-        worker_kwargs={
-            "model_family": cfg.model_family,
-            "model_dir": cfg.model_dir,
-            "bench_root": cfg.bench_root,
-            "vendor_dir": cfg.vendor_dir,
-            "gpu_memory_quota_mib": cfg.gpu_memory_quota_mib,
-            "pipeline_factory": pipeline_factory,
-        },
-        in_memory=bool(in_memory or cfg.model_family == "synthetic"),
-    )
+    w_kwargs = {
+        "model_family": cfg.model_family,
+        "model_dir": cfg.model_dir,
+        "bench_root": cfg.bench_root,
+        "vendor_dir": cfg.vendor_dir,
+        "gpu_memory_quota_mib": cfg.gpu_memory_quota_mib,
+        "pipeline_factory": pipeline_factory,
+    }
+    sim = bool(in_memory or cfg.model_family == "synthetic")
+    if multinode_hub is not None:
+        from ..common.multinode_pool import DistributedBaselineRpcPool
+
+        pool: Any = DistributedBaselineRpcPool(
+            multinode_hub,
+            worker_kind="tetriserve",
+            worker_kwargs=w_kwargs,
+            dual_queue=True,
+            in_memory=sim,
+        )
+    else:
+        pool = _TetriServeRpcPool(
+            cfg.num_gpus,
+            worker_kwargs=w_kwargs,
+            in_memory=sim,
+        )
     pool.start()
     try:
         outcomes, meta = asyncio.run(_run_tetriserve_async(cfg, suite, pool, planner, profile=prof))

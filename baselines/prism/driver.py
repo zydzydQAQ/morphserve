@@ -437,26 +437,35 @@ def run_prism_baseline(
     in_memory: bool = False,
     pipeline_factory: Callable[[int], Any] | None = None,
     profile: OperatorSloProfile | None = None,
+    multinode_hub: Any | None = None,
 ) -> RunReport:
     """Execute faithful Prism (`ovg-project/kvcached` 2 MiB VMM + KVPR placement)."""
     sim = bool(in_memory or cfg.model_family == "synthetic")
-    pool = BaselineRpcPool(
-        cfg.num_gpus,
-        worker_fn=_prism_worker_main,
-        worker_kwargs={
-            "model_family": cfg.model_family,
-            "model_dir": cfg.model_dir,
-            "bench_root": cfg.bench_root,
-            "vendor_dir": cfg.vendor_dir,
-            "gpu_memory_quota_mib": cfg.gpu_memory_quota_mib,
-            "pipeline_factory": pipeline_factory,
-            "simulated_vmm": sim,
-            "watermark_free_mib": float(cfg.extra.get("watermark_free_mib", 4096.0)),
-            "kvcached_va_gib": float(cfg.extra.get("kvcached_va_gib", 16.0)),
-            "kvcached_slot_va_mib": int(cfg.extra.get("kvcached_slot_va_mib", 2048)),
-        },
-        in_memory=sim,
-    )
+    w_kwargs = {
+        "model_family": cfg.model_family,
+        "model_dir": cfg.model_dir,
+        "bench_root": cfg.bench_root,
+        "vendor_dir": cfg.vendor_dir,
+        "gpu_memory_quota_mib": cfg.gpu_memory_quota_mib,
+        "pipeline_factory": pipeline_factory,
+        "simulated_vmm": sim,
+        "watermark_free_mib": float(cfg.extra.get("watermark_free_mib", 4096.0)),
+        "kvcached_va_gib": float(cfg.extra.get("kvcached_va_gib", 16.0)),
+        "kvcached_slot_va_mib": int(cfg.extra.get("kvcached_slot_va_mib", 2048)),
+    }
+    if multinode_hub is not None:
+        from ..common.multinode_pool import DistributedBaselineRpcPool
+
+        pool: Any = DistributedBaselineRpcPool(
+            multinode_hub, worker_kind="prism", worker_kwargs=w_kwargs, in_memory=sim
+        )
+    else:
+        pool = BaselineRpcPool(
+            cfg.num_gpus,
+            worker_fn=_prism_worker_main,
+            worker_kwargs=w_kwargs,
+            in_memory=sim,
+        )
     try:
         pool.start()
         outcomes, meta = asyncio.run(_run_prism_async(cfg, suite, pool))

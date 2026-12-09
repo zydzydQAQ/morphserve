@@ -358,3 +358,71 @@ def test_cpu_kv_swap_manager_noop_clean_without_tensors() -> None:
     assert mgr.swap_out("c0") == 0
     assert mgr.swap_in("c0") == 0
     mgr.unregister("c0")
+
+
+def test_multinode_baseline_tcp_hub_2x2_offline() -> None:
+    from baselines.common.multinode_pool import BaselineMultinodeHub, run_baseline_worker_daemon
+    from baselines.static_fission.driver import resolve_static_fission_ranks
+
+    # Verify 16-GPU Static-Fission rank split (4U:4G on each 8-GPU node).
+    und16, gen16 = resolve_static_fission_ranks("static_fission_kvswap", 16)
+    assert len(und16) == 8 and len(gen16) == 8
+    assert sum(1 for r in und16 if r < 8) == 4 and sum(1 for r in und16 if r >= 8) == 4
+
+    hub = BaselineMultinodeHub(num_nodes=2, gpus_per_node=2, port=0, advertise_host="127.0.0.1")
+    daemon_res: dict[str, Any] = {}
+    daemon_err: list[BaseException] = []
+
+    def _run_daemon() -> None:
+        try:
+            daemon_res.update(
+                run_baseline_worker_daemon(
+                    master_addr="127.0.0.1",
+                    port=hub.bound_port,
+                    node_rank=1,
+                    num_nodes=2,
+                    gpus_per_node=2,
+                    connect_timeout_s=15.0,
+                    pipeline_factory=lambda _r: _FakeStockPipeline(step_sleep_s=0.005),
+                )
+            )
+        except BaseException as exc:
+            daemon_err.append(exc)
+
+    th = threading.Thread(target=_run_daemon, daemon=True)
+    th.start()
+    try:
+        hub.wait_for_remote_nodes()
+        suite = _make_mini_suite(8, arrival_gap_s=0.0)
+        pols = ["mono_kvswap", "prism"]
+        if importlib.util.find_spec("networkx") is not None and importlib.util.find_spec("torch") is not None:
+            pols.append("tetriserve")
+        for pol in pols:
+            cfg = BaselineRunConfig(
+                policy_name=pol,
+                model_family="synthetic",
+                num_gpus=4,
+                gpus_per_node=2,
+                think_range_s=(0.01, 0.01),
+            )
+            rep = run_isolated_baseline(
+                cfg,
+                suite,
+                in_memory=True,
+                pipeline_factory=lambda _r: _FakeStockPipeline(step_sleep_s=0.005),
+                multinode_hub=hub,
+            )
+            assert rep.policy_name == pol
+            assert rep.num_gpus == 4
+            assert rep.oom_sessions == 0 and rep.error_sessions == 0
+            assert rep.completed_sessions == 8 and rep.total_sessions == 8
+            w_stats = rep.meta.get("worker_stats") or []
+            assert len(w_stats) == 4
+            assert {int(w["rank"]) for w in w_stats} == {0, 1, 2, 3}
+    finally:
+        hub.close()
+        th.join(timeout=10.0)
+
+    assert not daemon_err, f"remote baseline daemon error: {daemon_err[0]}"
+    assert daemon_res.get("status") == "ok"
+    assert int(daemon_res.get("pools_served", 0)) == len(pols)

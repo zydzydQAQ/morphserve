@@ -243,10 +243,27 @@ def _monolithic_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str, Any
                         swapper.check_watermark_and_reclaim(exclude_ctx_id=ctx_id, quota_bytes=quota_bytes)
                         swapper.swap_in(ctx_id)
                         h2d_ms = 0.0
+                        if model_family == "internvl_u" and vlm_offloader is not None and not sess.bridge_inputs:
+                            if dit_offloader is not None:
+                                dit_offloader.swap_out_sync()
+                            h2d_ms += vlm_offloader.swap_in_sync()
+                            pil_in = executor._load_pil(
+                                sess,
+                                tuple(msg.get("image_paths") or ()),
+                                bool(msg.get("use_prev_image", False)),
+                            )
+                            executor.prepare_bridge(
+                                sess,
+                                str(msg.get("prompt", "")),
+                                pil_img=pil_in,
+                                height=int(msg.get("height", 512)),
+                                width=int(msg.get("width", 512)),
+                            )
+                            vlm_offloader.swap_out_sync()
                         if dit_offloader is not None:
                             if vlm_offloader is not None:
                                 vlm_offloader.swap_out_sync()
-                            h2d_ms = dit_offloader.swap_in_sync()
+                            h2d_ms += dit_offloader.swap_in_sync()
                         res = executor.run_dit(
                             sess,
                             prompt=str(msg.get("prompt", "")),

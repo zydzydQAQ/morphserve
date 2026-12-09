@@ -267,6 +267,13 @@ def _static_fission_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str,
                         if model_family == "internvl_u":
                             raw, meta = pack_bridge_dict(sess.bridge_inputs)
                             meta["history"] = list(sess.history)
+                            if sess.last_pil_image is not None:
+                                import base64
+                                import io
+
+                                buf_im = io.BytesIO()
+                                sess.last_pil_image.save(buf_im, format="PNG")
+                                meta["last_pil_png_b64"] = base64.b64encode(buf_im.getvalue()).decode("ascii")
                         else:
                             raw, meta = pack_naive_cache(sess.past_key_values, sess.kv_lens, sess.ropes)
                         header = json.dumps(meta, separators=(",", ":")).encode("utf-8")
@@ -332,6 +339,13 @@ def _static_fission_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str,
                             sess.bridge_inputs = unpack_bridge_dict(raw, meta, device=device)
                             sess.bridge_bytes = len(raw)
                             sess.history = list(meta.get("history") or ())
+                            if meta.get("last_pil_png_b64"):
+                                import base64
+                                import io
+                                from PIL import Image
+
+                                with Image.open(io.BytesIO(base64.b64decode(str(meta["last_pil_png_b64"])))) as im_dec:
+                                    sess.last_pil_image = im_dec.convert("RGB")
                         else:
                             sess.kv_lens, sess.ropes = unpack_naive_cache(
                                 raw, meta, sess.past_key_values, device=device
@@ -354,6 +368,43 @@ def _static_fission_worker_main(rank: int, cmd_q: Any, ack_q: Any, kw: dict[str,
                 continue
 
             ctx_id = str(msg.get("ctx_id", ""))
+            if op == "PREPARE_BRIDGE":
+                try:
+                    ctx_id = str(msg["ctx_id"])
+                    sess = _get_sess(ctx_id)
+                    t_b0 = time.perf_counter()
+                    pil_in = executor._load_pil(
+                        sess,
+                        tuple(msg.get("image_paths") or ()),
+                        bool(msg.get("use_prev_image", False)),
+                    )
+                    executor.prepare_bridge(
+                        sess,
+                        str(msg.get("prompt", "")),
+                        pil_img=pil_in,
+                        height=int(msg.get("height", 512)),
+                        width=int(msg.get("width", 512)),
+                    )
+                    ack_q.put({
+                        "cmd_id": cid,
+                        "rank": rank,
+                        "status": "ok",
+                        "prep_ms": round((time.perf_counter() - t_b0) * 1000.0, 2),
+                        "bridge_bytes": int(sess.bridge_bytes),
+                    })
+                except Exception as exc:
+                    if is_oom_exception(exc):
+                        gc.collect()
+                        if has_cuda:
+                            torch.cuda.empty_cache()
+                    ack_q.put({
+                        "cmd_id": cid,
+                        "rank": rank,
+                        "status": "oom" if is_oom_exception(exc) else "error",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
+                continue
+
             if op == "RUN_AR":
                 try:
                     sess = _get_sess(ctx_id)
@@ -605,6 +656,61 @@ async def _run_static_fission_async(
                 # Step 2: Generation / DiT phase strictly on Gen pool.
                 if plan in ("cot_then_dit", "dit_edit", "dit_t2i"):
                     tm.image_res = max(turn.height, turn.width)
+                    dit_prep_ms = 0.0
+                    # On InternVL-U Static-Fission, Gen ranks unload VLM; Und ranks must build the bridge first.
+                    if cfg.model_family == "internvl_u" and plan in ("dit_t2i", "dit_edit"):
+                        target_und = (
+                            cur_gpu if (cur_gpu is not None and cur_gpu in und_ranks)
+                            else _pick_from_pool(und_ranks, und_rr, prefer_node_of=cur_gpu)
+                        )
+                        if cur_gpu is not None and cur_gpu != target_und and has_state:
+                            new_cid = f"{sess.session_id}_t{idx}_bu{target_und}"
+                            t_sh0 = time.perf_counter()
+                            ship = await _ship_state(cur_gpu, target_und, ctx_id, new_cid)
+                            if ship.get("status") != "ok":
+                                res.status = "oom" if ship.get("status") == "oom" else "error"
+                                res.error = str(ship.get("error", "fission_ship_to_und_for_bridge_failed"))
+                                tm.status = res.status
+                                res.turns.append(tm)
+                                break
+                            sh_ms = max(float(ship.get("ship_ms", 0.0)), (time.perf_counter() - t_sh0) * 1000.0)
+                            dit_prep_ms += sh_ms
+                            tm.shipped = True
+                            tm.kv_transfer_ms += sh_ms
+                            res.path_a_ships += 1
+                            ctx_id = new_cid
+                        elif not ctx_id:
+                            ctx_id = f"{sess.session_id}_bu{target_und}"
+                        cur_gpu = target_und
+                        pool_load[cur_gpu] += 1
+                        t_bq0 = time.perf_counter()
+                        try:
+                            async with gpu_locks[cur_gpu]:
+                                bq_ms = max(0.0, (time.perf_counter() - t_bq0) * 1000.0)
+                                tm.queue_ms += bq_ms
+                                br_res = await pool.rpc(
+                                    cur_gpu,
+                                    {
+                                        "op": "PREPARE_BRIDGE",
+                                        "ctx_id": ctx_id,
+                                        "prompt": turn.prompt,
+                                        "image_paths": list(turn.image_paths),
+                                        "use_prev_image": turn.use_prev_image,
+                                        "height": turn.height,
+                                        "width": turn.width,
+                                    },
+                                )
+                        finally:
+                            pool_load[cur_gpu] = max(0, pool_load[cur_gpu] - 1)
+                        if br_res.get("status") != "ok":
+                            res.status = "oom" if br_res.get("status") == "oom" else "error"
+                            res.error = str(br_res.get("error", "fission_prepare_bridge_failed"))
+                            tm.status = res.status
+                            res.turns.append(tm)
+                            break
+                        dit_prep_ms += bq_ms + float(br_res.get("prep_ms", 0.0))
+                        has_state = True
+
                     target_gen = (
                         cur_gpu if (cur_gpu is not None and cur_gpu in gen_ranks)
                         else _pick_from_pool(gen_ranks, gen_rr, prefer_node_of=cur_gpu)
@@ -662,7 +768,7 @@ async def _run_static_fission_async(
                         tm.status = res.status
                         res.turns.append(tm)
                         break
-                    tm.dit_ms = round(dit_ship_ms + dit_q_ms + float(dit_res.get("dit_ms", 0.0)), 2)
+                    tm.dit_ms = round(dit_prep_ms + dit_ship_ms + dit_q_ms + float(dit_res.get("dit_ms", 0.0)), 2)
                     tm.vae_ms = float(dit_res.get("vae_ms", 0.0))
                     tm.kv_bytes = int(dit_res.get("kv_bytes", tm.kv_bytes))
                     has_state = not is_last

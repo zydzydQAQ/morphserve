@@ -445,7 +445,6 @@ def load_vanilla_internvlu(
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
-    pipe.device = dev
     return pipe
 
 
@@ -1345,9 +1344,11 @@ class VanillaInternVluExecutor:
             if callable(orig_step) and sched is not None:
                 sched.step = orig_step
 
+        bridge_b = int(ctx.bridge_bytes)
+        ctx.bridge_inputs = {}
         return {
             "status": "ok",
             "dit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "vae_ms": vae_ms,
-            "kv_bytes": max(4096, ctx.bridge_bytes),
+            "kv_bytes": max(4096, bridge_b),
         }

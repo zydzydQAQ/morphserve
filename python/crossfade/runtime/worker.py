@@ -287,12 +287,18 @@ class ModelWorker:
                     is_oom = ("oom" in low_err) or ("out of memory" in low_err) or ("outofmemory" in low_err)
                     res_box = {"status": "oom" if is_oom else "error", "error": task.error}
                 else:
+                    fr = dict(task.final_result)
+                    if "ttft_ms" in fr:
+                        # Atomic streamer backend (e.g., InternVL-U HF .generate()): add pre-step wait to true token-0 TTFT.
+                        step_s = float(fr.pop("step_start_s", task.arrival_s))
+                        pre_wait_ms = max(0.0, (step_s - task.arrival_s) * 1000.0)
+                        fr["ttft_ms"] = round(pre_wait_ms + float(fr["ttft_ms"]), 2)
                     res_box = {
                         "status": "ok",
                         "ttft_ms": task.ttft_ms(),
                         "tpots_ms": task.tpots_ms(),
                         "yields": self.preempt.yields_total,
-                        **task.final_result,
+                        **fr,
                     }
             self._emit_ack(cid, res_box)
             return

@@ -945,6 +945,7 @@ class InternVLUBackend:
         res_box: dict[str, Any] = {}
 
         def _real_step() -> tuple[int, bool]:
+            res_box["step_start_s"] = time.perf_counter()
             out = self._run_real_ar(
                 sess=sess,
                 prompt=prompt,
@@ -957,11 +958,16 @@ class InternVLUBackend:
             return int(out.get("last_token_id", 1)), True
 
         def _real_finalize(_toks: list[int]) -> dict[str, Any]:
-            return {
+            fin: dict[str, Any] = {
                 "text": str(res_box.get("text", "")),
                 "kv_bytes": int(res_box.get("kv_bytes", 4096)),
                 "bridge_bytes": int(res_box.get("bridge_bytes", sess.bridge_bytes)),
             }
+            if "ttft_ms" in res_box:
+                fin["ttft_ms"] = float(res_box["ttft_ms"])
+                fin["tpots_ms"] = list(res_box.get("tpots_ms") or ())
+                fin["step_start_s"] = float(res_box.get("step_start_s", time.perf_counter()))
+            return fin
 
         return {"step_fn": _real_step, "finalize_fn": _real_finalize}
 

@@ -23,8 +23,6 @@ import time
 from typing import Any
 
 from ._ffi import (
-    CfAtlasColocC,
-    CfAtlasMorphC,
     CfQueueSelectionC,
     CfQueueStatsC,
     CfQueueWaiterC,
@@ -89,7 +87,6 @@ class RouteDecision:
     selected_bw_gbps: float
     hop_tier: int
     reserved_kv_bytes: int
-    roundtrip_gamma: float
 
 
 # ==================== Plane 1 C++ Control Wrappers ====================
@@ -105,30 +102,23 @@ class ControlRouter:
         self,
         topology: TopologySpec,
         config: ClusterConfig,
-        *,
-        morph_pts: Sequence[CfAtlasMorphC] = (),
-        coloc_pts: Sequence[CfAtlasColocC] = (),
     ) -> None:
+        self._handle = None
         self._lib = control_lib()
         self.num_gpus = int(topology.num_gpus)
         c_topo = topology.to_c()
         c_cfg = config.to_router_c()
-        m_arr = (CfAtlasMorphC * len(morph_pts))(*morph_pts) if morph_pts else None
-        c_arr = (CfAtlasColocC * len(coloc_pts))(*coloc_pts) if coloc_pts else None
         handle = self._lib.cf_router_create(
             ctypes.byref(c_topo),
             ctypes.byref(c_cfg),
-            m_arr,
-            len(morph_pts),
-            c_arr,
-            len(coloc_pts),
         )
         if not handle:
             raise RuntimeError("cf_router_create returned null")
         self._handle = handle
 
     def close(self) -> None:
-        h, self._handle = self._handle, None
+        h = getattr(self, "_handle", None)
+        self._handle = None
         if h:
             self._lib.cf_router_destroy(h)
 
@@ -180,12 +170,6 @@ class ControlRouter:
 
     def set_active_dit(self, gpu_id: int, resolution: int, remaining_ms: float) -> None:
         self._lib.cf_router_set_active_dit(self._handle, int(gpu_id), int(resolution), float(remaining_ms))
-
-    def observe_dit(self, session_id: str, is_edit: bool) -> None:
-        self._lib.cf_router_observe_dit(self._handle, _session_key_u64(session_id), 1 if is_edit else 0)
-
-    def observe_session_end(self, session_id: str) -> None:
-        self._lib.cf_router_observe_session_end(self._handle, _session_key_u64(session_id))
 
     def select_initial_gpu(
         self,
@@ -261,7 +245,6 @@ class ControlRouter:
             selected_bw_gbps=float(out.selected_bw_gbps),
             hop_tier=int(out.hop_tier),
             reserved_kv_bytes=int(out.reserved_kv_bytes),
-            roundtrip_gamma=float(out.roundtrip_gamma),
         )
 
     def select_work_steal(self, idle_gpu: int, now_ms: float, cands: Sequence[CfWorkStealCandC]) -> int:
@@ -420,9 +403,6 @@ class GpuLock:
                     resolution=int(meta.get("resolution", 512)),
                     arch=CPTG_ARCH_IDS.get(str(meta.get("arch", "tight_mot")), 0),
                     model_family=MODEL_FAMILY_IDS.get(str(meta.get("model_family", "bagel")), 0),
-                    session_slo_intact=1 if entry.session_slo_intact else 0,
-                    completed_turns=int(entry.completed_turns),
-                    sunk_compute_ms=float(meta.get("sunk_compute_ms", 0.0)),
                 )
                 out.append((cand, entry))
             wait_ahead += max(0.0, entry.est_exec_ms)
@@ -1201,7 +1181,7 @@ class CrossfadeOrchestrator:
                 if idx > 0 and self.think_time_fn is not None:
                     think_s = max(0.0, float(self.think_time_fn(session.session_id, idx)))
                     if think_s > 0.0:
-                        if self.config.vmm.kv_eviction_mode == "swap":
+                        if has_src_ctx:
                             self.fleet.send(
                                 cur_gpu,
                                 ReleaseCmd(self._next_cmd_id(), "MARK_THINKING", ctx_id=ctx_id, expect_ack=False).to_wire(),
@@ -1277,8 +1257,6 @@ class CrossfadeOrchestrator:
                     dec = self.router.plan_transition(
                         req_c, gpu_busy=self._gpu_busy_vec(), feasible_queue_wait_ms=self._queue_wait_vec()
                     )
-                    self.router.observe_dit(session.session_id, is_edit=(plan == "dit_edit"))
-
                     dst_gpu = dec.dst_gpu
                     queue_reserved_gpu = dst_gpu
                     kv_reserved_gpu = dst_gpu
@@ -1456,7 +1434,6 @@ class CrossfadeOrchestrator:
 
                 result.turns.append(tm)
         finally:
-            self.router.observe_session_end(session.session_id)
             try:
                 self.fleet.send(
                     cur_gpu,

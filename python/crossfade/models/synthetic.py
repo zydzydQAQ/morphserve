@@ -248,8 +248,8 @@ class SyntheticBackend:
     def mark_thinking(self, ctx_id: str) -> None:
         with self._lock:
             ctx = self._contexts.get(ctx_id)
-        if ctx is not None and self.config.vmm.kv_eviction_mode == "swap":
-            ctx["cache"].swap_out()
+        if ctx is not None and self.config.vmm.kv_eviction_mode != "recompute":
+            ctx["cache"].mark_thinking(trigger_watermark=False)
 
     def release_context(self, ctx_id: str) -> None:
         with self._lock:

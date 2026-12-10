@@ -25,7 +25,7 @@ from typing import Any
 
 from ..config import MIB, ClusterConfig
 from ..runtime.memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy
-from ..runtime.preempt import DitSloBudgetTracker, PreemptionController
+from ..runtime.preempt import PreemptionController
 from ..runtime.vmm import (
     ALIGN_BYTES,
     ExpertPager,
@@ -1095,14 +1095,14 @@ class InternVLUBackend:
         return {"status": "ok", "ttft_ms": ttft, "tpots_ms": tpots, **final}
 
     @contextmanager
-    def _scheduler_step_preempt_hook(self, *, dit_budget: DitSloBudgetTracker | None, hw_key: tuple[int, int]):
+    def _scheduler_step_preempt_hook(self, *, hw_key: tuple[int, int]):
         sched_obj = getattr(getattr(self.pipeline, "image_pipeline", None), "scheduler", None)
         orig_step = getattr(sched_obj, "step", None) if sched_obj is not None else None
         if self.preempt is None or not self.preempt.config.enabled or not callable(orig_step):
             yield
             return
 
-        preempt_cm = self.preempt.dit_session(dit_budget=dit_budget, hw_key=hw_key)
+        preempt_cm = self.preempt.dit_session(hw_key=hw_key)
         n_blocks = self.num_dit_layers()
 
         def _wrapped_step(*args: Any, **kwargs: Any) -> Any:
@@ -1204,20 +1204,10 @@ class InternVLUBackend:
             "width": gw,
             "generator": gen,
         }
-        dit_budget = (
-            DitSloBudgetTracker(
-                guard_enabled=True,
-                dit_slo_intact=True,
-                dit_slo_slack_ms=float(dit_slo_slack_ms),
-                total_dit_steps=int(dit_steps),
-                resolution_bucket=(gh, gw),
-            )
-            if dit_slo_slack_ms is not None
-            else None
-        )
+        del dit_slo_slack_ms  # Guard 5 removed (negative finding: deferring prefills hurts both SLOs).
 
         with torch.inference_mode():
-            with self._scheduler_step_preempt_hook(dit_budget=dit_budget, hw_key=(gh, gw)):
+            with self._scheduler_step_preempt_hook(hw_key=(gh, gw)):
                 with self.pager.generation_mode(async_prefetch=True) as h2d_ms:
                     self.pager.wait_layer_if_needed(0)
                     latents_out = self.pipeline.image_pipeline(**base_kwargs, output_type="latent").images

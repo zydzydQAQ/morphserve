@@ -39,9 +39,7 @@ std::vector<T> CopyArray(const T* ptr, size_t n) {
 extern "C" {
 
 cf_router_t* cf_router_create(const CfTopologyC* topo,
-                              const CfRouterConfigC* cfg,
-                              const CfAtlasMorphC* morph_pts, size_t n_morph,
-                              const CfAtlasColocC* coloc_pts, size_t n_coloc) {
+                              const CfRouterConfigC* cfg) {
   try {
     ClusterTopology t =
         topo ? ClusterTopology::FromMeasurements(
@@ -51,50 +49,21 @@ cf_router_t* cf_router_create(const CfTopologyC* topo,
                    topo->intra_node_handoff_ms, topo->inter_node_handoff_ms)
              : ClusterTopology::A100Pcie8GpuDefault();
 
-    PerformanceAtlas atlas = PerformanceAtlas::A100Default();
-    if (morph_pts && n_morph > 0) {
-      std::vector<MorphAnchor> ma;
-      ma.reserve(n_morph);
-      for (size_t i = 0; i < n_morph; ++i) {
-        ma.push_back(MorphAnchor{static_cast<ModelFamily>(morph_pts[i].model_family),
-                                 morph_pts[i].resolution, morph_pts[i].alpha_g,
-                                 morph_pts[i].is_post_evict != 0,
-                                 morph_pts[i].raw_h2d_ms,
-                                 morph_pts[i].exposed_stall_ms,
-                                 morph_pts[i].map_ms});
-      }
-      atlas.ReplaceMorphAnchors(std::move(ma));
-    }
-    if (coloc_pts && n_coloc > 0) {
-      std::vector<ColocStretchAnchor> ca;
-      ca.reserve(n_coloc);
-      for (size_t i = 0; i < n_coloc; ++i) {
-        ca.push_back(ColocStretchAnchor{
-            static_cast<ModelFamily>(coloc_pts[i].model_family),
-            coloc_pts[i].resolution, coloc_pts[i].colocated_ar_b,
-            coloc_pts[i].step_stretch_factor});
-      }
-      atlas.ReplaceColocAnchors(std::move(ca));
-    }
-
     RouterConfig rc;
     if (cfg) {
       rc.routing_mode = static_cast<RoutingMode>(cfg->routing_mode);
-      rc.use_atlas_3d = cfg->use_atlas_3d != 0;
       rc.use_h2d_pacer = cfg->use_h2d_pacer != 0;
       rc.max_concurrent_h2d_per_half = std::max(1, cfg->max_concurrent_h2d_per_half);
       rc.map_overhead_ms_full = cfg->map_overhead_ms_full;
       rc.overlap_efficiency = cfg->overlap_efficiency;
       rc.allow_cross_half_ship = cfg->allow_cross_half_ship != 0;
       rc.allow_inter_node_ship = cfg->allow_inter_node_ship != 0;
-      rc.max_inter_node_state_bytes = cfg->max_inter_node_state_bytes;
-      rc.work_steal_hysteresis_ms = cfg->work_steal_hysteresis_ms;
       if (cfg->state_handoff_ms_override >= 0.0) {
         rc.state_handoff_ms_override = cfg->state_handoff_ms_override;
       }
     }
-    return new cf_router_handle{
-        std::make_unique<ClusterRouter>(std::move(t), std::move(atlas), rc)};
+    return new cf_router_handle{std::make_unique<ClusterRouter>(
+        std::move(t), PerformanceAtlas::Default(), rc)};
   } catch (...) {
     return nullptr;
   }
@@ -176,20 +145,6 @@ void cf_router_set_active_dit(cf_router_t* r, int gpu_id, int resolution,
   }
 }
 
-void cf_router_observe_dit(cf_router_t* r, uint64_t session_key, int is_edit) {
-  try {
-    if (r && r->impl) r->impl->ObserveDitTurn(session_key, is_edit != 0);
-  } catch (...) {
-  }
-}
-
-void cf_router_observe_session_end(cf_router_t* r, uint64_t session_key) {
-  try {
-    if (r && r->impl) r->impl->ObserveSessionEnd(session_key);
-  } catch (...) {
-  }
-}
-
 int cf_router_select_initial_gpu(
     cf_router_t* r, int modality, int arch, int preemptive,
     int max_preemptions_per_gpu, size_t n_gpus, const int* gpu_busy,
@@ -258,7 +213,6 @@ int cf_router_plan_transition(cf_router_t* r, const CfRouteRequestC* req,
     out->selected_bw_gbps = dec.selected_bw_gbps;
     out->hop_tier = static_cast<int>(dec.hop_tier);
     out->reserved_kv_bytes = dec.reserved_kv_bytes;
-    out->roundtrip_gamma = dec.roundtrip_gamma;
     return CF_CTRL_OK;
   } catch (...) {
     return CF_CTRL_ERR_RUNTIME;
@@ -278,9 +232,7 @@ int cf_router_select_work_steal(const cf_router_t* r, int idle_gpu,
           cands[i].wait_ahead_ms, cands[i].est_mem_bytes, cands[i].state_bytes,
           cands[i].gen_expert_bytes, cands[i].dit_step1_ms, cands[i].resolution,
           static_cast<CptgArch>(cands[i].arch),
-          static_cast<ModelFamily>(cands[i].model_family),
-          cands[i].session_slo_intact != 0, cands[i].completed_turns,
-          cands[i].sunk_compute_ms});
+          static_cast<ModelFamily>(cands[i].model_family)});
     }
     return r->impl->SelectWorkSteal(idle_gpu, now_ms, v);
   } catch (...) {
@@ -462,6 +414,20 @@ int cf_edf_adaptive_chunk_layers(const cf_edf_t* e, double override_tpot_slo_ms,
                : 1;
   } catch (...) {
     return 1;
+  }
+}
+
+int cf_edf_select_quantum_tier(const cf_edf_t* e, double override_tpot_slo_ms,
+                               int active_batch_width, double layer_ms,
+                               double cfg_branch_ms, double sublayer_ms) {
+  try {
+    return (e && e->impl)
+               ? static_cast<int>(e->impl->SelectQuantumTier(
+                     override_tpot_slo_ms, active_batch_width, layer_ms,
+                     cfg_branch_ms, sublayer_ms))
+               : 0;
+  } catch (...) {
+    return 0;
   }
 }
 

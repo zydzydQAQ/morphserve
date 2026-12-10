@@ -307,7 +307,7 @@ TEST(RuntimeTransport, NumaMirrorH2dLockAndPeerTransports) {
 }
 
 TEST(RuntimeCApi, BinaryAbiErrorCodesAndHandles) {
-  CfVmmConfigC cfg{0, 64, 8, 16, 1, 1, 0, 1, 1, 0.85, 0.65, 1.0, 0, 0};
+  CfVmmConfigC cfg{0, 64, 8, 16, 1, 1, 0, 1, 1, 0.85, 0.65, 1.0, 0};
   cf_vmm_t* vmm = cf_vmm_create(&cfg);
   ASSERT_TRUE(vmm != nullptr);
 

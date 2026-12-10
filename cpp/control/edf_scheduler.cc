@@ -81,6 +81,31 @@ int EdfScheduler::AdaptiveChunkLayers(double override_tpot_slo_ms,
   return AdaptiveChunkLayersLocked(override_tpot_slo_ms, active_batch_width);
 }
 
+PreemptionQuantum EdfScheduler::SelectQuantumTier(
+    double override_tpot_slo_ms, int active_batch_width, double layer_ms,
+    double cfg_branch_ms, double sublayer_ms) const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  const double slo =
+      (std::isfinite(override_tpot_slo_ms) && override_tpot_slo_ms > 0.0)
+          ? override_tpot_slo_ms
+          : tpot_slo_ms_;
+  const double budget_ms =
+      slo - PredictedArStepMsLocked(active_batch_width) - guard_ms_;
+  const double q_layer =
+      (std::isfinite(layer_ms) && layer_ms > 0.0) ? layer_ms : ema_layer_ms_;
+  if (q_layer <= budget_ms) return PreemptionQuantum::kLayer;
+  if (std::isfinite(cfg_branch_ms) && cfg_branch_ms > 0.0 &&
+      cfg_branch_ms <= budget_ms) {
+    return PreemptionQuantum::kCfgBranch;
+  }
+  if (std::isfinite(sublayer_ms) && sublayer_ms > 0.0) {
+    return PreemptionQuantum::kSubLayer;
+  }
+  return (std::isfinite(cfg_branch_ms) && cfg_branch_ms > 0.0)
+             ? PreemptionQuantum::kCfgBranch
+             : PreemptionQuantum::kLayer;
+}
+
 double EdfScheduler::CoalesceWindowMsLocked(int cand_batch_width) const noexcept {
   const int width = std::max(1, cand_batch_width);
   const int k_eff = std::max(1, AdaptiveChunkLayersLocked(-1.0, width));

@@ -156,13 +156,11 @@ class AllocatorScopeController:
 class VaeScopePolicy:
     """Declarative policy selecting when VAE encode/decode executes inside Arena-2 `MemPool`."""
 
-    force_always_scope: bool = False
-    min_decode_pixels: int = 1024 * 1024  # 1024x1024+ triggers Arena-2 on unconstrained 40 GB
+    force_always_scope: bool = True
 
     def should_scope(self, *, is_decode: bool, height: int, width: int, quota_constrained: bool) -> bool:
-        if self.force_always_scope or quota_constrained:
-            return True
-        return is_decode and (int(height) * int(width) >= self.min_decode_pixels)
+        del is_decode, height, width
+        return self.force_always_scope or quota_constrained
 
 
 @dataclass(frozen=True)
@@ -259,6 +257,7 @@ class HbmBudgetManager:
         self._direct_swapped_pins: dict[str, int] = {}
         self._pin_release_epoch: int = 0
         self._caches: dict[str, VmmKvCache] = {}
+        self._evict_cbs: dict[str, Callable[[], int]] = {}
         self._last_used_s: dict[str, float] = {}
         self.vae_scope_calls = 0
         self.kv_reclaims = 0
@@ -304,15 +303,22 @@ class HbmBudgetManager:
         with self._lock:
             return self._pin_release_epoch
 
-    def register_cache(self, ctx_id: str, cache: VmmKvCache) -> None:
+    def register_cache(
+        self, ctx_id: str, cache: VmmKvCache, *, evict_cb: Callable[[], int] | None = None
+    ) -> None:
         with self._lock:
             self._caches[ctx_id] = cache
+            if evict_cb is not None:
+                self._evict_cbs[ctx_id] = evict_cb
+            else:
+                self._evict_cbs.pop(ctx_id, None)
             self._last_used_s[ctx_id] = time.monotonic()
             cache._reclaim_cb = lambda need, _cid=ctx_id: self.reclaim_headroom(need, exclude_ctx_ids=(_cid,))
 
     def unregister_cache(self, ctx_id: str) -> None:
         with self._lock:
             self._caches.pop(ctx_id, None)
+            self._evict_cbs.pop(ctx_id, None)
             self._last_used_s.pop(ctx_id, None)
             had = self._pin_counts.pop(ctx_id, 0) + self._direct_swapped_pins.pop(ctx_id, 0)
             if had > 0:
@@ -434,14 +440,18 @@ class HbmBudgetManager:
                 ),
                 key=lambda x: x[0],
             )
-        for _ts, _cid, cache in cands:
+        for _ts, cid, cache in cands:
             if reclaimed >= needed_bytes:
                 break
-            if self.vmm_cfg.kv_eviction_mode == "swap":
-                freed = cache.swap_out()
-            else:
+            with self._lock:
+                evict_cb = self._evict_cbs.get(cid)
+            if evict_cb is not None:
+                freed = int(evict_cb())
+            elif self.vmm_cfg.kv_eviction_mode == "recompute":
                 freed = cache.logical_bytes()
                 cache.truncate(0)
+            else:
+                freed = cache.swap_out()
             if freed > 0:
                 reclaimed += freed
                 self.kv_reclaims += 1

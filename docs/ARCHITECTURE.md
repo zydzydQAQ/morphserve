@@ -7,18 +7,18 @@ Crossfade separates scheduling policy, GPU memory/transport systems code, and Py
 1. **Plane 1 — Control Plane (`cpp/control/` -> `libcrossfade_control.so`)**:
    - Pure C++17, zero third-party dependencies, zero JSON, zero exceptions, zero CUDA/OS symbols.
    - Owns **100% of online decision algorithms**:
-     - `ClusterTopology` + `PerformanceAtlas`: 4-tier interconnect model (`kSelf`, `kIntraHalf`, `kInterSocket`, `kInterNode`), exact pipeline-overlap flow-shop recurrence, and 3D morph/colocation latency tables.
-     - `ClusterRouter`: dual-path crossover (Path A state shipping vs. Path B in-place expert morphing), Guard 1 (+512 MiB busy-peer KV headroom), Guard 2 (2.0 s hot-peer hysteresis), Guard 3 (fabric-tier & 128 MiB cross-node state cap), late-binding work-stealing, per-half-node H2D timeline, monotonic `telemetry_seq` ledger, and causal round-trip `gamma` tracking.
-     - `GpuWaitQueue`: memory-slack / EDF / aging / bypass-cap per-GPU scheduling.
-     - `EdfScheduler`: adaptive `k`-layer chunking and EDF microbatch partitioning (Algorithm 1).
+     - `ClusterTopology` + `PerformanceAtlas`: 4-tier interconnect model (`kSelf`, `kIntraHalf`, `kInterSocket`, `kInterNode`), exact closed-form Eq. (3) two-stage flow-shop recurrence, and analytical AR/DiT colocation stretch (zero hardcoded LUTs).
+     - `ClusterRouter`: zero-magic-constant dual-path crossover (Eq. 4 Path A state shipping vs. Path B local-hot / in-place morphing), physical capacity feasibility (`dst.kv_free >= S_st`), late-binding work-stealing via the same Eq. (4) latency-gain objective, per-half-node H2D timeline, and monotonic `telemetry_seq` ledger.
+     - `GpuWaitQueue`: auxiliary per-GPU wait queue (`fcfs` / `memory_slack`).
+     - `EdfScheduler`: analytical hierarchical quantum selection (`kLayer` / `kCfgBranch` / `kSubLayer`), adaptive `k`-layer chunking, and EDF microbatch coalescing (Eqs. 1–2, Algorithm 1).
    - Exposed exclusively through `control_c_api.h` (`cf_router_*`, `cf_queue_*`, `cf_edf_*`).
 
 2. **Plane 2 — Systems Runtime (`cpp/runtime/` -> `libcrossfade_runtime.so`)**:
    - Pure C++17 + dynamic `libcuda.so` (`dlopen`), zero scheduling policy dependencies, zero JSON, zero exceptions (explicit `Status` + `CF_ERR_OOM`).
    - Owns **TriPool-VMM** (`tripool_vmm.{h,cc}`), unified physical slab pool divided dynamically across:
-     - **Arena 1 (KV Cache)**: 2 MiB demand-paged contiguous VA regions with async pinned-host swap-out/swap-in and direct host-swap zero-copy views.
-     - **Arena 2 (Scoped Transient / VAE)**: `CUDAPluggableAllocator` (`cf_alloc` / `cf_free`) transient `MemPool` unmapped synchronously after output cloning.
-     - **Arena 3 (Generation Experts)**: 64 MiB (BAGEL) or 16 MiB (InternVL-U) super-handles streamed asynchronously from NUMA-pinned `memfd` mirrors (`NumaMirror`) under per-PCIe-half-node `H2dLock`.
+     - **Arena 1 (KV Cache)**: 2 MiB demand-paged contiguous VA regions with strict demand-driven cost-aware eviction (zero-PCIe drop/recompute for text-only sessions, async pinned-host swap for image-bearing sessions; zero eager swap on think pauses).
+     - **Arena 2 (Scoped Transient / VAE)**: `CUDAPluggableAllocator` (`cf_alloc` / `cf_free`) transient `MemPool` unconditionally scoping VAE calls and unmapping synchronously after output cloning.
+     - **Arena 3 (Generation Experts)**: 64 MiB (BAGEL) or 16 MiB (InternVL-U) super-handles with zero-D2H Drop-Clean eviction streamed asynchronously from NUMA-pinned `memfd` mirrors (`NumaMirror`) under per-PCIe-half-node `H2dLock`.
    - Owns `PeerTransport` (`NcclPeerAdapter`, `TcpPeerAdapter`, `InMemoryPeerAdapter`) and `PageBackend` (`CudaPageAdapter`, `HostMmapPageAdapter`).
    - Exposed exclusively through `runtime_c_api.h` (`cf_vmm_*`, `cf_mirror_*`, `cf_h2d_lock_*`, `cf_transport_*`, `cf_alloc`/`cf_free`).
 

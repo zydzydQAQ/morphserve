@@ -1,6 +1,6 @@
 // Copyright 2026 Crossfade Authors.
-// Topology, latency profile, and 3D roofline performance atlas for the C++17
-// Control Plane (zero JSON, zero CUDA/OS dependencies).
+// Topology and closed-form analytical flow-shop performance model for the
+// C++17 Control Plane (zero hardcoded lookup tables, zero CUDA/OS deps).
 
 #ifndef CROSSFADE_CONTROL_TOPOLOGY_ATLAS_H_
 #define CROSSFADE_CONTROL_TOPOLOGY_ATLAS_H_
@@ -79,50 +79,23 @@ struct ClusterTopology {
   const PcieHalfGroup* FindHalfGroup(int gpu_id) const noexcept;
 };
 
-struct MorphAnchor {
-  ModelFamily model_family = ModelFamily::kBagel;
-  int resolution = 512;
-  double alpha_g = 0.0;
-  bool is_post_evict = false;
-  double raw_h2d_ms = 0.0;
-  double exposed_stall_ms = 0.0;
-  double map_ms = 0.0;
-};
-
-struct ColocStretchAnchor {
-  ModelFamily model_family = ModelFamily::kBagel;
-  int resolution = 512;
-  int colocated_ar_b = 0;
-  double step_stretch_factor = 1.0;
-};
-
 struct MorphStallEstimate {
   double raw_h2d_ms = 0.0;
   double exposed_stall_ms = 0.0;
   double map_ms = 0.0;
   double hidden_frac = 1.0;
-  bool from_atlas = false;
 };
 
+// Pure analytical performance model (Eq. 3 two-stage flow-shop recurrence +
+// first-order AR/DiT colocation stretch; zero hardware lookup tables).
 class PerformanceAtlas {
  public:
-  static PerformanceAtlas A100Default();
+  static PerformanceAtlas Default() noexcept { return PerformanceAtlas{}; }
 
-  void SetRefSoloH2dGbps(double gbps) noexcept {
-    if (gbps > 0.0) ref_solo_h2d_gbps_ = gbps;
-  }
   void SetRefNumLayers(int num_layers) noexcept {
     if (num_layers > 0) ref_num_layers_ = num_layers;
   }
-  void SetRefExpertBytes(ModelFamily family, int64_t bytes);
-  void ReplaceAnchors(std::vector<MorphAnchor> morph_anchors,
-                      std::vector<ColocStretchAnchor> coloc_anchors);
-  void ReplaceMorphAnchors(std::vector<MorphAnchor> morph_anchors);
-  void ReplaceColocAnchors(std::vector<ColocStretchAnchor> coloc_anchors);
-
   int RefNumLayers() const noexcept { return ref_num_layers_; }
-  double RefSoloH2dGbps() const noexcept { return ref_solo_h2d_gbps_; }
-  int64_t RefExpertBytesFor(ModelFamily family) const noexcept;
 
   // Eq. (3): Exact two-stage flow-shop recurrence for layer-pipelined morphing.
   static MorphStallEstimate EstimatePipelineAnalytical(
@@ -130,51 +103,11 @@ class PerformanceAtlas {
       double bw_h2d_gbps, double dit_step1_ms, double map_overhead_ms_full,
       double overlap_efficiency, int num_layers) noexcept;
 
-  MorphStallEstimate EstimateMorphStall(
-      ModelFamily family, int resolution, double alpha_g, bool is_post_evict,
-      int64_t gen_expert_bytes, double bw_h2d_gbps, double dit_step1_ms,
-      double map_overhead_ms_full, double overlap_efficiency,
-      int num_layers) const noexcept;
-
-  double DitStepStretchFactor(ModelFamily family, int resolution,
-                              int colocated_ar_b) const noexcept;
+  static double DitStepStretchFactor(int resolution,
+                                     int colocated_ar_b) noexcept;
 
  private:
-  struct MorphResSlice {
-    int resolution = 512;
-    std::vector<MorphAnchor> entries;
-  };
-  struct MorphGroup {
-    ModelFamily family = ModelFamily::kBagel;
-    bool is_post_evict = false;
-    std::vector<MorphResSlice> by_res;
-  };
-  struct ColocResSlice {
-    int resolution = 512;
-    std::vector<ColocStretchAnchor> entries;
-  };
-  struct ColocGroup {
-    ModelFamily family = ModelFamily::kBagel;
-    std::vector<ColocResSlice> by_res;
-  };
-
-  void RebuildIndex();
-  const MorphGroup* FindMorphGroup(ModelFamily family,
-                                   bool is_post_evict) const noexcept;
-  const ColocGroup* FindColocGroup(ModelFamily family) const noexcept;
-  static bool InterpolateAlpha(const MorphResSlice& slice, double alpha_g,
-                               MorphStallEstimate* out) noexcept;
-  static double InterpolateColoc(const ColocResSlice& slice,
-                                 int colocated_ar_b) noexcept;
-
-  double ref_solo_h2d_gbps_ = 11.04;
-  int64_t ref_bagel_expert_bytes_ = 12446LL * kMiB;
   int ref_num_layers_ = 28;
-  std::unordered_map<int, int64_t> ref_family_expert_bytes_;
-  std::vector<MorphAnchor> morph_anchors_;
-  std::vector<ColocStretchAnchor> coloc_anchors_;
-  std::vector<MorphGroup> morph_index_;
-  std::vector<ColocGroup> coloc_index_;
 };
 
 }  // namespace crossfade::control

@@ -46,39 +46,15 @@ class CfTopologyC(ctypes.Structure):
     ]
 
 
-class CfAtlasMorphC(ctypes.Structure):
-    _fields_ = [
-        ("model_family", ctypes.c_int),
-        ("resolution", ctypes.c_int),
-        ("alpha_g", ctypes.c_double),
-        ("is_post_evict", ctypes.c_int),
-        ("raw_h2d_ms", ctypes.c_double),
-        ("exposed_stall_ms", ctypes.c_double),
-        ("map_ms", ctypes.c_double),
-    ]
-
-
-class CfAtlasColocC(ctypes.Structure):
-    _fields_ = [
-        ("model_family", ctypes.c_int),
-        ("resolution", ctypes.c_int),
-        ("colocated_ar_b", ctypes.c_int),
-        ("step_stretch_factor", ctypes.c_double),
-    ]
-
-
 class CfRouterConfigC(ctypes.Structure):
     _fields_ = [
         ("routing_mode", ctypes.c_int),
-        ("use_atlas_3d", ctypes.c_int),
         ("use_h2d_pacer", ctypes.c_int),
         ("max_concurrent_h2d_per_half", ctypes.c_int),
         ("map_overhead_ms_full", ctypes.c_double),
         ("overlap_efficiency", ctypes.c_double),
         ("allow_cross_half_ship", ctypes.c_int),
         ("allow_inter_node_ship", ctypes.c_int),
-        ("max_inter_node_state_bytes", ctypes.c_int64),
-        ("work_steal_hysteresis_ms", ctypes.c_double),
         ("state_handoff_ms_override", ctypes.c_double),
     ]
 
@@ -127,7 +103,6 @@ class CfRouteDecisionC(ctypes.Structure):
         ("selected_bw_gbps", ctypes.c_double),
         ("hop_tier", ctypes.c_int),
         ("reserved_kv_bytes", ctypes.c_int64),
-        ("roundtrip_gamma", ctypes.c_double),
     ]
 
 
@@ -144,9 +119,6 @@ class CfWorkStealCandC(ctypes.Structure):
         ("resolution", ctypes.c_int),
         ("arch", ctypes.c_int),
         ("model_family", ctypes.c_int),
-        ("session_slo_intact", ctypes.c_int),
-        ("completed_turns", ctypes.c_int),
-        ("sunk_compute_ms", ctypes.c_double),
     ]
 
 
@@ -224,7 +196,6 @@ class CfVmmConfigC(ctypes.Structure):
         ("kv_swap_low_watermark", ctypes.c_double),
         ("kv_swap_min_idle_s", ctypes.c_double),
         ("max_pool_bytes", ctypes.c_uint64),
-        ("prefer_kv_swap_over_expert_evict", ctypes.c_int),
     ]
 
 
@@ -311,13 +282,12 @@ def find_library(stem: str) -> Path:
 
 def _bind_control_signatures(lib: ctypes.CDLL) -> None:
     vp = ctypes.c_void_p
-    i32, i64, u64, sz, f64 = ctypes.c_int, ctypes.c_int64, ctypes.c_uint64, ctypes.c_size_t, ctypes.c_double
+    i32, i64, sz, f64 = ctypes.c_int, ctypes.c_int64, ctypes.c_size_t, ctypes.c_double
     p_i32, p_i64, p_f64, p_sz = ctypes.POINTER(i32), ctypes.POINTER(i64), ctypes.POINTER(f64), ctypes.POINTER(sz)
 
     sigs: dict[str, tuple[list[Any], Any]] = {
         "cf_router_create": (
-            [ctypes.POINTER(CfTopologyC), ctypes.POINTER(CfRouterConfigC),
-             ctypes.POINTER(CfAtlasMorphC), sz, ctypes.POINTER(CfAtlasColocC), sz],
+            [ctypes.POINTER(CfTopologyC), ctypes.POINTER(CfRouterConfigC)],
             vp,
         ),
         "cf_router_destroy": ([vp], None),
@@ -326,8 +296,6 @@ def _bind_control_signatures(lib: ctypes.CDLL) -> None:
         "cf_router_update_worker": ([vp, i32, i32, f64, i32, i64, i32, i64], i32),
         "cf_router_set_colocated_ar": ([vp, i32, i32], None),
         "cf_router_set_active_dit": ([vp, i32, i32, f64], None),
-        "cf_router_observe_dit": ([vp, u64, i32], None),
-        "cf_router_observe_session_end": ([vp, u64], None),
         "cf_router_select_initial_gpu": ([vp, i32, i32, i32, i32, sz, p_i32, p_i32, p_i32, p_i32, p_f64], i32),
         "cf_router_select_oom_retry": ([vp, i32, sz, p_i32], i32),
         "cf_router_plan_transition": (
@@ -353,6 +321,7 @@ def _bind_control_signatures(lib: ctypes.CDLL) -> None:
         "cf_edf_set_state": ([vp, f64, f64, f64, f64, i32], None),
         "cf_edf_get_emas": ([vp, p_f64, p_f64], None),
         "cf_edf_adaptive_chunk_layers": ([vp, f64, i32], i32),
+        "cf_edf_select_quantum_tier": ([vp, f64, i32, f64, f64, f64], i32),
         "cf_edf_record_layer": ([vp, f64], f64),
         "cf_edf_record_ar_batch": ([vp, f64, i32], f64),
         "cf_edf_predicted_ar_step_ms": ([vp, i32], f64),

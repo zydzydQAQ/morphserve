@@ -11,6 +11,12 @@
 
 namespace crossfade::control {
 
+enum class PreemptionQuantum : int {
+  kLayer = 0,
+  kCfgBranch = 1,
+  kSubLayer = 2,
+};
+
 struct EdfConfig {
   int num_layers = 28;
   double tpot_slo_ms = 101.4;
@@ -32,6 +38,13 @@ class EdfScheduler {
   double CoalesceWindowMs(int cand_batch_width) const noexcept;
   int AdaptiveChunkLayers(double override_tpot_slo_ms,
                           int active_batch_width) const noexcept;
+  // Analytical hierarchical quantum selection (Eq. 1): stays at kLayer when
+  // layer_ms + t_ar(B) + t_grd <= D_ar, refining to kCfgBranch or kSubLayer
+  // under tight CUDA-Graph / high-resolution budgets.
+  PreemptionQuantum SelectQuantumTier(double override_tpot_slo_ms,
+                                      int active_batch_width, double layer_ms,
+                                      double cfg_branch_ms,
+                                      double sublayer_ms) const noexcept;
 
   double RecordLayerSample(double layer_dt_ms) noexcept;
   double RecordArBatchSample(double batch_dt_ms, int batch_width) noexcept;

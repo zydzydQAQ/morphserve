@@ -26,7 +26,7 @@ from ..kernels import (
     extract_rmsnorm_weight_eps,
     shared_prefix_cfg_attention,
 )
-from ..runtime.preempt import DitSloBudgetTracker, PreemptionController
+from ..runtime.preempt import PreemptionController
 from ..runtime.vmm import VmmKvCache
 from .vllm_quarantine import (
     ensure_cfg_attn_providers_registered,
@@ -178,7 +178,6 @@ class BagelExecutionInterceptor:
         self._cfg_active = False
         self._cfg_hooks_installed = False
         self.cfg_min_shared_tokens = 32
-        self.cfg_allow_cascade_split = True
 
         self._direct_ws_cache: dict[tuple[Any, Any], dict[str, Any]] = {}
         self._cu_seqlens_cache: dict[tuple[Any, tuple[int, ...]], Any] = {}
@@ -197,7 +196,6 @@ class BagelExecutionInterceptor:
     def reset_cfg_telemetry(self) -> None:
         self.merge_calls = 0
         self.shared_attn_calls = 0
-        self.cascade_split_calls = 0
         self.unpadded_single_branch_calls = 0
         self.last_shared_prefix_len = 0
         self.max_shared_prefix_len = 0
@@ -231,10 +229,9 @@ class BagelExecutionInterceptor:
             pager.set_wait_gate(lambda: self.is_gen_compute_active)
 
     def enable_shared_prefix_cfg(
-        self, min_shared_tokens: int = 32, allow_cascade_split: bool = True
+        self, min_shared_tokens: int = 32
     ) -> "BagelExecutionInterceptor":
         self.cfg_min_shared_tokens = int(min_shared_tokens)
-        self.cfg_allow_cascade_split = bool(allow_cascade_split)
         self._cfg_enabled = True
         self._install_cfg_gen_hooks()
         return self
@@ -319,15 +316,12 @@ class BagelExecutionInterceptor:
                         v_suffix_list=[past_key_values.branch_suffix_v[b][lidx] for b in range(num_b)],
                         sm_scale=1.0 / math.sqrt(mod.head_dim),
                         attn_noncausal=mod.attn_noncausal,
-                        backend=("cascade_cfg" if ic.cfg_allow_cascade_split else "lossless_varlen"),
-                        stats_out=call_stats,
                         direct_ws_cache=ic._direct_ws_cache,
                         cu_seqlens_cache=ic._cu_seqlens_cache,
                         attn_meta_cache=ic._attn_meta_cache,
                     )
                     if past_key_values.shared_prefix_len > 0:
                         ic.shared_attn_calls += 1
-                        ic.cascade_split_calls += int(call_stats.get("cascade_split_executed", 0))
                     ic.unpadded_single_branch_calls += len(past_key_values.unshared_branch_ids)
 
                     attn_out = torch.stack(branch_outs, dim=0).reshape(num_b, -1, mod.q_size)
@@ -356,20 +350,18 @@ class BagelExecutionInterceptor:
         self._cfg_hooks_installed = True
 
     @contextmanager
-    def shared_prefix_cfg_scope(self, *, reset_stats: bool = True, allow_cascade_split: bool | None = None):
+    def shared_prefix_cfg_scope(self, *, reset_stats: bool = True):
         if not self._cfg_hooks_installed:
             self._install_cfg_gen_hooks()
         if reset_stats:
             self.reset_cfg_telemetry()
-        prev_active, prev_split = self._cfg_active, self.cfg_allow_cascade_split
-        if allow_cascade_split is not None:
-            self.cfg_allow_cascade_split = bool(allow_cascade_split)
+        prev_active = self._cfg_active
         tok = _ACTIVE_CFG_INTERCEPTOR.set(self)
         self._cfg_active = True
         try:
             yield self
         finally:
-            self._cfg_active, self.cfg_allow_cascade_split = prev_active, prev_split
+            self._cfg_active = prev_active
             _ACTIVE_CFG_INTERCEPTOR.reset(tok)
             SharedPrefixCache.clear_memo()
 
@@ -826,11 +818,10 @@ class BagelExecutionInterceptor:
         pager: Any | None = None,
         use_cfg_patch: bool = True,
         preempt: PreemptionController | None = None,
-        dit_budget: DitSloBudgetTracker | None = None,
         hw_key: tuple[int, int] | None = None,
         reset_cfg_stats: bool = True,
     ):
-        """Coordinate `ExpertPager` + E1 FlashPrefix-CFG + `PreemptionController` over DiT denoising."""
+        """Coordinate `ExpertPager` + E1 CoW-CFG + `PreemptionController` over DiT denoising."""
         self.install()
         eff_pager = pager if pager is not None else self.pager
         if eff_pager is not None:
@@ -843,7 +834,7 @@ class BagelExecutionInterceptor:
             if use_cfg_patch and self._cfg_enabled:
                 stack.enter_context(self.shared_prefix_cfg_scope(reset_stats=reset_cfg_stats))
             if preempt is not None:
-                stack.enter_context(preempt.dit_session(dit_budget=dit_budget, hw_key=hw_key))
+                stack.enter_context(preempt.dit_session(hw_key=hw_key))
                 self._active_preempt = preempt
             try:
                 yield h2d_stall_ms

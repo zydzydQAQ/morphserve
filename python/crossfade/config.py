@@ -112,7 +112,7 @@ class VmmConfig:
     transient_va_gib: int = 16
     kv_va_gib: int = 16
     allow_overflow: bool = True
-    kv_eviction_mode: str = "swap"  # "swap" | "recompute"
+    kv_eviction_mode: str = "cost_aware"  # "cost_aware" | "swap" | "recompute"
     kv_swap_high_watermark: float = 0.85
     kv_swap_low_watermark: float = 0.65
     kv_swap_min_idle_s: float = 0.5
@@ -135,7 +135,6 @@ class VmmConfig:
             kv_swap_low_watermark=float(self.kv_swap_low_watermark),
             kv_swap_min_idle_s=float(self.kv_swap_min_idle_s),
             max_pool_bytes=int(max_pool_bytes),
-            prefer_kv_swap_over_expert_evict=1 if self.kv_eviction_mode == "swap" else 0,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -182,13 +181,10 @@ class ClusterConfig:
     queue_mode: str = "memory_slack"  # "memory_slack" | "fcfs"
     queue_max_aging_ms: float = 45000.0
     queue_max_bypasses: int = 5
-    use_atlas_3d: bool = True
     use_h2d_pacer: bool = True
     enable_work_stealing: bool = True
     allow_cross_half_ship: bool = True
     allow_inter_node_ship: bool = True
-    max_inter_node_state_bytes: int = 128 * MIB
-    work_steal_hysteresis_ms: float = 300.0
     static_und_ranks: tuple[int, ...] = ()
     static_gen_ranks: tuple[int, ...] = ()
     initial_alphas: tuple[tuple[int, float], ...] = ()
@@ -220,15 +216,12 @@ class ClusterConfig:
     def to_router_c(self) -> CfRouterConfigC:
         return CfRouterConfigC(
             routing_mode=ROUTING_MODE_IDS[self.routing_mode],
-            use_atlas_3d=1 if self.use_atlas_3d else 0,
             use_h2d_pacer=1 if self.use_h2d_pacer else 0,
             max_concurrent_h2d_per_half=1,
             map_overhead_ms_full=11.41,
             overlap_efficiency=0.90,
             allow_cross_half_ship=1 if self.allow_cross_half_ship else 0,
             allow_inter_node_ship=1 if self.allow_inter_node_ship else 0,
-            max_inter_node_state_bytes=int(self.max_inter_node_state_bytes),
-            work_steal_hysteresis_ms=float(self.work_steal_hysteresis_ms),
             state_handoff_ms_override=-1.0,
         )
 

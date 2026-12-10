@@ -22,26 +22,7 @@ inline double SanitizeNonNeg(double v) noexcept {
 // ==================== ClusterTopology ====================
 
 ClusterTopology ClusterTopology::A100Pcie8GpuDefault() {
-  ClusterTopology topo;
-  topo.num_gpus = 8;
-  topo.gpus_per_node = 8;
-  topo.half_groups = {
-      PcieHalfGroup{0, 0, {0, 1, 2, 3}, 10.35, 8.75},
-      PcieHalfGroup{1, 1, {4, 5, 6, 7}, 10.40, 8.75},
-  };
-  topo.p2p_bw_gbps.assign(8, std::vector<double>(8, 0.0));
-  for (int i = 0; i < 8; ++i) {
-    for (int j = 0; j < 8; ++j) {
-      if (i == j) {
-        topo.p2p_bw_gbps[static_cast<size_t>(i)][static_cast<size_t>(j)] = 900.0;
-      } else {
-        const bool same = ((i < 4) && (j < 4)) || ((i >= 4) && (j >= 4));
-        topo.p2p_bw_gbps[static_cast<size_t>(i)][static_cast<size_t>(j)] =
-            same ? 10.6 : 9.55;
-      }
-    }
-  }
-  return topo;
+  return FromMeasurements(8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0);
 }
 
 ClusterTopology ClusterTopology::FromMeasurements(
@@ -206,249 +187,7 @@ std::unordered_map<int, int> ClusterTopology::GpuToGroupMap() const {
   return out;
 }
 
-// ==================== PerformanceAtlas ====================
-
-PerformanceAtlas PerformanceAtlas::A100Default() {
-  PerformanceAtlas atlas;
-  atlas.ref_solo_h2d_gbps_ = 11.04;
-  atlas.ref_bagel_expert_bytes_ = 12446LL * kMiB;
-  atlas.ref_num_layers_ = 28;
-
-  constexpr double kRawFull = 1182.22;
-  constexpr double kMapFull = 11.41;
-
-  std::vector<MorphAnchor> morph = {
-      {ModelFamily::kBagel, 1024, 0.00, false, kRawFull, 194.30, kMapFull},
-      {ModelFamily::kBagel, 1024, 0.50, false, 0.50 * kRawFull, 48.46, 0.50 * kMapFull},
-      {ModelFamily::kBagel, 1024, 1.00, false, 0.00, 0.00, 0.00},
-      {ModelFamily::kBagel, 1024, 0.00, true, kRawFull, kRawFull, kMapFull},
-      {ModelFamily::kBagel, 1024, 0.50, true, 0.50 * kRawFull, 0.50 * kRawFull, 0.50 * kMapFull},
-      {ModelFamily::kBagel, 1024, 0.75, true, 0.25 * kRawFull, 280.90, 0.25 * kMapFull},
-      {ModelFamily::kBagel, 1024, 1.00, true, 0.00, 0.00, 0.00},
-      {ModelFamily::kBagel, 512, 0.00, false, kRawFull, 967.46, kMapFull},
-      {ModelFamily::kBagel, 512, 0.50, false, 0.50 * kRawFull, 339.13, 0.50 * kMapFull},
-      {ModelFamily::kBagel, 512, 0.75, false, 0.25 * kRawFull, 37.84, 0.25 * kMapFull},
-      {ModelFamily::kBagel, 512, 1.00, false, 0.00, 0.00, 0.00},
-      {ModelFamily::kBagel, 512, 0.00, true, kRawFull, kRawFull, kMapFull},
-      {ModelFamily::kBagel, 512, 0.50, true, 0.50 * kRawFull, 0.50 * kRawFull, 0.50 * kMapFull},
-      {ModelFamily::kBagel, 512, 0.75, true, 0.25 * kRawFull, 0.25 * kRawFull, 0.25 * kMapFull},
-      {ModelFamily::kBagel, 512, 1.00, true, 0.00, 0.00, 0.00},
-  };
-  std::vector<ColocStretchAnchor> coloc = {
-      {ModelFamily::kBagel, 512, 0, 1.00},
-      {ModelFamily::kBagel, 512, 1, 1.48},
-      {ModelFamily::kBagel, 512, 2, 1.54},
-      {ModelFamily::kBagel, 512, 4, 1.68},
-      {ModelFamily::kBagel, 512, 8, 1.92},
-      {ModelFamily::kBagel, 1024, 0, 1.00},
-      {ModelFamily::kBagel, 1024, 1, 1.24},
-      {ModelFamily::kBagel, 1024, 2, 1.27},
-      {ModelFamily::kBagel, 1024, 4, 1.33},
-      {ModelFamily::kBagel, 1024, 8, 1.44},
-  };
-  atlas.ReplaceAnchors(std::move(morph), std::move(coloc));
-  return atlas;
-}
-
-void PerformanceAtlas::SetRefExpertBytes(ModelFamily family, int64_t bytes) {
-  if (bytes > 0) {
-    ref_family_expert_bytes_[static_cast<int>(family)] = bytes;
-    if (family == ModelFamily::kBagel) ref_bagel_expert_bytes_ = bytes;
-  } else {
-    ref_family_expert_bytes_.erase(static_cast<int>(family));
-  }
-}
-
-int64_t PerformanceAtlas::RefExpertBytesFor(ModelFamily family) const noexcept {
-  auto it = ref_family_expert_bytes_.find(static_cast<int>(family));
-  if (it != ref_family_expert_bytes_.end()) return it->second;
-  return (family == ModelFamily::kBagel) ? ref_bagel_expert_bytes_ : 0;
-}
-
-void PerformanceAtlas::ReplaceAnchors(
-    std::vector<MorphAnchor> morph_anchors,
-    std::vector<ColocStretchAnchor> coloc_anchors) {
-  morph_anchors_ = std::move(morph_anchors);
-  coloc_anchors_ = std::move(coloc_anchors);
-  RebuildIndex();
-}
-
-void PerformanceAtlas::ReplaceMorphAnchors(
-    std::vector<MorphAnchor> morph_anchors) {
-  morph_anchors_ = std::move(morph_anchors);
-  RebuildIndex();
-}
-
-void PerformanceAtlas::ReplaceColocAnchors(
-    std::vector<ColocStretchAnchor> coloc_anchors) {
-  coloc_anchors_ = std::move(coloc_anchors);
-  RebuildIndex();
-}
-
-void PerformanceAtlas::RebuildIndex() {
-  morph_index_.clear();
-  for (MorphAnchor e : morph_anchors_) {
-    e.alpha_g = SanitizeAlpha(e.alpha_g);
-    e.raw_h2d_ms = SanitizeNonNeg(e.raw_h2d_ms);
-    e.exposed_stall_ms = SanitizeNonNeg(e.exposed_stall_ms);
-    e.map_ms = SanitizeNonNeg(e.map_ms);
-
-    MorphGroup* grp = nullptr;
-    for (auto& g : morph_index_) {
-      if (g.family == e.model_family && g.is_post_evict == e.is_post_evict) {
-        grp = &g;
-        break;
-      }
-    }
-    if (!grp) {
-      morph_index_.push_back(MorphGroup{e.model_family, e.is_post_evict, {}});
-      grp = &morph_index_.back();
-    }
-    MorphResSlice* slice = nullptr;
-    for (auto& sl : grp->by_res) {
-      if (sl.resolution == e.resolution) {
-        slice = &sl;
-        break;
-      }
-    }
-    if (!slice) {
-      grp->by_res.push_back(MorphResSlice{e.resolution, {}});
-      slice = &grp->by_res.back();
-    }
-    slice->entries.push_back(e);
-  }
-  for (auto& g : morph_index_) {
-    std::sort(g.by_res.begin(), g.by_res.end(),
-              [](const MorphResSlice& a, const MorphResSlice& b) {
-                return a.resolution < b.resolution;
-              });
-    for (auto& sl : g.by_res) {
-      std::sort(sl.entries.begin(), sl.entries.end(),
-                [](const MorphAnchor& a, const MorphAnchor& b) {
-                  return a.alpha_g < b.alpha_g;
-                });
-    }
-  }
-
-  coloc_index_.clear();
-  for (ColocStretchAnchor e : coloc_anchors_) {
-    e.step_stretch_factor = std::isfinite(e.step_stretch_factor)
-                                ? std::max(1.0, e.step_stretch_factor)
-                                : 1.0;
-    ColocGroup* grp = nullptr;
-    for (auto& g : coloc_index_) {
-      if (g.family == e.model_family) {
-        grp = &g;
-        break;
-      }
-    }
-    if (!grp) {
-      coloc_index_.push_back(ColocGroup{e.model_family, {}});
-      grp = &coloc_index_.back();
-    }
-    ColocResSlice* slice = nullptr;
-    for (auto& sl : grp->by_res) {
-      if (sl.resolution == e.resolution) {
-        slice = &sl;
-        break;
-      }
-    }
-    if (!slice) {
-      grp->by_res.push_back(ColocResSlice{e.resolution, {}});
-      slice = &grp->by_res.back();
-    }
-    slice->entries.push_back(e);
-  }
-  for (auto& g : coloc_index_) {
-    std::sort(g.by_res.begin(), g.by_res.end(),
-              [](const ColocResSlice& a, const ColocResSlice& b) {
-                return a.resolution < b.resolution;
-              });
-    for (auto& sl : g.by_res) {
-      std::sort(sl.entries.begin(), sl.entries.end(),
-                [](const ColocStretchAnchor& a, const ColocStretchAnchor& b) {
-                  return a.colocated_ar_b < b.colocated_ar_b;
-                });
-    }
-  }
-}
-
-const PerformanceAtlas::MorphGroup* PerformanceAtlas::FindMorphGroup(
-    ModelFamily family, bool is_post_evict) const noexcept {
-  for (const auto& g : morph_index_) {
-    if (g.family == family && g.is_post_evict == is_post_evict) return &g;
-  }
-  return nullptr;
-}
-
-const PerformanceAtlas::ColocGroup* PerformanceAtlas::FindColocGroup(
-    ModelFamily family) const noexcept {
-  for (const auto& g : coloc_index_) {
-    if (g.family == family) return &g;
-  }
-  return nullptr;
-}
-
-bool PerformanceAtlas::InterpolateAlpha(const MorphResSlice& slice,
-                                        double alpha_g,
-                                        MorphStallEstimate* out) noexcept {
-  const auto& pts = slice.entries;
-  if (pts.empty()) return false;
-  const double a = SanitizeAlpha(alpha_g);
-  const MorphAnchor* lo = &pts.front();
-  const MorphAnchor* hi = &pts.back();
-  if (a <= lo->alpha_g) {
-    hi = lo;
-  } else if (a >= hi->alpha_g) {
-    lo = hi;
-  } else {
-    for (size_t i = 0; i + 1 < pts.size(); ++i) {
-      if (a >= pts[i].alpha_g && a <= pts[i + 1].alpha_g) {
-        lo = &pts[i];
-        hi = &pts[i + 1];
-        break;
-      }
-    }
-  }
-  const double span = hi->alpha_g - lo->alpha_g;
-  const double t =
-      (span > 1e-9) ? std::clamp((a - lo->alpha_g) / span, 0.0, 1.0) : 0.0;
-  out->raw_h2d_ms = std::max(0.0, lo->raw_h2d_ms * (1.0 - t) + hi->raw_h2d_ms * t);
-  out->exposed_stall_ms =
-      std::max(0.0, lo->exposed_stall_ms * (1.0 - t) + hi->exposed_stall_ms * t);
-  out->map_ms = std::max(0.0, lo->map_ms * (1.0 - t) + hi->map_ms * t);
-  out->hidden_frac = (out->raw_h2d_ms > 1e-9)
-                         ? std::clamp(1.0 - out->exposed_stall_ms / out->raw_h2d_ms, 0.0, 1.0)
-                         : 1.0;
-  out->from_atlas = true;
-  return true;
-}
-
-double PerformanceAtlas::InterpolateColoc(const ColocResSlice& slice,
-                                          int colocated_ar_b) noexcept {
-  const auto& pts = slice.entries;
-  if (pts.empty()) return 1.0;
-  if (colocated_ar_b <= pts.front().colocated_ar_b) {
-    return pts.front().step_stretch_factor;
-  }
-  if (colocated_ar_b >= pts.back().colocated_ar_b) {
-    return pts.back().step_stretch_factor;
-  }
-  for (size_t i = 0; i + 1 < pts.size(); ++i) {
-    if (colocated_ar_b >= pts[i].colocated_ar_b &&
-        colocated_ar_b <= pts[i + 1].colocated_ar_b) {
-      const double span =
-          static_cast<double>(pts[i + 1].colocated_ar_b - pts[i].colocated_ar_b);
-      const double t =
-          (span > 1e-9)
-              ? static_cast<double>(colocated_ar_b - pts[i].colocated_ar_b) / span
-              : 0.0;
-      return pts[i].step_stretch_factor * (1.0 - t) +
-             pts[i + 1].step_stretch_factor * t;
-    }
-  }
-  return pts.back().step_stretch_factor;
-}
+// ==================== Analytical Performance Model ====================
 
 MorphStallEstimate PerformanceAtlas::EstimatePipelineAnalytical(
     double alpha_g, bool is_post_evict, int64_t gen_expert_bytes,
@@ -458,7 +197,7 @@ MorphStallEstimate PerformanceAtlas::EstimatePipelineAnalytical(
   const double missing_bytes =
       (1.0 - alpha) * static_cast<double>(std::max<int64_t>(0, gen_expert_bytes));
   if (missing_bytes <= 0.0) {
-    return MorphStallEstimate{0.0, 0.0, 0.0, 1.0, false};
+    return MorphStallEstimate{0.0, 0.0, 0.0, 1.0};
   }
   const double eff_bw = std::isfinite(bw_h2d_gbps) ? std::max(0.1, bw_h2d_gbps) : 0.1;
   const double raw_h2d_ms = (missing_bytes / 1e9) / eff_bw * 1000.0;
@@ -467,7 +206,7 @@ MorphStallEstimate PerformanceAtlas::EstimatePipelineAnalytical(
   const double p = alpha * layers;
   const double m = (1.0 - alpha) * layers;
   if (is_post_evict && p < 1.0) {
-    return MorphStallEstimate{raw_h2d_ms, raw_h2d_ms, map_ms, 0.0, false};
+    return MorphStallEstimate{raw_h2d_ms, raw_h2d_ms, map_ms, 0.0};
   }
   const double h = raw_h2d_ms / std::max(1e-6, m);
   const double h_head = (m >= 1.0) ? h : raw_h2d_ms;
@@ -478,121 +217,15 @@ MorphStallEstimate PerformanceAtlas::EstimatePipelineAnalytical(
   const double exposed = std::max({0.0, stall_head, stall_tail});
   const double hidden =
       (raw_h2d_ms > 1e-9) ? std::clamp(1.0 - exposed / raw_h2d_ms, 0.0, 1.0) : 1.0;
-  return MorphStallEstimate{raw_h2d_ms, exposed, map_ms, hidden, false};
+  return MorphStallEstimate{raw_h2d_ms, exposed, map_ms, hidden};
 }
 
-MorphStallEstimate PerformanceAtlas::EstimateMorphStall(
-    ModelFamily family, int resolution, double alpha_g, bool is_post_evict,
-    int64_t gen_expert_bytes, double bw_h2d_gbps, double dit_step1_ms,
-    double map_overhead_ms_full, double overlap_efficiency,
-    int num_layers) const noexcept {
-  const double alpha = SanitizeAlpha(alpha_g);
-  if (alpha >= 1.0 - 1e-9 || gen_expert_bytes <= 0) {
-    return MorphStallEstimate{0.0, 0.0, 0.0, 1.0, true};
-  }
-  const int64_t ref_bytes = RefExpertBytesFor(family);
-  const bool bytes_match =
-      (ref_bytes > 0)
-          ? (std::abs(static_cast<double>(gen_expert_bytes - ref_bytes)) /
-                 static_cast<double>(ref_bytes) <=
-             0.05)
-          : (family != ModelFamily::kBagel);
-  const bool bw_match =
-      std::isfinite(bw_h2d_gbps) && (ref_solo_h2d_gbps_ > 0.0) &&
-      (std::abs(bw_h2d_gbps - ref_solo_h2d_gbps_) / ref_solo_h2d_gbps_ <= 0.30);
-
-  if (bytes_match && bw_match) {
-    if (const MorphGroup* grp = FindMorphGroup(family, is_post_evict);
-        grp != nullptr && !grp->by_res.empty()) {
-      const auto& slices = grp->by_res;
-      size_t lo_idx = 0;
-      size_t hi_idx = slices.size() - 1;
-      if (resolution <= slices.front().resolution) {
-        hi_idx = 0;
-      } else if (resolution >= slices.back().resolution) {
-        lo_idx = hi_idx;
-      } else {
-        for (size_t i = 0; i + 1 < slices.size(); ++i) {
-          if (resolution >= slices[i].resolution &&
-              resolution <= slices[i + 1].resolution) {
-            lo_idx = i;
-            hi_idx = i + 1;
-            break;
-          }
-        }
-      }
-      MorphStallEstimate est_lo{};
-      MorphStallEstimate est_hi{};
-      if (InterpolateAlpha(slices[lo_idx], alpha, &est_lo) &&
-          InterpolateAlpha(slices[hi_idx], alpha, &est_hi)) {
-        const double r_span = static_cast<double>(
-            slices[hi_idx].resolution - slices[lo_idx].resolution);
-        const double rt =
-            (r_span > 1e-9)
-                ? std::clamp(
-                      static_cast<double>(resolution - slices[lo_idx].resolution) /
-                          r_span,
-                      0.0, 1.0)
-                : 0.0;
-        MorphStallEstimate est;
-        const double raw0 =
-            est_lo.raw_h2d_ms * (1.0 - rt) + est_hi.raw_h2d_ms * rt;
-        const double stall0 =
-            est_lo.exposed_stall_ms * (1.0 - rt) + est_hi.exposed_stall_ms * rt;
-        est.map_ms = est_lo.map_ms * (1.0 - rt) + est_hi.map_ms * rt;
-        const double bw_scale = ref_solo_h2d_gbps_ / std::max(0.1, bw_h2d_gbps);
-        est.raw_h2d_ms = raw0 * bw_scale;
-        est.exposed_stall_ms =
-            std::clamp(stall0 + raw0 * (bw_scale - 1.0), 0.0, est.raw_h2d_ms);
-        est.hidden_frac = (est.raw_h2d_ms > 1e-9)
-                              ? std::clamp(1.0 - est.exposed_stall_ms / est.raw_h2d_ms, 0.0, 1.0)
-                              : 1.0;
-        est.from_atlas = true;
-        return est;
-      }
-    }
-  }
-
-  return EstimatePipelineAnalytical(
-      alpha, is_post_evict, gen_expert_bytes, bw_h2d_gbps, dit_step1_ms,
-      map_overhead_ms_full, overlap_efficiency, num_layers);
-}
-
-double PerformanceAtlas::DitStepStretchFactor(ModelFamily family, int resolution,
-                                              int colocated_ar_b) const noexcept {
+double PerformanceAtlas::DitStepStretchFactor(int resolution,
+                                              int colocated_ar_b) noexcept {
   if (colocated_ar_b <= 0) return 1.0;
-  const ColocGroup* grp = FindColocGroup(family);
-  if (grp == nullptr || grp->by_res.empty()) {
-    const double b = static_cast<double>(colocated_ar_b);
-    const double base_pen = (resolution >= 1024) ? 0.22 : 0.44;
-    return 1.0 + base_pen * (1.0 + 0.14 * std::log2(b));
-  }
-  const auto& slices = grp->by_res;
-  if (resolution <= slices.front().resolution) {
-    return InterpolateColoc(slices.front(), colocated_ar_b);
-  }
-  if (resolution >= slices.back().resolution) {
-    return InterpolateColoc(slices.back(), colocated_ar_b);
-  }
-  size_t lo_idx = 0;
-  size_t hi_idx = slices.size() - 1;
-  for (size_t i = 0; i + 1 < slices.size(); ++i) {
-    if (resolution >= slices[i].resolution &&
-        resolution <= slices[i + 1].resolution) {
-      lo_idx = i;
-      hi_idx = i + 1;
-      break;
-    }
-  }
-  const double f_lo = InterpolateColoc(slices[lo_idx], colocated_ar_b);
-  const double f_hi = InterpolateColoc(slices[hi_idx], colocated_ar_b);
-  const double span =
-      static_cast<double>(slices[hi_idx].resolution - slices[lo_idx].resolution);
-  const double rt =
-      (span > 1e-9)
-          ? static_cast<double>(resolution - slices[lo_idx].resolution) / span
-          : 0.0;
-  return f_lo * (1.0 - rt) + f_hi * rt;
+  const double b = static_cast<double>(colocated_ar_b);
+  const double base_pen = (resolution >= 1024) ? 0.22 : 0.44;
+  return 1.0 + base_pen * (1.0 + 0.14 * std::log2(b));
 }
 
 }  // namespace crossfade::control

@@ -1,6 +1,6 @@
 // Copyright 2026 Crossfade Authors.
-// Unified cluster routing, resource reservation ledger, analytical H2D
-// timeline, causal round-trip estimator, and work-steal decision module.
+// Physics-driven contention-aware dual-path router (Eqs. 3–4), resource
+// reservation ledger, analytical H2D timeline, and late-binding work-steal.
 
 #ifndef CROSSFADE_CONTROL_CLUSTER_ROUTER_H_
 #define CROSSFADE_CONTROL_CLUSTER_ROUTER_H_
@@ -8,12 +8,10 @@
 #include "topology_atlas.h"
 
 #include <cstdint>
-#include <deque>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
-#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace crossfade::control {
@@ -52,15 +50,12 @@ enum class ModalityPlan : int {
 
 struct RouterConfig {
   RoutingMode routing_mode = RoutingMode::kDualPath;
-  bool use_atlas_3d = true;
   bool use_h2d_pacer = true;
   int max_concurrent_h2d_per_half = 1;
-  double map_overhead_ms_full = 12.0;
+  double map_overhead_ms_full = 11.41;
   double overlap_efficiency = 0.90;
   bool allow_cross_half_ship = true;
   bool allow_inter_node_ship = true;
-  int64_t max_inter_node_state_bytes = 128LL * kMiB;
-  double work_steal_hysteresis_ms = 300.0;
   std::optional<double> state_handoff_ms_override;
 };
 
@@ -124,7 +119,6 @@ struct RouteDecision {
   double selected_bw_gbps = 0.0;
   FabricTier hop_tier = FabricTier::kSelf;
   int64_t reserved_kv_bytes = 0;
-  double roundtrip_gamma = 1.0;
 };
 
 struct WorkStealCandidate {
@@ -139,9 +133,6 @@ struct WorkStealCandidate {
   int resolution = 512;
   CptgArch arch = CptgArch::kTightMot;
   ModelFamily model_family = ModelFamily::kBagel;
-  bool session_slo_intact = true;
-  int completed_turns = 0;
-  double sunk_compute_ms = 0.0;
 };
 
 class ClusterRouter {
@@ -162,18 +153,15 @@ class ClusterRouter {
   void SetColocatedArCount(int gpu_id, int count);
   void SetActiveDit(int gpu_id, int resolution, double remaining_ms);
 
-  void ObserveDitTurn(uint64_t session_key, bool is_edit);
-  void ObserveSessionEnd(uint64_t session_key);
-  double CausalRoundtripGamma() const noexcept;
-
   int SelectInitialGpu(const InitialPlaceRequest& req);
   int SelectOomRetryGpu(int failed_gpu, const std::vector<int>& gpu_busy) const;
 
-  // Plans Path A vs Path B and atomically reserves queue/KV/H2D slots.
+  // Plans Path A vs Path B via Eqs. (3)–(4) and atomically reserves queue/KV/H2D.
   bool PlanTransition(const TransitionRequest& req, RouteDecision* out);
 
-  // Late-binding causal work-steal decision for an idle GPU.
-  // Returns index into `candidates`, or -1 if no candidate yields positive gain.
+  // Late-binding re-evaluation of Eq. (4) when a peer GPU becomes idle.
+  // Returns index maximizing positive latency gain (wait_ahead - t_ship - t_morph),
+  // or -1 if no candidate yields net positive latency reduction.
   int SelectWorkSteal(int idle_gpu, double now_ms,
                       const std::vector<WorkStealCandidate>& candidates) const;
 
@@ -213,15 +201,13 @@ class ClusterRouter {
   std::pair<double, double> EvalPathALocked(const TransitionRequest& req,
                                             const WorkerState& src_w,
                                             const WorkerState& dst_w,
-                                            double now_ms,
-                                            double gamma) const noexcept;
+                                            double now_ms) const noexcept;
   int SelectStaticGenLocked(const TransitionRequest& req,
                             const std::vector<WorkerState>& eval_w,
                             const std::vector<int>& gpu_busy) const noexcept;
-  RouteDecision DecideDualPathLocked(const TransitionRequest& req,
-                                     const std::vector<WorkerState>& eval_w,
-                                     double gamma) const noexcept;
-  double CausalGammaLocked() const noexcept;
+  RouteDecision DecideDualPathLocked(
+      const TransitionRequest& req,
+      const std::vector<WorkerState>& eval_w) const noexcept;
 
   ClusterTopology topology_;
   PerformanceAtlas atlas_;
@@ -236,11 +222,6 @@ class ClusterRouter {
   std::vector<int> static_gen_ranks_;          // Guarded by mu_.
   H2dTimeline h2d_timeline_;                   // Guarded by mu_.
   int rr_cursor_ = 0;                          // Guarded by mu_.
-
-  static constexpr size_t kEditContWindowSize = 64;
-  std::unordered_set<uint64_t> active_dit_sessions_;  // Guarded by mu_.
-  std::deque<uint8_t> edit_cont_window_;              // Guarded by mu_.
-  size_t edit_cont_pos_ = 0;                          // Guarded by mu_.
 };
 
 }  // namespace crossfade::control

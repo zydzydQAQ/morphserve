@@ -1247,6 +1247,27 @@ class VmmKvCache:
         """Pin/unpin VMM session without forcing H2D swap-in (for direct host-to-NCCL streaming)."""
         self.set_pinned(pinned)
 
+    def mark_thinking(self, *, trigger_watermark: bool = False, stream_ptr: int = 0) -> int:
+        """Mark all Arena-1 regions as evictable during think-time WITHOUT eager PCIe swap-out."""
+        if self.vmm is None or self._swapped or not self._regions or self._session_id <= 0:
+            return 0
+        rids: list[int] = []
+        vbytes: list[int] = []
+        for key, rid in self._regions.items():
+            vb = int(self._valid_bytes.get(key, 0))
+            if vb > 0:
+                rids.append(int(rid))
+                vbytes.append(vb)
+        if not rids:
+            return 0
+        return self.vmm.kv_session_mark_thinking(
+            self._session_id,
+            rids,
+            vbytes,
+            trigger_watermark=trigger_watermark,
+            stream_ptr=stream_ptr,
+        )
+
     def swap_out(self, *, stream_ptr: int = 0) -> int:
         """Async-swap all Arena-1 regions to host pinned memory, releasing VA tensor refs and returning reclaimed bytes."""
         if self.vmm is None or self._swapped or not self._regions:

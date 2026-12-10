@@ -256,3 +256,43 @@ def test_bagel_real_interface_ar_dit_and_kv_recompute(tmp_path: Path) -> None:
     finally:
         backend.close()
         preempt.close()
+
+
+def test_bagel_demand_driven_cost_aware_eviction_no_eager_swap() -> None:
+    """Verify Q10: `mark_thinking` never eagerly swaps; under pressure pure-text drops and image-bearing swaps."""
+    from crossfade.runtime.vmm import TriPoolVmm
+
+    pipe = _FakeBagelPipeline()
+    cfg = ClusterConfig(
+        model_family="bagel",
+        vmm=VmmConfig(super_pool_mib=16, fine_kv_pool_mib=16, super_handle_mib=8, allow_overflow=False, kv_eviction_mode="cost_aware"),
+        preempt=PreemptConfig(mode="layer_chunk"),
+    )
+    vmm = TriPoolVmm(cfg.vmm, device=0, simulated=True)
+    backend = BagelBackend(rank=0, config=cfg, model_dir=Path("."), bench_root=Path("."), pipeline=pipe)
+    budget = HbmBudgetManager(cfg.vmm, backend.memory_profile(), vmm=vmm)
+    preempt = PreemptionController(cfg.preempt, num_layers=backend.num_dit_layers())
+    backend.bind_runtime(vmm=vmm, budget=budget, preempt=preempt, pacer=None)
+    try:
+        t = torch.ones(4, 2, 16, dtype=torch.float32)
+        s_txt = backend._get_session("s_text")
+        s_txt.cache.append_layer(0, t, t)
+        s_img = backend._get_session("s_img")
+        s_img.has_encoded_image = True
+        s_img.cache.append_layer(0, t, t)
+
+        # mark_thinking must NOT eagerly swap out over PCIe.
+        backend.mark_thinking("s_text")
+        backend.mark_thinking("s_img")
+        assert not s_txt.cache.is_swapped and not s_txt.dropped_for_recompute
+        assert not s_img.cache.is_swapped and not s_img.dropped_for_recompute
+
+        # Under HBM pressure: pure-text drops (zero PCIe) and image-bearing swaps.
+        reclaimed = budget.reclaim_headroom(64 * 1024 * 1024)
+        assert reclaimed > 0
+        assert s_txt.dropped_for_recompute and not s_txt.cache.is_swapped
+        assert s_img.cache.is_swapped and not s_img.dropped_for_recompute
+    finally:
+        backend.close()
+        preempt.close()
+        vmm.close()

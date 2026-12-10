@@ -30,34 +30,14 @@ typedef struct CfTopologyC {
   double inter_node_handoff_ms;
 } CfTopologyC;
 
-typedef struct CfAtlasMorphC {
-  int model_family;  // 0=bagel, 1=internvl_u, 2=synthetic
-  int resolution;
-  double alpha_g;
-  int is_post_evict;
-  double raw_h2d_ms;
-  double exposed_stall_ms;
-  double map_ms;
-} CfAtlasMorphC;
-
-typedef struct CfAtlasColocC {
-  int model_family;
-  int resolution;
-  int colocated_ar_b;
-  double step_stretch_factor;
-} CfAtlasColocC;
-
 typedef struct CfRouterConfigC {
   int routing_mode;  // 0=dual_path, 1=local_only, 2=static_fission, 3=twostage_shm
-  int use_atlas_3d;
   int use_h2d_pacer;
   int max_concurrent_h2d_per_half;
   double map_overhead_ms_full;
   double overlap_efficiency;
   int allow_cross_half_ship;
   int allow_inter_node_ship;
-  int64_t max_inter_node_state_bytes;
-  double work_steal_hysteresis_ms;
   double state_handoff_ms_override;  // < 0 uses topology handoff_ms
 } CfRouterConfigC;
 
@@ -100,7 +80,6 @@ typedef struct CfRouteDecisionC {
   double selected_bw_gbps;
   int hop_tier;  // 0=self, 1=intra_half, 2=inter_socket, 3=inter_node
   int64_t reserved_kv_bytes;
-  double roundtrip_gamma;
 } CfRouteDecisionC;
 
 typedef struct CfWorkStealCandC {
@@ -115,9 +94,6 @@ typedef struct CfWorkStealCandC {
   int resolution;
   int arch;
   int model_family;
-  int session_slo_intact;
-  int completed_turns;
-  double sunk_compute_ms;
 } CfWorkStealCandC;
 
 typedef struct CfQueueWaiterC {
@@ -153,9 +129,7 @@ typedef struct cf_edf_handle cf_edf_t;
 
 // --- ClusterRouter C ABI ---
 cf_router_t* cf_router_create(const CfTopologyC* topo,
-                              const CfRouterConfigC* cfg,
-                              const CfAtlasMorphC* morph_pts, size_t n_morph,
-                              const CfAtlasColocC* coloc_pts, size_t n_coloc);
+                              const CfRouterConfigC* cfg);
 void cf_router_destroy(cf_router_t* r);
 
 int cf_router_init_workers(cf_router_t* r, size_t num_gpus, const int* roles,
@@ -169,8 +143,6 @@ int cf_router_update_worker(cf_router_t* r, int gpu_id, int has_alpha,
 void cf_router_set_colocated_ar(cf_router_t* r, int gpu_id, int count);
 void cf_router_set_active_dit(cf_router_t* r, int gpu_id, int resolution,
                               double remaining_ms);
-void cf_router_observe_dit(cf_router_t* r, uint64_t session_key, int is_edit);
-void cf_router_observe_session_end(cf_router_t* r, uint64_t session_key);
 
 int cf_router_select_initial_gpu(
     cf_router_t* r, int modality, int arch, int preemptive,
@@ -220,6 +192,9 @@ void cf_edf_get_emas(const cf_edf_t* e, double* out_ema_layer_ms,
                      double* out_ema_ar_step_ms);
 int cf_edf_adaptive_chunk_layers(const cf_edf_t* e, double override_tpot_slo_ms,
                                  int active_batch_width);
+int cf_edf_select_quantum_tier(const cf_edf_t* e, double override_tpot_slo_ms,
+                               int active_batch_width, double layer_ms,
+                               double cfg_branch_ms, double sublayer_ms);
 double cf_edf_record_layer(cf_edf_t* e, double layer_dt_ms);
 double cf_edf_record_ar_batch(cf_edf_t* e, double batch_dt_ms, int batch_width);
 double cf_edf_predicted_ar_step_ms(const cf_edf_t* e, int batch_width);

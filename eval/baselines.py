@@ -137,12 +137,17 @@ def build_policy(
 def compute_bagel_quota_config(
     cfg: ClusterConfig, *, constrained_gib: float = 35.0
 ) -> tuple[ClusterConfig, dict[str, float]]:
-    """Apply canonical BAGEL-7B-MoT 35 GiB constrained quota overrides (OSDI '27 §6.1)."""
+    """Apply canonical BAGEL-7B-MoT 35 GiB constrained quota overrides (OSDI '27 §6.1).
+
+    Reserves realistic CUDA/NCCL/cuBLAS driver headroom (4,864 MiB multi-GPU / 2,816 MiB
+    single-GPU) so physical NVML stays strictly <= 35.00 GiB alongside 13.25 GiB TriPool-VMM
+    and 17.0 GiB PyTorch non-DiT cap.
+    """
     quota_mib = round(float(constrained_gib) * 1024.0, 2)
     is_single = cfg.num_gpus <= 1
-    reserve_mib = 1216 if is_single else 1408
+    reserve_mib = 2816 if is_single else 4864
     if cfg.vmm.use_vmm:
-        fine_mib = 1408
+        fine_mib = 1024
         super_mib = 12544
         vmm = replace(
             cfg.vmm,

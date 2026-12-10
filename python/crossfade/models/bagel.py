@@ -2,7 +2,7 @@
 
 Unifies real `vllm-omni 0.30.0` BAGEL-7B-MoT execution and lightweight unit-test pipeline execution:
 - 28-layer `moe_gen` super-handle `ExpertPager` + `VmmKvCache` (`NaiveCache`-compatible Arena-1 VA).
-- E1 LECP CoW 3-way CFG prefix sharing + `FlashPrefix-CFG` (`BagelExecutionInterceptor`).
+- E1 LECP CoW 3-way CFG prefix sharing (`BagelExecutionInterceptor`, strict lossless FA2).
 - E2 Zero-CPU GPU VAE -> uint8 -> ViT/VAE loopback.
 - E3 Decode-only batch-invariant GEMMs (`B = 1..16`).
 - Scoped-VAE Arena-2 `MemPool` + sub-step preemption hooks + `kv_eviction_mode="recompute"` replay.
@@ -26,7 +26,7 @@ from ..kernels import (
     prepare_vit_images_gpu,
 )
 from ..runtime.memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy
-from ..runtime.preempt import DitSloBudgetTracker, PreemptionController
+from ..runtime.preempt import PreemptionController
 from ..runtime.vmm import (
     ExpertPager,
     ExpertPartitionSpec,
@@ -147,6 +147,7 @@ class _BagelSessionState:
     last_image_path: str = ""
     history_prompts: list[str] = field(default_factory=list)
     replay_events: list[dict[str, Any]] = field(default_factory=list)
+    has_encoded_image: bool = False
     dropped_for_recompute: bool = False
 
 
@@ -196,19 +197,22 @@ class BagelBackend:
             )
             self.interceptor.install()
             if config.vmm.use_cow_cfg:
-                self.interceptor.enable_shared_prefix_cfg(min_shared_tokens=32, allow_cascade_split=True)
+                self.interceptor.enable_shared_prefix_cfg(min_shared_tokens=32)
         elif config.vmm.use_cow_cfg:
             install_naive_cache_merge_hook(
                 lambda caches, orig: SharedPrefixCache.from_branch_caches(caches) if len(caches) >= 2 else orig(caches)
             )
 
     def memory_profile(self) -> ModelMemoryProfile:
-        reserve = 1216.0 if self.config.num_gpus <= 1 else 1408.0
+        if (self.config.vmm.gpu_memory_quota_mib or 0.0) > 0.0:
+            reserve = 2816.0 if self.config.num_gpus <= 1 else 4864.0
+        else:
+            reserve = 1216.0 if self.config.num_gpus <= 1 else 1408.0
         return ModelMemoryProfile(
             model_family="bagel",
             cuda_nccl_reserve_mib=reserve,
             default_ar_demand_bytes=112 * MIB,
-            vae_scope_policy=VaeScopePolicy(force_always_scope=False, min_decode_pixels=1024 * 1024),
+            vae_scope_policy=VaeScopePolicy(force_always_scope=True),
         )
 
     def num_dit_layers(self) -> int:
@@ -328,6 +332,17 @@ class BagelBackend:
         base_cls = resolve_bagel_types().naive_cache_cls
         return VmmKvCache.create_compat(base_cls, num_layers, vmm=None)
 
+    def _evict_session_on_pressure(self, sess: _BagelSessionState) -> int:
+        """Demand-driven Arena-1 eviction: zero-knob cost-aware drop vs. host swap."""
+        mode = self.config.vmm.kv_eviction_mode
+        if mode == "recompute" or (mode == "cost_aware" and not sess.has_encoded_image):
+            freed = int(sess.cache.logical_bytes())
+            sess.cache.truncate(0)
+            sess.kv_lens, sess.ropes = [0], [0]
+            sess.dropped_for_recompute = True
+            return freed
+        return int(sess.cache.swap_out())
+
     def _get_session(self, ctx_id: str) -> _BagelSessionState:
         with self._lock:
             sess = self._sessions.get(ctx_id)
@@ -336,7 +351,9 @@ class BagelBackend:
                 sess = _BagelSessionState(cache=cache)
                 self._sessions[ctx_id] = sess
                 if self.budget is not None:
-                    self.budget.register_cache(ctx_id, cache)
+                    self.budget.register_cache(
+                        ctx_id, cache, evict_cb=lambda _s=sess: self._evict_session_on_pressure(_s)
+                    )
             return sess
 
     def _load_pil(self, path_str: str) -> Any:
@@ -523,9 +540,10 @@ class BagelBackend:
         update_vae: bool,
         update_vit: bool,
     ) -> None:
-        rec = self.config.vmm.kv_eviction_mode == "recompute"
+        rec = self.config.vmm.kv_eviction_mode in ("cost_aware", "recompute")
         if use_prev_image:
             if self.config.vmm.use_gpu_loopback and sess.last_u8_image is not None:
+                sess.has_encoded_image = True
                 self._update_image_ctx(ctx, sess.last_u8_image, update_vae=update_vae, update_vit=update_vit)
                 if rec:
                     sess.replay_events.append({
@@ -535,6 +553,7 @@ class BagelBackend:
                         "update_vit": update_vit,
                     })
             elif sess.last_pil_image is not None:
+                sess.has_encoded_image = True
                 self._update_image_ctx(ctx, sess.last_pil_image, update_vae=update_vae, update_vit=update_vit)
                 if rec:
                     sess.replay_events.append({
@@ -544,6 +563,7 @@ class BagelBackend:
                         "update_vit": update_vit,
                     })
             elif sess.last_image_path:
+                sess.has_encoded_image = True
                 self._update_image_ctx(
                     ctx, self._load_pil(sess.last_image_path), update_vae=update_vae, update_vit=update_vit
                 )
@@ -555,6 +575,7 @@ class BagelBackend:
                         "update_vit": update_vit,
                     })
         for p in image_paths:
+            sess.has_encoded_image = True
             self._update_image_ctx(ctx, self._load_pil(str(p)), update_vae=update_vae, update_vit=update_vit)
             if rec:
                 sess.replay_events.append({
@@ -623,7 +644,7 @@ class BagelBackend:
             update_vit=True,
         )
         self._update_text_ctx(ctx, prompt)
-        if self.config.vmm.kv_eviction_mode == "recompute":
+        if self.config.vmm.kv_eviction_mode in ("cost_aware", "recompute"):
             sess.replay_events.append({"kind": "text", "text": prompt})
         sess.kv_lens, sess.ropes = ctx["kv_lens"], ctx["ropes"]
 
@@ -660,7 +681,7 @@ class BagelBackend:
             raw_txt = self.pipeline.tokenizer.decode(decoded_src) if decoded_src else ""
             clean_txt = raw_txt.split("<|im_end|>")[0].split("<|im_start|>")[-1].strip()
             sess.history_prompts.append(prompt)
-            if self.config.vmm.kv_eviction_mode == "recompute" and clean_txt:
+            if self.config.vmm.kv_eviction_mode in ("cost_aware", "recompute") and clean_txt:
                 sess.replay_events.append({"kind": "text", "text": clean_txt})
             return {"text": clean_txt, "kv_bytes": max(4096, sess.cache.logical_bytes()), "bridge_bytes": 0}
 
@@ -824,7 +845,7 @@ class BagelBackend:
                 )
 
             self._update_text_ctx(main_ctx, prompt)
-            if self.config.vmm.kv_eviction_mode == "recompute":
+            if self.config.vmm.kv_eviction_mode in ("cost_aware", "recompute"):
                 sess.replay_events.append({"kind": "text", "text": prompt})
             sess.kv_lens, sess.ropes = main_ctx["kv_lens"], main_ctx["ropes"]
 
@@ -860,18 +881,7 @@ class BagelBackend:
                 sampling.cfg_img_past_key_values = cfg_img_ctx["past_key_values"]
                 sampling.cfg_img_kv_metadata = {"ropes": cfg_img_ctx["ropes"], "image_shape": [int(height), int(width)]}
 
-            dit_budget = (
-                DitSloBudgetTracker(
-                    guard_enabled=True,
-                    dit_slo_intact=True,
-                    dit_slo_slack_ms=float(dit_slo_slack_ms),
-                    total_dit_steps=int(dit_steps),
-                    resolution_bucket=(int(height), int(width)),
-                )
-                if dit_slo_slack_ms is not None
-                else None
-            )
-
+            del dit_slo_slack_ms  # Guard 5 removed (negative finding: deferring prefills hurts both SLOs).
             assert self.interceptor is not None
             if self.budget is not None and self.budget.is_quota_constrained:
                 self.budget.flush_torch_cache()
@@ -884,7 +894,6 @@ class BagelBackend:
                     pager=self.pager,
                     use_cfg_patch=use_cow,
                     preempt=self.preempt,
-                    dit_budget=dit_budget,
                     hw_key=(int(img_shape[0]), int(img_shape[1])),
                     reset_cfg_stats=True,
                 ) as gen_h2d_ms:
@@ -1085,12 +1094,13 @@ class BagelBackend:
             sess = self._sessions.get(ctx_id)
         if sess is None:
             return
-        if self.config.vmm.kv_eviction_mode == "swap":
-            sess.cache.swap_out()
-        elif self.config.vmm.kv_eviction_mode == "recompute":
+        if self.config.vmm.kv_eviction_mode == "recompute":
             sess.cache.truncate(0)
             sess.kv_lens, sess.ropes = [0], [0]
             sess.dropped_for_recompute = True
+        else:
+            # Demand-driven Arena-1 eviction: mark regions evictable without eager PCIe swap.
+            sess.cache.mark_thinking(trigger_watermark=False)
 
     def release_context(self, ctx_id: str) -> None:
         with self._lock:

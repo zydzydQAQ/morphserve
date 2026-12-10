@@ -1,11 +1,10 @@
-"""Deep `PreemptionController` driving C++17 `EdfScheduler` (`cf_edf_*`) for sub-step AR-during-DiT preemption.
+"""Deep `PreemptionController` driving C++17 `EdfScheduler` (`cf_edf_*`) for hierarchical sub-step AR-during-DiT preemption.
 
-Implements Algorithm 1 (adaptive k-layer chunking + EDF microbatching) with 5 safety guards:
+Implements Algorithm 1 (analytical hierarchical quantum / adaptive k-layer chunking + EDF microbatching) with 4 active guards:
 1. Mid-step HBM headroom gate before admitting AR waves.
 2. Bounded AR microbatch width (`max_ar_batch_size`).
 3. Single-step decode ceiling per yield slice (all GPU work runs on the main GPU thread).
 4. Clean KV rollback if an AR microbatch hits OOM.
-5. `DitSloBudgetTracker`: protects active DiT SLO slack from excessive AR preemption.
 """
 
 from __future__ import annotations
@@ -74,81 +73,6 @@ class ArDecodeTask:
         ]
 
 
-class DitSloBudgetTracker:
-    """Guard 5: tracks remaining DiT SLO slack so AR preemption does not breach an intact DiT SLO."""
-
-    def __init__(
-        self,
-        *,
-        guard_enabled: bool = True,
-        dit_slo_intact: bool = True,
-        dit_slo_slack_ms: float = 0.0,
-        est_dit_ms: float = 0.0,
-        total_dit_steps: int = 0,
-        start_ms: float | None = None,
-        clock: Callable[[], float] | None = None,
-        est_wave_ms: float = 1600.0,
-        resolution_bucket: int | tuple[int, int] = 512,
-    ) -> None:
-        self._clock: Callable[[], float] = clock or time.perf_counter
-        self.guard_enabled = bool(guard_enabled)
-        self.dit_slo_intact = bool(guard_enabled) and bool(dit_slo_intact)
-        self.dit_slo_slack_ms = max(0.0, float(dit_slo_slack_ms)) if self.dit_slo_intact else 0.0
-        self.est_dit_ms = max(0.0, float(est_dit_ms))
-        self.total_dit_steps = max(0, int(total_dit_steps))
-        self.start_ms = float(start_ms) if start_ms is not None else (self._clock() * 1000.0)
-        self.est_wave_ms = float(est_wave_ms)
-        self.resolution_bucket = _normalize_resolution_bucket(resolution_bucket)
-
-    def remaining_wall_ms(
-        self,
-        *,
-        step_times_ms: Sequence[float] = (),
-        ar_compute_total_ms: float = 0.0,
-        now_s: float | None = None,
-    ) -> float:
-        if self.total_dit_steps > 0 and step_times_ms:
-            done = len(step_times_ms)
-            rem_steps = max(0, self.total_dit_steps - done)
-            if rem_steps == 0:
-                return 0.0
-            avg_step = sum(max(0.0, float(x)) for x in step_times_ms) / float(done)
-            if avg_step > 0.0:
-                return max(0.0, float(rem_steps) * avg_step)
-        if self.est_dit_ms <= 0.0:
-            return 0.0
-        now_ms = (self._clock() if now_s is None else float(now_s)) * 1000.0
-        dit_elapsed = max(0.0, (now_ms - self.start_ms) - float(ar_compute_total_ms))
-        return max(0.0, self.est_dit_ms - dit_elapsed)
-
-    def remaining_guarded_slack_ms(
-        self,
-        *,
-        ar_compute_total_ms: float = 0.0,
-        active_tasks: Sequence[ArDecodeTask] = (),
-        ema_ar_step_ms: float = 51.0,
-    ) -> float:
-        rem_toks = max((max(0, int(t.max_tokens) - len(t.generated_tokens)) for t in active_tasks), default=0)
-        return self.dit_slo_slack_ms - float(ar_compute_total_ms) - float(rem_toks) * float(ema_ar_step_ms)
-
-    def can_preempt_step(
-        self,
-        *,
-        ar_compute_total_ms: float = 0.0,
-        predicted_ar_step_ms: float = 51.0,
-        min_margin_ms: float = 100.0,
-    ) -> bool:
-        """Return True if servicing one more AR decode step keeps the active DiT turn within its SLO slack."""
-        if not self.dit_slo_intact:
-            return True
-        if self.dit_slo_slack_ms <= 0.0:
-            return False
-        return (self.dit_slo_slack_ms - float(ar_compute_total_ms)) >= (float(predicted_ar_step_ms) + float(min_margin_ms))
-
-    def can_preempt_wave(self, *, preempt_yield_ms: float = 0.0) -> bool:
-        return (not self.dit_slo_intact) or (self.dit_slo_slack_ms - float(preempt_yield_ms)) >= self.est_wave_ms
-
-
 class PreemptionController:
     """Unified sub-step preemption controller for BAGEL (28 layers) and InternVL-U (20 blocks)."""
 
@@ -180,8 +104,6 @@ class PreemptionController:
         self._active_tasks: list[ArDecodeTask] = []
         self._last_layer_t = 0.0
         self._in_ar_yield = False
-        self._dit_budget: DitSloBudgetTracker | None = None
-        self._session_ar_ms = 0.0
         self._ema_layer_by_bucket: dict[int, float] = {512: float(init_layer_ms), 1024: max(float(init_layer_ms), 37.0)}
         self._cur_bucket = 512
         self._pending_cuda_events: list[tuple[Any, Any]] = []
@@ -237,23 +159,16 @@ class PreemptionController:
     def dit_session(
         self,
         *,
-        dit_budget: DitSloBudgetTracker | None = None,
         hw_key: tuple[int, int] | None = None,
     ) -> Iterator["PreemptionController"]:
-        """Scope one DiT execution with optional Guard-5 `DitSloBudgetTracker` and resolution bucket."""
-        prev_budget = self._dit_budget
-        prev_ar_ms = self._session_ar_ms
+        """Scope one DiT execution with resolution-bucketed layer latency EMA."""
         if hw_key is not None:
             self.set_resolution_bucket(hw_key)
-        self._dit_budget = dit_budget
-        self._session_ar_ms = 0.0
         self._last_layer_t = time.perf_counter()
         try:
             yield self
         finally:
             self._drain_completed_cuda_events()
-            self._dit_budget = prev_budget
-            self._session_ar_ms = prev_ar_ms
 
     def submit_ar(self, task: ArDecodeTask) -> None:
         """Enqueue an interactive AR task to be serviced during DiT layer yields."""
@@ -266,6 +181,28 @@ class PreemptionController:
 
     def adaptive_chunk_layers(self, active_batch_width: int = 1) -> int:
         return int(self._lib.cf_edf_adaptive_chunk_layers(self._edf, -1.0, max(1, int(active_batch_width))))
+
+    def select_quantum_tier(
+        self,
+        *,
+        override_tpot_slo_ms: float = -1.0,
+        active_batch_width: int = 1,
+        layer_ms: float = -1.0,
+        cfg_branch_ms: float = -1.0,
+        sublayer_ms: float = -1.0,
+    ) -> str:
+        """Select analytical preemption quantum tier (`layer` | `cfg_branch` | `sublayer`)."""
+        tier = int(
+            self._lib.cf_edf_select_quantum_tier(
+                self._edf,
+                float(override_tpot_slo_ms),
+                max(1, int(active_batch_width)),
+                float(layer_ms),
+                float(cfg_branch_ms),
+                float(sublayer_ms),
+            )
+        )
+        return {0: "layer", 1: "cfg_branch", 2: "sublayer"}.get(tier, "layer")
 
     def record_layer_ms(self, dt_ms: float) -> float:
         ema = float(self._lib.cf_edf_record_layer(self._edf, float(dt_ms)))
@@ -327,14 +264,7 @@ class PreemptionController:
         if n_active == 0:
             return 0
 
-        ema_l, ema_ar = self.get_emas()
-        # Guard 5: protect intact DiT SLO slack from excessive AR preemption.
-        if self._dit_budget is not None and not self._dit_budget.can_preempt_step(
-            ar_compute_total_ms=self._session_ar_ms,
-            predicted_ar_step_ms=ema_ar,
-        ):
-            return 0
-
+        ema_l, _ema_ar = self.get_emas()
         if not step_boundary:
             chunk = self.adaptive_chunk_layers(min(self.config.max_ar_batch_size, n_active))
             if (int(layer_idx) + 1) % max(1, chunk) != 0:
@@ -469,7 +399,6 @@ class PreemptionController:
                 self._lib.cf_edf_record_ar_batch(self._edf, float(decode_dt_ms), decode_steps_done)
             self.yields_total += 1
             self.yield_time_ms_total += dt_ms
-            self._session_ar_ms += dt_ms
             self.ar_steps_executed += steps_done
 
         if completed:

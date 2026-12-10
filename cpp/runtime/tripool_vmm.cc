@@ -291,7 +291,7 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
       static_cast<double>(b.kv_budget_bytes) *
       std::clamp(cfg_.kv_swap_low_watermark, 0.05, 0.95));
   uint64_t avail = b.pool_free_bytes;
-  if (!for_dit && !cfg_.prefer_kv_swap_over_expert_evict) avail += unpinned;
+  if (!for_dit) avail += unpinned;
   if (cfg_.allow_overflow && cfg_.max_pool_bytes > b.pool_total_bytes) {
     avail += (cfg_.max_pool_bytes - b.pool_total_bytes);
   }
@@ -568,7 +568,6 @@ Status TriPoolVMM::PopFineHandleLocked(void* stream,
                                        std::unique_lock<std::mutex>* opt_lock,
                                        int32_t exclude_region_id,
                                        uint64_t* out_fh) {
-  bool evicted_expert = false;
   bool drv_oom = false;
   while (free_fine_handles_.empty()) {
     if (DrainOneQueuedSwapOutLocked(/*allow_online_coalesce=*/false)) continue;
@@ -613,25 +612,20 @@ Status TriPoolVMM::PopFineHandleLocked(void* stream,
         return st;
       }
     }
+    // Unified physical-cost reclamation order (zero regime toggles):
+    // 1. Carve any non-pinned free super-handle.
+    // 2. Drop-Clean tail read-only expert layer (~2 ms, zero D2H).
+    // 3. Demand-driven LRU reclamation of thinking KV pages.
     const size_t pinned_reserved = MissingExpertHandlesLocked(true);
-    const bool swap_first =
-        cfg_.prefer_kv_swap_over_expert_evict ||
-        (!evicted_expert && !free_super_handles_.empty());
-    if (swap_first &&
-        EvictOneThinkingKvLocked(stream, exclude_region_id, false)) {
-      continue;
-    }
     if (free_super_handles_.size() > pinned_reserved) {
       Status st = CarveOneSuperHandleLocked();
       if (!st.ok()) return st;
       break;
     }
     if (EvictOneTailExpertLocked(stream, /*for_kv=*/true, -1)) {
-      evicted_expert = true;
       continue;
     }
-    if (!swap_first &&
-        EvictOneThinkingKvLocked(stream, exclude_region_id, false)) {
+    if (EvictOneThinkingKvLocked(stream, exclude_region_id, false)) {
       continue;
     }
     const uint64_t post_b =

@@ -23,7 +23,6 @@ from crossfade.kernels import (
     rebind_cow_prefix,
     shared_prefix_cfg_attention,
     shared_prefix_cfg_attention_ref,
-    should_use_cascade_cfg_split,
     tv_bicubic_u8_resize_gpu,
 )
 from crossfade.runtime.vmm import VmmKvCache
@@ -95,12 +94,11 @@ def test_e3_batch_invariant_linear_rmsnorm_and_sdpa_bit_exact() -> None:
         assert torch.equal(attn_b1[0], attn_b4[row])
 
 
-def test_e1_flash_prefix_cfg_attention_matches_reference() -> None:
+def test_e1_lossless_cow_cfg_attention_matches_reference() -> None:
     torch.manual_seed(11)
     dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
     dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
     q_len, l_pre, h_q, h_kv, head_dim = 64, 320, 8, 2, 64
-    assert should_use_cascade_cfg_split(q_len, l_pre, 2)
 
     q_list = [torch.randn(q_len, h_q, head_dim, device=dev, dtype=dt) * 0.5 for _ in range(3)]
     k_loc = [torch.randn(q_len, h_kv, head_dim, device=dev, dtype=dt) * 0.5 for _ in range(3)]
@@ -111,7 +109,7 @@ def test_e1_flash_prefix_cfg_attention_matches_reference() -> None:
     v_suf = [torch.randn(16, h_kv, head_dim, device=dev, dtype=dt) * 0.5, None, torch.randn(24, h_kv, head_dim, device=dev, dtype=dt) * 0.5]
 
     ref = shared_prefix_cfg_attention_ref(q_list, k_loc, v_loc, k_pre, v_pre, [0, 1], k_suf, v_suf, fp32_accum=True)
-    got = shared_prefix_cfg_attention(q_list, k_loc, v_loc, k_pre, v_pre, [0, 1], k_suf, v_suf, backend="cascade_cfg")
+    got = shared_prefix_cfg_attention(q_list, k_loc, v_loc, k_pre, v_pre, [0, 1], k_suf, v_suf)
     tol = 2e-2 if dt == torch.bfloat16 else 1e-4
     for b in range(3):
         assert got[b].shape == ref[b].shape

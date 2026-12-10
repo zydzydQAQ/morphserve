@@ -27,7 +27,7 @@ TEST(TopologyAtlas, TiersAndFlowShopRecurrence) {
   EXPECT_NEAR(topo.EffectiveH2dGbps(0, 1), 11.07, 1e-6);
   EXPECT_NEAR(topo.EffectiveH2dGbps(0, 2), 5.535, 1e-3);
 
-  // Eq. (3) flow-shop table: alpha=1.0 -> 0 ms, alpha=0.0 post_evict -> raw H2D.
+  // Eq. (3) pure analytical flow-shop recurrence (zero LUTs).
   struct Case {
     double alpha;
     bool post_evict;
@@ -53,22 +53,15 @@ TEST(TopologyAtlas, TiersAndFlowShopRecurrence) {
       }
     }
   }
-
-  const auto atlas = PerformanceAtlas::A100Default();
-  const auto a1024 = atlas.EstimateMorphStall(
-      ModelFamily::kBagel, 1024, 0.0, false, 12446LL * kMiB, 11.04, 1149.0,
-      11.41, 0.90, 28);
-  EXPECT_TRUE(a1024.from_atlas);
-  EXPECT_NEAR(a1024.exposed_stall_ms, 194.30, 1.0);
-  EXPECT_GT(atlas.DitStepStretchFactor(ModelFamily::kBagel, 512, 4), 1.5);
+  EXPECT_GT(PerformanceAtlas::DitStepStretchFactor(512, 4), 1.5);
+  EXPECT_NEAR(PerformanceAtlas::DitStepStretchFactor(512, 0), 1.0, 1e-6);
 }
 
-TEST(ClusterRouter, DualPathCrossoverGuardsAndTelemetryMonotonicity) {
+TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
   auto topo = ClusterTopology::FromMeasurements(
       16, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0);
   RouterConfig cfg;
-  cfg.max_inter_node_state_bytes = 128LL * kMiB;
-  ClusterRouter router(topo, PerformanceAtlas::A100Default(), cfg);
+  ClusterRouter router(topo, PerformanceAtlas::Default(), cfg);
 
   std::vector<WorkerRole> roles(16, WorkerRole::kHybrid);
   std::vector<double> alphas(16, 1.0);
@@ -97,50 +90,62 @@ TEST(ClusterRouter, DualPathCrossoverGuardsAndTelemetryMonotonicity) {
   ASSERT_TRUE(router.GetWorkerState(dec.dst_gpu, &ws_dst));
   EXPECT_EQ(ws_dst.kv_free_bytes, 7LL * kGiB - 16LL * kMiB);
 
-  // Release prior reservation before testing Guard 2 (hot-peer 2.0s hysteresis).
+  // Pure Eq. (4) cross-node bandwidth pricing (no 128 MiB magic cap):
+  // when all intra-node peers are busy (4500 ms) and only cross-node GPU 8 is idle,
+  // 24 MiB bridge ships cross-node (~30 ms < ~262 ms morph), whereas 1.5 GiB KV
+  // stays local (~1446 ms > ~945 ms morph).
   router.ReleaseQueue(dec.dst_gpu, 5000.0);
   router.ReleaseKv(dec.dst_gpu, dec.reserved_kv_bytes);
-
-  // Hot GPU 2 (alpha=1.0, queue=1000ms) with 256 MiB KV stays local when all
-  // peers are busy with 500ms queue (gain 500ms < 2000ms Guard 2 hysteresis).
-  router.ReserveQueue(2, 1000.0);
-  for (int g = 0; g < 16; ++g) {
-    if (g != 2) router.ReserveQueue(g, 500.0);
+  for (int g = 1; g < 16; ++g) {
+    if (g != 8) router.ReserveQueue(g, 4500.0);
   }
-  TransitionRequest hot_req;
-  hot_req.src_gpu = 2;
-  hot_req.kv_bytes = 256LL * kMiB;
-  hot_req.est_dit_ms = 5000.0;
-  RouteDecision hot_dec;
-  ASSERT_TRUE(router.PlanTransition(hot_req, &hot_dec));
-  EXPECT_EQ(hot_dec.path, RoutePath::kInPlaceMorph);
-  EXPECT_EQ(hot_dec.dst_gpu, 2);
+  TransitionRequest bridge_req;
+  bridge_req.src_gpu = 0;
+  bridge_req.arch = CptgArch::kBridgeMllmDit;
+  bridge_req.model_family = ModelFamily::kInternVlU;
+  bridge_req.bridge_bytes = 24LL * kMiB;
+  bridge_req.gen_expert_bytes = 4352LL * kMiB;
+  bridge_req.dit_step1_ms = 190.0;
+  bridge_req.resolution = 1024;
+  bridge_req.est_dit_ms = 3800.0;
+  RouteDecision bridge_dec;
+  ASSERT_TRUE(router.PlanTransition(bridge_req, &bridge_dec));
+  EXPECT_EQ(bridge_dec.path, RoutePath::kStateShip);
+  EXPECT_EQ(bridge_dec.dst_gpu, 8);
+  router.ReleaseQueue(8, 3800.0);
+  router.ReleaseKv(8, bridge_dec.reserved_kv_bytes);
 
-  // Causal gamma tracking across multi-turn edit continuations.
-  router.ObserveDitTurn(101, false);
-  router.ObserveDitTurn(101, true);
-  router.ObserveSessionEnd(101);
-  EXPECT_NEAR(router.CausalRoundtripGamma(), 1.5, 1e-6);
+  TransitionRequest heavy_kv_req;
+  heavy_kv_req.src_gpu = 0;
+  heavy_kv_req.arch = CptgArch::kTightMot;
+  heavy_kv_req.model_family = ModelFamily::kBagel;
+  heavy_kv_req.kv_bytes = 1536LL * kMiB;
+  heavy_kv_req.gen_expert_bytes = 12446LL * kMiB;
+  heavy_kv_req.dit_step1_ms = 287.0;
+  heavy_kv_req.resolution = 1024;
+  heavy_kv_req.est_dit_ms = 5740.0;
+  RouteDecision heavy_dec;
+  ASSERT_TRUE(router.PlanTransition(heavy_kv_req, &heavy_dec));
+  EXPECT_EQ(heavy_dec.path, RoutePath::kInPlaceMorph);
+  EXPECT_EQ(heavy_dec.dst_gpu, 0);
 }
 
-TEST(ClusterRouter, WorkStealingRespectsHysteresisAndCrossNodeCap) {
+TEST(ClusterRouter, LateBindingWorkStealingMaximizesPureLatencyGain) {
   auto topo = ClusterTopology::FromMeasurements(
       16, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0);
   RouterConfig cfg;
-  cfg.max_inter_node_state_bytes = 128LL * kMiB;
-  cfg.work_steal_hysteresis_ms = 300.0;
-  ClusterRouter router(topo, PerformanceAtlas::A100Default(), cfg);
+  ClusterRouter router(topo, PerformanceAtlas::Default(), cfg);
   router.InitWorkers(std::vector<WorkerRole>(16, WorkerRole::kHybrid),
                      std::vector<double>(16, 1.0),
                      std::vector<int64_t>(16, 4LL * kGiB));
 
   std::vector<WorkStealCandidate> cands = {
-      // Blocked: cross-node > 128 MiB cap.
-      {1, 0, 0, 5000.0, 256LL * kMiB, 256LL * kMiB, 12446LL * kMiB, 287.0, 512,
-       CptgArch::kTightMot, ModelFamily::kBagel, true, 1, 0.0},
-      // Eligible: cross-node small bridge (1 MiB), large wait ahead.
+      // Heavy cross-node KV (1.5 GiB -> ~1446 ms ship) with 1000 ms wait: negative gain.
+      {1, 0, 0, 1000.0, 1536LL * kMiB, 1536LL * kMiB, 12446LL * kMiB, 287.0, 512,
+       CptgArch::kTightMot, ModelFamily::kBagel},
+      // Compact cross-node bridge (1 MiB -> ~9 ms ship) with 5000 ms wait: ~4991 ms gain.
       {2, 0, 0, 5000.0, 64LL * kMiB, 1LL * kMiB, 4096LL * kMiB, 200.0, 512,
-       CptgArch::kBridgeMllmDit, ModelFamily::kInternVlU, true, 2, 10000.0},
+       CptgArch::kBridgeMllmDit, ModelFamily::kInternVlU},
   };
   EXPECT_EQ(router.SelectWorkSteal(/*idle_gpu=*/8, 0.0, cands), 1);
 }
@@ -148,7 +153,6 @@ TEST(ClusterRouter, WorkStealingRespectsHysteresisAndCrossNodeCap) {
 TEST(GpuWaitQueue, MemoryBypassEdfSrptAndAntiStarvation) {
   GpuWaitQueue q(QueuePolicy{QueueMode::kMemorySlack, 45000.0, 5});
 
-  // Memory-fit bypass: head needs 8 GiB, second needs 1 GiB, free is 2 GiB.
   std::vector<QueueWaiter> waiters = {
       {1, 0.0, 8LL * kGiB, 5000.0, 30000.0, 1, 0, true, 0},
       {2, 10.0, 1LL * kGiB, 2000.0, 20000.0, 1, 0, true, 1},
@@ -161,7 +165,6 @@ TEST(GpuWaitQueue, MemoryBypassEdfSrptAndAntiStarvation) {
   ASSERT_EQ(waiters.size(), 1U);
   EXPECT_EQ(waiters[0].bypass_count, 1);
 
-  // Hard 2x aging starvation promotion rescues expired head.
   std::vector<QueueWaiter> aged = {
       {10, 0.0, 1LL * kGiB, 8000.0, 20000.0, 1, 0, false, 0},
       {11, 95000.0, 1LL * kGiB, 1000.0, 120000.0, 1, 0, true, 1},
@@ -172,11 +175,20 @@ TEST(GpuWaitQueue, MemoryBypassEdfSrptAndAntiStarvation) {
   EXPECT_TRUE(sel2->starvation_promoted);
 }
 
-TEST(EdfScheduler, AdaptiveChunkAndAlgorithm1Coalescing) {
+TEST(EdfScheduler, AdaptiveChunkHierarchicalQuantumAndCoalescing) {
   EdfScheduler edf(EdfConfig{28, 101.4, 12.0, 10.0, 50.0, 8});
   // Eq. (1): floor((101.4 - 50.0 - 12.0) / 10.0) = 3.
   EXPECT_EQ(edf.AdaptiveChunkLayers(-1.0, 1), 3);
   EXPECT_LE(edf.AdaptiveChunkLayers(-1.0, 4), 3);
+
+  // Hierarchical quantum selection under CUDA Graph (14.2 ms AR, 2 ms guard).
+  EdfScheduler cg_edf(EdfConfig{28, 50.0, 2.0, 10.2, 14.2, 8});
+  EXPECT_EQ(cg_edf.SelectQuantumTier(50.0, 1, 10.2, 3.7, 2.6),
+            PreemptionQuantum::kLayer);
+  EXPECT_EQ(cg_edf.SelectQuantumTier(50.0, 1, 40.6, 14.2, 9.3),
+            PreemptionQuantum::kCfgBranch);
+  EXPECT_EQ(cg_edf.SelectQuantumTier(28.4, 1, 40.6, 14.2, 9.3),
+            PreemptionQuantum::kSubLayer);
 
   // Eq. (2) + Algorithm 1: close follower coalesces, far follower defers.
   const double now_s = 10.0;
@@ -197,10 +209,10 @@ TEST(EdfScheduler, AdaptiveChunkAndAlgorithm1Coalescing) {
   EXPECT_EQ(due[0], 0U);
 }
 
-TEST(ControlCApi, BinaryAbiSmoke) {
+TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
   CfTopologyC topo{8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0};
-  CfRouterConfigC cfg{0, 1, 1, 1, 11.41, 0.90, 1, 1, 128LL * kMiB, 300.0, -1.0};
-  cf_router_t* r = cf_router_create(&topo, &cfg, nullptr, 0, nullptr, 0);
+  CfRouterConfigC cfg{0, 1, 1, 11.41, 0.90, 1, 1, -1.0};
+  cf_router_t* r = cf_router_create(&topo, &cfg);
   ASSERT_TRUE(r != nullptr);
 
   const int roles[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -221,6 +233,7 @@ TEST(ControlCApi, BinaryAbiSmoke) {
   cf_edf_t* edf = cf_edf_create(28, 101.4, 12.0, 10.0, 50.0, 8);
   ASSERT_TRUE(edf != nullptr);
   EXPECT_EQ(cf_edf_adaptive_chunk_layers(edf, -1.0, 1), 3);
+  EXPECT_EQ(cf_edf_select_quantum_tier(edf, 28.4, 1, 40.6, 14.2, 9.3), 2);
   cf_edf_destroy(edf);
 
   cf_queue_t* q = cf_queue_create(0, 45000.0, 5);
@@ -235,42 +248,12 @@ TEST(ControlCApi, BinaryAbiSmoke) {
   EXPECT_EQ(sel.waiter_id, 2U);
   EXPECT_EQ(ws[0].bypass_count, 1);
   cf_queue_destroy(q);
-}
-
-TEST(ControlCApi, SingleTableAtlasReplacementAndWideNodeHalfGroup) {
-  // Replacing only morph anchors preserves default A100 coloc stretch anchors,
-  // and vice versa.
-  PerformanceAtlas a1 = PerformanceAtlas::A100Default();
-  a1.ReplaceMorphAnchors({MorphAnchor{ModelFamily::kBagel, 1024, 0.0, false,
-                                      500.0, 42.0, 10.0}});
-  const auto m1 = a1.EstimateMorphStall(
-      ModelFamily::kBagel, 1024, 0.0, false, 12446LL * kMiB, 11.04, 1149.0,
-      11.41, 0.90, 28);
-  EXPECT_TRUE(m1.from_atlas);
-  EXPECT_NEAR(m1.exposed_stall_ms, 42.0, 1e-6);
-  EXPECT_GT(a1.DitStepStretchFactor(ModelFamily::kBagel, 512, 4), 1.5);
-
-  PerformanceAtlas a2 = PerformanceAtlas::A100Default();
-  a2.ReplaceColocAnchors({ColocStretchAnchor{ModelFamily::kBagel, 512, 4, 2.75}});
-  EXPECT_NEAR(a2.DitStepStretchFactor(ModelFamily::kBagel, 512, 4), 2.75, 1e-6);
-  const auto m2 = a2.EstimateMorphStall(
-      ModelFamily::kBagel, 1024, 0.0, false, 12446LL * kMiB, 11.04, 1149.0,
-      11.41, 0.90, 28);
-  EXPECT_TRUE(m2.from_atlas);
-  EXPECT_NEAR(m2.exposed_stall_ms, 194.30, 1.0);
 
   // 16-GPU single node splits cleanly into two 8-GPU halves (matching Python).
   const auto wide = ClusterTopology::FromMeasurements(
       16, 16, 10.6, 9.55, 1.12, 12.32, 11.07, 3.0, 8.0);
   EXPECT_EQ(wide.Tier(0, 7), FabricTier::kIntraHalf);
   EXPECT_EQ(wide.Tier(0, 8), FabricTier::kInterSocket);
-
-  // C API single-table morph override does not crash or wipe coloc defaults.
-  CfTopologyC topo{8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0};
-  CfAtlasMorphC mp{0, 1024, 0.0, 0, 500.0, 42.0, 10.0};
-  cf_router_t* r = cf_router_create(&topo, nullptr, &mp, 1, nullptr, 0);
-  ASSERT_TRUE(r != nullptr);
-  cf_router_destroy(r);
 }
 
 }  // namespace

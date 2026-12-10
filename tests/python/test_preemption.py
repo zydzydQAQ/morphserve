@@ -6,7 +6,7 @@ import time
 import pytest
 
 from crossfade.config import PreemptConfig
-from crossfade.runtime.preempt import ArDecodeTask, DitSloBudgetTracker, PreemptionController
+from crossfade.runtime.preempt import ArDecodeTask, PreemptionController
 
 
 def test_preemption_controller_yields_services_ar_and_updates_emas() -> None:
@@ -100,28 +100,29 @@ def test_non_preemptive_and_step_preemptive_modes(mode: str) -> None:
         ctrl.close()
 
 
-def test_dit_slo_budget_tracker_guard_and_resolution_buckets() -> None:
-    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=40.0), num_layers=28)
+def test_hierarchical_quantum_selection_and_resolution_buckets() -> None:
+    # CUDA-Graph AR regime (14.2 ms B=1, 2 ms guard):
+    # - 512^2 (10.2 ms/layer) fits kLayer at both 50 ms SLA and strict 28.4 ms 2x CG.
+    # - 1024^2 (40.6 ms/layer, 14.2 ms CFG-branch, 9.3 ms sublayer) refines to cfg_branch (50 ms)
+    #   and sublayer (28.4 ms 2x CG), matching live A100 measurements.
+    ctrl = PreemptionController(
+        PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0, guard_ms=2.0),
+        num_layers=28,
+        init_layer_ms=10.2,
+        init_ar_step_ms=14.2,
+    )
     try:
-        tight = DitSloBudgetTracker(
-            guard_enabled=True, dit_slo_intact=True, dit_slo_slack_ms=50.0, total_dit_steps=10, resolution_bucket=(1024, 1024)
-        )
-        assert not tight.can_preempt_step(ar_compute_total_ms=0.0, predicted_ar_step_ms=40.0, min_margin_ms=100.0)
-        generous = DitSloBudgetTracker(
-            guard_enabled=True, dit_slo_intact=True, dit_slo_slack_ms=2000.0, total_dit_steps=10, resolution_bucket=(512, 512)
-        )
-        assert generous.can_preempt_step(ar_compute_total_ms=100.0, predicted_ar_step_ms=40.0, min_margin_ms=100.0)
+        assert ctrl.select_quantum_tier(override_tpot_slo_ms=50.0, layer_ms=10.2, cfg_branch_ms=3.7, sublayer_ms=2.6) == "layer"
+        assert ctrl.select_quantum_tier(override_tpot_slo_ms=28.4, layer_ms=10.2, cfg_branch_ms=3.7, sublayer_ms=2.6) == "layer"
+        assert ctrl.select_quantum_tier(override_tpot_slo_ms=50.0, layer_ms=40.6, cfg_branch_ms=14.2, sublayer_ms=9.3) == "cfg_branch"
+        assert ctrl.select_quantum_tier(override_tpot_slo_ms=28.4, layer_ms=40.6, cfg_branch_ms=14.2, sublayer_ms=9.3) == "sublayer"
 
         task = ArDecodeTask(
-            req_id="r_g5", ctx_id="c_g5", max_tokens=2, tpot_slo_ms=40.0,
+            req_id="r_res", ctx_id="c_res", max_tokens=2, tpot_slo_ms=50.0,
             step_fn=lambda: (7, False), arrival_s=time.perf_counter() - 0.1,
         )
         ctrl.submit_ar(task)
-        with ctrl.dit_session(dit_budget=tight, hw_key=(1024, 1024)):
-            assert ctrl.maybe_yield(27, step_boundary=True) == 0
-        assert not task.finished
-
-        with ctrl.dit_session(dit_budget=generous, hw_key=(512, 512)):
+        with ctrl.dit_session(hw_key=(1024, 1024)):
             assert ctrl.maybe_yield(27, step_boundary=True) == 1
         assert len(task.generated_tokens) == 1
     finally:

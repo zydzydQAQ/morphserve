@@ -48,7 +48,7 @@ def test_budget_manager_scoped_vae_clones_output_and_unmaps_arena2() -> None:
     prof = ModelMemoryProfile(
         model_family="bagel",
         cuda_nccl_reserve_mib=1408.0,
-        vae_scope_policy=VaeScopePolicy(force_always_scope=False, min_decode_pixels=512 * 512),
+        vae_scope_policy=VaeScopePolicy(force_always_scope=True),
     )
     mgr = HbmBudgetManager(cfg, prof, vmm=vmm)
     try:

@@ -1,4 +1,4 @@
-"""Lossless system-level enablers: E1 LECP CoW KV + FlashPrefix-CFG, E2 GPU Loopback, E3 Batch-Invariant Decode."""
+"""Lossless system-level enablers: E1 CoW 3-way CFG KV, E2 GPU Loopback, optional Batch-Invariant Decode."""
 
 from __future__ import annotations
 
@@ -16,11 +16,9 @@ from .batch_invariant import (
 )
 from .cfg_prefix_attn import (
     AttnKernelHooks,
-    get_fa2_backend_status,
     register_attn_kernel_hooks,
     shared_prefix_cfg_attention,
     shared_prefix_cfg_attention_ref,
-    should_use_cascade_cfg_split,
 )
 from .gpu_loopback import (
     clear_loopback_caches,
@@ -56,7 +54,6 @@ __all__ = [
     "detect_lecp_prefix_len",
     "extract_linear_weight_bias",
     "extract_rmsnorm_weight_eps",
-    "get_fa2_backend_status",
     "has_triton_cuda_backend",
     "pil_bicubic_resize_gpu",
     "pil_bicubic_resize_np",
@@ -66,6 +63,5 @@ __all__ = [
     "register_attn_kernel_hooks",
     "shared_prefix_cfg_attention",
     "shared_prefix_cfg_attention_ref",
-    "should_use_cascade_cfg_split",
     "tv_bicubic_u8_resize_gpu",
 ]

@@ -117,8 +117,6 @@ cf_vmm_t* cf_vmm_create(const CfVmmConfigC* cfg) {
       vc.kv_swap_low_watermark = cfg->kv_swap_low_watermark;
       vc.kv_swap_min_idle_s = cfg->kv_swap_min_idle_s;
       vc.max_pool_bytes = cfg->max_pool_bytes;
-      vc.prefer_kv_swap_over_expert_evict =
-          cfg->prefer_kv_swap_over_expert_evict != 0;
     }
     std::shared_ptr<TriPoolVMM> inst;
     Status st = TriPoolVMM::Create(vc, &inst);

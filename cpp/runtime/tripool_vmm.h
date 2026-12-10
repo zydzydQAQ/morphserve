@@ -62,7 +62,6 @@ struct VmmConfig {
   double kv_swap_low_watermark = 0.65;
   double kv_swap_min_idle_s = 1.0;
   uint64_t max_pool_bytes = 0;
-  bool prefer_kv_swap_over_expert_evict = false;
 };
 
 class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {

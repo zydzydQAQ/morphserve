@@ -1,6 +1,0 @@
-[tripool_vmm] streamer layers [0,1) OOM: TriPool super-handle pool exhausted (allow_overflow=0)
-[PASS] test_tripool_vmm
-[PASS] test_runtime_transport
-[PASS] test_control_engine
-[PASS] test_c_api
-100% tests passed, 0 tests failed out of 4

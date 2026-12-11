@@ -1,68 +1,75 @@
 # Crossfade
 
-**Crossfade** is an elastic serving engine for unified multimodal models (e.g., BAGEL-7B-MoT, InternVL-U) running interleaved autoregressive (AR) understanding and diffusion (DiT) generation sessions under joint AR/DiT SLOs.
+**Crossfade** is an elastic serving engine for unified multimodal models (e.g., BAGEL-7B-MoT, InternVL-U) executing interleaved autoregressive (AR) understanding and diffusion (DiT) generation sessions under joint AR/DiT SLOs.
 
-## Three-Plane Decoupled Architecture
+## Two-Plane Deep-Module Architecture
 
 ```text
 Crossfade/
-├── cpp/control/            # Plane 1: libcrossfade_control.so (C++17, zero CUDA/JSON/OS deps)
-│   ├── topology_atlas.{h,cc}    # Interconnect tiers, PCIe/NVLink/inter-node BW, 3D Morph Atlas
-│   ├── cluster_router.{h,cc}    # Dual-path router, work-steal selector, H2D timeline, causal gamma
-│   ├── gpu_wait_queue.{h,cc}    # Memory-slack / EDF / aging / bypass-cap per-GPU queue
-│   ├── edf_scheduler.{h,cc}     # Sub-step layer-chunked EDF preemption scheduler (Alg. 1)
-│   └── control_c_api.{h,cc}     # Pure binary C ABI (cf_router_*, cf_queue_*, cf_edf_*)
-├── cpp/runtime/            # Plane 2: libcrossfade_runtime.so (C++17, zero policy/JSON deps)
-│   ├── status.h                 # Value-type Status + CF_ERR_OOM propagation
-│   ├── cuda_driver.{h,cc}       # Dynamic libcuda.so loader & portable host pinning
-│   ├── page_backend.{h,cc}      # Virtual PageBackend seam (CudaPageAdapter / HostMmapPageAdapter)
-│   ├── tripool_vmm.{h,cc}       # TriPool-VMM (Arena 1 KV, Arena 2 Transient, Arena 3 Experts)
-│   ├── numa_mirror.{h,cc}       # NUMA-pinned memfd shared expert mirror & half-node H2dLock
-│   ├── peer_transport.{h,cc}    # PeerTransport (NCCL / TCP / InMemoryByteBus)
-│   └── runtime_c_api.{h,cc}     # Pure binary C ABI (cf_vmm_*, cf_mirror_*, cf_transport_*, cf_alloc)
-├── python/crossfade/       # Plane 3: Python Data & Orchestration Plane
-│   ├── _ffi.py                  # Pure ctypes binary bindings to both .so libraries
-│   ├── config.py                # 3 frozen dataclasses: VmmConfig, PreemptConfig, ClusterConfig
-│   ├── protocol.py              # Frozen 3-channel worker commands & SessionResult
-│   ├── orchestrator.py          # Async CrossfadeOrchestrator, ControlRouter, GpuLock, StateShipper
-│   ├── fleet.py                 # WorkerFleet seam: InMemoryFleet, LocalMpFleet, MultiNodeTcpFleet
-│   ├── telemetry.py             # Shared percentile, is_oom_exception, GpuNvmlPoller
-│   ├── runtime/                 # vmm.py, memory.py (HbmBudgetManager), preempt.py, worker.py
-│   ├── models/                  # base.py, vllm_quarantine.py, bagel.py, internvl_u.py, synthetic.py
-│   └── kernels/                 # E1 lecp_cache.py, E2 gpu_loopback.py, E3 batch_invariant.py
-├── eval/                   # External evaluation harness (baselines, workloads, metrics, exactness, runners)
-├── tools/                  # calibrate_hw_profile.py, fetch_hf.py, verify_model.py
-├── deploy/                 # build.sh, test_gate.sh, run_eval.sh
-├── tests/                  # C++ GoogleTest-compatible (2 suites) + Python interface tests (10 suites)
-└── results/                # Immutable OSDI '27 experimental ledger (read-only)
+├── include/crossfade/          # C++17 public headers (control & vmm strictly isolated)
+│   ├── control/                # topology_atlas.h, cluster_router.h, gpu_wait_queue.h, edf_scheduler.h
+│   └── vmm/                    # common.h, page_backend.h, tripool_vmm.h, numa_mirror.h, peer_transport.h
+├── src/crossfade/              # C++17 implementations + pybind11 extensions (_control*.so, _vmm*.so)
+│   ├── control/                # Pure scheduling/routing core + bindings.cc (zero CUDA/OS/vmm deps)
+│   └── vmm/                    # TriPool-VMM, NUMA mirror, peer transport + bindings.cc (exports cf_alloc/cf_free)
+├── runtime/                    # Flat Python data plane (mapped to package `crossfade`)
+│   ├── __init__.py             # Lazy pybind11 loader (`control_ext()`, `vmm_ext()`) & package API
+│   ├── config.py, protocol.py, telemetry.py
+│   ├── vmm.py, memory.py, preempt.py, worker.py
+│   ├── orchestrator.py, fleet.py
+│   ├── kernels.py              # CoW CFG prefix cache + FA2, float64 GPU loopback, batch-invariant decode
+│   ├── vllm_bridge.py          # Sole `vllm` / `vllm_omni` importer (strict quarantine)
+│   └── bagel.py, bagel_interceptor.py, internvl_u.py
+├── bench/                      # Evaluation harness & AST-isolated comparison baselines
+│   ├── cli.py                  # Unified CLI (`bagel`, `internvl_u`, `synthetic`; single & 2x8 multi-node)
+│   ├── policies.py, workloads.py, metrics.py, exactness.py, t1_robustness.py
+│   └── baselines/              # Monolithic, Prism, Static-Fission, TetriServe, vLLM-Omni (zero Crossfade engine imports)
+├── scripts/                    # build.sh, test.sh, run.sh, fetch_hf.py, calibrate_hw.py
+├── tests/                      # C++ tests (`tests/cpp/`) + 6 flat Python suites (`tests/test_*.py`)
+├── third_party/                # Vendored kvcached & TetriServe upstream sources
+├── docs/ARCHITECTURE.md        # Architecture, physical pillars & invariants
+└── results/                    # Immutable OSDI '27 canonical experimental ledger (read-only)
 ```
 
 ## Build & Verification
 
 ```bash
-# 1. Offline zero-dependency C++17 build (or use CMake)
-bash deploy/build.sh
+# 1. Build C++17 libraries, pybind11 extensions (_control, _vmm), and C++ tests
+bash scripts/build.sh
 
-# 2. Full C++ + Python verification gate
-bash deploy/test_gate.sh
+# 2. Run full verification gate (build + ldd/nm ABI checks + CTest + pytest)
+bash scripts/test.sh
 
-# 3. CMake + CTest build
+# 3. Optional: standard CMake + CTest build
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-## Running Evaluations
+## Running Evaluations & Utilities
 
 ```bash
-# BAGEL-7B-MoT QPS sweep / static splits / ablations
-bash deploy/run_eval.sh bagel --out-dir out_bagel --mode qps_sweep --qps-list 0.20,0.40,0.80
+# BAGEL-7B-MoT QPS sweep or LOO ablation
+bash scripts/run.sh --model bagel --mode qps_sweep --qps-list 0.20,0.40,0.80 --out-dir out_bagel
+bash scripts/run.sh --model bagel --mode ablation --qps-list 0.40 --out-dir out_ablation
 
-# InternVL-U dual-regime (40 GB + 12 GiB constrained)
-bash deploy/run_eval.sh internvl_u --out-dir out_ivlu --constrained-gib 12.0
+# InternVL-U under constrained HBM quota
+bash scripts/run.sh --model internvl_u --quota-gib 12.0 --qps-list 0.40 --out-dir out_ivlu
 
-# 2x8 Multi-Node cross-node routing verification or distributed serving
-bash deploy/run_eval.sh multinode --role routing_check
+# 2x8 Multi-Node cross-node routing check or distributed serving
+bash scripts/run.sh --model bagel --role routing_check
+bash scripts/run.sh --model bagel --role master --num-nodes 2 --gpus-per-node 8 --out-dir out_2x8
+
+# Offline synthetic benchmark & T1 robustness sweep (no GPU required)
+bash scripts/run.sh --model synthetic --num-gpus 2 --num-sessions 12 --out-dir out_synth
+python3 -m bench.t1_robustness --synthetic --out-json out_t1_robustness.json
+
+# Isolated external baselines (Monolithic / Prism / Static-Fission / TetriServe / vLLM-Omni)
+python3 -m bench.baselines.runner --help
+
+# Model staging / offline verification & hardware fabric calibration
+python3 scripts/fetch_hf.py --verify-offline /path/to/model
+python3 scripts/calibrate_hw.py --help
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [GLOSSARY.md](GLOSSARY.md) for system invariants and terminology.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the three orthogonal technical pillars, plane boundaries, and system invariants.

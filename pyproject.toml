@@ -1,16 +1,22 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68", "pybind11>=2.12,<4"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "crossfade"
-version = "2.0.0"
-description = "Crossfade: Unified Multi-Modal Serving Engine with Decoupled C++17 Control & Runtime"
+version = "2.1.0"
+description = "Crossfade: Unified Multi-Modal Serving Engine with Decoupled C++17 Control & VMM"
 requires-python = ">=3.10"
 
-[tool.setuptools.packages.find]
-where = ["python"]
+[tool.setuptools]
+packages = [
+    "crossfade",
+    "bench",
+    "bench.baselines",
+]
+package-dir = {"crossfade" = "runtime", "bench" = "bench"}
 
 [tool.pytest.ini_options]
-testpaths = ["tests/python"]
+testpaths = ["tests"]
+pythonpath = ["."]
 asyncio_default_fixture_loop_scope = "function"

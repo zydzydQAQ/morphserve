@@ -1,0 +1,890 @@
+"""Permanent, mode-aware execution interceptor for real `BagelPipeline` (`gen` + packed `[B, D]` `und` AR).
+
+Coordinates:
+- E1: ContextVar-dispatched `NaiveCache.merge` -> `SharedPrefixCache` + `attn_mod._forward_gen` -> `shared_prefix_cfg_attention`.
+- Fast `und` AR: in-place `VmmKvCache.append_layer` + `q_len == 1` SDPA + packed `[B, D]` `forward_ar_step_batch`.
+- E3: Decode-only batch-invariant GEMM/RMSNorm/MLP for `B = 1..16` when `batch_invariant_decode=True`.
+- Sub-step preemption: `lm_model.forward` per-layer yield hooks + `bagel.forward` step-boundary hooks.
+
+Zero `vllm` or `vllm_omni` imports live here; all external types are resolved through `vllm_bridge.py`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+import math
+from typing import Any
+
+from .kernels import (
+    MAX_BATCH_INVARIANT_M,
+    SharedPrefixCache,
+    batch_invariant_linear,
+    batch_invariant_rmsnorm,
+    extract_linear_weight_bias,
+    extract_rmsnorm_weight_eps,
+    shared_prefix_cfg_attention,
+)
+from .preempt import SEG_ATTN, SEG_LAYER, SEG_MLP, PreemptionController
+from .vmm import VmmKvCache
+from .vllm_bridge import (
+    ensure_cfg_attn_providers_registered,
+    install_naive_cache_merge_hook,
+    make_navit_output,
+)
+
+_ACTIVE_CFG_INTERCEPTOR: ContextVar["BagelExecutionInterceptor | None"] = ContextVar(
+    "_ACTIVE_CFG_INTERCEPTOR", default=None
+)
+_MERGE_HOOK_INSTALLED = False
+
+
+def _unpack_add_bias(res: Any) -> Any:
+    if isinstance(res, tuple):
+        out, bias = res[0], res[1]
+        if bias is not None:
+            if hasattr(out, "dtype") and hasattr(bias, "dtype") and bias.dtype != out.dtype and hasattr(bias, "to"):
+                return out + bias.to(dtype=out.dtype)
+            return out + bias
+        return out
+    return res
+
+
+def _sdpa_4d(q: Any, k: Any, v: Any, *, scale: float, enable_gqa: bool, attn_mask: Any = None) -> Any:
+    import torch.nn.functional as F
+
+    out = F.scaled_dot_product_attention(
+        q.unsqueeze(0).permute(0, 2, 1, 3),
+        k.unsqueeze(0).permute(0, 2, 1, 3),
+        v.unsqueeze(0).permute(0, 2, 1, 3),
+        attn_mask=attn_mask,
+        dropout_p=0.0,
+        is_causal=False,
+        scale=scale,
+        enable_gqa=enable_gqa,
+    )
+    return out.permute(0, 2, 1, 3)
+
+
+def _split_cat_branches(text_t: Any, vae_t: Any, text_per: int, vae_per: int, num_branches: int) -> list[Any]:
+    import torch
+
+    return [
+        torch.cat([t, vx], dim=0)
+        for t, vx in zip(text_t.split([text_per] * num_branches), vae_t.split([vae_per] * num_branches))
+    ]
+
+
+def _ensure_contextvar_naive_merge_hook() -> None:
+    global _MERGE_HOOK_INSTALLED
+    if _MERGE_HOOK_INSTALLED:
+        return
+    ensure_cfg_attn_providers_registered()
+
+    def _dispatch(caches: Sequence[Any], orig_merge: Callable[[Sequence[Any]], Any]) -> Any:
+        ic = _ACTIVE_CFG_INTERCEPTOR.get()
+        if ic is None or not ic._cfg_active or len(caches) < 2:
+            return orig_merge(caches)
+        sp = SharedPrefixCache.from_branch_caches(
+            caches, min_shared_tokens=ic.cfg_min_shared_tokens, verify_all_layers=True
+        )
+        ic.merge_calls += 1
+        ic.max_shared_prefix_len = max(ic.max_shared_prefix_len, sp.shared_prefix_len)
+        return sp
+
+    install_naive_cache_merge_hook(_dispatch)
+    _MERGE_HOOK_INSTALLED = True
+
+
+def _resolve_bi_linear_spec(mod: Any) -> tuple[Any, Any | None, bool] | None:
+    if mod is None or int(getattr(mod, "tp_size", 1) or 1) > 1:
+        return None
+    wb = extract_linear_weight_bias(mod)
+    if wb is None:
+        return None
+    w, b = wb
+    return w, b, bool(getattr(mod, "skip_bias_add", False))
+
+
+def _resolve_bi_mlp_spec(mlp_mod: Any) -> tuple[Any, ...] | None:
+    if mlp_mod is None:
+        return None
+    act_fn = getattr(mlp_mod, "act_fn", None)
+    if not callable(act_fn):
+        return None
+    down_spec = _resolve_bi_linear_spec(getattr(mlp_mod, "down_proj", None))
+    if down_spec is None:
+        return None
+    gate_up = getattr(mlp_mod, "gate_up_proj", None)
+    if gate_up is not None:
+        gu_spec = _resolve_bi_linear_spec(gate_up)
+        if gu_spec is not None:
+            return ("A", gu_spec, act_fn, down_spec)
+    gate_spec = _resolve_bi_linear_spec(getattr(mlp_mod, "gate_proj", None))
+    up_spec = _resolve_bi_linear_spec(getattr(mlp_mod, "up_proj", None))
+    if gate_spec is not None and up_spec is not None:
+        return ("B", gate_spec, up_spec, act_fn, down_spec)
+    return None
+
+
+def _run_bi_linear_spec(mod: Any, spec: tuple[Any, Any | None, bool] | None, x: Any, *, return_tuple: bool) -> Any:
+    if spec is None:
+        return mod(x)
+    w, b, skip_bias = spec
+    if hasattr(x, "dtype") and hasattr(w, "dtype") and x.dtype != w.dtype and hasattr(x, "to"):
+        x = x.to(w.dtype)
+    out = batch_invariant_linear(x, w, None if skip_bias else b)
+    if return_tuple:
+        return out, (b if skip_bias else None)
+    return _unpack_add_bias((out, b)) if skip_bias else out
+
+
+def _run_bi_rmsnorm_spec(norm_mod: Any, we: tuple[Any, float] | None, x: Any) -> Any:
+    if we is None:
+        return norm_mod(x)
+    w, eps = we
+    if hasattr(x, "shape") and hasattr(w, "shape") and int(x.shape[-1]) != int(w.shape[0]):
+        return norm_mod(x)
+    return batch_invariant_rmsnorm(x, w, eps=eps)
+
+
+_UNSET: Any = object()
+
+
+class BagelExecutionInterceptor:
+    """Permanent per-pipeline coordinator owning `gen` pager/preempt/CFG hooks & packed `und` AR decode."""
+
+    def __init__(self, pipeline: Any, *, batch_invariant_decode: bool = True) -> None:
+        self.bagel = pipeline.bagel
+        lm_outer = getattr(self.bagel, "language_model", None)
+        self.lm_model = getattr(lm_outer, "model", lm_outer)
+
+        self.pager: Any = None
+        self._active_preempt: PreemptionController | None = None
+        self._gen_depth = 0
+        self._installed = False
+        self._orig_lm_forward: Any = None
+        self._orig_bagel_forward: Any = None
+        self._orig_forward_unds: list[tuple[Any, Any]] = []
+        self._orig_forward_gens: list[tuple[Any, Any]] = []
+        self._sublayer_hooks: list[Any] = []
+        self._active_n_q: int = 1
+        self._active_layer_use_cuda: bool = False
+        self._active_ev_start: Any = None
+        self._active_ev_mlp_start: Any = None
+        self._active_saw_post_attn: bool = False
+        self._active_mid_layer_yielded: bool = False
+
+        self._cfg_enabled = False
+        self._cfg_active = False
+        self._cfg_hooks_installed = False
+        self.cfg_min_shared_tokens = 32
+
+        self._direct_ws_cache: dict[tuple[Any, Any], dict[str, Any]] = {}
+        self._cu_seqlens_cache: dict[tuple[Any, tuple[int, ...]], Any] = {}
+        self._attn_meta_cache: dict[tuple[Any, tuple[int, ...]], Any] = {}
+        self._o_proj_idx_cache: dict[tuple[Any, int, int], tuple[Any, Any]] = {}
+        self._supports_packed_ar_cache: tuple[tuple[int, ...], bool] | None = None
+        self._ar_layer_plan_cache: tuple[tuple[int, ...], list[tuple[Any, ...]], tuple[Any, Any]] | None = None
+
+        self.batch_invariant_decode = bool(batch_invariant_decode)
+        self.reset_cfg_telemetry()
+
+    def reset_cfg_telemetry(self) -> None:
+        self.merge_calls = 0
+        self.shared_attn_calls = 0
+        self.max_shared_prefix_len = 0
+
+    def clear_workspace_caches(self) -> None:
+        self._direct_ws_cache.clear()
+        self._cu_seqlens_cache.clear()
+        self._attn_meta_cache.clear()
+        self._o_proj_idx_cache.clear()
+        self._supports_packed_ar_cache = None
+        self._ar_layer_plan_cache = None
+        SharedPrefixCache.clear_memo()
+
+    def sublayer_boundary_modules(self) -> list[Any]:
+        """Return arithmetic-invariant post-attention boundary modules (`post_attention_layernorm`) per layer."""
+        mods: list[Any] = []
+        for layer in getattr(self.lm_model, "layers", None) or ():
+            post_norm = getattr(layer, "post_attention_layernorm", None)
+            if post_norm is not None and hasattr(post_norm, "register_forward_pre_hook"):
+                mods.append(post_norm)
+        return mods
+
+    @property
+    def is_gen_compute_active(self) -> bool:
+        p = self._active_preempt
+        return (self._gen_depth > 0) and (not bool(p is not None and p.in_ar_yield))
+
+    def bind_pager(self, pager: Any | None) -> None:
+        self.pager = pager
+        if pager is not None and hasattr(pager, "set_wait_gate"):
+            pager.set_wait_gate(lambda: self.is_gen_compute_active)
+
+    def enable_shared_prefix_cfg(
+        self, min_shared_tokens: int = 32
+    ) -> "BagelExecutionInterceptor":
+        self.cfg_min_shared_tokens = int(min_shared_tokens)
+        self._cfg_enabled = True
+        self._install_cfg_gen_hooks()
+        return self
+
+    def _install_cfg_gen_hooks(self) -> None:
+        if self._cfg_hooks_installed:
+            return
+        _ensure_contextvar_naive_merge_hook()
+        ic = self
+        for layer in getattr(self.lm_model, "layers", None) or []:
+            attn_mod = getattr(layer, "self_attn", None)
+            orig_fwd_gen = getattr(attn_mod, "_forward_gen", None) if attn_mod is not None else None
+            if not callable(orig_fwd_gen):
+                continue
+            self._orig_forward_gens.append((attn_mod, orig_fwd_gen))
+
+            def _make_fwd_gen(mod: Any, orig_fn: Any):
+                def _wrapped_forward_gen(
+                    packed_query_sequence: Any,
+                    query_lens: Any,
+                    packed_query_position_embeddings: Any,
+                    past_key_values: Any,
+                    packed_vae_token_indexes: Any,
+                    packed_text_indexes: Any,
+                    update_past_key_values: bool = False,
+                ) -> tuple[Any, Any]:
+                    active_ic = _ACTIVE_CFG_INTERCEPTOR.get()
+                    use_cfg = (active_ic is ic or (active_ic is None and ic._cfg_active)) and ic._cfg_active
+                    if (
+                        not use_cfg
+                        or not isinstance(past_key_values, SharedPrefixCache)
+                        or update_past_key_values
+                        or (callable(getattr(mod, "_is_sp_active", None)) and mod._is_sp_active())
+                    ):
+                        return orig_fn(
+                            packed_query_sequence=packed_query_sequence,
+                            query_lens=query_lens,
+                            packed_query_position_embeddings=packed_query_position_embeddings,
+                            past_key_values=past_key_values,
+                            packed_vae_token_indexes=packed_vae_token_indexes,
+                            packed_text_indexes=packed_text_indexes,
+                            update_past_key_values=update_past_key_values,
+                        )
+
+                    import torch
+
+                    t_idx, v_idx = packed_text_indexes, packed_vae_token_indexes
+                    lidx = mod.layer_idx
+                    ref_kv = past_key_values.shared_prefix_k.get(lidx)
+                    if ref_kv is None:
+                        for b_idx in range(len(query_lens)):
+                            cand_kv = past_key_values.branch_suffix_k[b_idx].get(lidx)
+                            if cand_kv is not None:
+                                ref_kv = cand_kv
+                                break
+                    target_dtype = getattr(ref_kv, "dtype", None) or packed_query_sequence.dtype
+                    packed_query_sequence = packed_query_sequence.to(target_dtype)
+                    qkv = _unpack_add_bias(mod.qkv_proj(packed_query_sequence, t_idx, v_idx))
+                    q, k, v = qkv.split([mod.q_size, mod.kv_size, mod.kv_size], dim=-1)
+                    q = mod.q_norm(q.view(-1, mod.num_heads, mod.head_dim).to(torch.float32), t_idx, v_idx)
+                    k = mod.k_norm(k.view(-1, mod.num_kv_heads, mod.head_dim).to(torch.float32), t_idx, v_idx)
+                    v = v.view(-1, mod.num_kv_heads, mod.head_dim).to(target_dtype)
+
+                    cos, sin = [x[..., : mod.head_dim // 2] for x in packed_query_position_embeddings]
+                    q = mod.rotary_op(q.to(cos.dtype).unsqueeze(0), cos, sin).squeeze(0).to(target_dtype)
+                    k = mod.rotary_op(k.to(cos.dtype).unsqueeze(0), cos, sin).squeeze(0).to(target_dtype)
+
+                    num_b = len(query_lens)
+                    text_per, vae_per = q[t_idx].shape[0] // num_b, q[v_idx].shape[0] // num_b
+                    q_list = _split_cat_branches(q[t_idx], q[v_idx], text_per, vae_per, num_b)
+                    k_loc_list = _split_cat_branches(k[t_idx], k[v_idx], text_per, vae_per, num_b)
+                    v_loc_list = _split_cat_branches(v[t_idx], v[v_idx], text_per, vae_per, num_b)
+
+                    branch_outs = shared_prefix_cfg_attention(
+                        q_list=q_list,
+                        k_loc_list=k_loc_list,
+                        v_loc_list=v_loc_list,
+                        k_prefix=past_key_values.shared_prefix_k[lidx],
+                        v_prefix=past_key_values.shared_prefix_v[lidx],
+                        shared_branch_ids=past_key_values.shared_branch_ids,
+                        k_suffix_list=[past_key_values.branch_suffix_k[b][lidx] for b in range(num_b)],
+                        v_suffix_list=[past_key_values.branch_suffix_v[b][lidx] for b in range(num_b)],
+                        sm_scale=1.0 / math.sqrt(mod.head_dim),
+                        attn_noncausal=mod.attn_noncausal,
+                        direct_ws_cache=ic._direct_ws_cache,
+                        cu_seqlens_cache=ic._cu_seqlens_cache,
+                        attn_meta_cache=ic._attn_meta_cache,
+                    )
+                    if past_key_values.shared_prefix_len > 0:
+                        ic.shared_attn_calls += 1
+
+                    attn_out = torch.stack(branch_outs, dim=0).reshape(num_b, -1, mod.q_size)
+                    text_attn = attn_out[:, :text_per].reshape(-1, mod.q_size)
+                    vae_attn = attn_out[:, text_per:].reshape(-1, mod.q_size)
+                    text_len, vae_len = text_attn.shape[0], vae_attn.shape[0]
+                    local_packed = torch.cat([text_attn, vae_attn], dim=0)
+                    o_key = (local_packed.device, int(text_len), int(vae_len))
+                    cached_o = ic._o_proj_idx_cache.get(o_key)
+                    if cached_o is None:
+                        local_text_idx = torch.arange(text_len, device=local_packed.device)
+                        local_vae_idx = torch.arange(text_len, text_len + vae_len, device=local_packed.device)
+                        if len(ic._o_proj_idx_cache) >= 64:
+                            ic._o_proj_idx_cache.clear()
+                        ic._o_proj_idx_cache[o_key] = (local_text_idx, local_vae_idx)
+                    else:
+                        local_text_idx, local_vae_idx = cached_o
+                    local_out = _unpack_add_bias(mod.o_proj(local_packed, local_text_idx, local_vae_idx))
+                    full_out = local_out.new_zeros((packed_query_sequence.shape[0], mod.hidden_size))
+                    full_out[t_idx], full_out[v_idx] = local_out[:text_len], local_out[text_len:]
+                    return full_out, past_key_values
+
+                return _wrapped_forward_gen
+
+            attn_mod._forward_gen = _make_fwd_gen(attn_mod, orig_fwd_gen)
+        self._cfg_hooks_installed = True
+
+    @contextmanager
+    def shared_prefix_cfg_scope(self, *, reset_stats: bool = True):
+        if not self._cfg_hooks_installed:
+            self._install_cfg_gen_hooks()
+        if reset_stats:
+            self.reset_cfg_telemetry()
+        prev_active = self._cfg_active
+        tok = _ACTIVE_CFG_INTERCEPTOR.set(self)
+        self._cfg_active = True
+        try:
+            yield self
+        finally:
+            self._cfg_active = prev_active
+            _ACTIVE_CFG_INTERCEPTOR.reset(tok)
+            SharedPrefixCache.clear_memo()
+
+    def _project_und_qkv_rope(
+        self,
+        attn_mod: Any,
+        hidden: Any,
+        cos_half: Any,
+        sin_half: Any,
+        *,
+        num_rows: int = -1,
+        use_batch_invariant: bool = False,
+        qkv_spec: Any = _UNSET,
+    ) -> tuple[Any, Any, Any]:
+        import torch
+
+        if use_batch_invariant:
+            if qkv_spec is _UNSET:
+                qkv_spec = _resolve_bi_linear_spec(attn_mod.qkv_proj)
+            qkv = _unpack_add_bias(_run_bi_linear_spec(attn_mod.qkv_proj, qkv_spec, hidden, return_tuple=True))
+        else:
+            qkv = _unpack_add_bias(attn_mod.qkv_proj(hidden))
+        q, k, v = qkv.split([attn_mod.q_size, attn_mod.kv_size, attn_mod.kv_size], dim=-1)
+        q = attn_mod.q_norm(q.view(num_rows, attn_mod.num_heads, attn_mod.head_dim).to(torch.float32))
+        k = attn_mod.k_norm(k.view(num_rows, attn_mod.num_kv_heads, attn_mod.head_dim).to(torch.float32))
+        v = v.view(num_rows, attn_mod.num_kv_heads, attn_mod.head_dim)
+        q = attn_mod.rotary_op(q.to(cos_half.dtype).unsqueeze(0), cos_half, sin_half).squeeze(0)
+        k = attn_mod.rotary_op(k.to(cos_half.dtype).unsqueeze(0), cos_half, sin_half).squeeze(0)
+        return q.to(v.dtype), k.to(v.dtype), v
+
+    def _append_cache_kv(
+        self, cache: Any | None, layer_idx: int, k_new: Any, v_new: Any, *, update_past_key_values: bool = True
+    ) -> tuple[Any, Any, int]:
+        import torch
+
+        if cache is None:
+            return k_new, v_new, 0
+        lidx = int(layer_idx)
+        if isinstance(cache, VmmKvCache) and update_past_key_values:
+            prev_len = int(cache._lengths.get(("k", lidx), 0))
+            fk, fv = cache.append_layer(lidx, k_new, v_new)
+            return fk, fv, prev_len
+        ck = cache.key_cache.get(lidx) if isinstance(cache.key_cache, dict) else cache.key_cache[lidx]
+        cv = cache.value_cache.get(lidx) if isinstance(cache.value_cache, dict) else cache.value_cache[lidx]
+        prev_len = int(ck.shape[0]) if ck is not None else 0
+        fk, fv = (
+            (torch.cat([ck, k_new], dim=0), torch.cat([cv, v_new], dim=0))
+            if (ck is not None and prev_len > 0)
+            else (k_new, v_new)
+        )
+        if update_past_key_values:
+            cache.key_cache[lidx], cache.value_cache[lidx] = fk, fv
+        return fk, fv, prev_len
+
+    def _ar_identity_key(self) -> tuple[int, ...]:
+        lm = self.lm_model
+        lm_outer = getattr(self.bagel, "language_model", None)
+        layers = getattr(lm, "layers", None)
+        n_layers = len(layers) if layers is not None else 0
+        f0 = layers[0] if n_layers > 0 else None
+        qkv0 = getattr(getattr(f0, "self_attn", None), "qkv_proj", None) if f0 is not None else None
+        return (id(lm), id(lm_outer), n_layers, id(f0), id(qkv0), id(getattr(lm_outer, "lm_head", None)))
+
+    def _supports_packed_ar_gemm(self) -> bool:
+        mkey = self._ar_identity_key()
+        if self._supports_packed_ar_cache is not None and self._supports_packed_ar_cache[0] == mkey:
+            return self._supports_packed_ar_cache[1]
+        lm, lm_outer = self.lm_model, getattr(self.bagel, "language_model", None)
+        layers = getattr(lm, "layers", None)
+        if not (
+            layers
+            and hasattr(lm, "embed_tokens")
+            and hasattr(lm, "rotary_emb")
+            and hasattr(lm, "norm")
+            and lm_outer is not None
+            and callable(getattr(lm_outer, "lm_head", None))
+        ):
+            ok = False
+        else:
+            f0 = layers[0]
+            ok = (
+                all(hasattr(f0, a) for a in ("input_layernorm", "post_attention_layernorm", "mlp", "self_attn"))
+                and hasattr(f0.self_attn, "qkv_proj")
+                and hasattr(f0.self_attn, "o_proj")
+            )
+        self._supports_packed_ar_cache = (mkey, ok)
+        return ok
+
+    def _get_ar_layer_plan(self) -> tuple[list[tuple[Any, ...]], tuple[Any, Any]]:
+        mkey = self._ar_identity_key()
+        if self._ar_layer_plan_cache is not None and self._ar_layer_plan_cache[0] == mkey:
+            return self._ar_layer_plan_cache[1], self._ar_layer_plan_cache[2]
+        lm, lm_outer = self.lm_model, self.bagel.language_model
+        specs: list[tuple[Any, ...]] = []
+        for decoder_layer in lm.layers:
+            attn_mod = decoder_layer.self_attn
+            head_dim = int(attn_mod.head_dim)
+            specs.append((
+                decoder_layer,
+                attn_mod,
+                head_dim // 2,
+                1.0 / (head_dim**0.5),
+                attn_mod.num_heads != attn_mod.num_kv_heads,
+                int(attn_mod.q_size),
+                extract_rmsnorm_weight_eps(decoder_layer.input_layernorm),
+                _resolve_bi_linear_spec(attn_mod.qkv_proj),
+                _resolve_bi_linear_spec(attn_mod.o_proj),
+                extract_rmsnorm_weight_eps(decoder_layer.post_attention_layernorm),
+                _resolve_bi_mlp_spec(decoder_layer.mlp),
+            ))
+        final_spec = (extract_rmsnorm_weight_eps(lm.norm), _resolve_bi_linear_spec(lm_outer.lm_head))
+        self._ar_layer_plan_cache = (mkey, specs, final_spec)
+        return specs, final_spec
+
+    def forward_ar_step_batch(
+        self,
+        curr_tokens_list: Sequence[Any],
+        pos_ids_list: Sequence[Any],
+        kv_caches: Sequence[Any],
+        *,
+        update_past_key_values: bool = True,
+        return_logits: bool = False,
+    ) -> tuple[Any, list[Any]]:
+        """Execute ONE packed `[B, D]` causal AR step across `B >= 1` requests (with optional E3 BI GEMMs)."""
+        import torch
+
+        batch_size = len(kv_caches)
+        if batch_size == 0:
+            raise ValueError("forward_ar_step_batch requires at least 1 active request")
+        self.install()
+        do_update = bool(update_past_key_values)
+
+        if not self._supports_packed_ar_gemm():
+            outs, caches = [], []
+            for tok_t, pos_t, cache in zip(curr_tokens_list, pos_ids_list, kv_caches):
+                out = self.bagel.language_model(
+                    packed_text_ids=tok_t,
+                    query_lens=torch.ones_like(tok_t),
+                    packed_query_position_ids=pos_t,
+                    past_key_values=cache,
+                    update_past_key_values=do_update,
+                    is_causal=True,
+                    mode="und",
+                )
+                logits_b = self.bagel.language_model.lm_head(out.packed_query_sequence)
+                outs.append(logits_b.reshape(1, -1) if return_logits else torch.argmax(logits_b, dim=-1).reshape(1))
+                caches.append(out.past_key_values)
+            return torch.cat(outs, dim=0), caches
+
+        packed_ids = (
+            curr_tokens_list[0].reshape(1)
+            if batch_size == 1
+            else torch.cat([t.reshape(1) for t in curr_tokens_list], dim=0)
+        )
+        packed_pos = (
+            pos_ids_list[0].reshape(1)
+            if batch_size == 1
+            else torch.cat([p.reshape(1) for p in pos_ids_list], dim=0)
+        )
+        lm = self.lm_model
+        hidden = lm.embed_tokens(packed_ids)
+        cos, sin = lm.rotary_emb(hidden, packed_pos.unsqueeze(0))
+        cos, sin = cos.squeeze(0), sin.squeeze(0)
+
+        updated_caches = list(kv_caches)
+        layer_specs, (final_norm_we, lm_head_spec) = self._get_ar_layer_plan()
+        first_half_d = layer_specs[0][2]
+        cos_h0, sin_h0 = cos[..., :first_half_d], sin[..., :first_half_d]
+        use_bi = bool(self.batch_invariant_decode and 1 <= batch_size <= MAX_BATCH_INVARIANT_M)
+
+        for layer_idx, (
+            decoder_layer,
+            attn_mod,
+            half_d,
+            sm_scale,
+            use_gqa,
+            q_size,
+            in_norm_we,
+            qkv_spec,
+            o_spec,
+            post_norm_we,
+            mlp_spec,
+        ) in enumerate(layer_specs):
+            cos_h, sin_h = (cos_h0, sin_h0) if half_d == first_half_d else (cos[..., :half_d], sin[..., :half_d])
+            in_norm = (
+                _run_bi_rmsnorm_spec(decoder_layer.input_layernorm, in_norm_we, hidden)
+                if use_bi
+                else decoder_layer.input_layernorm(hidden)
+            )
+            q, k, v = self._project_und_qkv_rope(
+                attn_mod,
+                in_norm,
+                cos_h,
+                sin_h,
+                num_rows=batch_size,
+                use_batch_invariant=use_bi,
+                qkv_spec=qkv_spec,
+            )
+            if batch_size == 1:
+                fk, fv, _ = self._append_cache_kv(updated_caches[0], layer_idx, k, v, update_past_key_values=do_update)
+                attn_packed = _sdpa_4d(q, fk, fv, scale=sm_scale, enable_gqa=use_gqa).reshape(1, q_size)
+            else:
+                attn_packed = torch.empty((batch_size, q_size), dtype=v.dtype, device=q.device)
+                for b in range(batch_size):
+                    fkb, fvb, _ = self._append_cache_kv(
+                        updated_caches[b], layer_idx, k[b : b + 1], v[b : b + 1], update_past_key_values=do_update
+                    )
+                    attn_packed[b : b + 1] = _sdpa_4d(
+                        q[b : b + 1], fkb, fvb, scale=sm_scale, enable_gqa=use_gqa
+                    ).reshape(1, q_size)
+
+            if use_bi:
+                attn_proj = _unpack_add_bias(_run_bi_linear_spec(attn_mod.o_proj, o_spec, attn_packed, return_tuple=True))
+            else:
+                attn_proj = _unpack_add_bias(attn_mod.o_proj(attn_packed))
+            hidden = hidden + attn_proj
+            post_norm = (
+                _run_bi_rmsnorm_spec(decoder_layer.post_attention_layernorm, post_norm_we, hidden)
+                if use_bi
+                else decoder_layer.post_attention_layernorm(hidden)
+            )
+            if use_bi and mlp_spec is not None:
+                if mlp_spec[0] == "A":
+                    _, gu_spec, act_fn, down_spec = mlp_spec
+                    gu_out = _unpack_add_bias(
+                        _run_bi_linear_spec(decoder_layer.mlp.gate_up_proj, gu_spec, post_norm, return_tuple=True)
+                    )
+                    mlp_out = _unpack_add_bias(
+                        _run_bi_linear_spec(decoder_layer.mlp.down_proj, down_spec, act_fn(gu_out), return_tuple=True)
+                    )
+                else:
+                    _, gate_spec, up_spec, act_fn, down_spec = mlp_spec
+                    g_out = _unpack_add_bias(
+                        _run_bi_linear_spec(decoder_layer.mlp.gate_proj, gate_spec, post_norm, return_tuple=True)
+                    )
+                    u_out = _unpack_add_bias(
+                        _run_bi_linear_spec(decoder_layer.mlp.up_proj, up_spec, post_norm, return_tuple=True)
+                    )
+                    mlp_out = _unpack_add_bias(
+                        _run_bi_linear_spec(
+                            decoder_layer.mlp.down_proj, down_spec, act_fn(g_out) * u_out, return_tuple=True
+                        )
+                    )
+            else:
+                mlp_out = decoder_layer.mlp(post_norm)
+            hidden = hidden + mlp_out
+
+        normed_h = _run_bi_rmsnorm_spec(lm.norm, final_norm_we, hidden) if use_bi else lm.norm(hidden)
+        lm_h = self.bagel.language_model.lm_head
+        if use_bi:
+            logits = _run_bi_linear_spec(lm_h, lm_head_spec, normed_h, return_tuple=False)
+        else:
+            logits = lm_h(normed_h)
+        return (logits if return_logits else torch.argmax(logits, dim=-1)), updated_caches
+
+    def _install_und_attn_hooks(self) -> None:
+        self._orig_forward_unds.clear()
+        ic = self
+        for layer in getattr(self.lm_model, "layers", None) or []:
+            attn_mod = getattr(layer, "self_attn", None)
+            orig_und = getattr(attn_mod, "_forward_und", None) if attn_mod is not None else None
+            if not callable(orig_und):
+                continue
+            self._orig_forward_unds.append((attn_mod, orig_und))
+
+            def _make_fast_forward_und(mod: Any):
+                def _fast_forward_und(
+                    packed_query_sequence: Any,
+                    packed_query_position_embeddings: Any,
+                    past_key_values: Any,
+                    is_causal: bool,
+                    update_past_key_values: bool = True,
+                ) -> tuple[Any, Any]:
+                    import torch
+
+                    cos_h, sin_h = [x[..., : mod.head_dim // 2] for x in packed_query_position_embeddings]
+                    q, k, v = ic._project_und_qkv_rope(mod, packed_query_sequence, cos_h, sin_h, num_rows=-1)
+                    fk, fv, cache_len = ic._append_cache_kv(
+                        past_key_values, mod.layer_idx, k, v, update_past_key_values=bool(update_past_key_values)
+                    )
+                    q_len = int(q.shape[0])
+                    sm_scale = 1.0 / (mod.head_dim**0.5)
+                    use_gqa = mod.num_heads != mod.num_kv_heads
+                    if q_len == 1:
+                        attn_out = _sdpa_4d(q, fk, fv, scale=sm_scale, enable_gqa=use_gqa)
+                    elif is_causal and cache_len > 0:
+                        k_len = int(fk.shape[0])
+                        mask = torch.arange(k_len, device=q.device).unsqueeze(0) > (
+                            cache_len + torch.arange(q_len, device=q.device).unsqueeze(1)
+                        )
+                        bias = torch.zeros(q_len, k_len, dtype=q.dtype, device=q.device).masked_fill_(mask, float("-inf"))
+                        attn_out = _sdpa_4d(
+                            q, fk, fv, scale=sm_scale, enable_gqa=use_gqa, attn_mask=bias.unsqueeze(0).unsqueeze(0)
+                        )
+                    else:
+                        attn = mod.attn_causal if is_causal else mod.attn_noncausal
+                        attn_out = attn(q.unsqueeze(0), fk.unsqueeze(0), fv.unsqueeze(0))
+                    attn_out = _unpack_add_bias(mod.o_proj(attn_out.squeeze(0).reshape(-1, mod.q_size)))
+                    return attn_out, past_key_values
+
+                return _fast_forward_und
+
+            attn_mod._forward_und = _make_fast_forward_und(attn_mod)
+
+    def install(self) -> None:
+        if self._installed:
+            return
+        ic = self
+        self._orig_lm_forward = getattr(self.lm_model, "forward", None)
+        self._orig_bagel_forward = getattr(self.bagel, "forward", None)
+        self._install_und_attn_hooks()
+
+        # Arithmetic-invariant sublayer hooks on `post_attention_layernorm` (post-Attn / pre-MLP).
+        # Guarded by `ic.is_gen_compute_active` so AR decode reusing the same modules never recurses.
+        def _sublayer_pre_hook(_mod: Any, _inputs: Any) -> None:
+            preempt = ic._active_preempt
+            if preempt is None or not ic.is_gen_compute_active or preempt.config.mode != "layer_chunk":
+                return
+            ic._active_saw_post_attn = True
+            ev_mid = None
+            if ic._active_layer_use_cuda and ic._active_ev_start is not None:
+                import torch
+
+                ev_mid = torch.cuda.Event(enable_timing=True)
+                ev_mid.record()
+                preempt.record_segment_cuda_events(
+                    SEG_ATTN, ic._active_ev_start, ev_mid, n_tokens=ic._active_n_q
+                )
+            steps = preempt.maybe_yield(step_boundary=False, boundary="post_attn", n_tokens=ic._active_n_q)
+            if steps > 0:
+                ic._active_mid_layer_yielded = True
+                if ic._active_layer_use_cuda:
+                    import torch
+
+                    ev_mlp0 = torch.cuda.Event(enable_timing=True)
+                    ev_mlp0.record()
+                    ic._active_ev_mlp_start = ev_mlp0
+            else:
+                ic._active_ev_mlp_start = ev_mid
+
+        for layer in getattr(self.lm_model, "layers", None) or ():
+            post_norm = getattr(layer, "post_attention_layernorm", None)
+            if post_norm is not None and hasattr(post_norm, "register_forward_pre_hook"):
+                self._sublayer_hooks.append(post_norm.register_forward_pre_hook(_sublayer_pre_hook))
+
+        if callable(self._orig_lm_forward):
+
+            def _intercepted_lm_forward(*args: Any, **kwargs: Any) -> Any:
+                mode = kwargs.get("mode", "und")
+                return_embeddings_only = bool(kwargs.get("return_embeddings_only", False))
+                preempt = ic._active_preempt
+                if mode != "gen" or return_embeddings_only or (preempt is not None and preempt.in_ar_yield):
+                    return ic._orig_lm_forward(*args, **kwargs)
+
+                ic._gen_depth += 1
+                try:
+                    if preempt is None or preempt.config.mode != "layer_chunk":
+                        return ic._orig_lm_forward(*args, **kwargs)
+
+                    packed_query_sequence = kwargs.get("packed_query_sequence")
+                    query_lens = kwargs.get("query_lens")
+                    packed_query_position_ids = kwargs.get("packed_query_position_ids")
+                    past_key_values = kwargs.get("past_key_values")
+                    update_past_key_values = kwargs.get("update_past_key_values", True)
+                    is_causal = kwargs.get("is_causal", True)
+                    packed_vae_token_indexes = kwargs.get("packed_vae_token_indexes")
+                    packed_text_indexes = kwargs.get("packed_text_indexes")
+                    packed_text_ids = kwargs.get("packed_text_ids")
+
+                    lm = ic.lm_model
+                    if packed_query_sequence is None:
+                        packed_query_sequence = lm.embed_tokens(packed_text_ids)
+                    pos_emb = None
+                    if hasattr(lm, "rotary_emb") and packed_query_position_ids is not None:
+                        cos, sin = lm.rotary_emb(packed_query_sequence, packed_query_position_ids.unsqueeze(0))
+                        pos_emb = (cos.squeeze(0), sin.squeeze(0))
+                    use_moe = bool(getattr(lm, "use_moe", False))
+                    extra = (
+                        {
+                            "mode": "gen",
+                            "packed_vae_token_indexes": packed_vae_token_indexes,
+                            "packed_text_indexes": packed_text_indexes,
+                        }
+                        if use_moe
+                        else {}
+                    )
+                    use_cuda_events = False
+                    try:
+                        import torch
+
+                        use_cuda_events = bool(
+                            torch.cuda.is_available()
+                            and hasattr(packed_query_sequence, "is_cuda")
+                            and packed_query_sequence.is_cuda
+                        )
+                    except Exception:
+                        use_cuda_events = False
+
+                    n_q = 1
+                    if hasattr(packed_query_sequence, "shape") and len(packed_query_sequence.shape) >= 1:
+                        shp = packed_query_sequence.shape
+                        n_q = max(1, int(shp[0]) * int(shp[1])) if len(shp) >= 3 else max(1, int(shp[0]))
+                    elif query_lens is not None:
+                        try:
+                            n_q = max(1, int(sum(int(x) for x in query_lens)))
+                        except Exception:
+                            n_q = 1
+                    ic._active_n_q = n_q
+                    ic._active_layer_use_cuda = use_cuda_events
+
+                    for layer_idx, decoder_layer in enumerate(lm.layers):
+                        if ic.pager is not None and callable(getattr(ic.pager, "wait_layer_if_needed", None)):
+                            ic.pager.wait_layer_if_needed(layer_idx)
+                        ev0 = ev1 = None
+                        ic._active_saw_post_attn = False
+                        ic._active_mid_layer_yielded = False
+                        ic._active_ev_mlp_start = None
+                        if use_cuda_events:
+                            ev0 = torch.cuda.Event(enable_timing=True)
+                            ev1 = torch.cuda.Event(enable_timing=True)
+                            ev0.record()
+                        ic._active_ev_start = ev0
+                        packed_query_sequence, past_key_values = decoder_layer(
+                            hidden_states=packed_query_sequence,
+                            encoder_hidden_states=None,
+                            query_lens=query_lens,
+                            packed_query_position_embeddings=pos_emb,
+                            past_key_values=past_key_values,
+                            update_past_key_values=update_past_key_values,
+                            is_causal=is_causal,
+                            **extra,
+                        )
+                        if ev0 is not None and ev1 is not None:
+                            ev1.record()
+                            if ic._active_saw_post_attn and ic._active_ev_mlp_start is not None:
+                                preempt.record_segment_cuda_events(
+                                    SEG_MLP, ic._active_ev_mlp_start, ev1, n_tokens=n_q
+                                )
+                            if not ic._active_mid_layer_yielded:
+                                preempt.record_segment_cuda_events(SEG_LAYER, ev0, ev1, n_tokens=n_q)
+                        ic._active_ev_start = None
+                        ic._active_ev_mlp_start = None
+                        preempt.maybe_yield(step_boundary=False, boundary="post_layer", n_tokens=n_q)
+
+                    if hasattr(lm, "norm"):
+                        if use_moe:
+                            packed_query_sequence = lm.norm(
+                                packed_query_sequence, packed_text_indexes, packed_vae_token_indexes
+                            )
+                        else:
+                            packed_query_sequence = lm.norm(packed_query_sequence)
+                    return make_navit_output(packed_query_sequence, past_key_values)
+                finally:
+                    ic._gen_depth -= 1
+
+            self.lm_model.forward = _intercepted_lm_forward
+
+        if callable(self._orig_bagel_forward):
+
+            def _intercepted_bagel_forward(*args: Any, **kwargs: Any) -> Any:
+                ic._gen_depth += 1
+                try:
+                    out = ic._orig_bagel_forward(*args, **kwargs)
+                finally:
+                    ic._gen_depth -= 1
+                preempt = ic._active_preempt
+                if preempt is not None and preempt.config.enabled:
+                    preempt.maybe_yield(step_boundary=True)
+                return out
+
+            self.bagel.forward = _intercepted_bagel_forward
+
+        self._installed = True
+
+    def uninstall(self) -> None:
+        self._cfg_active = self._cfg_enabled = self._cfg_hooks_installed = False
+        for attn_mod, orig_gen in self._orig_forward_gens:
+            attn_mod._forward_gen = orig_gen
+        self._orig_forward_gens.clear()
+        for attn_mod, orig_und in self._orig_forward_unds:
+            attn_mod._forward_und = orig_und
+        self._orig_forward_unds.clear()
+        self.clear_workspace_caches()
+        for h in self._sublayer_hooks:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._sublayer_hooks.clear()
+        if not self._installed:
+            return
+        if self._orig_lm_forward is not None:
+            self.lm_model.forward, self._orig_lm_forward = self._orig_lm_forward, None
+        if self._orig_bagel_forward is not None:
+            self.bagel.forward, self._orig_bagel_forward = self._orig_bagel_forward, None
+        self._installed = False
+
+    @contextmanager
+    def generation_session(
+        self,
+        *,
+        pager: Any | None = None,
+        use_cfg_patch: bool = True,
+        preempt: PreemptionController | None = None,
+        hw_key: tuple[int, int] | None = None,
+        reset_cfg_stats: bool = True,
+    ):
+        """Coordinate `ExpertPager` + E1 CoW-CFG + `PreemptionController` over DiT denoising."""
+        self.install()
+        eff_pager = pager if pager is not None else self.pager
+        if eff_pager is not None:
+            self.bind_pager(eff_pager)
+        prev_preempt = self._active_preempt
+        prev_sublayer = preempt.has_sublayer_boundaries if preempt is not None else False
+        h2d_stall_ms = 0.0
+        with ExitStack() as stack:
+            if eff_pager is not None:
+                h2d_stall_ms = float(stack.enter_context(eff_pager.generation_mode()))
+            if use_cfg_patch and self._cfg_enabled:
+                stack.enter_context(self.shared_prefix_cfg_scope(reset_stats=reset_cfg_stats))
+            if preempt is not None:
+                preempt.set_sublayer_boundaries(bool(self._sublayer_hooks))
+                stack.enter_context(preempt.dit_session(hw_key=hw_key))
+                self._active_preempt = preempt
+            try:
+                yield h2d_stall_ms
+            finally:
+                self._active_preempt = prev_preempt
+                if preempt is not None:
+                    preempt.set_sublayer_boundaries(prev_sublayer)
+                SharedPrefixCache.clear_memo()

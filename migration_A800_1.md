@@ -1,6 +1,6 @@
 # Crossfade 迁移至 8×A800-80GB SXM4 NVLink 实操与源码适配方案（`migration_A800_1.md`）
 
-> **文档状态**：方案与适配蓝图（仅规划，尚未修改源码或创建 `Dockerfile`）  
+> **文档状态**：方案、实验矩阵与适配蓝图（已通过全部实验评审对齐，含精确 Run 预算与 Go/No-Go 熔断闸门；尚未修改源码或创建 `Dockerfile`）  
 > **适用代码基线**：`Crossfade` RIFT 两平面架构（`HEAD = 955a3ec`，C++17 `_control`/`_vmm` pybind11 + `runtime/` + `bench/` + `bench/baselines/`）  
 > **目标硬件平台**：单节点 `8×NVIDIA A800-SXM4-80GB`（Ampere `sm_80`，全互联 NVSwitch / NVLink 3.0，400 GB/s 双向 / ~200 GB/s 单向，80 GB HBM2e @ 2.0 TB/s）  
 > **核心约束**：绝对不污染现有 A100 OSDI '27 canonical 结果目录 `results/`、`BASELINE_LOCK.sha256.json` 与 `Crossfade-Writing` SSOT 流水线；保持现有 A100 单测与控制面 API 100% 向下兼容。
@@ -325,69 +325,91 @@ python3 scripts/fetch_hf.py --verify-offline \
 
 ## 3. 分阶段实验矩阵（Motivation 补全 + 80 GB 原生 + 受限配额对照）
 
-### 3.1 SLO 标定口径与跨硬件对比规范
+### 3.1 科学定位、四条必证主线与 SLO 口径
 
-1. **主口径（原生 A800 归一化）**：通过 Stage-1 在 8×A800 上实测空载单算子延迟（`BAGEL` 与 `InternVL-U` 的 AR TTFT/TPOT、DiT 512²/1024² step、VAE encode/decode、prep 开销），生成 `hw_op_profile_a800.json`，**严格延续论文 `κ_ar = 2×`、`κ_dit = 3×` 的归一化 SLO 定义**。这样保证 A800 更快硬件不会被「拿慢卡 A100 的绝对毫秒数来放水」。
-2. **辅口径（离线绝对毫秒交叉核对）**：每份 `RunReport` 均完整保留 `ar_ttft_p{50,95,99}_ms`、`ar_tpot_p{50,95,99}_ms`、`dit_turn_p{50,95,99}_ms`、`session_e2e_p{50,95,99}_ms` 以及每条 session/turn 的原始延迟；必要时可离线加载 A100 的 `OperatorSloProfile` 重算对照表。
-3. **全局锁定默认策略**：与 A100 canonical 口径一致，所有对比统一 `Guard=OFF`、un-smoothed `dual_trace`（BurstGPT + GenTD26）、60 s warm-up / 150 s steady / 30 s cool-down（`n_steady >= 80`）、`DNF` 定义 `< 95%` 存活率。
+1. **论文角色与基线形态**：
+   - 定位为**可独立成章的「80 GB + 400 GB/s NVLink 硬件泛化与 Motivation 完整证据包」**（基于 `955a3ec` 零调参新引擎），并保留后续视效果扩展为全量替代主表的弹性。
+   - 全面采用 `bench/baselines/` 中**严格隔离的真上游基线**——把 `Prism`（真 `ovg-project/kvcached` 2 MiB VMM + KVPR + FCFS）与 `TetriServe`（真 `DiT-Serving/TetriServe` `DynStepScheduler` DP + 步边界抢占）拆开独立对比，叠加 80 GB 可真实存活的 `vLLM-Omni-TwoStage`（4×2 官方 SHM），不再复刻旧版人工拼合的 `Prism+Tetri (WT)`。
+2. **必须打穿的四条 OSDI 审稿人主线（每项实验均须挂钩至少一条）**：
+   - **主线 M1（400 GB/s NVLink 不消灭 Crossfade，反而放大零调参路由收益）**：1.5 GiB BAGEL KV 跨卡从 PCIe 331–661 ms 降至 NVLink ~10 ms，Eq.(4) 零改超参即自动切换为「NVLink 激进跨卡 State-Ship + Work-Stealing」；且即使互联“无限快”，静态解耦在 Phase-Shift 下依然算力空置、无子步抢占依然击穿 AR SLO。
+   - **主线 M2（80 GB 大显存不消灭时间断层与显存墙）**：DiT 步长 vs AR TPOT 时间断层与显存容量无关；在高并发 / 长轮次 `1024²` 编辑 + `b=2/4` VAE 突发下，纯 80 GB 同样自然触顶 OOM，T2（TriPool-VMM + CoW + Scoped-VAE）依然不可替代。
+   - **主线 M3（正面堵死两个“高配硬件逃生舱”基线）**：实测在 A100-40GB PCIe 跑不动或变慢的 `vLLM-Omni-TwoStage`（4×2 SHM）与 `TetriServe`（NVLink Ulysses `SP=2/4` 探针与公平实测）。
+   - **主线 M4（35/40/12 GiB 同配额控制变量对照）**：锁死可用显存与 A100 对齐，纯净分离出「PCIe → NVLink 18× 互联跃迁」对路由、换页与各 LOO 消融臂的净影响。
+3. **SLO 标定与统一实验口径**：
+   - **主口径（原生 A800 归一化）**：用 Stage-1 实测空载算子延迟生成 `hw_op_profile_a800.json`，严格延续论文 `κ_ar = 2×`、`κ_dit = 3×` 归一化 SLO，杜绝用慢卡 A100 绝对毫秒给 A800 放水；同时保留全部原始毫秒分位数支持离线横比。
+   - **全局锁定参数**：统一 `Guard=OFF`、un-smoothed `dual_trace`（BurstGPT + GenTD26）、60 s warm-up / 150 s steady / 30 s cool-down（`n_steady >= 80`）、`DNF` 定义 `< 95%` 存活率。
 
 ---
 
-### 3.2 Stage-1：硬件标定、Motivation 补全与 NVLink SP 探针
+### 3.2 Stage-1：硬件标定、Motivation 补全与 NVLink SP 探针（Wave 0–1，全必跑，合计 ~3–4 h）
 
-Stage-1 既是后续 Stage-2/3 的输入校准前提，也直接补齐 A800-80GB SXM4 NVLink 下的 Motivation 实证数据（对应论文 §3 与 Fig. 3 / Table 1 的高配硬件泛化版本）：
+Stage-1 的 8 项均为短探针（总耗时仅 ~3–4 小时），同时产出 Stage-2/3 所需全部校准文件与论文 §3 / Fig. 3 / §6.8 Limitation #2 的完整 A800 实证证据链：
 
-| 编号 | 优先级 | 实验 / 探针项目 | 测量内容与科学价值 | 目标落盘位置（`results_a800/` 下） |
+| 编号 | 优先级 | 挂钩主线 | 实验 / 探针项目 | 测量内容与精确规格 | 目标落盘位置（`results_a800/` 下） |
+| --- | --- | --- | --- | --- | --- |
+| **S1.1** | **P0** | M1, M4 | **8×A800 NVLink 拓扑 & H2D/P2P 实测** | `8×8` NCCL P2P 单对矩阵、1/2/4-pair 并发 NVLink 聚合（对比 A100 4-pair UPI 塌缩至 3.10 GB/s）、1/2/4/8 卡并发 PCIe Gen4 H2D 与实测 NUMA 亲和性；输出 **`hw_topology_a800.json`**（触发**闸门 1**） | `motivation/topology_8gpu_nvlink/hw_topology_a800.json` + `nccl-p2p-nvlink-raw.json` |
+| **S1.2** | **P0** | M2, M4 | **单卡空载算子标定（BAGEL + InternVL-U）** | 实测两模型空载 AR TTFT/TPOT（Eager + CG）、DiT 512²/1024² 每步及逐层耗时（验证每层 `CV < 1%`）、VAE 512²/1024² (`b=1,2,4`) 耗时与显存峰值、NVLink NCCL 上下文真实 `R_drv`；输出 **`hw_op_profile_a800.json`** | `motivation/operator_calibration/hw_op_profile_a800.json` |
+| **S1.3** | **P0** | M3 | **NVLink Ulysses `SP ∈ {1, 2, 4, 8}` 实测探针** | 实测上游 `vllm-omni 0.30.0` `BagelPipeline`（Turn-0 T2I + Turn-1 多轮 Edit，`512²` & `1024²`）在 400 GB/s NVLink 下的耗时与正确性；输出 **`a800_e2e_scaling_efficiency.json`**（触发**闸门 2**） | `motivation/nvlink_ulysses_sp/a800_sp_probe.json` |
+| **S1.4** | **P0** | M1 | **跨互联 Dual-Path 交叉点重测（NVLink vs PCIe/Eth）** | 测 0.44 MiB（InternVL-U bridge）、4.9 MiB（BAGEL T0）、1.0–1.95 GiB（BAGEL T3 KV）在 NVLink（1–4 并发流）下 State-Ship 耗时 vs 28L 异步 H2D Morph 耗时，与 A100 PCIe/Ethernet 叠画证明单一物理公式跨 `1.12 → 10.6 → 180 GB/s` 三档互联自适应 | `motivation/topology_8gpu_nvlink/singlehop-crossover-nvlink.json` |
+| **S1.5** | **P0** | M2 | **80 GB 原生显存并发墙（加码至 8-turn & `b=4`）** | 单卡 A800 80 GB 跑 `BAGEL` `1024²` **`4-turn` 与 `8-turn` Chained Edit** × 并发 `C ∈ {1, 2, 4, 8, 12, 16, 24, 32}`（No-CoW vs CoW）× VAE `b ∈ {1, 2, 4}`；精确定位纯 80 GB OOM 临界并发 `C*` 供 S2.2 反推负载 | `motivation/memory_concurrency_wall/mot-concurrency-80gb.json` |
+| **S1.6** | **P0** | M2 | **时间粒度断层 + CG/sublayer 抢占 + Green Context** | 重测 A800 DiT step/layer 断层、4-arm 128-tok 抢占（FCFS / Step-1tok / Step-WT / Uncoalesced `B=1` / Coalesced `B=2`）、`B=1..8` AR 合并微批、108-SM Green Context 切分，**并将 CUDA-Graph AR + sublayer / per-CFG-branch 抢占列为 P0**（直接补强 §6.8 Limitation #2） | `motivation/temporal_preemption_and_green_ctx/a800_temporal_chasm.json` |
+| **S1.7** | **P0** | M2 | **VMM 句柄粒度扫频与 500-Cycle Churn** | A800 80 GB 跑 `2..256 MiB` VMM `cuMemCreate/Map` 扫频（4 / 8 / 16 GiB 块）+ `TriPoolVMM` carve/coalesce 500 周期稳态压测 | `motivation/vmm_granularity/vmm-bench-a800.json` |
+| **S1.8** | **P0** | M3 | **上游 `vLLM-Omni` 两阶段 SHM 剖析（80 GB）** | 实测 `bagel.yaml`（2-GPU Stage-0 Thinker + Stage-1 DiT）在 80 GB 上的真实显存余量与 `/dev/shm` 序列化停顿，与 Crossfade NVLink 直传对比 | `motivation/baseline_oom_and_twostage_shm/vllm_omni_2stage_80gb.json` |
+
+---
+
+### 3.3 Stage-2：原生 80 GB 高负载主实验（分层基线配比，含原生 80 GB T1+T3 LOO）
+
+为避免低价值重复跑导致机时爆炸，Stage-2 采用**「主图/Phase-Shift 全拉满，敏感性 4 强精简」**的精准基线配比：
+
+| 编号 | 优先级 | 挂钩主线 | 实验套件与负载规格 | 对比策略 / 消融臂 | Run 数 | 目标落盘位置（`results_a800/` 下） |
+| --- | --- | --- | --- | --- | --- | --- |
+| **S2.1** | **P0** | M1, M2, M3 | **80 GB Offered-Load Rate Scale（`BAGEL`, `b=1`）**：同源 `Interleaved-Bench v2` Suite，7 点网格 `q ∈ {0.25, 0.40, 0.60, 0.80, 1.10, 1.40, 1.80}` RPS（保留 A100 四锚点；若 `1.80` 处 Crossfade 仍 `>50%` SLO 则补 `2.20`）+ 1 个主展示点（预计 `q=0.60` 或 `0.80`）补 3-seed `{2026,2027,2028}`（4 强 × 额外 2 seed） | **7 强全跑**：`Crossfade`, `Prism`, `TetriServe`, `vLLM-Omni (8×1)`, `vLLM-Omni-TwoStage (4×2)`, `Mono-KVSwap`, `Static-Fis.+Swap (4U:4G)`；外加 `Mono-DP` 跑 3 代表点 (`0.40, 1.10, 1.80`) | **60** | `rate_scale/bagel_80gb/<sha>_a800/` |
+| **S2.2** | **P0** | M2 | **纯 80 GB 自然撞显存墙高压测试（无 `--quota-gib`）**：由 S1.5 临界 `C*` 反推高并发 QPS（2 个 QPS 点）× **6–8 轮 `1024²` Chained-Edit + `b=2` VAE**（触发**闸门 3** 预检确保基线真实 OOM / 重度 swap） | **8 组（T2 聚焦）**：`Crossfade`, `no_vmm`, `no_scoped_vae`, `no_cow`, `Prism`, `TetriServe`, `Mono-KVSwap`, `vLLM-Omni` | **16** | `ablation_study/bagel_80gb_b2_vae/<sha>_a800/` |
+| **S2.3** | **P0** | M1, M3 | **80 GB 360 s Online Phase-Shift**：高负载（取 A800 `~0.85×` 饱和点，约 `q=1.10`），`AR80:DiT20 → AR20:DiT80 → AR50:DiT50` | **8 组拉满**：`Crossfade`, `Prism`, `TetriServe`, `vLLM-Omni`, `vLLM-Omni-TwoStage`, `Static-4U4G+Swap`, `Static-6U2G+Swap`, `Static-2U6G+Swap` | **8** | `other/phase_shift_and_think/phase_shift_360s_80gb/` |
+| **S2.4** | **P0** | M1 | **80 GB 跨架构 `InternVL-U` 高 QPS + 路由消融**：`q ∈ {1.60, 2.40, 3.20}` RPS（`num_sessions` 按 220 s 稳态放大至 `288/384/480`） | **6 组**：`Crossfade`, `no_dual_path`, `Prism`, `TetriServe`, `Mono-DP`, `Static-Fis.+Swap` | **18** | `other/internvl_u/a800_80gb/` |
+| **S2.9** | **P0** | M1, M2 | **原生 80 GB T1+T3 完整 LOO 消融**：取 S2.1 主展示点（如 `q=0.80`），重点量化时间抢占、队列调度及 NVLink 下的 `no_dual_path` / `no_work_stealing` 掉点（`crossfade` 复用 S2.1） | **7 额外消融臂**：`no_substep_preempt`, `step_preempt_only`, `no_ar_coalesce`, `no_queue_sched`, `no_dual_path`, `no_work_stealing`, `no_loopback` | **7** | `ablation_study/bagel_80gb_t1t3_loo/<sha>_a800/` |
+| **S2.8** | **P0** | M2 | **A800 Bit-Exact & BI-Triton 一致性核验**：`BAGEL`（80 GB 常驻 + 35 GiB 28/28L 主动 Morph）与 `InternVL-U`（80 GB + 12 GiB 20/20L）`B=1` 图像 SHA256 / `SSIM=1.0000` / AR 0 diff + `B=1..8` `batch_invariant_decode` 零漂移与延迟开销（**不拉 Layer 2 质量裁判模型**） | `Crossfade` vs `Mono-DP`（cuBLAS & BI-Triton） | ~0.5 h | `other/exactness/a800_parity/` |
+| **S2.5** | **P1** | M1, M2 | **80 GB Online SLO Scale 敏感性**：取 S2.1 主展示点，5 档 `(κ_ar, κ_dit) ∈ {(1.8,2.0), (2.0,2.5), (2.0,3.0)[复用], (2.5,3.5), (3.0,4.0)}` | **4 强精简**：`Crossfade`, `Prism`, `TetriServe`, `Static-Fis.+Swap` | **16** | `slo_scale/bagel_80gb/<sha>_a800/` |
+| **S2.6** | **P1** | M1, M2 | **80 GB Bursty Gamma 到达扫频**：取 `~0.8×` 饱和点（如 `q=0.40`），`Gamma(CV ∈ {1.0, 2.0, 4.0, 6.0})` | **4 强精简**：`Crossfade`, `Prism`, `TetriServe`, `Static-Fis.+Swap` | **16** | `bursty_cv/bagel_80gb/<sha>_a800/` |
+| **S2.7** | **P1** | M2 | **80 GB Think-Time 扫频（Swap vs Recompute）**：`think ∈ {0, 5, 15, 30} s` | **5 组**：`Crossfade (cost_aware)`, `kv_always_swap`, `kv_recompute`, `Prism`, `Mono-KVSwap` | **20** | `other/phase_shift_and_think/think_time_80gb/` |
+
+---
+
+### 3.4 Stage-3：受限配额控制变量对照与零冗余 T2+T3 LOO（主线 M4）
+
+锁死 `--quota-gib` 与 A100 一致，纯净剥离 PCIe → NVLink 18× 互联跃迁的净效应；LOO 与原生 80 GB（S2.9）严格零冗余分工：
+
+| 编号 | 优先级 | 挂钩主线 | 实验套件与配额负载 | 对比策略 / 消融臂 | Run 数 | 目标落盘位置（`results_a800/` 下） |
+| --- | --- | --- | --- | --- | --- | --- |
+| **S3.1** | **P0** | M4, M1 | **`BAGEL` 35 GiB 硬配额 Rate Scale**：`--quota-gib 35.0`，`q ∈ {0.20, 0.40, 0.80, 1.10}`（与 A100 完全同 QPS 点） | **5 强**：`Crossfade`, `Prism`, `TetriServe`, `Mono-KVSwap`, `Static-Fis.+Swap` | **20** | `rate_scale/bagel_35gib/<sha>_a800/` |
+| **S3.2** | **P0** | M4, M1, M2 | **`BAGEL` 35 GiB `q=0.80` T2+T3 完整 9 臂 LOO**：重点对比 NVLink 下 `no_dual_path`/`no_work_stealing` 与 T2 内存臂掉点（`crossfade` 复用 S3.1） | **8 额外消融臂**：`no_vmm`, `no_scoped_vae`, `uniform_2mib`, `no_cow`, `no_pacer_only`, `no_numa_only`, `no_dual_path`, `no_work_stealing` | **8** | `ablation_study/bagel_35gib_q080_loo/<sha>_a800/` |
+| **S3.3** | **P0** | M4 | **`BAGEL` 40 GiB 等效配额 3-QPS 控制变量对照**：`--quota-gib 40.0`，`q ∈ {0.40, 0.80, 1.10}`（与 A100-40GB 同显存直比；**不重复跑 9 臂 T1 LOO**，已由 S2.9 覆盖） | **5 强**：`Crossfade`, `Prism`, `TetriServe`, `Mono-KVSwap`, `Static-Fis.+Swap` | **15** | `rate_scale/bagel_40gib_ctrl/<sha>_a800/` |
+| **S3.4** | **P1** | M4, M2 | **`InternVL-U` 12 GiB 紧配额共分页对照**：`--quota-gib 12.0`，`q ∈ {0.50, 1.20}`（16 MiB VLM+DiT 共分页 + NVLink 0.44 MiB bridge） | **6 组**：`Crossfade`, `no_dual_path`, `Prism`, `Static-Fis.+Swap`, `Naive-Offload`, `Graceful-Adm` | **12** | `other/internvl_u/a800_12gib/` |
+
+---
+
+### 3.5 波次排期、精确机时预算与三大 Go/No-Go 熔断闸门
+
+#### 精确机时预算表（按单 run 均值 ~8–9 min 估算，总预算落于 3–5 天独占机时）
+
+| 波次 | 包含实验 | 规模 | 预计纯 GPU 耗时 | 阶段交付物 |
 | --- | --- | --- | --- | --- |
-| **S1.1** | **P0** | **8×A800 NVLink 拓扑 & H2D/P2P 实测** | 实测 `8×8` NCCL P2P 单对带宽矩阵、1/2/4-pair 并发 NVLink 聚合带宽（验证 NVSwitch 无 PCIe 4-pair UPI 塌缩）、单卡 & 2/4/8 卡并发 H2D PCIe Gen4 带宽与 NUMA 亲和性；输出 **`hw_topology_a800.json`** | `motivation/topology_8gpu_nvlink/hw_topology_a800.json` + `nccl-p2p-nvlink-raw.json` |
-| **S1.2** | **P0** | **单卡空载算子标定（BAGEL + InternVL-U）** | 实测 `BAGEL-7B-MoT` 与 `InternVL-U` 在 A800 SXM4 上的空载 AR TTFT/TPOT（Eager + CG）、DiT 512²/1024² 每步及逐层耗时（验证每层 `CV < 1%`）、VAE 512²/1024² (`b=1,2`) 耗时与显存峰值；输出 **`hw_op_profile_a800.json`** | `motivation/operator_calibration/hw_op_profile_a800.json` |
-| **S1.3** | **P0** | **NVLink Ulysses `SP ∈ {1, 2, 4, 8}` 实测探针** | 实测上游 `vllm-omni 0.30.0` `BagelPipeline`（Turn-0 T2I + Turn-1 多轮 Edit）与 `InternVL-U` 在 400 GB/s NVLink 下 `SP=1,2,4,8` 的耗时与正确性；输出 **`a800_e2e_scaling_efficiency.json`**，直接决定 §5.5 TetriServe 是否启用多卡 SP | `motivation/nvlink_ulysses_sp/a800_sp_probe.json` |
-| **S1.4** | **P0** | **Dual-Path 路由交叉点重测（NVLink vs PCIe）** | 对比 0.44 MiB（InternVL-U bridge）、4.9 MiB（BAGEL T0）、~1.0–1.95 GiB（BAGEL T3 KV）在 NVLink（1–4 并发流）下 State-Ship 耗时 vs 28 层异步 H2D In-Place Morph 耗时；证明即使在 400 GB/s NVLink 下，Dual-Path 如何自动把交叉点右移并继续优于固定策略 | `motivation/topology_8gpu_nvlink/singlehop-crossover-nvlink.json` |
-| **S1.5** | **P0** | **80 GB 显存并发墙（Concurrency Wall）** | 单卡 A800 80 GB 上跑 `BAGEL` 4-turn 1024² 并发度 `C ∈ {1, 2, 4, 8, 12, 16, 24, 32}`（No-CoW vs CoW）× VAE batch `b ∈ {1, 2, 4}`；证明 80 GB 只是推迟而非消除显存墙（高并发 / `b=2,4` 下仍触顶 OOM，CoW 与 Scoped-VAE 仍有显著收益） | `motivation/memory_concurrency_wall/mot-concurrency-80gb.json` |
-| **S1.6** | **P0** | **时间粒度断层与反相抢占（A800 SXM4）** | 重测 A800 上 DiT step vs layer 耗时与 AR `2×` TPOT SLO（Eager + CUDA Graph）、4-arm 128-tok 抢占（FCFS / Step-1tok / Step-WT / Uncoalesced `B=1` / Coalesced `B=2`）、`B=1..8` AR 微批扩展与 108-SM Green Context 切分；证明时间断层与 HBM 容量及互联无关 | `motivation/temporal_preemption_and_green_ctx/a800_temporal_chasm.json` |
-| **S1.7** | **P1** | **VMM 句柄粒度扫频与 500-Cycle Churn** | A800 80 GB + 驱动 570+ 上跑 `2..256 MiB` VMM `cuMemCreate/Map` 扫频（4 GiB / 8 GiB / 16 GiB 块）+ `TriPoolVMM` carve/coalesce 500 周期稳态压测 | `motivation/vmm_granularity/vmm-bench-a800.json` |
-| **S1.8** | **P1** | **上游 `vLLM-Omni` 两阶段 SHM 剖析（80 GB）** | 实测 `bagel.yaml`（2-GPU Stage-0 Thinker + Stage-1 DiT）在 80 GB 上的真实显存占用与 `/dev/shm` 序列化停顿，与 Crossfade NVLink 直传对比 | `motivation/baseline_oom_and_twostage_shm/vllm_omni_2stage_80gb.json` |
+| **Wave 0** | 镜像验收（§1.6）+ 1-GPU 双模型冒烟 + **S1.1, S1.2, S1.3** | 3 项标定探针 | **~1.5–2 h** | 锁定 `hw_topology_a800.json` / `hw_op_profile_a800.json` / `a800_e2e_scaling_efficiency.json`（过**闸门 1 & 2**） |
+| **Wave 1** | **S1.4, S1.5, S1.6, S1.7, S1.8** | 5 项 Motivation | **~1.5–2 h** | 完整 A800 Motivation 证据包 + S2.2 临界并发 `C*` |
+| **Wave 2a（首批 24h P0 主图）** | **S2.1 + S2.2 + S2.3 + S2.4 + S2.9 + S2.8** | **109 runs + Exactness** | **~15–17 h** | 原生 80 GB 全部主表/主图 + 80 GB 撞墙 + Phase-Shift + InternVL-U + T1/T3 LOO + Bit-Exact（过**闸门 3**） |
+| **Wave 2b（P0 控制变量）** | **S3.1 + S3.2 + S3.3** | **43 runs** | **~6–7 h** | 35/40 GiB NVLink vs PCIe 控制变量对照 + T2/T3 完整 LOO |
+| **Wave 3（P1 敏感性补全）** | **S2.5 + S2.6 + S2.7 + S3.4** | **64 runs** | **~9–10 h** | SLO Scale / Bursty Gamma / Think-Time / InternVL-U 12 GiB + 封版 `A800_LOCK.sha256.json` |
+| **合计** | **Stage-1 + Stage-2 + Stage-3 全量** | **216 runs + 8 探针** | **~33–38 h** | 完整可独立成章的 8×A800-80GB NVLink 账本 |
 
----
+#### 三大 Go/No-Go 硬熔断闸门与批次卫生规范
 
-### 3.3 Stage-2：原生 80 GB 高负载主实验（全核心基线）
-
-**核心基线集合（严格隔离执行）**：
-- **P0 主对比（5–6 组）**：`Crossfade`、`Prism`（`kvcached` 2 MiB VMM + KVPR + FCFS）、`TetriServe`（NVLink 标定曲线 + Step 边界抢占）、`vLLM-Omni`（8×1 单阶段）、`Mono-KVSwap`、`Static-Fis.+Swap`（4U:4G）
-- **P1 扩展对比**：`vLLM-Omni-TwoStage`（4×2 官方 SHM，80 GB 可真实存活！）、`Mono-DP`、`Static-Fission`（无 swap）、`Static-2U:6G` / `6U:2G`（Phase-Shift 专用）
-
-| 编号 | 优先级 | 实验套件 | 模型与负载配置 | 对比策略 | 目标落盘位置（`results_a800/` 下） |
-| --- | --- | --- | --- | --- | --- |
-| **S2.1** | **P0** | **80 GB Offered-Load Rate Scale（`BAGEL`, `b=1`）** | 8×A800 原生 80 GB，`q ∈ {0.25, 0.40, 0.60, 0.80, 1.10, 1.40, 1.80}` RPS（上探至 A800 饱和区，具体上限按 S1.2 空载吞吐微调），`q=0.60` 或膝点加跑 3-seed `{2026, 2027, 2028}` | P0 全部 6 组 + P1 `vllm_omni_twostage` / `mono_dp` | `rate_scale/bagel_80gb/<sha>_a800/` |
-| **S2.2** | **P0** | **80 GB 高压 `b=2` VAE & 高并发压力测试** | 8×A800 80 GB，在 `b=2`（或 `b=4`）VAE 突发 + 高 QPS（如 `q ∈ {0.60, 1.10}`）下验证 TriPool-VMM + Scoped-VAE + CoW 在 80 GB 大显存高并发场景的价值 | `Crossfade`, `no_vmm`, `no_cow`, `Prism`, `TetriServe`, `Mono-KVSwap` | `ablation_study/bagel_80gb_b2_vae/<sha>_a800/` |
-| **S2.3** | **P0** | **80 GB 360 s Online Phase-Shift** | 8×A800 80 GB，高负载（如 `q=1.10` 或对应 A800 `~0.85×` 饱和点），`AR80:DiT20 → AR20:DiT80 → AR50:DiT50` | `Crossfade`, `Prism`, `TetriServe`, `vLLM-Omni`, `Static-4U4G/6U2G/2U6G+Swap` | `other/phase_shift_and_think/phase_shift_360s_80gb/` |
-| **S2.4** | **P0** | **80 GB 跨架构 `InternVL-U` 高 QPS + 路由消融** | 8×A800 80 GB，`InternVL-U` 高 QPS（如 `q ∈ {1.60, 2.40, 3.20}` RPS），含 `Crossfade` vs `no_dual_path`（量化 NVLink 下 0.44 MiB bridge 零阻塞跨卡卸载收益） | `Crossfade`, `no_dual_path`, `Prism`, `TetriServe`, `Mono-DP`, `Static-Fis.+Swap` | `other/internvl_u/a800_80gb/` |
-| **S2.5** | **P1** | **80 GB Online SLO Scale 敏感性** | 8×A800 80 GB，选 S2.1 膝点以上 `q`（如 `q=0.60` 或 `0.80`），5 档 `(κ_ar, κ_dit) ∈ {(1.8,2.0), (2.0,2.5), (2.0,3.0), (2.5,3.5), (3.0,4.0)}` | `Crossfade`, `Prism`, `TetriServe`, `Mono-KVSwap`, `Static-Fis.+Swap` | `slo_scale/bagel_80gb/<sha>_a800/` |
-| **S2.6** | **P1** | **80 GB Bursty Gamma 到达扫频** | 8×A800 80 GB，选 `~0.8×` 饱和点 `q`（如 `q=0.40`），`Gamma(CV ∈ {1.0, 2.0, 4.0, 6.0})` | `Crossfade`, `Prism`, `TetriServe`, `Mono-KVSwap`, `Static-Fis.+Swap` | `bursty_cv/bagel_80gb/<sha>_a800/` |
-| **S2.7** | **P1** | **80 GB Think-Time 扫频（Swap vs Recompute）** | 8×A800 80 GB，`think ∈ {0, 5, 15, 30} s`，对比 `cost_aware`、`kv_always_swap`、`kv_recompute` 与 `Mono-KVSwap` | `Crossfade` 3 变体 + `Mono-KVSwap` + `Prism` | `other/phase_shift_and_think/think_time_80gb/` |
-| **S2.8** | **P0** | **A800 无损一致性 & BI-Triton 验证** | `BAGEL`（80 GB + 35 GiB 主动 Morph）与 `InternVL-U`（80 GB + 12 GiB）对 `Mono-DP` 的 Bit-Exact SHA256 / `SSIM=1.0000` / 贪婪 AR 一致性，及 `B=1..8` `batch_invariant_decode` 零漂移校验（Layer 2 裁判按需补跑） | `Crossfade` vs `Mono-DP`（cuBLAS & BI-Triton） | `other/exactness/a800_parity/` |
-
----
-
-### 3.4 Stage-3：受限配额控制变量对照与 LOO 消融（剥离显存增量，纯测 NVLink 影响）
-
-在 8×A800 上通过 `--quota-gib` 锁定与 A100 完全相同的可用显存上限，从而**控制显存容量恒定，专门分离出 PCIe → NVLink 互联跃迁对 Dual-Path 路由、Expert Paging 与各项 LOO 组件的真实影响**：
-
-| 编号 | 优先级 | 实验套件 | 配额与负载 | 对比策略 / 消融臂 | 目标落盘位置（`results_a800/` 下） |
-| --- | --- | --- | --- | --- | --- |
-| **S3.1** | **P0** | **`BAGEL` 35 GiB 硬配额 Rate Scale** | `--quota-gib 35.0`，`q ∈ {0.20, 0.40, 0.80, 1.10}`（与 A100 完全同 QPS 点） | `Crossfade`, `Prism`, `TetriServe`, `Mono-KVSwap`, `Static-Fis.+Swap` | `rate_scale/bagel_35gib/<sha>_a800/` |
-| **S3.2** | **P0** | **`BAGEL` 35 GiB `q=0.80` 完整 LOO 消融** | `--quota-gib 35.0`，`q=0.80` | `crossfade`, `no_vmm`, `no_scoped_vae`, `uniform_2mib`, `no_dual_path`, `no_pacer_only`, `no_numa_only`, `no_work_stealing` | `ablation_study/bagel_35gib_q080_loo/<sha>_a800/` |
-| **S3.3** | **P0** | **`BAGEL` 40 GiB 等效配额控制对照 + 9×LOO** | `--quota-gib 40.0`，`q ∈ {0.40, 0.80, 1.10}`（`q=0.40` 跑全量 LOO，与 A100-40GB 同显存直比） | `crossfade`, `no_substep_preempt`, `step_preempt_only`, `no_ar_coalesce`, `no_queue_sched`, `no_cow`, `no_loopback`, `no_dual_path`, `no_vmm` + `Prism`/`TetriServe` | `ablation_study/bagel_40gb_q040_loo/<sha>_a800/` |
-| **S3.4** | **P1** | **`InternVL-U` 12 GiB 紧配额共分页对照** | `--quota-gib 12.0`，`q ∈ {0.50, 1.20}`（16 MiB VLM+DiT 共分页 + NVLink 0.44 MiB bridge） | `Crossfade`, `no_dual_path`, `Prism`, `Static-Fis.+Swap`, `Naive-Offload`, `Graceful-Adm` | `other/internvl_u/a800_12gib/` |
-
----
-
-### 3.5 推荐执行波次（避免盲跑浪费机时）
-
-1. **Wave 0（半天，冒烟 + 标定）**：镜像验收（§1.6）→ 1-GPU 真权重冒烟（`BAGEL` + `InternVL-U`）→ **S1.1 + S1.2 + S1.3**（锁定 `hw_topology_a800.json`、`hw_op_profile_a800.json`、`a800_sp_probe.json`，并拍板 TetriServe SP 适配分支）。
-2. **Wave 1（1 天，Motivation 全集）**：执行 **S1.4 + S1.5 + S1.6 + S1.7 + S1.8**，产齐 A800 Motivation 证据包。
-3. **Wave 2（2–3 天，P0 核心主表）**：执行 **S2.1 → S2.2 → S2.3 → S2.4 → S2.8**，随后执行 **S3.1 → S3.2 → S3.3**。
-4. **Wave 3（1–2 天，P1 敏感性与补全）**：执行 **S2.5 + S2.6 + S2.7 + S3.4**，生成并锁定 `results_a800/A800_LOCK.sha256.json`。
+1. **闸门 1（Wave 0 — NVLink 健康熔断）**：S1.1 若测得单对 GPU-GPU P2P `< 120 GB/s` 或 `nvidia-smi topo -m` 非 `NV12`，**立即中止流程排查**（检查 `nvidia-fabricmanager`、`NCCL_P2P_DISABLE`、`CROSSFADE_NCCL_LIB`），严禁带着退化 PCIe 互联进入 Stage-2。
+2. **闸门 2（Wave 0 — TetriServe NVLink SP 分叉拍板）**：S1.3 完成后立即根据实测 JSON 决策——若 `SP=2/4` 在 `1024²` 多轮编辑确有正加速且无报错，先完成 §5.5 分支 A 多卡 SP 改造再放行 Stage-2/3 的 TetriServe；否则直接锁定分支 B 实测 `SP=1` 曲线继续。
+3. **闸门 3（Wave 2a — S2.2 纯 80 GB 撞墙预检）**：开跑 S2.2 全套 8 组前，先用 `Mono-DP` 或 `Prism` 单跑 1 次验证所选 `6–8 轮 1024² + b=2 VAE + QPS` 组合在纯 80 GB 下**确实触发显存墙（出现 OOM 或重度 swap）**；若未触顶，先上调并发/轮数再跑满 8 组，防止浪费机时。
+4. **批次卫生硬规范**：
+   - 所有集群实验由统一串行 batch 脚本驱动，**每个 run 结束自动校验**：`nvidia-smi --query-compute-apps=pid --format=csv,noheader` 为空且 8 张卡空闲显存均 `> 98%`（如有僵尸 `vllm` / `mp` 子进程先清理再进入下一 run）。
+   - 全流程启用 `--skip-existing` 断点续跑，并按 Wave 2a → 2b → 3 顺序落盘，确保前 24 小时结束即可交付完整主结果、随时可安全截断。
 
 ---
 
@@ -410,10 +432,10 @@ Crossfade/
     │   ├── hw_op_profile_a800.json
     │   └── a800_e2e_scaling_efficiency.json
     ├── motivation/                # S1.1–S1.8
-    ├── rate_scale/                # S2.1, S3.1
+    ├── rate_scale/                # S2.1, S3.1, S3.3
     ├── slo_scale/                 # S2.5
     ├── bursty_cv/                 # S2.6
-    ├── ablation_study/            # S2.2, S3.2, S3.3
+    ├── ablation_study/            # S2.2, S2.9, S3.2
     └── other/                     # S2.3, S2.4, S2.7, S2.8, S3.4
 ```
 
@@ -498,7 +520,7 @@ Crossfade/
 | `bench/baselines/prism.py:79-105, 453` | (1) `KvcachedBalloonPool` 默认 `max_va_gib = 16.0`（在 80 GB 高并发下会人为限制 Prism 最多缓存 16 GiB KV，对 Prism 不公平！）；(2) `reserve_mib` 写死 `1408.0` / `512.0` | 当无配额运行于 80 GB GPU 时，按 `max(16.0, total_gib * 0.65)`（约 `48–52 GiB`）自动放大 `kvcached_va_gib` 并允许 CLI `--kvcached-va-gib` 覆盖；同步支持在 `kvcached_store.py` 校验 `slot_va_mib=2048` 下最大 slot 数（默认 `16 GiB / 2 GiB = 8` 个会话槽位在 80 GB 高并发下明显过小，需按 VA 同步扩到 `24–32` 槽位！） |
 | `bench/baselines/harness.py:61`、`monolithic.py:75`、`static_fission.py:157`、`tetriserve.py:74`、`vllm_omni.py:58` | 5 个 baseline 的 `reserve_mib` 均为 A100 经验常数（`1280` / `1408 MiB`） | 在 Stage-1.2 实测 A800 80 GB + 驱动 570 + NVLink NCCL 的真实 CUDA/NCCL context 占用（NVLink NCCL 8-rank communicator buffer 通常略高于 PCIe），通过 `--reserve-mib` / `BL_VLLM_OMNI_RESERVE_MIB` 统一校准受限配额（35/40/12 GiB）下的公平可用显存 |
 | `bench/baselines/vllm_omni.py:737-799` | 原 A100 主要跑 `bagel_single_stage.yaml`（8×1），`bagel.yaml`（4×2）在 40 GB 上 OOM | 在 80 GB 上验证并开放 `vllm_omni_twostage`（4×2-GPU）端到端测试；确认 `bagel.yaml` 的 `gpu_memory_utilization` 与端口/GPU 映射在 8×A800 下无冲突 |
-| `runtime/bagel.py` & `bench/cli.py` | 确认 `b=2` VAE 集群压测开关 | 核查并在需要时于 `BagelBackend` 暴露 `vae_batch_size`（或复刻 A100 `bagel_40gb_b2_vae_q040` 的 `b=2` VAE 路径）以便 Stage-2 S2.2 复现并扩展到 `b=2/4` |
+| `runtime/bagel.py`、`bench/baselines/vanilla_models.py:1319`、`bench/cli.py`、`bench/baselines/runner.py` | 当前 `HEAD` 中 `vanilla_models.py:1319` 硬编码 `num_images_per_prompt=1`，`BagelBackend` 亦无 `vae_batch_size` 开关，无法直接执行 S2.2 的 `b=2` VAE 集群压测 | 在 `BagelBackend` 与 `VanillaBagelExecutor` 两端**对称透传 `vae_batch_size`（支持 `b ∈ {1, 2, 4}`）**，由 `cli.py` 与 `baselines/runner.py` 统一接管 `--vae-batch-size`；同时在 `bench/workloads.py` 新增 S2.2 专用的 6–8 轮 `1024²` Chained-Edit Suite 构造辅助函数 |
 
 ---
 
@@ -554,6 +576,6 @@ Crossfade/
 - [ ] **Step 2 源码适配与单测**：在 `feat/a800-sxm4-nvlink` 分支完成 §5.1–§5.4 & §5.6（P0/P1 项），本地 + 容器内通过 `bash scripts/test.sh`。
 - [ ] **Step 3 构建/迁移镜像**：按 §1.2 构建 `Dockerfile.a800`（或 §1.4 导入旧镜像并增量编 `_control`/`_vmm`/`kvcached._C`），按 §1.5 参数启动容器并通过 §1.6 全部验收门禁。
 - [ ] **Step 4 拉取并校验资产**：拉取/迁移 Layer 1（`BAGEL-7B-MoT@5019f57d`、`InternVL-U@f012d760`、`internvlu_pkg`、`Interleaved-Bench v2` suite/images/traces），通过 `scripts/fetch_hf.py --verify-offline`。
-- [ ] **Step 5 Wave 0 & Wave 1（标定 + Motivation）**：跑 `S1.1–S1.8`，锁定 `results_a800/calibration/` 三件套（`hw_topology_a800.json`、`hw_op_profile_a800.json`、`a800_e2e_scaling_efficiency.json`），并根据 `S1.3` 结果落地 §5.5 TetriServe SP 分支。
-- [ ] **Step 6 Wave 2 & Wave 3（主实验 + 控制变量消融）**：按 P0 → P1 顺序跑完 `Stage-2`（80 GB 原生）与 `Stage-3`（35/40/12 GiB 受限配额），所有输出严格落盘至 `results_a800/`。
-- [ ] **Step 7 隔离校验与封版**：运行 `python3 scripts/verify_results_isolation.py --update-a800-lock`，确认 `results/`（A100）零改动，生成 `results_a800/README.md` 与 `A800_LOCK.sha256.json`。
+- [ ] **Step 5 Wave 0 & Wave 1（标定 + Motivation + 闸门 1 & 2）**：跑 `S1.1–S1.8`，校验 **闸门 1（NVLink P2P `>= 120 GB/s`）**，锁定 `results_a800/calibration/` 三件套（`hw_topology_a800.json`、`hw_op_profile_a800.json`、`a800_e2e_scaling_efficiency.json`），依据 `S1.3` 过 **闸门 2**（决定 §5.5 TetriServe SP 分支），并从 `S1.5` 读取纯 80 GB 临界并发 `C*`。
+- [ ] **Step 6 Wave 2a & Wave 2b（P0 主结果 + 控制变量 + 闸门 3）**：先对 S2.2 做 **闸门 3** 单点撞墙预检（确认基线自然触顶 80 GB 显存墙），随后在统一串行 batch runner（含 run 间 8 卡进程清零 & `free_mem > 98%` 检查、`--skip-existing`）下跑完 Wave 2a（`S2.1, S2.2, S2.3, S2.4, S2.9, S2.8`，~15–17 h）与 Wave 2b（`S3.1, S3.2, S3.3`，~6–7 h）。
+- [ ] **Step 7 Wave 3（P1 补全）与隔离封版**：跑完 Wave 3（`S2.5, S2.6, S2.7, S3.4`，~9–10 h）；运行 `python3 scripts/verify_results_isolation.py --update-a800-lock`，确认 `results/`（A100）零改动，生成 `results_a800/README.md` 与 `A800_LOCK.sha256.json`。

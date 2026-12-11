@@ -146,8 +146,6 @@ class CudaDriver {
 
   std::string ErrStr(CUresult res) const;
   Status Check(CUresult res, const char* what) const;
-  Status MemcpyHtoD(int device, uint64_t dst_va, const void* src_host,
-                    size_t nbytes) const;
   Status MemcpyDtoH(int device, void* dst_host, uint64_t src_va,
                     size_t nbytes) const;
 
@@ -165,9 +163,6 @@ class HostCudaPinner {
 
   Status RegisterHost(void* ptr, size_t nbytes, int device = -1);
   Status UnregisterHost(void* ptr) noexcept;
-  Status StreamH2dChunksGbps(uint64_t dst_dev_ptr, const void* src_host,
-                             size_t nbytes, size_t chunk_bytes,
-                             void* cuda_stream, double* out_gbps);
 
  private:
   HostCudaPinner() = default;

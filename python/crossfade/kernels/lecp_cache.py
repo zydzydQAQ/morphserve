@@ -32,10 +32,9 @@ def _same_storage_prefix(a: Any, b: Any, length: int) -> bool:
 
 
 def _prepare_cache_read(cache: Any) -> None:
-    for fn_name in ("flush_fast_ar", "ensure_resident"):
-        fn = getattr(cache, fn_name, None)
-        if callable(fn):
-            fn()
+    fn = getattr(cache, "ensure_resident", None)
+    if callable(fn):
+        fn()
 
 
 def _slot(slot_map: Any, layer_idx: int) -> Any:
@@ -100,8 +99,6 @@ def cow_fork_context(
     *,
     prefix_len: int | None = None,
     cache_factory: Callable[[int], Any] | None = None,
-    ropes: list[int] | None = None,
-    kv_lens: list[int] | None = None,
     clone_slices: bool = False,
 ) -> dict[str, Any]:
     """Zero-copy Copy-on-Write fork (or prefix slice) of a BAGEL context dict."""
@@ -125,26 +122,10 @@ def cow_fork_context(
     forked.key_values_lens = list(orig_kvl) if orig_kvl is not None else None
     forked.cow_shared_prefix_len = 0 if clone_slices else target_len
     return {
-        "kv_lens": list(kv_lens) if kv_lens is not None else ([target_len] if prefix_len is not None else list(ctx["kv_lens"])),
-        "ropes": list(ropes) if ropes is not None else list(ctx["ropes"]),
+        "kv_lens": [target_len] if prefix_len is not None else list(ctx["kv_lens"]),
+        "ropes": list(ctx["ropes"]),
         "past_key_values": forked,
     }
-
-
-def rebind_cow_prefix(parent_cache: Any, child_cache: Any, prefix_len: int | None = None) -> int:
-    """Rebind `child_cache` tensors as zero-copy views into `parent_cache[:L]`."""
-    kp0, kc0 = parent_cache.key_cache[0], child_cache.key_cache[0]
-    if kp0 is None or kc0 is None:
-        return 0
-    len_p, len_c = int(kp0.shape[0]), int(kc0.shape[0])
-    target_len = len_c if prefix_len is None else int(prefix_len)
-    if target_len <= 0 or target_len != len_c or target_len > len_p:
-        return 0
-    for l in range(int(parent_cache.num_layers)):
-        child_cache.key_cache[l] = parent_cache.key_cache[l][:target_len]
-        child_cache.value_cache[l] = parent_cache.value_cache[l][:target_len]
-    child_cache.cow_shared_prefix_len = target_len
-    return target_len
 
 
 class SharedPrefixCache:
@@ -167,7 +148,6 @@ class SharedPrefixCache:
         branch_specs: list[CoWBranchSpec],
     ) -> None:
         self.num_layers = num_layers
-        self.num_branches = num_branches
         self.shared_prefix_len = shared_prefix_len
         self.shared_branch_ids = shared_branch_ids
         self.unshared_branch_ids = unshared_branch_ids
@@ -205,11 +185,9 @@ class SharedPrefixCache:
             cls._memo.clear()
 
     @classmethod
-    def from_branch_caches(
-        cls, caches: Sequence[Any], min_shared_tokens: int = 32, verify_all_layers: bool = True
-    ) -> "SharedPrefixCache":
+    def from_branch_caches(cls, caches: Sequence[Any], min_shared_tokens: int = 32) -> "SharedPrefixCache":
         num_b, num_l = len(caches), int(caches[0].num_layers)
-        sig: list[Any] = [int(min_shared_tokens), bool(verify_all_layers)]
+        sig: list[Any] = [int(min_shared_tokens)]
         lens: list[int] = []
         for c in caches:
             _prepare_cache_read(c)
@@ -224,12 +202,11 @@ class SharedPrefixCache:
         if cached is not None:
             l_shared, shared_ids = cached[0], list(cached[1])
         else:
-            layer_chk = None if verify_all_layers else [0, num_l // 2, num_l - 1]
             pair_lens = {
                 b: pl
                 for b in range(1, num_b)
                 if min(lens[0], lens[b]) >= min_shared_tokens
-                and (pl := detect_lecp_prefix_len(caches[0], caches[b], layer_check_indices=layer_chk)) >= min_shared_tokens
+                and (pl := detect_lecp_prefix_len(caches[0], caches[b])) >= min_shared_tokens
             }
             l_shared, shared_ids, best_sav = 0, [], 0
             for cand_l in sorted(set(pair_lens.values()), reverse=True):

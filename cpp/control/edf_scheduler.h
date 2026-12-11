@@ -27,7 +27,6 @@ enum class SegmentKind : int {
 inline constexpr int kNumSegmentKinds = 3;
 
 struct EdfConfig {
-  int num_layers = 28;
   double tpot_slo_ms = 101.4;
   // <= 0 uses analytical B_max capped by kMaxKernelBatchCap; > 0 applies an
   // explicit hard ceiling (e.g., 1 for the -Coalesce ablation).
@@ -67,11 +66,9 @@ class EdfScheduler {
 
   // Token-normalized prefill estimator: hat_t_pre = hat_c_pre * n_in.
   double RecordPrefillSample(double dt_ms, int n_in_tokens) noexcept;
-  double PredictedPrefillMs(int n_in_tokens) const noexcept;
 
   // Jacobson/Karels adaptive guard: K * (sigma_seg + sigma_ar).
   double GuardMs(SegmentKind kind = SegmentKind::kLayer) const noexcept;
-  double PrefillGuardMs() const noexcept;
 
   // Analytical B_max = min(max{B: hat_t_ar(B) + t_grd <= D_ar}, hbm_cap, 16, hard_cap).
   int AnalyticalMaxBatch(double override_tpot_slo_ms,
@@ -123,9 +120,8 @@ class EdfScheduler {
                                int hbm_batch_cap) const noexcept;
 
   mutable std::mutex mu_;
-  int num_layers_ = 28;        // Guarded by mu_.
-  double tpot_slo_ms_ = 101.4; // Guarded by mu_.
-  int hard_batch_cap_ = 0;     // Guarded by mu_.
+  double tpot_slo_ms_ = 101.4;  // Guarded by mu_.
+  int hard_batch_cap_ = 0;      // Guarded by mu_.
 
   // Segment estimators (first-sample initialized, zero hardcoded priors).
   bool seg_init_[kNumSegmentKinds] = {false, false, false};

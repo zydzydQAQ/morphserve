@@ -46,6 +46,7 @@ class SyntheticBackend:
             model_family="synthetic",
             cuda_nccl_reserve_mib=0.0,
             default_ar_demand_bytes=2 * MIB,
+            preferred_super_handle_mib=2,
             vae_scope_policy=VaeScopePolicy(force_always_scope=False),
         )
 
@@ -91,7 +92,7 @@ class SyntheticBackend:
         self.budget = budget
         self.preempt = preempt
         if vmm is not None and self.config.vmm.use_expert_pager:
-            stride_b = max(2 * MIB, self.config.vmm.super_handle_mib * MIB)
+            stride_b = max(2 * MIB, int(vmm.config.super_handle_mib or 2) * MIB)
             plans = [LayerPackPlan(l, 4096, [], stride_bytes=stride_b) for l in range(self._num_layers)]
             spec = ExpertPartitionSpec(name=f"syn_r{self.rank}", plans=plans, layer_stride_bytes=stride_b)
             self.pager = ExpertPager(spec, numa_node=self.numa_node)
@@ -231,8 +232,8 @@ class SyntheticBackend:
                             self.pager.wait_layer(lidx)
                         if self._layer_sleep_s > 0.0:
                             time.sleep(self._layer_sleep_s)
-                        self.preempt.maybe_yield(lidx, step_boundary=False)
-                    self.preempt.maybe_yield(self._num_layers - 1, step_boundary=True)
+                        self.preempt.maybe_yield(step_boundary=False)
+                    self.preempt.maybe_yield(step_boundary=True)
             return
         for _step in range(max(1, int(dit_steps))):
             for lidx in range(self._num_layers):

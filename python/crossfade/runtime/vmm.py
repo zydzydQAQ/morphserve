@@ -129,10 +129,6 @@ class TriPoolVmm:
                 raise
 
     @property
-    def lib_path(self) -> str:
-        return str(runtime_lib_path())
-
-    @property
     def has_pluggable_allocator(self) -> bool:
         return self._pluggable is not None
 
@@ -160,27 +156,10 @@ class TriPoolVmm:
             self._lib.cf_vmm_get_stats(self._handle, ctypes.byref(st))
         return VmmStats.from_c(st)
 
-    def reset_suite_stats(self) -> None:
-        if not self._closed and self._handle:
-            self._lib.cf_vmm_reset_suite_stats(self._handle)
-
-    def quick_pool_bytes(self) -> tuple[int, int, int]:
-        if self._closed or not self._handle:
-            return 0, 0, 0
-        pt, pf, kf = ctypes.c_uint64(0), ctypes.c_uint64(0), ctypes.c_uint64(0)
-        rc = int(self._lib.cf_vmm_quick_pool_bytes(self._handle, ctypes.byref(pt), ctypes.byref(pf), ctypes.byref(kf)))
-        check_runtime_rc(rc, "cf_vmm_quick_pool_bytes", self._lib)
-        return int(pt.value), int(pf.value), int(kf.value)
-
     def kv_free_bytes(self, *, for_dit: bool = False, extra_driver_free_bytes: int = 0) -> int:
         if self._closed or not self._handle:
             return 0
         return int(self._lib.cf_vmm_kv_free_bytes(self._handle, 1 if for_dit else 0, int(extra_driver_free_bytes)))
-
-    def coalesce_fine_to_super(self, max_super: int = 1024) -> int:
-        if self._closed or not self._handle:
-            return 0
-        return int(self._lib.cf_vmm_coalesce_fine_to_super(self._handle, int(max_super)))
 
     _SIZE_MAX = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 
@@ -206,10 +185,9 @@ class TriPoolVmm:
         return view
 
     @contextmanager
-    def transient_scope(self, stream_ptr: int = 0) -> Iterator[Any]:
-        """Enter Arena-2 transient scratchpad wired to PyTorch `CUDAPluggableAllocator` + `MemPool`."""
+    def _arena2_scope(self, stream_ptr: int = 0) -> Iterator[Any]:
+        """Shared Arena-2 lifecycle: allocator-scope guard, `MemPool`, `cf_vmm_scope_begin/end`, and overflow release."""
         explicit_s = int(stream_ptr or 0)
-        eff_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
         ctrl = self._allocator_ctrl
         want_lift = bool(ctrl is not None and getattr(ctrl, "baseline_pt_fraction", None) is not None)
         alloc_cm = ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift) if ctrl is not None else nullcontext()
@@ -228,13 +206,7 @@ class TriPoolVmm:
                 self._scope_depth += 1
             unwinding = False
             try:
-                if pool is not None:
-                    import torch
-
-                    with torch.cuda.use_mem_pool(pool):
-                        yield pool
-                else:
-                    yield self
+                yield pool
             except BaseException:
                 unwinding = True
                 raise
@@ -249,6 +221,18 @@ class TriPoolVmm:
                     self.release_free_overflow()
                 if rc != CF_OK and not unwinding:
                     check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
+
+    @contextmanager
+    def transient_scope(self, stream_ptr: int = 0) -> Iterator[Any]:
+        """Enter Arena-2 transient scratchpad wired to PyTorch `CUDAPluggableAllocator` + `MemPool`."""
+        with self._arena2_scope(stream_ptr=stream_ptr) as pool:
+            if pool is not None:
+                import torch
+
+                with torch.cuda.use_mem_pool(pool):
+                    yield pool
+            else:
+                yield self
 
     def run_in_transient_scope(
         self,
@@ -259,24 +243,7 @@ class TriPoolVmm:
         **kwargs: Any,
     ) -> Any:
         """Execute `fn` in Arena-2 `MemPool`, then clone output into default PyTorch HBM BEFORE unmapping Arena 2."""
-        explicit_s = int(stream_ptr or 0)
-        ctrl = self._allocator_ctrl
-        want_lift = bool(ctrl is not None and getattr(ctrl, "baseline_pt_fraction", None) is not None)
-        alloc_cm = ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift) if ctrl is not None else nullcontext()
-
-        if self.config.allow_overflow and not self.is_simulated and ctrl is not None:
-            ctrl.release_torch_cache()
-
-        with alloc_cm:
-            pool = None
-            if self._pluggable is not None:
-                import torch
-
-                pool = torch.cuda.MemPool(self._pluggable.allocator())
-            self._lib.cf_vmm_scope_begin(self._handle)
-            with self._lock:
-                self._scope_depth += 1
-            unwinding = False
+        with self._arena2_scope(stream_ptr=stream_ptr) as pool:
             raw_out = None
             try:
                 if pool is not None:
@@ -284,7 +251,6 @@ class TriPoolVmm:
 
                     with torch.cuda.use_mem_pool(pool):
                         raw_out = fn(*args, **kwargs)
-                    # Now outside `use_mem_pool`: default allocator is active while Arena-2 pages remain mapped!
                     cloned = clone_fn(raw_out) if clone_fn is not None else raw_out
                     if cloned is not raw_out:
                         raw_out = None
@@ -292,21 +258,8 @@ class TriPoolVmm:
                     return cloned
                 raw_out = fn(*args, **kwargs)
                 return clone_fn(raw_out) if clone_fn is not None else raw_out
-            except BaseException:
-                unwinding = True
-                raise
             finally:
                 raw_out = None
-                with self._lock:
-                    self._scope_depth = max(0, self._scope_depth - 1)
-                    at_root = self._scope_depth == 0
-                del pool
-                end_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
-                rc = int(self._lib.cf_vmm_scope_end(self._handle, ctypes.c_void_p(end_s)))
-                if self.config.allow_overflow and not self.is_simulated and at_root:
-                    self.release_free_overflow()
-                if rc != CF_OK and not unwinding:
-                    check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
 
     # --- Arena 1: KV sessions & regions ---
     def kv_session_create(self) -> int:
@@ -332,15 +285,13 @@ class TriPoolVmm:
         valid_bytes: Sequence[int],
         *,
         stream_ptr: int = 0,
-    ) -> int:
+    ) -> None:
         n = len(region_ids)
         c_rids = (ctypes.c_int32 * n)(*(int(x) for x in region_ids)) if n else None
         c_vb = (ctypes.c_size_t * n)(*(int(x) for x in valid_bytes)) if n else None
         eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
-        return int(
-            self._lib.cf_vmm_kv_session_mark_thinking(
-                self._handle, int(session_id), c_rids, c_vb, n, ctypes.c_void_p(eff_s)
-            )
+        self._lib.cf_vmm_kv_session_mark_thinking(
+            self._handle, int(session_id), c_rids, c_vb, n, ctypes.c_void_p(eff_s)
         )
 
     def kv_session_any_swapped(self, session_id: int) -> bool:
@@ -402,11 +353,6 @@ class TriPoolVmm:
         eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
         rc = int(self._lib.cf_vmm_kv_region_swap_out_async(self._handle, int(region_id), int(valid_bytes), ctypes.c_void_p(eff_s)))
         check_runtime_rc(rc, "cf_vmm_kv_region_swap_out_async", self._lib)
-
-    def kv_region_swap_in_async(self, region_id: int, stream_ptr: int = 0) -> None:
-        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
-        rc = int(self._lib.cf_vmm_kv_region_swap_in_async(self._handle, int(region_id), ctypes.c_void_p(eff_s)))
-        check_runtime_rc(rc, "cf_vmm_kv_region_swap_in_async", self._lib)
 
     def kv_region_is_swapped(self, region_id: int) -> bool:
         return int(self._lib.cf_vmm_kv_region_is_swapped(self._handle, int(region_id))) != 0
@@ -572,10 +518,6 @@ class NumaMirror:
         if self.info()["is_pinned"]:
             return
         check_runtime_rc(int(self._lib.cf_mirror_pin_cuda(self._handle, 1 if simulated else 0)), "cf_mirror_pin_cuda", self._lib)
-
-    def unpin_cuda(self) -> None:
-        if self._handle:
-            self._lib.cf_mirror_unpin_cuda(self._handle)
 
     def as_uint8_tensor(self) -> Any:
         import torch
@@ -775,18 +717,6 @@ class PeerTransport:
         check_runtime_rc(rc, "cf_transport_recv", self._lib)
         return float(elapsed.value)
 
-    def wait_cuda_event(self, cu_event: int, stream_ptr: int = 0) -> None:
-        rc = int(self._lib.cf_transport_wait_event(self._handle, ctypes.c_void_p(int(cu_event)), ctypes.c_void_p(int(stream_ptr))))
-        check_runtime_rc(rc, "cf_transport_wait_event", self._lib)
-
-    def record_cuda_event(self, cu_event: int, stream_ptr: int = 0) -> None:
-        rc = int(self._lib.cf_transport_record_event(self._handle, ctypes.c_void_p(int(cu_event)), ctypes.c_void_p(int(stream_ptr))))
-        check_runtime_rc(rc, "cf_transport_record_event", self._lib)
-
-    def sync_transfer_stream(self, stream_ptr: int = 0) -> None:
-        rc = int(self._lib.cf_transport_sync_stream(self._handle, ctypes.c_void_p(int(stream_ptr))))
-        check_runtime_rc(rc, "cf_transport_sync_stream", self._lib)
-
     def close(self) -> None:
         h, self._handle = self._handle, None
         if h:
@@ -961,20 +891,13 @@ class VmmKvCache:
 
     def _ensure_region_with_reclaim(self, rid: int, needed_bytes: int, stream_ptr: int) -> None:
         assert self.vmm is not None
-        excl = (self._session_id,) if self._session_id > 0 else ()
         try:
             self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
             return
         except VmmOutOfMemoryError:
-            pass
-        if self.vmm.reclaim_thinking_kv(max(2 * MIB, needed_bytes), sync=True, exclude_sessions=excl, stream_ptr=stream_ptr) > 0:
-            try:
-                self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
-                return
-            except VmmOutOfMemoryError:
-                pass
-        if callable(self._reclaim_cb):
-            self._reclaim_cb(max(2 * MIB, needed_bytes))
+            if not callable(self._reclaim_cb):
+                raise
+        self._reclaim_cb(max(2 * MIB, needed_bytes))
         self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
 
     def _ensure_capacity_view(
@@ -1266,25 +1189,18 @@ class VmmKvCache:
     def ensure_resident(self, *, stream_ptr: int = 0) -> None:
         if self.vmm is None or not self.is_swapped:
             return
-        excl = (self._session_id,) if self._session_id > 0 else ()
 
         def _do_swap_in() -> None:
             assert self.vmm is not None
-            if self._session_id > 0:
-                self.vmm.kv_session_mark_active(self._session_id, stream_ptr=stream_ptr)
-            else:
-                for rid in self._regions.values():
-                    if self.vmm.kv_region_is_swapped(rid):
-                        self.vmm.kv_region_swap_in_async(rid, stream_ptr=stream_ptr)
+            self.vmm.kv_session_mark_active(self._session_id, stream_ptr=stream_ptr)
             self.vmm.kv_flush_swaps()
 
         try:
             _do_swap_in()
         except VmmOutOfMemoryError:
-            need_b = max(2 * MIB, self.logical_bytes())
-            self.vmm.reclaim_thinking_kv(need_b, sync=True, exclude_sessions=excl, stream_ptr=stream_ptr)
-            if callable(self._reclaim_cb):
-                self._reclaim_cb(need_b)
+            if not callable(self._reclaim_cb):
+                raise
+            self._reclaim_cb(max(2 * MIB, self.logical_bytes()))
             _do_swap_in()
         self._swapped = False
         # Rebuild zero-copy VA views for all restored layers.

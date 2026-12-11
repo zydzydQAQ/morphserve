@@ -292,54 +292,6 @@ Status NcclPeerAdapter::RecvBytes(void* dst_ptr, size_t nbytes, int src_rank,
   return st;
 }
 
-Status NcclPeerAdapter::WaitCudaEvent(void* cu_event, void* cuda_stream) {
-  if (!cu_event) return Status::Ok();
-  Status st;
-  CudaDriver* drv = CudaDriver::Get(&st);
-  if (!drv) return st;
-  std::lock_guard<std::mutex> lock(comm_mu_);
-  if (closed_ || !comm_ || !primary_ctx_) return Status::Runtime("closed");
-  void* eff = cuda_stream ? cuda_stream : transfer_stream_;
-  if (!eff) return Status::Runtime("no transfer stream");
-  st = drv->Check(drv->cuCtxSetCurrent(reinterpret_cast<CUcontext>(primary_ctx_)),
-                  "wait event ctx");
-  if (!st.ok()) return st;
-  return drv->Check(drv->cuStreamWaitEvent(reinterpret_cast<CUstream>(eff),
-                                           reinterpret_cast<CUevent>(cu_event), 0),
-                    "cuStreamWaitEvent");
-}
-
-Status NcclPeerAdapter::RecordCudaEvent(void* cu_event, void* cuda_stream) {
-  if (!cu_event) return Status::Ok();
-  Status st;
-  CudaDriver* drv = CudaDriver::Get(&st);
-  if (!drv) return st;
-  std::lock_guard<std::mutex> lock(comm_mu_);
-  if (closed_ || !comm_ || !primary_ctx_) return Status::Runtime("closed");
-  void* eff = cuda_stream ? cuda_stream : transfer_stream_;
-  if (!eff) return Status::Runtime("no transfer stream");
-  st = drv->Check(drv->cuCtxSetCurrent(reinterpret_cast<CUcontext>(primary_ctx_)),
-                  "record event ctx");
-  if (!st.ok()) return st;
-  return drv->Check(drv->cuEventRecord(reinterpret_cast<CUevent>(cu_event),
-                                       reinterpret_cast<CUstream>(eff)),
-                    "cuEventRecord");
-}
-
-Status NcclPeerAdapter::SyncTransferStream(void* cuda_stream) {
-  void* ctx_local = nullptr;
-  void* eff = nullptr;
-  {
-    std::lock_guard<std::mutex> lock(comm_mu_);
-    if (closed_ || !comm_ || !primary_ctx_) return Status::Runtime("closed");
-    ctx_local = primary_ctx_;
-    eff = cuda_stream ? cuda_stream : transfer_stream_;
-    if (!eff) return Status::Runtime("no transfer stream");
-    ++active_syncs_;
-  }
-  return SyncStreamTracked(ctx_local, eff);
-}
-
 void NcclPeerAdapter::Close() noexcept {
   std::unique_lock<std::mutex> lock(comm_mu_);
   closed_ = true;
@@ -719,23 +671,6 @@ Status InMemoryPeerBus::PopMessage(int src_rank, int dst_rank, double timeout_s,
   *out = std::move(pq.q.front());
   pq.q.pop_front();
   return Status::Ok();
-}
-
-void InMemoryPeerBus::PutShm(const std::string& name, const void* data,
-                             size_t nbytes) {
-  std::vector<uint8_t> buf(nbytes);
-  if (nbytes > 0 && data) std::memcpy(buf.data(), data, nbytes);
-  std::lock_guard<std::mutex> lock(shm_mu_);
-  shm_blobs_[name] = std::move(buf);
-}
-
-std::vector<uint8_t> InMemoryPeerBus::PopShm(const std::string& name) {
-  std::lock_guard<std::mutex> lock(shm_mu_);
-  auto it = shm_blobs_.find(name);
-  if (it == shm_blobs_.end()) return {};
-  std::vector<uint8_t> out = std::move(it->second);
-  shm_blobs_.erase(it);
-  return out;
 }
 
 Status InMemoryPeerAdapter::SendBytes(const void* src_ptr, size_t nbytes,

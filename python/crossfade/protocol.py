@@ -1,9 +1,9 @@
 """Typed frozen protocol messages for the 3 explicit worker channels and session results.
 
 Channels:
-- `main_q`: `ArCmd` (non-preemptive/normal), `DitCmd`, `PrepCmd`, `ControlCmd`
-- `preempt_q`: `ArCmd` (preemptive AR wave), `ReleaseCmd` (free context / reclaim)
-- `xfer_q`: `TransferCmd` (pin/pack/send/recv/unpack/drop over NCCL or SHM)
+- `main_q`: `ArCmd` (non-preemptive/normal), `DitCmd`, `ControlCmd`, `WAKE_AR`
+- `preempt_q`: `ArCmd` (preemptive AR wave), `ReleaseCmd` (free context / mark thinking)
+- `xfer_q`: `TransferCmd` (pin/pack/send/recv/unpack/drop over NCCL or TCP/InMemory)
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ class TransferCmd:
     op: str  # PIN_STREAM_CTX | PREP_STREAM_RECV | STREAM_SEND_NCCL | STREAM_RECV_NCCL |
     # COMMIT_STREAM_RECV | DROP_STREAM_RECV | UNPIN_STREAM_CTX |
     # PACK_CTX | ALLOC_RECV_BUF | SEND_NCCL | RECV_NCCL | UNPACK_CTX |
-    # DROP_PACKED_CTX | DROP_RECV_BUF | SEND_SHM | RECV_SHM | ENSURE_CTX_RESIDENT
+    # DROP_PACKED_CTX | DROP_RECV_BUF
     payload: dict[str, Any] = field(default_factory=dict)
 
     def to_wire(self) -> dict[str, Any]:
@@ -111,12 +111,11 @@ class TransferCmd:
 
 @dataclass(frozen=True)
 class ReleaseCmd:
-    """High-priority context release, think-time swap hint, or headroom reclaim command."""
+    """High-priority context release or think-time eviction-hint command."""
 
     cmd_id: str
-    op: str  # RELEASE_CTX | MARK_THINKING | RECLAIM_HEADROOM
+    op: str  # RELEASE_CTX | MARK_THINKING
     ctx_id: str = ""
-    needed_bytes: int = 0
     expect_ack: bool = True
 
     def to_wire(self) -> dict[str, Any]:

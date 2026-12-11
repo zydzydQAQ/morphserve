@@ -40,31 +40,59 @@ def test_full_stack_synthetic_sessions_with_vmm_and_mem_bus() -> None:
         orch.shutdown()
 
 
-def test_shm_static_fission_transfer_e2e() -> None:
+def test_worker_idle_preemptive_ar_wakes_without_poll_delay() -> None:
+    """Verify Q10: idle `ModelWorker` wakes immediately via `WAKE_AR` sentinel (no 20 ms poll stall)."""
+    import threading
+    import time
+    from crossfade.models.synthetic import SyntheticBackend
+    from crossfade.protocol import CHANNEL_PREEMPT
+    from crossfade.runtime.worker import ModelWorker
+
     cfg = ClusterConfig(
-        name="twostage_shm_e2e",
-        num_gpus=2,
-        gpus_per_node=2,
+        name="wake_ar_test",
+        num_gpus=1,
+        gpus_per_node=1,
         model_family="synthetic",
-        routing_mode="twostage_shm",
-        static_und_ranks=(0,),
-        static_gen_ranks=(1,),
-        initial_alphas=((0, 0.0), (1, 1.0)),
         vmm=VmmConfig(use_vmm=False, use_expert_pager=False),
-        preempt=PreemptConfig(mode="non_preemptive"),
+        preempt=PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0),
     )
-    fleet = InMemoryFleet(cfg, use_mem_bus=False)
-    orch = CrossfadeOrchestrator(cfg, fleet, topology=TopologySpec.a100_default(2, 2))
-    orch.start()
+    backend = SyntheticBackend(rank=0, config=cfg, num_layers=4, layer_sleep_s=0.0)
+    done_ev = threading.Event()
+    ack_box: list[dict[str, object]] = []
+
+    def _on_ack(msg: dict[str, object]) -> None:
+        ack_box.append(msg)
+        done_ev.set()
+
+    worker = ModelWorker(rank=0, config=cfg, backend=backend, transport=None, ack_sink=_on_ack)
+    th = threading.Thread(target=worker.serve_forever, daemon=True)
+    th.start()
     try:
-        sessions = [
-            SessionSpec("shm_s0", "visual_cot_highres", turns=(TurnSpec(0, "cot_then_dit", "forest river", dit_steps=2, max_ar_tokens=3),))
-        ]
-        outcomes, _meta = asyncio.run(orch.run_sessions(sessions, respect_arrivals=False))
-        assert outcomes[0].status == "ok"
-        assert outcomes[0].path_a_ships == 1
+        # Let main loop settle into `_main_q.get(timeout=0.02)` idle sleep before submitting preemptive AR.
+        time.sleep(0.03)
+        latencies_ms: list[float] = []
+        for idx in range(3):
+            done_ev.clear()
+            t0 = time.perf_counter()
+            worker.enqueue({
+                "channel": CHANNEL_PREEMPT,
+                "op": "RUN_AR",
+                "cmd_id": f"wake_{idx}",
+                "ctx_id": f"ctx_wake_{idx}",
+                "prompt": "instant wake",
+                "max_ar_tokens": 1,
+                "preemptive": True,
+            })
+            assert done_ev.wait(timeout=5.0)
+            latencies_ms.append((time.perf_counter() - t0) * 1000.0)
+            time.sleep(0.025)
+        assert len(ack_box) == 3 and all(a["status"] == "ok" for a in ack_box)
+        # Median idle wakeup must be well below the 20 ms fallback queue poll interval.
+        assert sorted(latencies_ms)[1] < 12.0
     finally:
-        orch.shutdown()
+        worker.enqueue({"channel": "main", "op": "SHUTDOWN"})
+        th.join(timeout=5.0)
+        worker.close()
 
 
 def test_worker_streaming_7op_transfer_resident_and_swapped() -> None:

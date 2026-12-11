@@ -10,7 +10,7 @@ from crossfade.runtime.preempt import SEG_ATTN, SEG_LAYER, SEG_MLP, ArDecodeTask
 
 
 def test_first_sample_init_token_norm_and_rfc6298_guard_convergence() -> None:
-    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4), num_layers=28)
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4))
     try:
         # Zero hardcoded priors before first observation.
         diag0 = ctrl.diagnostics()
@@ -44,7 +44,7 @@ def test_first_sample_init_token_norm_and_rfc6298_guard_convergence() -> None:
 
 
 def test_deadline_precedence_coalescing_phase_lock_leader_safety_and_analytical_bmax() -> None:
-    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4), num_layers=28)
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4))
     try:
         ctrl.record_ar_batch_ms(50.0, 1)
         ctrl.record_ar_batch_ms(62.0, 4)  # a=50, b=4 -> B_slo = 1 + floor(51.4 / 4) = 13
@@ -67,7 +67,7 @@ def test_deadline_precedence_coalescing_phase_lock_leader_safety_and_analytical_
 
         # Hard batch cap = 1 cleanly disables coalescing (-Coalesce ablation).
         no_coal = PreemptionController(
-            PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4, max_ar_batch_size=1), num_layers=28
+            PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4, max_ar_batch_size=1)
         )
         try:
             no_coal.record_ar_batch_ms(50.0, 1)
@@ -82,7 +82,6 @@ def test_deadline_precedence_coalescing_phase_lock_leader_safety_and_analytical_
 def test_latest_safe_boundary_yield_at_post_attn_and_post_layer() -> None:
     ctrl = PreemptionController(
         PreemptConfig(mode="layer_chunk", tpot_slo_ms=90.0),
-        num_layers=28,
         has_sublayer_boundaries=True,
     )
     try:
@@ -107,7 +106,7 @@ def test_latest_safe_boundary_yield_at_post_attn_and_post_layer() -> None:
 
 
 def test_edf_prefill_admission_and_zero_decode_ema_contamination() -> None:
-    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4, ttft_slo_ms=250.0), num_layers=28)
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4, ttft_slo_ms=250.0))
     try:
         ctrl.record_ar_batch_ms(40.0, 1)
         ctrl.record_prefill_ms(20.0, 100)  # 0.2 ms/tok
@@ -176,7 +175,6 @@ def test_preemption_guards_headroom_oom_rollback_and_modes() -> None:
     allow_headroom = [False]
     ctrl = PreemptionController(
         PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0),
-        num_layers=8,
         headroom_ok_fn=lambda: allow_headroom[0],
     )
     try:
@@ -192,29 +190,83 @@ def test_preemption_guards_headroom_oom_rollback_and_modes() -> None:
         )
         ctrl.submit_ar(task)
 
-        assert ctrl.maybe_yield(7, step_boundary=True) == 0
+        assert ctrl.maybe_yield(step_boundary=True) == 0
         assert not task.finished
 
         allow_headroom[0] = True
-        ctrl.maybe_yield(7, step_boundary=True)
+        ctrl.maybe_yield(step_boundary=True)
         assert task.finished and rolled_back[0]
         assert "out of memory" in task.error.lower()
     finally:
         ctrl.close()
 
     for mode in ("non_preemptive", "step_preemptive"):
-        c2 = PreemptionController(PreemptConfig(mode=mode, tpot_slo_ms=20.0), num_layers=8)
+        c2 = PreemptionController(PreemptConfig(mode=mode, tpot_slo_ms=20.0))
         try:
             t = ArDecodeTask(
                 req_id="r1", ctx_id="c1", max_tokens=1, tpot_slo_ms=20.0,
                 step_fn=lambda: (42, True), prepared=True, arrival_s=time.perf_counter() - 0.1,
             )
             c2.submit_ar(t)
-            assert c2.maybe_yield(3, step_boundary=False) == 0
-            serviced = c2.maybe_yield(7, step_boundary=True)
+            assert c2.maybe_yield(step_boundary=False) == 0
+            serviced = c2.maybe_yield(step_boundary=True)
             if mode == "non_preemptive":
                 assert serviced == 0
             else:
                 assert serviced == 1 and t.finished
         finally:
             c2.close()
+
+
+def test_cuda_event_no_double_record_fifo_deque_and_drain_all_ar_resilience() -> None:
+    """Verify Q8 fixes: CUDA events never double-record with CPU fallback; drain_all_ar survives failing tasks."""
+    class _FakeCudaEvent:
+        def __init__(self, ready: bool, elapsed: float) -> None:
+            self.ready = ready
+            self.elapsed = elapsed
+
+        def query(self) -> bool:
+            return self.ready
+
+        def elapsed_time(self, other: "_FakeCudaEvent") -> float:
+            return float(other.elapsed)
+
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4))
+    try:
+        with ctrl.dit_session(hw_key=(512, 512)):
+            # Ready event pair drains immediately, setting _cuda_timing_active so CPU fallback does NOT double-record.
+            ev_s0, ev_e0 = _FakeCudaEvent(True, 0.0), _FakeCudaEvent(True, 12.5)
+            ctrl.record_segment_cuda_events(SEG_LAYER, ev_s0, ev_e0, n_tokens=1024)
+            time.sleep(0.03)  # 30 ms CPU wall-clock would corrupt 12.5 ms if double-recorded!
+            ctrl.maybe_yield(step_boundary=False, boundary="post_layer", n_tokens=1024)
+            assert ctrl.predicted_segment_ms(SEG_LAYER, 1024) == pytest.approx(12.5)
+
+            # FIFO head-drain stops at first unfinished event, leaving subsequent pairs queued in order.
+            ev_unfin = _FakeCudaEvent(False, 20.0)
+            ev_later = _FakeCudaEvent(True, 15.0)
+            ctrl.record_segment_cuda_events(SEG_LAYER, ev_s0, ev_unfin, n_tokens=1024)
+            ctrl.record_segment_cuda_events(SEG_LAYER, ev_s0, ev_later, n_tokens=1024)
+            assert len(ctrl._pending_cuda_events) == 2
+            ev_unfin.ready = True
+            ctrl.maybe_yield(step_boundary=False, boundary="post_layer", n_tokens=1024)
+            assert len(ctrl._pending_cuda_events) == 0
+
+        # drain_all_ar resilience: failing task in slice 1 must not strand healthy queued task in slice 2.
+        def _bad_prepare() -> dict[str, object]:
+            raise RuntimeError("transient prepare failure")
+
+        ok_steps = [0]
+
+        def _ok_step() -> tuple[int, bool]:
+            ok_steps[0] += 1
+            return 500 + ok_steps[0], ok_steps[0] >= 2
+
+        bad_t = ArDecodeTask("bad", "cb", max_tokens=2, tpot_slo_ms=50.0, prepare_fn=_bad_prepare, arrival_s=0.0)
+        good_t = ArDecodeTask("good", "cg", max_tokens=2, tpot_slo_ms=50.0, step_fn=_ok_step, prepared=True, arrival_s=1.0)
+        ctrl.submit_ar(bad_t)
+        ctrl.submit_ar(good_t)
+        ctrl.drain_all_ar()
+        assert bad_t.finished and "transient prepare failure" in bad_t.error
+        assert good_t.finished and good_t.error == "" and ok_steps[0] == 2
+    finally:
+        ctrl.close()

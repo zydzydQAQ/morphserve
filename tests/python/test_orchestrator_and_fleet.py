@@ -217,7 +217,7 @@ def test_control_router_path_a_ship_vs_cross_node_suppression() -> None:
     cfg = ClusterConfig(num_gpus=16, gpus_per_node=8, routing_mode="dual_path")
     router = ControlRouter(topo, cfg)
     try:
-        router.init_workers(["hybrid"] * 16, [0.0] + [1.0] * 15, [8 * GIB] * 16)
+        router.init_workers([0.0] + [1.0] * 15, [8 * GIB] * 16)
         small_req = CfRouteRequestC(
             src_gpu=0, arch=CPTG_ARCH_IDS["tight_mot"], model_family=MODEL_FAMILY_IDS["bagel"],
             kv_bytes=16 * MIB, bridge_bytes=0, gen_expert_bytes=12446 * MIB,
@@ -504,7 +504,7 @@ def test_t3_zero_knob_contention_map_and_token_norm_dit_estimator() -> None:
     cfg = ClusterConfig(num_gpus=16, gpus_per_node=8, routing_mode="dual_path")
     router = ControlRouter(topo, cfg)
     try:
-        router.init_workers(["hybrid"] * 16, [0.0] + [1.0] * 15, [8 * GIB] * 16)
+        router.init_workers([0.0] + [1.0] * 15, [8 * GIB] * 16)
         for g in range(1, 16):
             if g != 8:
                 router.reserve_queue(g, 4500.0)
@@ -527,6 +527,21 @@ def test_t3_zero_knob_contention_map_and_token_norm_dit_estimator() -> None:
         assert abs(router.estimated_full_map_ms() - 11.0) < 1e-6
     finally:
         router.close()
+
+    # 1b. `use_live_contention=False` ablation ignores active P2P contention (keeps Path A).
+    nc_cfg = ClusterConfig(num_gpus=16, gpus_per_node=8, routing_mode="dual_path", use_live_contention=False)
+    nc_router = ControlRouter(topo, nc_cfg)
+    try:
+        nc_router.init_workers([0.0] + [1.0] * 15, [8 * GIB] * 16)
+        for g in range(1, 16):
+            if g != 8:
+                nc_router.reserve_queue(g, 4500.0)
+        nc_router.begin_p2p(1, 9)
+        dec_nc = nc_router.plan_transition(mid_req, gpu_busy=[0] * 16)
+        assert dec_nc.path == "state_ship" and dec_nc.dst_gpu == 8
+        nc_router.end_p2p(1, 9)
+    finally:
+        nc_router.close()
 
     # 2. Orchestrator loads structural metadata from worker snapshots, learns token-normalized DiT rate
     #    across unseen 768^2 / 1024^2 resolutions, and propagates cuMemMap & AR TDM samples.

@@ -104,11 +104,6 @@ QueueStats GpuWaitQueue::Stats() const {
   return stats_;
 }
 
-void GpuWaitQueue::ResetStats() {
-  std::lock_guard<std::mutex> lock(mu_);
-  stats_ = QueueStats{};
-}
-
 std::optional<QueueSelection> GpuWaitQueue::PeekNext(
     const std::vector<QueueWaiter>& waiters, double now_ms,
     int64_t live_free_mem_bytes) const {

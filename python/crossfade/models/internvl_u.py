@@ -9,7 +9,7 @@ preemption hooks.
 
 from __future__ import annotations
 
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import gc
 import inspect
@@ -24,7 +24,7 @@ import types
 from typing import Any
 
 from ..config import MIB, ClusterConfig
-from ..runtime.memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy
+from ..runtime.memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy, auto_super_handle_mib
 from ..runtime.preempt import PreemptionController
 from ..runtime.vmm import (
     ALIGN_BYTES,
@@ -41,40 +41,6 @@ from ..runtime.vmm import (
 INTERNVLU_DIT_BLOCKS = 20
 
 
-try:
-    from transformers.generation.streamers import BaseStreamer as _HFBaseStreamer  # type: ignore
-except Exception:
-
-    class _HFBaseStreamer:  # type: ignore[no-redef]
-        def put(self, value: Any) -> None:
-            return None
-
-        def end(self) -> None:
-            return None
-
-
-class _TokenTimingStreamer(_HFBaseStreamer):
-    """Lightweight HuggingFace streamer recording `perf_counter()` per generated token."""
-
-    def __init__(self) -> None:
-        self.step_timestamps_s: list[float] = []
-        self._prompt_skipped = False
-
-    def put(self, value: Any) -> None:
-        ndim = int(getattr(value, "ndim", 1))
-        shape = getattr(value, "shape", None)
-        if not self._prompt_skipped:
-            self._prompt_skipped = True
-            if ndim >= 2:
-                return
-        if ndim >= 2 and shape is not None and len(shape) >= 2 and int(shape[-1]) == 0:
-            return
-        self.step_timestamps_s.append(time.perf_counter())
-
-    def end(self) -> None:
-        return None
-
-
 def _resolve_vendor_dir(model_dir: Path, vendor_dir: Path | None) -> Path | None:
     candidates: list[Path] = []
     if vendor_dir is not None:
@@ -84,7 +50,6 @@ def _resolve_vendor_dir(model_dir: Path, vendor_dir: Path | None) -> Path | None
         candidates.append(Path(env_v))
     candidates.extend([
         model_dir.parent.parent / "vendor" / "internvlu_pkg",
-        Path("/shared/data/MORPHSERVE/vendor/internvlu_pkg"),
         Path(__file__).resolve().parents[3] / "data" / "internvlu_pkg",
     ])
     for cand in candidates:
@@ -432,8 +397,7 @@ def _pack_named_param_list(items: list[tuple[str, Any]]) -> tuple[list[ParamSlic
     return slices, max(off, 4096)
 
 
-def build_internvlu_dit_partition(pipeline: Any, *, super_handle_mib: int = 16) -> ExpertPartitionSpec:
-    """Partition the 20 InternVL-U DiT transformer blocks (unwrapping `generation_decoder.decoder`)."""
+def _collect_internvlu_dit_buckets(pipeline: Any) -> tuple[list[Any], list[list[tuple[str, Any]]]]:
     dec = getattr(pipeline, "generation_decoder", None)
     dec_inner = getattr(dec, "decoder", dec) if dec is not None else None
     raw_blocks = (
@@ -461,6 +425,27 @@ def build_internvlu_dit_partition(pipeline: Any, *, super_handle_mib: int = 16) 
             if callable(getattr(blk, "named_parameters", None)):
                 for pname, param in blk.named_parameters():
                     buckets[bidx].append((f"transformer_blocks.{bidx}.{pname}", param))
+    return hook_blocks, buckets
+
+
+def _resolve_internvlu_super_handle_mib(pipeline: Any, configured_mib: int) -> int:
+    """Honor explicit `super_handle_mib > 0`; otherwise derive from DiT block raw bytes."""
+    if int(configured_mib) > 0:
+        return int(configured_mib)
+    _, buckets = _collect_internvlu_dit_buckets(pipeline)
+    raw_sizes = [
+        sum(int(p.numel()) * int(p.element_size()) for _, p in bucket)
+        for bucket in buckets
+        if bucket
+    ]
+    return auto_super_handle_mib(raw_sizes)
+
+
+def build_internvlu_dit_partition(pipeline: Any, *, super_handle_mib: int = 0) -> ExpertPartitionSpec:
+    """Partition the 20 InternVL-U DiT transformer blocks (unwrapping `generation_decoder.decoder`)."""
+    eff_super_mib = _resolve_internvlu_super_handle_mib(pipeline, super_handle_mib)
+    hook_blocks, buckets = _collect_internvlu_dit_buckets(pipeline)
+    num_layers = len(buckets)
 
     plans: list[LayerPackPlan] = []
     max_used = 4096
@@ -468,7 +453,7 @@ def build_internvlu_dit_partition(pipeline: Any, *, super_handle_mib: int = 16) 
         entries, used = _pack_named_param_list(buckets[lid])
         max_used = max(max_used, used)
         plans.append(LayerPackPlan(layer_idx=lid, used_bytes=used, params=entries))
-    super_b = max(2 * MIB, int(super_handle_mib) * MIB)
+    super_b = max(2 * MIB, int(eff_super_mib) * MIB)
     stride_b = max(super_b, int(math.ceil(max_used / super_b)) * super_b)
     return ExpertPartitionSpec(
         name="internvlu_dit",
@@ -482,9 +467,8 @@ def build_internvlu_vlm_partition(
     pipeline: Any,
     *,
     super_handle_mib: int = 16,
-    topological_variable_stride: bool = True,
 ) -> ExpertPartitionSpec:
-    """Build topological variable-stride (or FFD) VLM parameter partition for 12 GiB co-paging."""
+    """Build topological variable-stride VLM parameter partition for quota co-paging."""
     vlm = getattr(pipeline, "vlm", None)
     super_b = max(2 * MIB, int(super_handle_mib) * MIB)
 
@@ -512,105 +496,90 @@ def build_internvlu_vlm_partition(
             off += aligned_nb
         return slices, max(off, 4096)
 
-    if topological_variable_stride and vlm is not None:
-        lm_root = getattr(vlm, "language_model", None) or vlm
-        lm_inner = getattr(lm_root, "model", None) or lm_root
-        embed_mod = getattr(lm_inner, "embed_tokens", None) or getattr(lm_inner, "tok_embeddings", None)
-        layers_seq = getattr(lm_inner, "layers", None)
-        layer_mods = list(layers_seq) if (layers_seq is not None and len(layers_seq) > 0) else []
-        norm_mod = getattr(lm_inner, "norm", None)
-        lm_head_mod = getattr(lm_root, "lm_head", None) or getattr(vlm, "lm_head", None)
-
-        seen_ids: set[int] = set()
-        embed_items = _collect_unique(embed_mod, "embed_tokens", seen_ids)
-        layer_groups = [_collect_unique(lm, f"layers.{i}", seen_ids) for i, lm in enumerate(layer_mods)]
-        head_items = _collect_unique(norm_mod, "norm", seen_ids) + _collect_unique(lm_head_mod, "lm_head", seen_ids)
-        stage0_items = _collect_unique(vlm, "", seen_ids)
-
-        plans: list[LayerPackPlan] = []
-        hook_modules: list[Any] = []
-        hook_indices: list[int] = []
-
-        if stage0_items or (not embed_items and not layer_groups and not head_items):
-            sl, used = _pack_tuples(stage0_items)
-            plans.append(LayerPackPlan(len(plans), used, sl, stride_bytes=_round_super(used)))
-
-        if embed_items:
-            sl, used = _pack_tuples(embed_items)
-            bi = len(plans)
-            plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
-            if embed_mod is not None:
-                hook_modules.append(embed_mod)
-                hook_indices.append(bi)
-
-        target_bin = max(super_b, 2 * super_b)
-        cur_items: list[tuple[str, Any, int, int]] = []
-        cur_bytes = 0
-        cur_mods: list[Any] = []
-
-        def _flush() -> None:
-            nonlocal cur_items, cur_bytes, cur_mods
-            if not cur_items:
-                return
-            sl, used = _pack_tuples(cur_items)
-            bi = len(plans)
-            plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
-            for m in cur_mods:
-                hook_modules.append(m)
-                hook_indices.append(bi)
-            cur_items, cur_bytes, cur_mods = [], 0, []
-
-        for lmod, grp in zip(layer_mods, layer_groups):
-            if not grp:
-                continue
-            lb = sum(it[3] for it in grp)
-            if cur_items and (cur_bytes + lb) > target_bin:
-                _flush()
-            cur_items.extend(grp)
-            cur_bytes += lb
-            cur_mods.append(lmod)
-        _flush()
-
-        if head_items:
-            sl, used = _pack_tuples(head_items)
-            bi = len(plans)
-            plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
-            for hm in (norm_mod, lm_head_mod):
-                if hm is not None:
-                    hook_modules.append(hm)
-                    hook_indices.append(bi)
-
-        max_stride = max((p.stride_bytes for p in plans), default=super_b)
+    if vlm is None:
         return ExpertPartitionSpec(
             name="internvlu_vlm_topological",
-            plans=plans,
-            layer_stride_bytes=max_stride,
-            hook_modules=hook_modules,
-            hook_layer_indices=hook_indices,
-            install_module_hooks=bool(hook_modules),
+            plans=[LayerPackPlan(0, 4096, [], stride_bytes=super_b)],
+            layer_stride_bytes=super_b,
+            install_module_hooks=False,
         )
 
-    # FFD fallback bin packing (sized to the largest single parameter aligned to super-handle).
-    seen: set[int] = set()
-    uniq = _collect_unique(vlm, "", seen)
-    target_min = max((x[3] for x in uniq), default=super_b)
-    stride_b = _round_super(target_min)
-    bin_offs: list[int] = []
-    bin_slices: list[list[ParamSlice]] = []
-    for pname, param, nb, aligned_nb in sorted(uniq, key=lambda x: -x[3]):
-        bi = next((i for i, off in enumerate(bin_offs) if off + aligned_nb <= stride_b), -1)
-        if bi < 0:
-            bi = len(bin_offs)
-            bin_offs.append(0)
-            bin_slices.append([])
-        bin_slices[bi].append(ParamSlice(pname, bin_offs[bi], nb, tuple(int(d) for d in param.shape), str(param.dtype), param))
-        bin_offs[bi] += aligned_nb
-    plans = (
-        [LayerPackPlan(i, max(bin_offs[i], 4096), bin_slices[i], stride_bytes=stride_b) for i in range(len(bin_offs))]
-        if bin_offs
-        else [LayerPackPlan(0, 4096, [], stride_bytes=stride_b)]
+    lm_root = getattr(vlm, "language_model", None) or vlm
+    lm_inner = getattr(lm_root, "model", None) or lm_root
+    embed_mod = getattr(lm_inner, "embed_tokens", None) or getattr(lm_inner, "tok_embeddings", None)
+    layers_seq = getattr(lm_inner, "layers", None)
+    layer_mods = list(layers_seq) if (layers_seq is not None and len(layers_seq) > 0) else []
+    norm_mod = getattr(lm_inner, "norm", None)
+    lm_head_mod = getattr(lm_root, "lm_head", None) or getattr(vlm, "lm_head", None)
+
+    seen_ids: set[int] = set()
+    embed_items = _collect_unique(embed_mod, "embed_tokens", seen_ids)
+    layer_groups = [_collect_unique(lm, f"layers.{i}", seen_ids) for i, lm in enumerate(layer_mods)]
+    head_items = _collect_unique(norm_mod, "norm", seen_ids) + _collect_unique(lm_head_mod, "lm_head", seen_ids)
+    stage0_items = _collect_unique(vlm, "", seen_ids)
+
+    plans: list[LayerPackPlan] = []
+    hook_modules: list[Any] = []
+    hook_indices: list[int] = []
+
+    if stage0_items or (not embed_items and not layer_groups and not head_items):
+        sl, used = _pack_tuples(stage0_items)
+        plans.append(LayerPackPlan(len(plans), used, sl, stride_bytes=_round_super(used)))
+
+    if embed_items:
+        sl, used = _pack_tuples(embed_items)
+        bi = len(plans)
+        plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
+        if embed_mod is not None:
+            hook_modules.append(embed_mod)
+            hook_indices.append(bi)
+
+    target_bin = 2 * super_b
+    cur_items: list[tuple[str, Any, int, int]] = []
+    cur_bytes = 0
+    cur_mods: list[Any] = []
+
+    def _flush() -> None:
+        nonlocal cur_items, cur_bytes, cur_mods
+        if not cur_items:
+            return
+        sl, used = _pack_tuples(cur_items)
+        bi = len(plans)
+        plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
+        for m in cur_mods:
+            hook_modules.append(m)
+            hook_indices.append(bi)
+        cur_items, cur_bytes, cur_mods = [], 0, []
+
+    for lmod, grp in zip(layer_mods, layer_groups):
+        if not grp:
+            continue
+        lb = sum(it[3] for it in grp)
+        if cur_items and (cur_bytes + lb) > target_bin:
+            _flush()
+        cur_items.extend(grp)
+        cur_bytes += lb
+        cur_mods.append(lmod)
+    _flush()
+
+    if head_items:
+        sl, used = _pack_tuples(head_items)
+        bi = len(plans)
+        plans.append(LayerPackPlan(bi, used, sl, stride_bytes=_round_super(used)))
+        for hm in (norm_mod, lm_head_mod):
+            if hm is not None:
+                hook_modules.append(hm)
+                hook_indices.append(bi)
+
+    max_stride = max((p.stride_bytes for p in plans), default=super_b)
+    return ExpertPartitionSpec(
+        name="internvlu_vlm_topological",
+        plans=plans,
+        layer_stride_bytes=max_stride,
+        hook_modules=hook_modules,
+        hook_layer_indices=hook_indices,
+        install_module_hooks=bool(hook_modules),
     )
-    return ExpertPartitionSpec(name="internvlu_vlm", plans=plans, layer_stride_bytes=stride_b, install_module_hooks=False)
 
 
 def _is_real_internvlu_pipeline(pipeline: Any) -> bool:
@@ -709,15 +678,14 @@ class InternVLUBackend:
             )
         )
         self._is_real_pipeline = _is_real_internvlu_pipeline(self.pipeline)
-        self.dit_partition = build_internvlu_dit_partition(self.pipeline, super_handle_mib=config.vmm.super_handle_mib)
+        self._super_handle_mib = _resolve_internvlu_super_handle_mib(self.pipeline, config.vmm.super_handle_mib)
+        self.dit_partition = build_internvlu_dit_partition(self.pipeline, super_handle_mib=self._super_handle_mib)
         self.pager = ExpertPager(self.dit_partition, numa_node=self.numa_node)
 
         self.vlm_partition: ExpertPartitionSpec | None = None
         self.vlm_pager: ExpertPager | None = None
         if self._copage_vlm and getattr(self.pipeline, "vlm", None) is not None:
-            self.vlm_partition = build_internvlu_vlm_partition(
-                self.pipeline, super_handle_mib=config.vmm.super_handle_mib, topological_variable_stride=True
-            )
+            self.vlm_partition = build_internvlu_vlm_partition(self.pipeline, super_handle_mib=self._super_handle_mib)
             self.vlm_pager = ExpertPager(self.vlm_partition, numa_node=self.numa_node)
 
         self.vmm: TriPoolVmm | None = None
@@ -741,10 +709,20 @@ class InternVLUBackend:
         return self.num_dit_layers()
 
     def memory_profile(self) -> ModelMemoryProfile:
+        # When co-paging VLM and DiT under a tight quota, they are mutually exclusive on GPU so the
+        # simultaneous Arena-3 pool only needs max(DiT, VLM), while `total_mirror_bytes()` holds their sum.
+        vmm_super_demand = (
+            max(self.dit_partition.total_mirror_bytes, self.vlm_partition.total_mirror_bytes)
+            if self.vlm_partition is not None
+            else self.dit_partition.total_mirror_bytes
+        )
         return ModelMemoryProfile(
             model_family="internvl_u",
             cuda_nccl_reserve_mib=0.0,
             default_ar_demand_bytes=2 * self._vlm_num_layers() * 2 * MIB,
+            vmm_kv_demand_bytes=0,
+            vmm_super_demand_bytes=vmm_super_demand,
+            preferred_super_handle_mib=self._super_handle_mib,
             vae_scope_policy=VaeScopePolicy(force_always_scope=True),
             clone_output_fn=clone_diffusers_output,
         )
@@ -821,20 +799,34 @@ class InternVLUBackend:
                 vlm_init_alpha = 1.0 if init_alpha < 0.5 else 0.0
                 self.vlm_pager.bind(vmm, populate_mirror=True, initial_alpha=vlm_init_alpha, pacer=pacer)
 
-        # Unified yield hook across DiT blocks (active during non-co-paged 1024^2 or mock pipelines).
-        def _yield_hook(block_idx: int) -> Any:
-            def _hook(_m: Any, _inp: Any, _out: Any) -> None:
-                if self.preempt is not None and not self._copage_vlm:
-                    self.preempt.maybe_yield(block_idx, step_boundary=False)
+        # Register DiT block yield hooks only when VLM is not co-paged (avoids 20*steps no-op hooks under co-paging).
+        if not self._copage_vlm:
+            def _yield_hook(_m: Any, _inp: Any, _out: Any) -> None:
+                if self.preempt is not None:
+                    self.preempt.maybe_yield(step_boundary=False)
 
-            return _hook
-
-        for bidx, mod in enumerate(self.dit_partition.hook_modules):
-            if hasattr(mod, "register_forward_hook"):
-                self._hooks.append(mod.register_forward_hook(_yield_hook(bidx)))
+            for mod in self.dit_partition.hook_modules:
+                if hasattr(mod, "register_forward_hook"):
+                    self._hooks.append(mod.register_forward_hook(_yield_hook))
 
     def warmup(self) -> None:
-        return None
+        if not self._is_real_pipeline:
+            return None
+        try:
+            import torch
+
+            it = self.begin_ar_decode(ctx_id="__warmup__", prompt="Warmup.", max_tokens=1)
+            try:
+                it["step_fn"]()
+            finally:
+                rb = it.get("rollback_fn")
+                if callable(rb):
+                    rb()
+                self.release_context("__warmup__")
+            if torch.cuda.is_available():
+                torch.cuda.synchronize(self._device())
+        except Exception:
+            pass
 
     def _device(self) -> Any:
         import torch
@@ -863,14 +855,15 @@ class InternVLUBackend:
         return None
 
     @contextmanager
-    def _vlm_execution_scope(self):
+    def _vlm_execution_scope(self, *, need_vision: bool = True):
         if self.vlm_pager is None or self.vmm is None or self.vlm_pager.expert_id < 0:
             yield
             return
         if self.pager.expert_id >= 0:
             self.vmm.expert_set_pinned(self.pager.expert_id, False)
         with self.vlm_pager.generation_mode(async_prefetch=True):
-            self.vlm_pager.wait_layer_if_needed(0)
+            if need_vision:
+                self.vlm_pager.wait_layer_if_needed(0)
             yield
 
     def _prepare_real_bridge(
@@ -964,110 +957,152 @@ class InternVLUBackend:
 
             return {"step_fn": _mock_step, "finalize_fn": _mock_finalize}
 
-        # Real InternVL-U pipeline executes HF `.generate()` with `_TokenTimingStreamer` as an atomic AR wave.
-        res_box: dict[str, Any] = {}
-
-        def _real_step() -> tuple[int, bool]:
-            res_box["step_start_s"] = time.perf_counter()
-            out = self._run_real_ar(
-                sess=sess,
-                prompt=prompt,
-                image_paths=image_paths,
-                use_prev_image=use_prev_image,
-                max_tokens=max_tokens,
-                prepare_for_dit=prepare_for_dit,
-            )
-            res_box.update(out)
-            return int(out.get("last_token_id", 1)), True
-
-        def _real_finalize(_toks: list[int]) -> dict[str, Any]:
-            fin: dict[str, Any] = {
-                "text": str(res_box.get("text", "")),
-                "kv_bytes": int(res_box.get("kv_bytes", 4096)),
-                "bridge_bytes": int(res_box.get("bridge_bytes", sess.bridge_bytes)),
-            }
-            if "ttft_ms" in res_box:
-                fin["ttft_ms"] = float(res_box["ttft_ms"])
-                fin["tpots_ms"] = list(res_box.get("tpots_ms") or ())
-                fin["step_start_s"] = float(res_box.get("step_start_s", time.perf_counter()))
-            return fin
-
-        return {"step_fn": _real_step, "finalize_fn": _real_finalize}
-
-    def _run_real_ar(
-        self,
-        *,
-        sess: _InternVLUSession,
-        prompt: str,
-        image_paths: tuple[str, ...],
-        use_prev_image: bool,
-        max_tokens: int,
-        prepare_for_dit: bool,
-    ) -> dict[str, Any]:
+        # Genuine per-token KV-cached AR decode over `vlm.language_model` (B=1).
         import torch
 
         dev = self._device()
         pil_img = self._load_pil_if_any(sess, image_paths, use_prev_image)
         eff_prompt = _format_prompt_with_history(prompt, sess.history)
-        streamer = _TokenTimingStreamer()
-        t0 = time.perf_counter()
+        vlm = self.pipeline.vlm
+        lm = getattr(vlm, "language_model", vlm)
+        tok = getattr(self.pipeline, "tokenizer", None) or getattr(self.pipeline.processor, "tokenizer", None)
+        max_tok = max(1, int(max_tokens))
 
-        with torch.inference_mode(), self._vlm_execution_scope():
-            pipe_gen_fn = getattr(self.pipeline, "_generate", None)
-            if callable(pipe_gen_fn):
-                inputs = self.pipeline.processor(
-                    prompt=eff_prompt, image=pil_img, generation_mode="text", padding=True, return_tensors="pt"
+        inputs = self.pipeline.processor(
+            prompt=eff_prompt, image=pil_img, generation_mode="text", padding=True, return_tensors="pt"
+        )
+        input_ids = inputs["input_ids"].to(dev)
+        attn_mask = inputs.get("attention_mask")
+        if attn_mask is None:
+            attn_mask = torch.ones_like(input_ids, dtype=torch.long, device=dev)
+        else:
+            attn_mask = attn_mask.to(dev)
+        pixel_values = inputs.get("pixel_values")
+        if pixel_values is not None and torch.is_tensor(pixel_values):
+            pixel_values = pixel_values.to(dev)
+
+        seq_len = int(input_ids.shape[1])
+        full_mask = torch.ones((1, seq_len + max_tok), dtype=attn_mask.dtype, device=dev)
+        full_mask[:, :seq_len] = attn_mask
+
+        with torch.inference_mode(), self._vlm_execution_scope(need_vision=(pixel_values is not None)):
+            inputs_embeds = lm.get_input_embeddings()(input_ids)
+            if pixel_values is not None and callable(getattr(vlm, "extract_feature", None)):
+                pv = pixel_values.to(dtype=inputs_embeds.dtype) if pixel_values.is_floating_point() else pixel_values
+                vit_embeds = vlm.extract_feature(pv)
+                img_ctx_id = getattr(vlm, "img_context_token_id", None)
+                if img_ctx_id is None:
+                    img_ctx_id = getattr(self.pipeline.processor, "image_token_id", None)
+                if img_ctx_id is None and tok is not None and callable(getattr(tok, "convert_tokens_to_ids", None)):
+                    img_ctx_id = tok.convert_tokens_to_ids("<IMG_CONTEXT>")
+                if img_ctx_id is not None:
+                    selected = input_ids.reshape(-1) == int(img_ctx_id)
+                    n_sel = int(selected.sum().item())
+                    if n_sel > 0:
+                        flat_emb = inputs_embeds.reshape(-1, inputs_embeds.shape[-1]).clone()
+                        flat_vit = vit_embeds.reshape(-1, inputs_embeds.shape[-1]).to(
+                            device=flat_emb.device, dtype=flat_emb.dtype
+                        )
+                        take = min(n_sel, int(flat_vit.shape[0]))
+                        if take == n_sel:
+                            flat_emb[selected] = flat_vit[:take]
+                        else:
+                            sel_idx = torch.nonzero(selected, as_tuple=False).reshape(-1)[:take]
+                            flat_emb[sel_idx] = flat_vit[:take]
+                        inputs_embeds = flat_emb.reshape_as(inputs_embeds)
+
+            if seq_len > 1:
+                prefill_out = lm(
+                    inputs_embeds=inputs_embeds[:, :-1],
+                    attention_mask=full_mask[:, : seq_len - 1],
+                    use_cache=True,
+                    return_dict=True,
                 )
-                inputs = {k: (v.to(dev) if torch.is_tensor(v) else v) for k, v in inputs.items()}
-                raw_out = pipe_gen_fn(**inputs, max_new_tokens=max(1, int(max_tokens)), do_sample=False, streamer=streamer)
+                init_pkv = prefill_out.past_key_values
+                first_embeds: Any = inputs_embeds[:, -1:]
             else:
-                raw_out = self.pipeline(
-                    prompt=eff_prompt,
-                    image=pil_img,
-                    generation_mode="text",
-                    max_new_tokens=max(1, int(max_tokens)),
-                    do_sample=False,
-                    streamer=streamer,
-                )
+                init_pkv = None
+                first_embeds = inputs_embeds
 
-        if getattr(dev, "type", "cpu") == "cuda":
-            torch.cuda.current_stream(dev).synchronize()
-        dt_total_ms = (time.perf_counter() - t0) * 1000.0
+        eos_ids: set[int] = set()
+        for src in (
+            getattr(getattr(lm, "generation_config", None), "eos_token_id", None),
+            getattr(getattr(lm, "config", None), "eos_token_id", None),
+            getattr(tok, "eos_token_id", None) if tok is not None else None,
+        ):
+            if isinstance(src, int):
+                eos_ids.add(int(src))
+            elif isinstance(src, (list, tuple, set)):
+                eos_ids.update(int(x) for x in src if x is not None)
 
-        tok_seq: list[int] = []
-        gen_obj = getattr(raw_out, "generate_output", raw_out)
-        if torch.is_tensor(gen_obj):
-            seq = gen_obj[0] if gen_obj.ndim >= 2 else gen_obj
-            tok_seq = [int(x) for x in seq.detach().cpu().tolist()]
-            text = self.pipeline.tokenizer.decode(tok_seq, skip_special_tokens=True).strip()
-        elif isinstance(gen_obj, (list, tuple)) and gen_obj:
-            text = str(gen_obj[0]).strip()
-        else:
-            text = str(gen_obj).strip()
-
-        sess.history.append((prompt, text))
-        stamps = streamer.step_timestamps_s
-        if stamps:
-            ttft_ms = round(max(0.0, (stamps[0] - t0) * 1000.0), 2)
-            tpots_ms = [round(max(0.0, (stamps[i] - stamps[i - 1]) * 1000.0), 2) for i in range(1, len(stamps))]
-        else:
-            n_est = max(1, len(tok_seq))
-            ttft_ms = round(dt_total_ms / float(n_est), 2)
-            tpots_ms = [round(dt_total_ms / float(n_est), 2)] * max(0, n_est - 1)
-
-        if prepare_for_dit:
-            self._prepare_real_bridge(sess, prompt, pil_img=pil_img)
-
-        est_kv = max(4096, (len(eff_prompt) // 4 + (256 if pil_img is not None else 0)) * 36_864)
-        return {
-            "status": "ok",
-            "text": text,
-            "ttft_ms": ttft_ms,
-            "tpots_ms": tpots_ms,
-            "kv_bytes": max(est_kv, sess.bridge_bytes),
-            "bridge_bytes": sess.bridge_bytes,
-            "last_token_id": tok_seq[-1] if tok_seq else 1,
+        state: dict[str, Any] = {
+            "pkv": init_pkv,
+            "first_embeds": first_embeds,
+            "curr_id": None,
+            "cur_len": seq_len,
+            "emitted_ids": [],
         }
+
+        def _real_step() -> tuple[int, bool]:
+            with torch.inference_mode(), self._vlm_execution_scope(need_vision=False):
+                cur_len = int(state["cur_len"])
+                step_mask = full_mask[:, :cur_len]
+                if state["first_embeds"] is not None:
+                    out = lm(
+                        inputs_embeds=state["first_embeds"],
+                        attention_mask=step_mask,
+                        past_key_values=state["pkv"],
+                        use_cache=True,
+                        return_dict=True,
+                    )
+                    state["first_embeds"] = None
+                else:
+                    out = lm(
+                        input_ids=state["curr_id"],
+                        attention_mask=step_mask,
+                        past_key_values=state["pkv"],
+                        use_cache=True,
+                        return_dict=True,
+                    )
+                next_id_t = torch.argmax(out.logits[:, -1, :], dim=-1, keepdim=True)
+                next_tok = int(next_id_t.item())
+                state["pkv"] = out.past_key_values
+                state["curr_id"] = next_id_t
+                state["cur_len"] = cur_len + 1
+                state["emitted_ids"].append(next_tok)
+                done = len(state["emitted_ids"]) >= max_tok or (next_tok in eos_ids)
+                return next_tok, done
+
+        def _real_rollback() -> None:
+            state["pkv"] = None
+            state["first_embeds"] = None
+            state["curr_id"] = None
+            state["emitted_ids"].clear()
+
+        def _real_finalize(tok_ids_out: list[int]) -> dict[str, Any]:
+            emitted = list(state["emitted_ids"] or tok_ids_out)
+            state["pkv"] = None
+            state["first_embeds"] = None
+            state["curr_id"] = None
+            if tok is not None and callable(getattr(tok, "decode", None)):
+                text = str(tok.decode(emitted, skip_special_tokens=True)).strip()
+            else:
+                text = " ".join(str(x) for x in emitted)
+            sess.history.append((prompt, text))
+            if prepare_for_dit:
+                self._prepare_real_bridge(sess, prompt, pil_img=pil_img)
+
+            lm_cfg = getattr(lm, "config", None)
+            n_layers = int(getattr(lm_cfg, "num_hidden_layers", 0) or self._vlm_num_layers())
+            n_heads = int(getattr(lm_cfg, "num_attention_heads", 0) or 1)
+            n_kv_heads = int(getattr(lm_cfg, "num_key_value_heads", 0) or n_heads)
+            hidden_sz = int(getattr(lm_cfg, "hidden_size", 0) or 0)
+            head_dim = int(getattr(lm_cfg, "head_dim", 0) or (hidden_sz // max(1, n_heads) if hidden_sz > 0 else 128))
+            bytes_per_tok = 2 * n_layers * n_kv_heads * head_dim * 2
+            kv_bytes = max(4096, (seq_len + len(emitted)) * bytes_per_tok, sess.bridge_bytes)
+            return {"text": text, "kv_bytes": kv_bytes, "bridge_bytes": sess.bridge_bytes}
+
+        return {"step_fn": _real_step, "rollback_fn": _real_rollback, "finalize_fn": _real_finalize}
 
     def run_ar(
         self,
@@ -1079,19 +1114,6 @@ class InternVLUBackend:
         max_tokens: int = 48,
         prepare_for_dit: bool = False,
     ) -> dict[str, Any]:
-        if self._is_real_pipeline:
-            sess = self._get_session(ctx_id)
-            out = self._run_real_ar(
-                sess=sess,
-                prompt=prompt,
-                image_paths=image_paths,
-                use_prev_image=use_prev_image,
-                max_tokens=max_tokens,
-                prepare_for_dit=prepare_for_dit,
-            )
-            out.pop("last_token_id", None)
-            return out
-
         t0 = time.perf_counter()
         it = self.begin_ar_decode(
             ctx_id=ctx_id,
@@ -1122,7 +1144,6 @@ class InternVLUBackend:
             return
 
         preempt_cm = self.preempt.dit_session(hw_key=hw_key)
-        n_blocks = self.num_dit_layers()
 
         def _wrapped_step(*args: Any, **kwargs: Any) -> Any:
             out = orig_step(*args, **kwargs)
@@ -1130,14 +1151,14 @@ class InternVLUBackend:
             if self._copage_vlm and self.vmm is not None and self.pager.expert_id >= 0 and self.preempt.pending_ar_count() > 0:
                 self.pager.suspend_generation_for_preemption(unpin_expert=True)
                 try:
-                    self.preempt.maybe_yield(n_blocks - 1, step_boundary=True)
+                    self.preempt.maybe_yield(step_boundary=True)
                 finally:
                     if self.vlm_pager is not None and self.vlm_pager.expert_id >= 0:
                         self.vmm.expert_set_pinned(self.vlm_pager.expert_id, False)
                     self.pager.ensure_all_resident_sync()
                     self.vmm.expert_set_pinned(self.pager.expert_id, True)
             else:
-                self.preempt.maybe_yield(n_blocks - 1, step_boundary=True)
+                self.preempt.maybe_yield(step_boundary=True)
             return out
 
         sched_obj.step = _wrapped_step
@@ -1159,7 +1180,6 @@ class InternVLUBackend:
         image_paths: tuple[str, ...] = (),
         use_prev_image: bool = False,
         save_image_path: str = "",
-        dit_slo_slack_ms: float | None = None,
     ) -> dict[str, Any]:
         sess = self._get_session(ctx_id)
         t0 = time.perf_counter()
@@ -1225,8 +1245,6 @@ class InternVLUBackend:
             "width": gw,
             "generator": gen,
         }
-        del dit_slo_slack_ms  # Guard 5 removed (negative finding: deferring prefills hurts both SLOs).
-
         with torch.inference_mode():
             with self._scheduler_step_preempt_hook(hw_key=(gh, gw)):
                 with self.pager.generation_mode(async_prefetch=True) as h2d_ms:

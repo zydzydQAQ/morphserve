@@ -95,7 +95,6 @@ extern "C" {
 
 const char* cf_last_error(void) { return TlsErrorMessage(); }
 int cf_last_error_code(void) { return TlsErrorCode(); }
-void cf_free_bytes(uint8_t* p) { std::free(p); }
 
 // --- TriPoolVMM ---
 
@@ -109,7 +108,6 @@ cf_vmm_t* cf_vmm_create(const CfVmmConfigC* cfg) {
       vc.fine_kv_pool_mib = cfg->fine_kv_pool_mib;
       vc.super_handle_mib = cfg->super_handle_mib;
       vc.transient_va_gib = cfg->transient_va_gib;
-      vc.kv_va_gib = cfg->kv_va_gib;
       vc.allow_overflow = cfg->allow_overflow != 0;
       vc.simulated = cfg->simulated != 0;
       vc.materialize_sim_va = cfg->materialize_sim_va != 0;
@@ -146,33 +144,12 @@ void cf_vmm_get_stats(cf_vmm_t* h, CfVmmStatsC* out) {
   });
 }
 
-void cf_vmm_reset_suite_stats(cf_vmm_t* h) {
-  GuardVoid([&]() {
-    if (h && h->impl) h->impl->ResetSuiteStats();
-  });
-}
-
-int cf_vmm_quick_pool_bytes(cf_vmm_t* h, uint64_t* pool_total,
-                            uint64_t* pool_free, uint64_t* kv_free) {
-  return GuardStatus([&]() -> int {
-    if (!h || !h->impl) return RecordStatus(Status::InvalidArg("null vmm"));
-    h->impl->QuickPoolBytes(pool_total, pool_free, kv_free);
-    return CF_OK;
-  });
-}
-
 uint64_t cf_vmm_kv_free_bytes(cf_vmm_t* h, int for_dit,
                               uint64_t extra_driver_free_bytes) {
   return GuardValue<uint64_t>(0, [&]() -> uint64_t {
     return (h && h->impl)
                ? h->impl->KvFreeBytes(for_dit != 0, extra_driver_free_bytes)
                : 0;
-  });
-}
-
-size_t cf_vmm_coalesce_fine_to_super(cf_vmm_t* h, size_t max_super) {
-  return GuardValue<size_t>(0, [&]() -> size_t {
-    return (h && h->impl) ? h->impl->CoalesceFineToSuper(max_super) : 0;
   });
 }
 
@@ -198,25 +175,6 @@ int cf_vmm_scope_end(cf_vmm_t* h, void* stream) {
   return GuardStatus([&]() {
     if (!h || !h->impl) return RecordStatus(Status::InvalidArg("null vmm"));
     return RecordStatus(h->impl->ScopeEnd(stream));
-  });
-}
-
-void* cf_vmm_transient_alloc(cf_vmm_t* h, ssize_t size, void* stream) {
-  return GuardValue<void*>(nullptr, [&]() -> void* {
-    if (!h || !h->impl) {
-      SetTlsError(Status::InvalidArg("null vmm"));
-      return nullptr;
-    }
-    void* ptr = nullptr;
-    Status st = h->impl->TransientAlloc(size, stream, &ptr);
-    (void)RecordStatus(st);
-    return st.ok() ? ptr : nullptr;
-  });
-}
-
-void cf_vmm_transient_free(cf_vmm_t* h, void* ptr, ssize_t size, void* stream) {
-  GuardVoid([&]() {
-    if (h && h->impl) h->impl->TransientFree(ptr, size, stream);
   });
 }
 
@@ -247,15 +205,15 @@ int cf_vmm_kv_session_mark_active(cf_vmm_t* h, uint64_t session_id,
   });
 }
 
-size_t cf_vmm_kv_session_mark_thinking(cf_vmm_t* h, uint64_t session_id,
-                                       const int32_t* region_ids,
-                                       const size_t* valid_bytes,
-                                       size_t num_regions, void* stream) {
-  return GuardValue<size_t>(0, [&]() -> size_t {
-    return (h && h->impl)
-               ? h->impl->KvSessionMarkThinking(session_id, region_ids,
-                                                valid_bytes, num_regions, stream)
-               : 0;
+void cf_vmm_kv_session_mark_thinking(cf_vmm_t* h, uint64_t session_id,
+                                     const int32_t* region_ids,
+                                     const size_t* valid_bytes,
+                                     size_t num_regions, void* stream) {
+  GuardVoid([&]() {
+    if (h && h->impl) {
+      h->impl->KvSessionMarkThinking(session_id, region_ids, valid_bytes,
+                                     num_regions, stream);
+    }
   });
 }
 
@@ -330,14 +288,6 @@ int cf_vmm_kv_region_swap_out_async(cf_vmm_t* h, int32_t region_id,
     if (!h || !h->impl) return RecordStatus(Status::InvalidArg("null vmm"));
     return RecordStatus(
         h->impl->KvRegionSwapOutAsync(region_id, valid_bytes, compute_stream));
-  });
-}
-
-int cf_vmm_kv_region_swap_in_async(cf_vmm_t* h, int32_t region_id,
-                                   void* target_stream) {
-  return GuardStatus([&]() {
-    if (!h || !h->impl) return RecordStatus(Status::InvalidArg("null vmm"));
-    return RecordStatus(h->impl->KvRegionSwapInAsync(region_id, target_stream));
   });
 }
 
@@ -490,16 +440,6 @@ size_t cf_vmm_ensure_expert_headroom(cf_vmm_t* h, int expert_id,
 
 // --- CUDA Driver memcpy & PyTorch CUDAPluggableAllocator hooks ---
 
-int cf_cuda_memcpy_htod(int device, uint64_t dst_va, const void* src_host,
-                        size_t nbytes) {
-  return GuardStatus([&]() {
-    Status st;
-    CudaDriver* drv = CudaDriver::Get(&st);
-    if (!drv) return RecordStatus(st);
-    return RecordStatus(drv->MemcpyHtoD(device, dst_va, src_host, nbytes));
-  });
-}
-
 int cf_cuda_memcpy_dtoh(int device, void* dst_host, uint64_t src_va,
                         size_t nbytes) {
   return GuardStatus([&]() {
@@ -590,12 +530,6 @@ int cf_mirror_pin_cuda(cf_mirror_t* m, int simulated) {
   });
 }
 
-void cf_mirror_unpin_cuda(cf_mirror_t* m) {
-  GuardVoid([&]() {
-    if (m && m->impl) m->impl->UnpinCuda();
-  });
-}
-
 int cf_mirror_write(cf_mirror_t* m, size_t offset, const void* src,
                     size_t len) {
   return GuardStatus([&]() {
@@ -608,19 +542,6 @@ int cf_mirror_read(const cf_mirror_t* m, size_t offset, void* dst, size_t len) {
   return GuardStatus([&]() {
     if (!m || !m->impl) return RecordStatus(Status::InvalidArg("null mirror"));
     return RecordStatus(m->impl->Read(offset, dst, len));
-  });
-}
-
-double cf_mirror_stream_h2d_gbps(cf_mirror_t* m, uint64_t dst_dev_ptr,
-                                 size_t dst_nbytes, size_t chunk_bytes,
-                                 void* cuda_stream) {
-  return GuardValue<double>(-1.0, [&]() {
-    if (!m || !m->impl) return -1.0;
-    double gbps = 0.0;
-    Status st = m->impl->StreamH2dGbps(dst_dev_ptr, dst_nbytes, chunk_bytes,
-                                       cuda_stream, &gbps);
-    (void)RecordStatus(st);
-    return st.ok() ? gbps : -1.0;
   });
 }
 
@@ -751,32 +672,6 @@ cf_transport_t* cf_mem_bus_endpoint(cf_mem_bus_t* b, int rank) {
   });
 }
 
-int cf_mem_bus_put_shm(cf_mem_bus_t* b, const char* name, const void* data,
-                       size_t nbytes) {
-  return GuardStatus([&]() -> int {
-    if (!b || !b->impl || !name) {
-      return RecordStatus(Status::InvalidArg("null mem_bus or name"));
-    }
-    b->impl->PutShm(name, data, nbytes);
-    return CF_OK;
-  });
-}
-
-size_t cf_mem_bus_pop_shm(cf_mem_bus_t* b, const char* name,
-                          uint8_t** out_buf) {
-  return GuardValue<size_t>(0, [&]() -> size_t {
-    if (!b || !b->impl || !name || !out_buf) return 0;
-    *out_buf = nullptr;
-    std::vector<uint8_t> raw = b->impl->PopShm(name);
-    if (raw.empty()) return 0;
-    auto* buf = static_cast<uint8_t*>(std::malloc(raw.size()));
-    if (!buf) return 0;
-    std::memcpy(buf, raw.data(), raw.size());
-    *out_buf = buf;
-    return raw.size();
-  });
-}
-
 double cf_transport_send(cf_transport_t* t, const void* src_ptr, size_t nbytes,
                          int dst_rank, void* cuda_stream, int sync_stream) {
   return GuardValue<double>(-1.0, [&]() {
@@ -800,29 +695,6 @@ int cf_transport_recv(cf_transport_t* t, void* dst_ptr, size_t nbytes,
     return RecordStatus(t->impl->RecvBytes(dst_ptr, nbytes, src_rank, cuda_stream,
                                            sync_stream != 0, out_actual_bytes,
                                            out_elapsed_ms));
-  });
-}
-
-int cf_transport_wait_event(cf_transport_t* t, void* cu_event,
-                            void* cuda_stream) {
-  return GuardStatus([&]() {
-    if (!t || !t->impl) return RecordStatus(Status::InvalidArg("null transport"));
-    return RecordStatus(t->impl->WaitCudaEvent(cu_event, cuda_stream));
-  });
-}
-
-int cf_transport_record_event(cf_transport_t* t, void* cu_event,
-                              void* cuda_stream) {
-  return GuardStatus([&]() {
-    if (!t || !t->impl) return RecordStatus(Status::InvalidArg("null transport"));
-    return RecordStatus(t->impl->RecordCudaEvent(cu_event, cuda_stream));
-  });
-}
-
-int cf_transport_sync_stream(cf_transport_t* t, void* cuda_stream) {
-  return GuardStatus([&]() {
-    if (!t || !t->impl) return RecordStatus(Status::InvalidArg("null transport"));
-    return RecordStatus(t->impl->SyncTransferStream(cuda_stream));
   });
 }
 

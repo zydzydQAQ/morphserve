@@ -35,6 +35,8 @@ EXTENDED_ABLATION_POLICIES: tuple[str, ...] = (
     "step_preempt_only",
     "no_pacer_only",
     "no_numa_only",
+    "kv_always_swap",
+    "no_live_contention",
 )
 
 ABLATION_POLICIES: tuple[str, ...] = (*CORE_ABLATION_POLICIES, *EXTENDED_ABLATION_POLICIES)
@@ -110,6 +112,10 @@ def build_policy(
         return replace(base, queue_mode="fcfs")
     if name == "kv_recompute":
         return replace(base, vmm=replace(vmm, kv_eviction_mode="recompute"))
+    if name == "kv_always_swap":
+        return replace(base, vmm=replace(vmm, kv_eviction_mode="swap"))
+    if name == "no_live_contention":
+        return replace(base, use_live_contention=False)
     if name == "no_work_stealing":
         return replace(base, enable_work_stealing=False)
     if name == "no_vmm":
@@ -136,88 +142,34 @@ def build_policy(
     return base
 
 
+def compute_quota_config(
+    cfg: ClusterConfig, *, constrained_gib: float
+) -> tuple[ClusterConfig, dict[str, float]]:
+    """Apply zero-knob HBM quota constraint: pass only `gpu_memory_quota_mib` and let T2 auto-calibrate."""
+    quota_mib = round(float(constrained_gib) * 1024.0, 2)
+    vmm = replace(
+        cfg.vmm,
+        super_pool_mib=0,
+        fine_kv_pool_mib=0,
+        allow_overflow=False,
+        gpu_memory_quota_mib=quota_mib,
+    )
+    budget = {"quota_mib": quota_mib}
+    return replace(cfg, vmm=vmm), budget
+
+
 def compute_bagel_quota_config(
     cfg: ClusterConfig, *, constrained_gib: float = 35.0
 ) -> tuple[ClusterConfig, dict[str, float]]:
-    """Apply canonical BAGEL-7B-MoT 35 GiB constrained quota overrides (OSDI '27 §6.1).
-
-    Reserves realistic CUDA/NCCL/cuBLAS driver headroom (4,864 MiB multi-GPU / 2,816 MiB
-    single-GPU) so physical NVML stays strictly <= 35.00 GiB alongside 13.25 GiB TriPool-VMM
-    and 17.0 GiB PyTorch non-DiT cap.
-    """
-    quota_mib = round(float(constrained_gib) * 1024.0, 2)
-    is_single = cfg.num_gpus <= 1
-    reserve_mib = 2816 if is_single else 4864
-    if cfg.vmm.use_vmm:
-        fine_mib = 1024
-        super_mib = 12544
-        vmm = replace(
-            cfg.vmm,
-            super_pool_mib=super_mib,
-            fine_kv_pool_mib=fine_mib,
-            allow_overflow=False,
-            gpu_memory_quota_mib=quota_mib,
-        )
-    else:
-        fine_mib = 0
-        super_mib = 0
-        vmm = replace(
-            cfg.vmm,
-            super_pool_mib=0,
-            fine_kv_pool_mib=0,
-            allow_overflow=False,
-            gpu_memory_quota_mib=quota_mib,
-        )
-    pt_cap_mib = round(quota_mib - (super_mib + fine_mib) - reserve_mib, 2)
-    budget = {
-        "quota_mib": quota_mib,
-        "super_pool_mib": float(super_mib),
-        "fine_kv_pool_mib": float(fine_mib),
-        "vmm_total_mib": float(super_mib + fine_mib),
-        "driver_reserve_mib": float(reserve_mib),
-        "pt_cap_mib": pt_cap_mib,
-    }
-    return replace(cfg, vmm=vmm), budget
+    """Zero-knob BAGEL-7B-MoT constrained quota config (T2 auto-sizes pool & calibrates live driver reserve)."""
+    return compute_quota_config(cfg, constrained_gib=constrained_gib)
 
 
 def compute_internvlu_quota_config(
     cfg: ClusterConfig, *, constrained_gib: float = 12.0
 ) -> tuple[ClusterConfig, dict[str, float]]:
-    """Apply canonical InternVL-U 12 GiB constrained co-paging quota overrides (OSDI '27 §6.5)."""
-    quota_mib = round(float(constrained_gib) * 1024.0, 2)
-    reserve_mib = 1024.0
-    if cfg.vmm.use_vmm:
-        # 8192 MiB (8.0 GiB) super pool + 32 MiB fine + 3040 MiB PyTorch cap + 1024 MiB CUDA driver = 12288 MiB.
-        # Holds ~95% of VLM (4.4 GiB) + DiT (3.9 GiB) simultaneously while preserving 3.0 GiB PyTorch headroom
-        # for 1024^2 DiT and Arena-2 Scoped-VAE eviction -> 0 OOM and ~11.7 GiB NVML <= 12.00 GiB.
-        super_mib = 8192
-        fine_mib = 32
-        vmm = replace(
-            cfg.vmm,
-            super_pool_mib=super_mib,
-            fine_kv_pool_mib=fine_mib,
-            super_handle_mib=16,
-            allow_overflow=False,
-            gpu_memory_quota_mib=quota_mib,
-        )
-    else:
-        super_mib = 0
-        fine_mib = 0
-        vmm = replace(
-            cfg.vmm,
-            super_pool_mib=0,
-            fine_kv_pool_mib=0,
-            allow_overflow=False,
-            gpu_memory_quota_mib=quota_mib,
-        )
-    budget = {
-        "quota_mib": quota_mib,
-        "super_pool_mib": float(super_mib),
-        "fine_kv_pool_mib": float(fine_mib),
-        "super_handle_mib": 16.0 if cfg.vmm.use_vmm else 0.0,
-        "pt_cap_mib": round(quota_mib - super_mib - fine_mib - reserve_mib, 2),
-    }
-    return replace(cfg, vmm=vmm), budget
+    """Zero-knob InternVL-U constrained quota config (T2 auto-derives super-handle, pool & live driver reserve)."""
+    return compute_quota_config(cfg, constrained_gib=constrained_gib)
 
 
 def build_ablation_suite(

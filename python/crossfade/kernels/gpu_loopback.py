@@ -9,21 +9,14 @@ from typing import Any
 _CACHE_MAX = 32
 _CACHE_LOCK = threading.RLock()
 _PIL_WEIGHT_CACHE: OrderedDict[tuple[Any, int, int], Any] = OrderedDict()
-_TV_WEIGHT_CACHE: OrderedDict[tuple[Any, int, int], tuple[Any, float, float]] = OrderedDict()
 _PIL_BITS = 22
 _PIL_SCALE = float(1 << _PIL_BITS)
 _PIL_HALF = float(1 << (_PIL_BITS - 1))
 _PIL_INV = 1.0 / _PIL_SCALE
 
 
-def clear_loopback_caches() -> None:
-    """Evict cached bicubic weight matrices."""
-    with _CACHE_LOCK:
-        _PIL_WEIGHT_CACHE.clear()
-        _TV_WEIGHT_CACHE.clear()
-
-
-def _patchify_gpu(imgs: Any, patch_size: int) -> Any:
+def patchify_gpu(imgs: Any, patch_size: int) -> Any:
+    """Patchify `[3, H, W]` or `[N, 3, H, W]` image tensor into `[num_patches, 3*p*p]` on GPU."""
     import torch
 
     is_batch = imgs.ndim == 4
@@ -68,19 +61,6 @@ def _pil_bicubic_weights_np(in_size: int, out_size: int) -> Any:
     return w
 
 
-def pil_bicubic_resize_np(img_chw_f32: Any, target_h: int, target_w: int) -> Any:
-    """NumPy reference matching Pillow `Image.BICUBIC` bit-for-bit (`[3, H, W]`)."""
-    import numpy as np
-
-    _, in_h, in_w = img_chw_f32.shape
-    x = np.clip(np.floor(img_chw_f32.astype(np.float64, copy=False) + 0.5), 0.0, 255.0)
-    if target_w != in_w:
-        x = np.clip(np.floor((np.matmul(x, _pil_bicubic_weights_np(in_w, target_w).T) + _PIL_HALF) * _PIL_INV), 0.0, 255.0)
-    if target_h != in_h:
-        x = np.clip(np.floor((np.matmul(_pil_bicubic_weights_np(in_h, target_h), x) + _PIL_HALF) * _PIL_INV), 0.0, 255.0)
-    return x.astype(np.float32)
-
-
 def _get_pil_weights(in_size: int, out_size: int, device: Any) -> Any:
     key = (device, int(in_size), int(out_size))
     with _CACHE_LOCK:
@@ -111,69 +91,6 @@ def pil_bicubic_resize_gpu(img_f32: Any, target_h: int, target_w: int) -> Any:
     if target_h != in_h:
         x = torch.floor((torch.matmul(_get_pil_weights(in_h, target_h, x.device), x) + _PIL_HALF) * _PIL_INV).clamp(0.0, 255.0)
     return x.to(out_dtype)
-
-
-def _tv_bicubic_spec_np(in_size: int, out_size: int) -> tuple[Any, float, float]:
-    """Exact PyTorch `UpSampleKernel.cpp` uint8 antialiased bicubic `int16` weight matrix."""
-    import numpy as np
-
-    scale = in_size / out_size
-    support, invscale = (2.0 * scale, 1.0 / scale) if scale >= 1.0 else (2.0, 1.0)
-    rows, wt_max = [], 0.0
-    for i in range(out_size):
-        center = scale * (i + 0.5)
-        xmin = max(int(center - support + 0.5), 0)
-        xsize = min(int(center + support + 0.5) - xmin, in_size - xmin)
-        x = np.abs((np.arange(xmin, xmin + xsize, dtype=np.float64) - center + 0.5) * invscale)
-        k = np.where(x < 1.0, ((1.5 * x - 2.5) * x) * x + 1.0, np.where(x < 2.0, ((-0.5 * x + 2.5) * x - 4.0) * x + 2.0, 0.0))
-        s = k.sum()
-        if s != 0.0:
-            k /= s
-        if k.size > 0:
-            wt_max = max(wt_max, float(np.max(np.abs(k))))
-        rows.append((i, xmin, xsize, k))
-    bits = 22
-    while bits > 8 and wt_max * float(1 << bits) >= 32767.5:
-        bits -= 1
-    f_scale = float(1 << bits)
-    w = np.zeros((out_size, in_size), dtype=np.float64)
-    for i, xmin, xsize, k in rows:
-        w[i, xmin : xmin + xsize] = np.where(k < 0.0, np.trunc(k * f_scale - 0.5), np.trunc(k * f_scale + 0.5))
-    return w, float(1 << (bits - 1)), 1.0 / f_scale
-
-
-def _get_tv_spec(in_size: int, out_size: int, device: Any) -> tuple[Any, float, float]:
-    key = (device, int(in_size), int(out_size))
-    with _CACHE_LOCK:
-        if key in _TV_WEIGHT_CACHE:
-            _TV_WEIGHT_CACHE.move_to_end(key)
-            return _TV_WEIGHT_CACHE[key]
-    import torch
-
-    w_np, bias, inv_s = _tv_bicubic_spec_np(in_size, out_size)
-    spec = (torch.from_numpy(w_np).to(device=device, dtype=torch.float64), bias, inv_s)
-    with _CACHE_LOCK:
-        _TV_WEIGHT_CACHE[key] = spec
-        while len(_TV_WEIGHT_CACHE) > _CACHE_MAX:
-            _TV_WEIGHT_CACHE.popitem(last=False)
-    return spec
-
-
-def tv_bicubic_u8_resize_gpu(img_u8: Any, target_h: int, target_w: int) -> Any:
-    """Bit-exact GPU replica of `torchvision.transforms.v2.functional.resize(u8, BICUBIC, antialias=True)`."""
-    import torch
-
-    _, in_h, in_w = img_u8.shape
-    if target_w == in_w and target_h == in_h:
-        return img_u8.to(torch.uint8)
-    x = img_u8.to(torch.float64)
-    if target_w != in_w:
-        w_w, bias_w, inv_w = _get_tv_spec(in_w, target_w, x.device)
-        x = torch.floor((torch.matmul(x, w_w.t()) + bias_w) * inv_w).clamp(0.0, 255.0)
-    if target_h != in_h:
-        w_h, bias_h, inv_h = _get_tv_spec(in_h, target_h, x.device)
-        x = torch.floor((torch.matmul(w_h, x) + bias_h) * inv_h).clamp(0.0, 255.0)
-    return x.to(torch.uint8)
 
 
 def _stride_align_u8_gpu(img_u8: Any, stride: int, max_img_size: int) -> Any:
@@ -263,7 +180,7 @@ def prepare_vit_images_gpu(
                 s_t = torch.tensor(std, dtype=torch.float32, device=device).view(3, 1, 1)
                 img_f = ((aligned.to(torch.float64) / 255.0).to(torch.float32) - m_t) / s_t
         h_px, w_px = int(img_f.shape[1]), int(img_f.shape[2])
-        patches = _patchify_gpu(img_f, patch_size)
+        patches = patchify_gpu(img_f, patch_size)
         n_tok = int(patches.shape[0])
         vit_tokens.append(patches)
         vit_pos.append(bagel.get_flattened_position_ids(h_px, w_px, patch_size, max_num_patches_per_side=max_side).to(device))

@@ -25,7 +25,7 @@ def test_control_and_runtime_libraries_load_independently() -> None:
     assert rlib is not None
 
     # Exercise live C++ EdfScheduler via binary C ABI (zero tuned knobs).
-    edf = clib.cf_edf_create(28, 100.0, 0)
+    edf = clib.cf_edf_create(100.0, 0)
     assert edf
     try:
         assert clib.cf_edf_predicted_ar_step_ms(edf, 1) == 0.0
@@ -79,28 +79,27 @@ def test_config_roundtrip_and_topology_helpers() -> None:
 
     rc_fields = {name for name, _ in CfRouterConfigC._fields_}
     assert "overlap_efficiency" not in rc_fields and "map_overhead_ms_full" not in rc_fields
+    assert "use_live_contention" in rc_fields
     ws_fields = {name for name, _ in CfWorkerStateC._fields_}
-    assert "p2p_concurrent_links" not in ws_fields and "active_h2d_transfers" not in ws_fields
+    assert "p2p_concurrent_links" not in ws_fields and "active_h2d_transfers" not in ws_fields and "role" not in ws_fields
     vc_fields = {name for name, _ in CfVmmConfigC._fields_}
     assert "kv_swap_high_watermark" not in vc_fields
     assert "kv_swap_low_watermark" not in vc_fields
     assert "kv_swap_min_idle_s" not in vc_fields
-    assert VmmConfig().super_pool_mib == 0 and VmmConfig().fine_kv_pool_mib == 0
+    assert "kv_va_gib" not in vc_fields
+    assert VmmConfig().super_handle_mib == 0 and VmmConfig().super_pool_mib == 0 and VmmConfig().fine_kv_pool_mib == 0
 
     cfg = ClusterConfig(
         name="custom",
         num_gpus=8,
         model_family="internvl_u",
-        routing_mode="static_fission",
-        static_und_ranks=(0, 1),
-        static_gen_ranks=(2, 3, 4, 5, 6, 7),
+        routing_mode="dual_path",
+        use_live_contention=False,
         initial_alphas=((0, 0.0), (1, 0.0), (2, 1.0)),
         vmm=VmmConfig(super_pool_mib=6656, fine_kv_pool_mib=32, super_handle_mib=16, allow_overflow=False),
         preempt=PreemptConfig(mode="step_preemptive", tpot_slo_ms=80.0),
     )
     assert cfg.resolved_arch == "bridge_mllm_dit"
-    assert cfg.role_of(0) == "und"
-    assert cfg.role_of(2) == "gen"
     assert VmmConfig().batch_invariant_decode is True
     assert PreemptConfig().max_ar_batch_size is None
     assert ClusterConfig.from_dict(cfg.to_dict()) == cfg

@@ -42,28 +42,32 @@ def test_all_baseline_policies_construct_cleanly(policy_name: str) -> None:
 
 def test_bagel_and_internvlu_quota_budgets() -> None:
     bagel_cfg, b_budget = compute_bagel_quota_config(build_policy("crossfade", num_gpus=8), constrained_gib=35.0)
-    assert bagel_cfg.vmm.super_pool_mib == 12544
-    assert bagel_cfg.vmm.fine_kv_pool_mib == 1024
-    assert b_budget["pt_cap_mib"] == 17408.0
+    assert bagel_cfg.vmm.super_handle_mib == 0  # auto-derived by model backend
+    assert bagel_cfg.vmm.super_pool_mib == 0 and bagel_cfg.vmm.fine_kv_pool_mib == 0
+    assert bagel_cfg.vmm.gpu_memory_quota_mib == 35840.0
+    assert b_budget["quota_mib"] == 35840.0
     assert not bagel_cfg.vmm.allow_overflow
     assert verify_quota_budget({"peak_pytorch_reserved_mib": 17000.0, "vmm_physical_pool_mib": 13568.0}, b_budget)["within_quota"]
 
     ivlu_cfg, i_budget = compute_internvlu_quota_config(build_policy("crossfade", num_gpus=8, model_family="internvl_u"), constrained_gib=12.0)
-    assert ivlu_cfg.vmm.super_handle_mib == 16
-    assert ivlu_cfg.vmm.super_pool_mib == 8192
+    assert ivlu_cfg.vmm.super_handle_mib == 0  # auto-derived (16 MiB for InternVL-U DiT blocks)
+    assert ivlu_cfg.vmm.super_pool_mib == 0 and ivlu_cfg.vmm.fine_kv_pool_mib == 0
+    assert ivlu_cfg.vmm.gpu_memory_quota_mib == 12288.0
     assert len(build_ablation_suite(num_gpus=8)) == 7
     assert verify_quota_budget({"peak_pytorch_reserved_mib": 3000.0, "vmm_physical_pool_mib": 8224.0}, i_budget)["within_quota"]
 
-    # Non-VMM ablation (`no_vmm`) must NOT receive VMM super/fine pool reservations when constrained.
-    nv_bagel, nv_b_budget = compute_bagel_quota_config(build_policy("no_vmm", num_gpus=8), constrained_gib=35.0)
+    # Explicit `uniform_2mib` and `no_vmm` LOO overrides survive zero-knob quota wrapping intact.
+    u2_cfg, _ = compute_internvlu_quota_config(build_policy("uniform_2mib", num_gpus=8, model_family="internvl_u"), constrained_gib=12.0)
+    assert u2_cfg.vmm.super_handle_mib == 2 and u2_cfg.vmm.gpu_memory_quota_mib == 12288.0
+
+    nv_bagel, _ = compute_bagel_quota_config(build_policy("no_vmm", num_gpus=8), constrained_gib=35.0)
     assert not nv_bagel.vmm.use_vmm
     assert nv_bagel.vmm.super_pool_mib == 0 and nv_bagel.vmm.fine_kv_pool_mib == 0
-    assert nv_b_budget["vmm_total_mib"] == 0.0
     assert nv_bagel.vmm.gpu_memory_quota_mib == 35840.0 and not nv_bagel.vmm.allow_overflow
 
-    nv_ivlu, nv_i_budget = compute_internvlu_quota_config(build_policy("no_vmm", num_gpus=8, model_family="internvl_u"), constrained_gib=12.0)
-    assert nv_ivlu.vmm.super_pool_mib == 0 and nv_ivlu.vmm.fine_kv_pool_mib == 0
-    assert nv_i_budget["super_pool_mib"] == 0.0 and nv_ivlu.vmm.gpu_memory_quota_mib == 12288.0
+    # New Q10 ablation presets wire directly to VmmConfig / ClusterConfig.
+    assert build_policy("kv_always_swap", num_gpus=8).vmm.kv_eviction_mode == "swap"
+    assert build_policy("no_live_contention", num_gpus=8).use_live_contention is False
 
     # Contaminated external baselines must be rejected by Crossfade's `build_policy`.
     with pytest.raises(ValueError, match="banned from CrossfadeOrchestrator"):

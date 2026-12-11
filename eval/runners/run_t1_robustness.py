@@ -36,7 +36,7 @@ def _simulate_group_a_adaptive_vs_fixed_guard(seed: int = 2026) -> dict[str, Any
         ar_samples = [max(1.0, ar_mu + rng.gauss(0.0, ar_jit)) for _ in range(80)]
         lay_samples = [max(0.5, lay_mu + rng.gauss(0.0, lay_jit)) for _ in range(280)]
 
-        ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=slo_ms), num_layers=28)
+        ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=slo_ms))
         try:
             for dt in lay_samples[:28]:
                 ctrl.record_segment_ms(SEG_LAYER, dt, 1024)
@@ -83,7 +83,7 @@ def _simulate_group_b_prior_perturbation() -> dict[str, Any]:
     true_ar_ms = 51.0
     results: dict[str, Any] = {}
     for scale in (0.5, 2.0):
-        ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4), num_layers=28)
+        ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4))
         try:
             ctrl.record_segment_ms(SEG_LAYER, true_layer_ms * scale, 1024)
             ctrl.record_ar_batch_ms(true_ar_ms * scale, 1)
@@ -109,7 +109,7 @@ def _simulate_group_b_prior_perturbation() -> dict[str, Any]:
 
 def _simulate_group_c_unseen_resolutions() -> dict[str, Any]:
     """Calibrate solely on 512x512 and evaluate token-normalized prediction on unseen 640x640 and 768x768."""
-    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4), num_layers=28)
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4))
     try:
         # Calibrate only at 512x512 (1024 latent tokens, 9.99 ms/layer).
         for _ in range(28):
@@ -176,7 +176,7 @@ def _simulate_group_d_tier1_sublayer_and_tight_slo() -> dict[str, Any]:
     solo = lm.forward(packed_query_sequence=x.clone(), mode="gen").packed_query_sequence
     solo_sha = hashlib.sha256(solo.detach().cpu().numpy().tobytes()).hexdigest()
 
-    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=91.3), num_layers=4)
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=91.3))
     try:
         steps_n = [0]
 
@@ -217,7 +217,7 @@ def _simulate_group_e_uniform_antiphase_offsets(num_offsets: int = 16) -> dict[s
     out: dict[str, Any] = {}
     for arm_name, hard_cap in [("deadline_precedence_coalesced", None), ("uncoalesced_b1", 1)]:
         ctrl = PreemptionController(
-            PreemptConfig(mode="layer_chunk", tpot_slo_ms=slo_ms, max_ar_batch_size=hard_cap), num_layers=28
+            PreemptConfig(mode="layer_chunk", tpot_slo_ms=slo_ms, max_ar_batch_size=hard_cap)
         )
         try:
             ctrl.record_segment_ms(SEG_LAYER, 10.0, 1024)
@@ -263,7 +263,6 @@ def run_live_bagel_1x1(model_dir: Path, out_json: Path, *, seed: int = 2026) -> 
     budget = HbmBudgetManager(cfg.vmm, backend.memory_profile())
     preempt = PreemptionController(
         cfg.preempt,
-        num_layers=backend.num_dit_layers(),
         has_sublayer_boundaries=bool(backend.sublayer_boundary_modules()),
     )
     backend.bind_runtime(vmm=None, budget=budget, preempt=preempt, pacer=None)

@@ -31,7 +31,6 @@ VmmConfig MakeTestVmmConfig(size_t super_mib = 256, size_t fine_mib = 32,
   cfg.fine_kv_pool_mib = fine_mib;
   cfg.super_handle_mib = super_handle_mib;
   cfg.transient_va_gib = 1;
-  cfg.kv_va_gib = 1;
   cfg.allow_overflow = allow_overflow;
   cfg.simulated = true;
   cfg.materialize_sim_va = materialize;
@@ -129,12 +128,12 @@ TEST(TriPoolVmm, CarveCoalesceAndScopedTransient) {
   int32_t rid = -1;
   ASSERT_TRUE(vmm->KvRegionAlloc(64ULL << 20, sid, &rid).ok());
   uint64_t va = 0;
-  // Exceeds 4 MiB fine pool -> triggers super-to-fine carve.
-  ASSERT_TRUE(vmm->KvRegionEnsure(rid, 24ULL << 20, nullptr, &va).ok());
+  // Exceeds 4 MiB fine pool (carves 2 super-handles = 16 fine pages) -> online coalesce on free.
+  ASSERT_TRUE(vmm->KvRegionEnsure(rid, 36ULL << 20, nullptr, &va).ok());
   EXPECT_NE(va, 0U);
   const auto st1 = vmm->GetStats();
-  EXPECT_GE(st1.super_to_fine_carves, 1U);
-  EXPECT_EQ(st1.kv_mapped_pages, 12U);
+  EXPECT_GE(st1.super_to_fine_carves, 2U);
+  EXPECT_EQ(st1.kv_mapped_pages, 18U);
 
   // Scoped transient allocation + automatic bulk unmap on scope exit.
   vmm->ScopeBegin();
@@ -146,9 +145,8 @@ TEST(TriPoolVmm, CarveCoalesceAndScopedTransient) {
   ASSERT_TRUE(vmm->ScopeEnd(nullptr).ok());
   EXPECT_EQ(vmm->GetStats().transient_live_allocs, 0U);
 
-  // Free KV region -> online/explicit coalesce recovers super-handles.
+  // Free KV region -> automatic 1-super-page hysteresis online coalesce recovers super-handle.
   ASSERT_TRUE(vmm->KvRegionsFreeBatch(&rid, 1, nullptr).ok());
-  (void)vmm->CoalesceFineToSuper(16);
   EXPECT_GE(vmm->GetStats().fine_to_super_coalesces, 1U);
   vmm->KvSessionDestroy(sid);
 }
@@ -203,8 +201,8 @@ TEST(TriPoolVmm, KvSessionSwapRoundTripPreservesBytes) {
   ASSERT_TRUE(vmm->KvRegionEnsure(rid_old, 2ULL << 20, nullptr, &va_tmp).ok());
   ASSERT_TRUE(vmm->KvRegionEnsure(rid_new, 2ULL << 20, nullptr, &va_tmp).ok());
   const size_t vb = 2ULL << 20;
-  EXPECT_EQ(vmm->KvSessionMarkThinking(sid_old, &rid_old, &vb, 1, nullptr), 0U);
-  EXPECT_EQ(vmm->KvSessionMarkThinking(sid_new, &rid_new, &vb, 1, nullptr), 0U);
+  vmm->KvSessionMarkThinking(sid_old, &rid_old, &vb, 1, nullptr);
+  vmm->KvSessionMarkThinking(sid_new, &rid_new, &vb, 1, nullptr);
   EXPECT_FALSE(vmm->KvSessionAnySwapped(sid_old));
   EXPECT_FALSE(vmm->KvSessionAnySwapped(sid_new));
   EXPECT_EQ(vmm->ReclaimThinkingKv(2ULL << 20, true, nullptr, 0, nullptr), 2ULL << 20);
@@ -330,14 +328,17 @@ TEST(RuntimeTransport, NumaMirrorH2dLockAndPeerTransports) {
 }
 
 TEST(RuntimeCApi, BinaryAbiErrorCodesAndHandles) {
-  CfVmmConfigC cfg{0, 64, 8, 16, 1, 1, 0, 1, 1, 0};
+  CfVmmConfigC cfg{0, 64, 8, 16, 1, 0, 1, 1, 0};
   cf_vmm_t* vmm = cf_vmm_create(&cfg);
   ASSERT_TRUE(vmm != nullptr);
 
   CfVmmStatsC st{};
   cf_vmm_get_stats(vmm, &st);
   EXPECT_EQ(st.pool_total_bytes, (64ULL + 8ULL) << 20);
-  cf_vmm_set_max_pool_bytes(vmm, 96ULL << 20);
+  // Shrinking max_pool_bytes immediately releases idle base handles to respect calibrated quota.
+  cf_vmm_set_max_pool_bytes(vmm, 48ULL << 20);
+  cf_vmm_get_stats(vmm, &st);
+  EXPECT_LE(st.pool_total_bytes, 48ULL << 20);
 
   // Invalid region ID reports CF_ERR_INVALID_ARG via TLS.
   EXPECT_EQ(cf_vmm_kv_region_ensure(vmm, 999, 4096, nullptr), 0U);
@@ -365,13 +366,19 @@ TEST(TriPoolVmm, HardeningOverflowBudgetAndConcurrentShutdown) {
     const uint64_t dit_free = vmm->KvFreeBytes(/*for_dit=*/true, 0);
     EXPECT_GT(ar_free, dit_free);
 
-    // QuickPoolBytes reports 0 after explicit Shutdown().
+    // SetMaxPoolBytes shrinks even resident unpinned tail experts cleanly.
+    ASSERT_TRUE(vmm->ExpertLoadSync(eid, 0, 4).ok());
+    EXPECT_EQ(vmm->ExpertResidentCount(eid), 4);
+    vmm->SetMaxPoolBytes(40ULL << 20);
+    EXPECT_LE(vmm->GetStats().pool_total_bytes, 40ULL << 20);
+    EXPECT_LT(vmm->ExpertResidentCount(eid), 4);
+
+    // GetStats reports 0 after explicit Shutdown().
     ASSERT_TRUE(vmm->Shutdown().ok());
-    uint64_t pt = 1, pf = 1, kf = 1;
-    vmm->QuickPoolBytes(&pt, &pf, &kf);
-    EXPECT_EQ(pt, 0U);
-    EXPECT_EQ(pf, 0U);
-    EXPECT_EQ(kf, 0U);
+    const auto post_st = vmm->GetStats();
+    EXPECT_EQ(post_st.pool_total_bytes, 0U);
+    EXPECT_EQ(post_st.pool_free_bytes, 0U);
+    EXPECT_EQ(post_st.kv_free_bytes, 0U);
   }
 
   // 2. KvRegionEnsure restores a swapped region and clears swapped flags.

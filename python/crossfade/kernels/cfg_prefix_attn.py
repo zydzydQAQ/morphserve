@@ -16,10 +16,9 @@ from typing import Any, Callable
 
 @dataclass(frozen=True, slots=True)
 class AttnKernelHooks:
-    """Injected attention metadata builder and varlen FA2 module probe order."""
+    """Injected attention metadata builder."""
 
     attn_meta_factory: Callable[..., Any] | None = None
-    fa2_module_names: tuple[str, ...] = ("flash_attn",)
 
 
 _ATTN_KERNEL_HOOKS: AttnKernelHooks = AttnKernelHooks()
@@ -28,13 +27,11 @@ _ATTN_KERNEL_HOOKS: AttnKernelHooks = AttnKernelHooks()
 def register_attn_kernel_hooks(
     *,
     attn_meta_factory: Callable[..., Any] | None = None,
-    fa2_module_names: tuple[str, ...] | None = None,
 ) -> AttnKernelHooks:
     """Register external attention metadata factory; returns previous hooks."""
     global _ATTN_KERNEL_HOOKS
     prev = _ATTN_KERNEL_HOOKS
-    next_mods = prev.fa2_module_names if fa2_module_names is None else tuple(fa2_module_names)
-    _ATTN_KERNEL_HOOKS = AttnKernelHooks(attn_meta_factory=attn_meta_factory, fa2_module_names=next_mods)
+    _ATTN_KERNEL_HOOKS = AttnKernelHooks(attn_meta_factory=attn_meta_factory)
     return prev
 
 

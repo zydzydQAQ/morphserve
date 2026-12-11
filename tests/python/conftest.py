@@ -98,9 +98,6 @@ class FakeVmm:
     next_session_id: int = 1
     next_region_id: int = 1
 
-    def quick_pool_bytes(self) -> tuple[int, int, int]:
-        return self.total_bytes, self.free_bytes, self.kv_free_bytes_val
-
     def kv_free_bytes(self, for_dit: bool = False, extra_driver_free_bytes: int = 0) -> int:
         _ = for_dit
         return self.kv_free_bytes_val + int(extra_driver_free_bytes)

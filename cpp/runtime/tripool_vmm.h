@@ -55,7 +55,6 @@ struct VmmConfig {
   size_t fine_kv_pool_mib = 0;
   size_t super_handle_mib = 64;
   size_t transient_va_gib = 16;
-  size_t kv_va_gib = 16;
   bool allow_overflow = false;
   bool simulated = false;
   bool materialize_sim_va = false;
@@ -76,11 +75,7 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   // --- Lifecycle & Telemetry ---
   Status Shutdown();
   VmmStats GetStats();
-  void ResetSuiteStats();
-  void QuickPoolBytes(uint64_t* pool_total, uint64_t* pool_free,
-                      uint64_t* kv_free);
   uint64_t KvFreeBytes(bool for_dit, uint64_t extra_driver_free_bytes = 0);
-  size_t CoalesceFineToSuper(size_t max_super = SIZE_MAX);
   size_t ReleaseFreeOverflow(size_t target_bytes = SIZE_MAX);
   void SetMaxPoolBytes(uint64_t max_pool_bytes) noexcept;
 
@@ -95,9 +90,9 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   void KvSessionDestroy(uint64_t session_id);
   void KvSessionSetPinned(uint64_t session_id, bool pinned);
   Status KvSessionMarkActive(uint64_t session_id, void* stream);
-  size_t KvSessionMarkThinking(uint64_t session_id, const int32_t* region_ids,
-                               const size_t* valid_bytes, size_t num_regions,
-                               void* stream);
+  void KvSessionMarkThinking(uint64_t session_id, const int32_t* region_ids,
+                             const size_t* valid_bytes, size_t num_regions,
+                             void* stream);
   bool KvSessionAnySwapped(uint64_t session_id);
   size_t ReclaimThinkingKv(size_t target_bytes, bool sync,
                            const uint64_t* exclude_sessions, size_t n_excludes,
@@ -113,7 +108,6 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
                             void* stream);
   Status KvRegionSwapOutAsync(int32_t region_id, size_t valid_bytes,
                               void* compute_stream);
-  Status KvRegionSwapInAsync(int32_t region_id, void* target_stream);
   bool KvRegionIsSwapped(int32_t region_id);
   Status KvRegionHostSwapView(int32_t region_id, uint64_t* out_host_ptr,
                               size_t* out_valid_bytes);
@@ -216,8 +210,6 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   struct BudgetSnapshot {
     uint64_t pool_total_bytes = 0;
     uint64_t pool_free_bytes = 0;
-    uint64_t active_kv_bytes = 0;
-    uint64_t expert_unpinned_bytes = 0;
     uint64_t kv_free_bytes = 0;
   };
 
@@ -235,19 +227,23 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   Status PopFineHandleLocked(void* stream, std::unique_lock<std::mutex>* opt_lock,
                              int32_t exclude_region_id, uint64_t* out_fh);
   SuperSlot PopFineBundleLocked();
+  Status TryGrowHandleLocked(size_t bytes, bool require_explicit_cap,
+                             bool check_driver_free, uint64_t* out_h);
   bool TryGrowSuperHandleLocked(SuperSlot* out);
   Status AcquireSuperSlotLocked(void* stream, bool for_kv, int exclude_expert_id,
                                 std::unique_lock<std::mutex>* opt_lock,
                                 bool for_transient, SuperSlot* out);
   void ReleaseSuperSlotLocked(SuperSlot* slot);
-  Status MapSuperSlotLocked(uint64_t slot_va, const SuperSlot& slot,
-                            bool host_access);
+  Status MapSuperSlotLocked(uint64_t slot_va, const SuperSlot& slot);
   size_t TryCoalesceFineToSuperLocked(size_t max_super);
   size_t TryCoalesceOnlineLocked() noexcept;
 
   // --- KV Arena & Swapper internals ---
   Status WaitRegionSwapFinishingLocked(int32_t region_id, uint64_t alloc_seq,
                                        std::unique_lock<std::mutex>& lock);
+  Status AcquireValidRegionLocked(int32_t region_id, uint64_t alloc_seq,
+                                  std::unique_lock<std::mutex>& lock,
+                                  KvRegion** out_reg);
   void SetRegionStateLocked(KvRegion& reg, KvState new_state) noexcept;
   Status AcquireHostPinnedLocked(size_t min_bytes, void** out_ptr,
                                  size_t* out_cap);

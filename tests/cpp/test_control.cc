@@ -74,11 +74,10 @@ TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
   RouterConfig cfg;
   ClusterRouter router(topo, PerformanceAtlas::Default(), cfg);
 
-  std::vector<WorkerRole> roles(16, WorkerRole::kHybrid);
   std::vector<double> alphas(16, 1.0);
   alphas[0] = 0.0;  // Cold source GPU 0; warm peers 1..15.
   std::vector<int64_t> kv_free(16, 8LL * kGiB);
-  router.InitWorkers(roles, alphas, kv_free);
+  router.InitWorkers(alphas, kv_free);
 
   // Small KV (16 MiB) on cold GPU 0 prefers Path A state_ship to intra-half peer.
   TransitionRequest req;
@@ -169,6 +168,21 @@ TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
   router.EndP2pTransfer(1, 9);
   EXPECT_EQ(router.ActiveP2pCount(0, 8), 0);
 
+  // `use_live_contention = false` ablation ignores live in-flight contention (static 1-pair BW).
+  RouterConfig static_cfg;
+  static_cfg.use_live_contention = false;
+  ClusterRouter static_router(topo, PerformanceAtlas::Default(), static_cfg);
+  static_router.InitWorkers(alphas, kv_free);
+  for (int g = 1; g < 16; ++g) {
+    if (g != 8) static_router.ReserveQueue(g, 4500.0);
+  }
+  static_router.BeginP2pTransfer(1, 9);
+  RouteDecision mid_static;
+  ASSERT_TRUE(static_router.PlanTransition(mid_kv_req, &mid_static));
+  EXPECT_EQ(mid_static.path, RoutePath::kStateShip);
+  EXPECT_EQ(mid_static.dst_gpu, 8);
+  static_router.EndP2pTransfer(1, 9);
+
   // Online RFC 6298 cuMemMap estimator: starts at 0.0, first-sample init, alpha=1/8 update.
   EXPECT_NEAR(router.EstimatedFullMapMs(), 0.0, 1e-12);
   router.RecordMapSample(5.5, 0.5);
@@ -180,8 +194,7 @@ TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
   ClusterRouter cont_router(
       ClusterTopology::FromMeasurements(4, 4, 10.6, 9.55, 1.12, 11.04, 11.04),
       PerformanceAtlas::Default(), RouterConfig{});
-  cont_router.InitWorkers(std::vector<WorkerRole>(4, WorkerRole::kHybrid),
-                          {0.40, 0.20, 0.60, 0.85},
+  cont_router.InitWorkers({0.40, 0.20, 0.60, 0.85},
                           std::vector<int64_t>(4, 4LL * kGiB));
   InitialPlaceRequest ar_req;
   ar_req.modality = ModalityPlan::kArOnly;
@@ -213,8 +226,7 @@ TEST(ClusterRouter, LateBindingWorkStealingMaximizesPureLatencyGain) {
       16, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0, 19.67, 9.98, 1.12);
   RouterConfig cfg;
   ClusterRouter router(topo, PerformanceAtlas::Default(), cfg);
-  router.InitWorkers(std::vector<WorkerRole>(16, WorkerRole::kHybrid),
-                     std::vector<double>(16, 1.0),
+  router.InitWorkers(std::vector<double>(16, 1.0),
                      std::vector<int64_t>(16, 4LL * kGiB));
 
   std::vector<WorkStealCandidate> cands = {
@@ -292,7 +304,7 @@ TEST(GpuWaitQueue, MemoryBypassMooreHodgsonBucketsAndSelfScaledOverdue) {
 }
 
 TEST(EdfScheduler, Rfc6298FirstSampleTokenNormAndDeadlineCoalescing) {
-  EdfScheduler edf(EdfConfig{28, 101.4, 0});
+  EdfScheduler edf(EdfConfig{101.4, 0});
 
   // Zero hardcoded priors before any real sample is observed.
   EXPECT_NEAR(edf.PredictedSegmentMs(SegmentKind::kLayer, 1024), 0.0, 1e-12);
@@ -323,7 +335,7 @@ TEST(EdfScheduler, Rfc6298FirstSampleTokenNormAndDeadlineCoalescing) {
   EXPECT_LT(grd, 25.0);
 
   // Feasibility theorem & latest-safe-boundary yield check.
-  EdfScheduler clean(EdfConfig{28, 101.4, 0});
+  EdfScheduler clean(EdfConfig{101.4, 0});
   clean.RecordSegmentSample(SegmentKind::kLayer, 10.0, 1024);
   clean.RecordSegmentSample(SegmentKind::kAttn, 3.5, 1024);
   clean.RecordSegmentSample(SegmentKind::kMlp, 6.5, 1024);
@@ -336,7 +348,7 @@ TEST(EdfScheduler, Rfc6298FirstSampleTokenNormAndDeadlineCoalescing) {
   // Analytical B_max = min(1 + floor((101.4 - 50) / 4), hbm_cap, 16) = min(13, 16) = 13.
   EXPECT_EQ(clean.AnalyticalMaxBatch(-1.0, 0), 13);
   EXPECT_EQ(clean.AnalyticalMaxBatch(-1.0, 5), 5);
-  EdfScheduler no_coal(EdfConfig{28, 101.4, 1});
+  EdfScheduler no_coal(EdfConfig{101.4, 1});
   no_coal.RecordArBatchSample(50.0, 1);
   EXPECT_EQ(no_coal.AnalyticalMaxBatch(-1.0, 0), 1);
 
@@ -374,15 +386,14 @@ TEST(EdfScheduler, Rfc6298FirstSampleTokenNormAndDeadlineCoalescing) {
 
 TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
   CfTopologyC topo{8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0, 19.67, 9.98, 1.12};
-  CfRouterConfigC cfg{0, 1, 1, 1, 1, -1.0};
+  CfRouterConfigC cfg{0, 1, 1, 1, 1, 1};
   cf_router_t* r = cf_router_create(&topo, &cfg);
   ASSERT_TRUE(r != nullptr);
 
-  const int roles[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   const double alphas[8] = {0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0};
   const int64_t kv_free[8] = {8LL * kGiB, 8LL * kGiB, 8LL * kGiB, 8LL * kGiB,
                               8LL * kGiB, 8LL * kGiB, 8LL * kGiB, 8LL * kGiB};
-  EXPECT_EQ(cf_router_init_workers(r, 8, roles, alphas, kv_free), CF_CTRL_OK);
+  EXPECT_EQ(cf_router_init_workers(r, 8, alphas, kv_free), CF_CTRL_OK);
 
   cf_router_record_map(r, 6.0, 0.5);
   EXPECT_NEAR(cf_router_estimated_full_map_ms(r), 12.0, 1e-6);
@@ -391,7 +402,7 @@ TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
   cf_router_end_p2p(r, 0, 1);
 
   CfRouteRequestC req{0, 0, 0, 8LL * kMiB, 0, 12446LL * kMiB, 287.0, 20, 28,
-                      512, 5000.0, 0.0, 0.0, 0};
+                      512, 5000.0, 0.0};
   CfRouteDecisionC dec{};
   EXPECT_EQ(cf_router_plan_transition(r, &req, 0, nullptr, nullptr, &dec),
             CF_CTRL_OK);
@@ -399,7 +410,7 @@ TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
   EXPECT_NE(dec.dst_gpu, 0);
   cf_router_destroy(r);
 
-  cf_edf_t* edf = cf_edf_create(28, 101.4, 0);
+  cf_edf_t* edf = cf_edf_create(101.4, 0);
   ASSERT_TRUE(edf != nullptr);
   EXPECT_NEAR(cf_edf_record_segment(edf, 0, 10.0, 1024), 10.0, 1e-6);
   EXPECT_NEAR(cf_edf_predicted_segment_ms(edf, 0, 2304), 22.5, 1e-6);

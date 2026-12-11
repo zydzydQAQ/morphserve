@@ -4,13 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 import inspect
-from multiprocessing import shared_memory
 import queue
 import threading
-import time
 from typing import Any
 
-from ..config import MIB, ClusterConfig
+from ..config import DEFAULT_STREAM_CHUNK_BYTES, MIB, ClusterConfig
 from ..protocol import CHANNEL_MAIN, CHANNEL_PREEMPT, CHANNEL_XFER
 from ..telemetry import GpuNvmlPoller, is_oom_exception
 from .memory import HbmBudgetManager, compute_vmm_max_pool_bytes, resolve_vmm_pool_sizes
@@ -95,6 +93,9 @@ class ModelWorker:
             config.vmm,
             total_mirror_bytes=int(backend.total_mirror_bytes()),
             default_ar_demand_bytes=int(mem_profile.default_ar_demand_bytes),
+            vmm_kv_demand_bytes=mem_profile.effective_vmm_kv_demand_bytes,
+            vmm_super_demand_bytes=mem_profile.vmm_super_demand_bytes,
+            preferred_super_handle_mib=int(mem_profile.preferred_super_handle_mib),
         )
         self.vmm: TriPoolVmm | None = None
         if resolved_vmm.use_vmm:
@@ -124,13 +125,16 @@ class ModelWorker:
         sublayer_mods = (
             backend.sublayer_boundary_modules() if hasattr(backend, "sublayer_boundary_modules") else []
         )
+        ar_headroom_bytes = (
+            (lambda: self.budget.available_kv_bytes(for_dit=False))
+            if mem_profile.effective_vmm_kv_demand_bytes > 0
+            else self.budget.available_pt_bytes
+        )
+        ar_demand_b = max(1, int(mem_profile.default_ar_demand_bytes))
         self.preempt = PreemptionController(
             config.preempt,
-            num_layers=backend.num_dit_layers(),
-            headroom_ok_fn=lambda: self.budget.available_kv_bytes(for_dit=False) >= mem_profile.default_ar_demand_bytes,
-            hbm_batch_cap_fn=lambda: max(
-                1, int(self.budget.available_kv_bytes(for_dit=False) // max(1, mem_profile.default_ar_demand_bytes))
-            ),
+            headroom_ok_fn=lambda: ar_headroom_bytes() >= ar_demand_b,
+            hbm_batch_cap_fn=lambda: max(1, int(ar_headroom_bytes() // ar_demand_b)),
             has_sublayer_boundaries=bool(sublayer_mods),
         )
 
@@ -226,6 +230,14 @@ class ModelWorker:
         self._poller.start()
         self.backend.warmup()
         self.budget.calibrate_driver_reserve()
+        if self.config.model_family != "synthetic":
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.reset_peak_memory_stats(self.device_index)
+            except Exception:
+                pass
         with self._seq_lock:
             self._seq += 1
             seq = self._seq
@@ -241,7 +253,7 @@ class ModelWorker:
             "telemetry_seq": seq,
             "gen_expert_bytes": gen_exp_bytes,
             "num_dit_layers": int(self.backend.num_dit_layers()),
-            "min_ar_kv_bytes": int(mem_prof.default_ar_demand_bytes),
+            "min_ar_kv_bytes": int(mem_prof.effective_vmm_kv_demand_bytes),
         }
 
     def enqueue(self, msg: dict[str, Any]) -> None:
@@ -315,6 +327,8 @@ class ModelWorker:
                     ),
                 )
                 self.preempt.submit_ar(task)
+                # Wake main compute thread immediately if idle (eliminates 0-20 ms polling jitter).
+                self._main_q.put({"op": "WAKE_AR"})
                 done = task.done_event.wait(timeout=300.0)
                 if not done:
                     res_box: dict[str, Any] = {"status": "error", "error": "preemptive AR wait timeout"}
@@ -323,12 +337,6 @@ class ModelWorker:
                     is_oom = ("oom" in low_err) or ("out of memory" in low_err) or ("outofmemory" in low_err)
                     res_box = {"status": "oom" if is_oom else "error", "error": task.error}
                 else:
-                    fr = dict(task.final_result)
-                    if "ttft_ms" in fr:
-                        # Atomic streamer backend (e.g., InternVL-U HF .generate()): add pre-step wait to true token-0 TTFT.
-                        step_s = float(fr.pop("step_start_s", task.arrival_s))
-                        pre_wait_ms = max(0.0, (step_s - task.arrival_s) * 1000.0)
-                        fr["ttft_ms"] = round(pre_wait_ms + float(fr["ttft_ms"]), 2)
                     diag = self.preempt.diagnostics()
                     res_box = {
                         "status": "ok",
@@ -340,7 +348,7 @@ class ModelWorker:
                             if diag.get("ar_a_init")
                             else {}
                         ),
-                        **fr,
+                        **dict(task.final_result),
                     }
             self._emit_ack(cid, res_box)
             return
@@ -406,11 +414,6 @@ class ModelWorker:
                 self.backend.mark_thinking(ctx_id)
                 if msg.get("expect_ack", False):
                     self._emit_ack(cid, {"status": "ok"})
-            elif op == "RECLAIM_HEADROOM":
-                raw_need = msg.get("needed_bytes")
-                need_arg = int(raw_need) if raw_need is not None and int(raw_need) > 0 else None
-                freed = self.budget.reclaim_headroom(need_arg)
-                self._emit_ack(cid, {"status": "ok", "reclaimed_bytes": freed})
 
     def _ensure_gpu_u8_tensor(self, raw: Any) -> Any:
         import torch
@@ -427,7 +430,7 @@ class ModelWorker:
     def _handle_stream_send(self, msg: dict[str, Any]) -> dict[str, Any]:
         stream_id = str(msg["stream_id"])
         dst_rank = int(msg["dst_rank"])
-        chunk_bytes = max(1024, int(msg.get("chunk_bytes", 64 * MIB)))
+        chunk_bytes = max(1024, int(msg.get("chunk_bytes", DEFAULT_STREAM_CHUNK_BYTES)))
         with self._xfer_store_lock:
             _ctx_id, views, total_bytes, ready_ev = self._stream_leases.pop(stream_id)
         ship_ms = 0.0
@@ -463,7 +466,7 @@ class ModelWorker:
     def _handle_stream_recv(self, msg: dict[str, Any]) -> dict[str, Any]:
         recv_id = str(msg["recv_id"])
         src_rank = int(msg["src_rank"])
-        chunk_bytes = max(1024, int(msg.get("chunk_bytes", 64 * MIB)))
+        chunk_bytes = max(1024, int(msg.get("chunk_bytes", DEFAULT_STREAM_CHUNK_BYTES)))
         with self._xfer_store_lock:
             _new_cid, _partial, views, meta = self._stream_recvs[recv_id]
         total_bytes = int(meta.get("total_bytes", 0))
@@ -576,12 +579,12 @@ class ModelWorker:
                 self._emit_ack(cid, {"status": "ok"})
             elif op == "PIN_STREAM_CTX":
                 ctx_id = str(msg["ctx_id"])
-                chunk_bytes = max(1024, int(msg.get("chunk_bytes", 64 * MIB)))
+                chunk_bytes = max(1024, int(msg.get("chunk_bytes", DEFAULT_STREAM_CHUNK_BYTES)))
                 prep_fn = getattr(self.backend, "prepare_stream_send", None)
                 if not callable(prep_fn):
                     self._emit_ack(cid, {"status": "error", "error": "stream_send_unsupported"})
                     return
-                meta, views = prep_fn(ctx_id, include_cfg_dup=bool(msg.get("include_cfg_dup", False)))
+                meta, views = prep_fn(ctx_id)
                 total_b = int(meta.get("total_bytes", 0))
                 try:
                     if total_b > 0:
@@ -603,7 +606,7 @@ class ModelWorker:
                 self._emit_ack(cid, {"status": "ok", "stream_id": stream_id, "meta": meta})
             elif op == "PREP_STREAM_RECV":
                 new_ctx_id = str(msg["new_ctx_id"])
-                chunk_bytes = max(1024, int(msg.get("chunk_bytes", 64 * MIB)))
+                chunk_bytes = max(1024, int(msg.get("chunk_bytes", DEFAULT_STREAM_CHUNK_BYTES)))
                 meta = msg.get("meta") or {}
                 prep_recv_fn = getattr(self.backend, "prepare_stream_recv", None)
                 if not callable(prep_recv_fn):
@@ -657,29 +660,6 @@ class ModelWorker:
                 elif release_ctx:
                     self.backend.release_context(ctx_id)
                 self._emit_ack(cid, {"status": "ok"})
-            elif op == "ENSURE_CTX_RESIDENT":
-                ctx_id = str(msg["ctx_id"])
-                fn = getattr(self.backend, "ensure_ctx_resident", None)
-                kv_b = int(fn(ctx_id)) if callable(fn) else 0
-                self._emit_ack(cid, {"status": "ok", "ctx_id": ctx_id, "kv_bytes": kv_b})
-            elif op == "SEND_SHM":
-                raw, meta = self.backend.pack_context(
-                    str(msg["ctx_id"]), release_after_pack=bool(msg.get("release_after_send", False))
-                )
-                shm = shared_memory.SharedMemory(name=str(msg["shm_name"]), create=True, size=max(1, len(raw)))
-                shm.buf[: len(raw)] = raw
-                shm.close()
-                self._emit_ack(cid, {"status": "ok", "bytes": len(raw), "meta": meta})
-            elif op == "RECV_SHM":
-                shm = shared_memory.SharedMemory(name=str(msg["shm_name"]), create=False)
-                try:
-                    total_b = int((msg.get("meta") or {}).get("total_bytes", shm.size))
-                    raw = bytes(shm.buf[:total_b])
-                finally:
-                    shm.close()
-                    shm.unlink()
-                self.backend.unpack_context(str(msg["new_ctx_id"]), raw, msg.get("meta") or {})
-                self._emit_ack(cid, {"status": "ok"})
             else:
                 self._emit_ack(cid, {"status": "error", "error": f"unsupported xfer op={op}"})
         except Exception as exc:
@@ -713,7 +693,10 @@ class ModelWorker:
             if op == "SHUTDOWN":
                 self._stop.set()
                 break
-            if op == "RUN_AR":
+            if op == "WAKE_AR":
+                if self.preempt.pending_ar_count() > 0:
+                    self.preempt.drain_all_ar()
+            elif op == "RUN_AR":
                 self._handle_ar(msg)
             elif op == "RUN_DIT":
                 self._handle_dit(msg)

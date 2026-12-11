@@ -90,10 +90,7 @@ def _ensure_contextvar_naive_merge_hook() -> None:
             caches, min_shared_tokens=ic.cfg_min_shared_tokens, verify_all_layers=True
         )
         ic.merge_calls += 1
-        ic.last_shared_prefix_len = sp.shared_prefix_len
         ic.max_shared_prefix_len = max(ic.max_shared_prefix_len, sp.shared_prefix_len)
-        ic.last_unique_kv_tokens = sp.unique_kv_tokens
-        ic.last_naive_kv_tokens = sp.naive_kv_tokens
         return sp
 
     install_naive_cache_merge_hook(_dispatch)
@@ -159,11 +156,9 @@ class BagelExecutionInterceptor:
     """Permanent per-pipeline coordinator owning `gen` pager/preempt/CFG hooks & packed `und` AR decode."""
 
     def __init__(self, pipeline: Any, *, batch_invariant_decode: bool = True) -> None:
-        self.pipeline = pipeline
         self.bagel = pipeline.bagel
         lm_outer = getattr(self.bagel, "language_model", None)
         self.lm_model = getattr(lm_outer, "model", lm_outer)
-        self.device = getattr(pipeline, "device", None)
 
         self.pager: Any = None
         self._active_preempt: PreemptionController | None = None
@@ -195,26 +190,11 @@ class BagelExecutionInterceptor:
 
         self.batch_invariant_decode = bool(batch_invariant_decode)
         self.reset_cfg_telemetry()
-        self.reset_ar_telemetry()
-
-    def set_batch_invariant_decode(self, enabled: bool) -> None:
-        self.batch_invariant_decode = bool(enabled)
 
     def reset_cfg_telemetry(self) -> None:
         self.merge_calls = 0
         self.shared_attn_calls = 0
-        self.unpadded_single_branch_calls = 0
-        self.last_shared_prefix_len = 0
         self.max_shared_prefix_len = 0
-        self.last_unique_kv_tokens = 0
-        self.last_naive_kv_tokens = 0
-
-    def reset_ar_telemetry(self) -> None:
-        self.batch_invariant_gemm_calls = 0
-        self.ar_q1_fast_attn_calls = 0
-        self.ar_vmm_inplace_appends = 0
-        self.ar_batched_step_calls = 0
-        self.ar_batched_tokens_total = 0
 
     def clear_workspace_caches(self) -> None:
         self._direct_ws_cache.clear()
@@ -295,7 +275,7 @@ class BagelExecutionInterceptor:
                     import torch
 
                     t_idx, v_idx = packed_text_indexes, packed_vae_token_indexes
-                    lidx, call_stats = mod.layer_idx, {}
+                    lidx = mod.layer_idx
                     ref_kv = past_key_values.shared_prefix_k.get(lidx)
                     if ref_kv is None:
                         for b_idx in range(len(query_lens)):
@@ -338,7 +318,6 @@ class BagelExecutionInterceptor:
                     )
                     if past_key_values.shared_prefix_len > 0:
                         ic.shared_attn_calls += 1
-                    ic.unpadded_single_branch_calls += len(past_key_values.unshared_branch_ids)
 
                     attn_out = torch.stack(branch_outs, dim=0).reshape(num_b, -1, mod.q_size)
                     text_attn = attn_out[:, :text_per].reshape(-1, mod.q_size)
@@ -398,8 +377,6 @@ class BagelExecutionInterceptor:
             if qkv_spec is _UNSET:
                 qkv_spec = _resolve_bi_linear_spec(attn_mod.qkv_proj)
             qkv = _unpack_add_bias(_run_bi_linear_spec(attn_mod.qkv_proj, qkv_spec, hidden, return_tuple=True))
-            if qkv_spec is not None:
-                self.batch_invariant_gemm_calls += 1
         else:
             qkv = _unpack_add_bias(attn_mod.qkv_proj(hidden))
         q, k, v = qkv.split([attn_mod.q_size, attn_mod.kv_size, attn_mod.kv_size], dim=-1)
@@ -421,8 +398,6 @@ class BagelExecutionInterceptor:
         if isinstance(cache, VmmKvCache) and update_past_key_values:
             prev_len = int(cache._lengths.get(("k", lidx), 0))
             fk, fv = cache.append_layer(lidx, k_new, v_new)
-            if cache.vmm is not None:
-                self.ar_vmm_inplace_appends += 1
             return fk, fv, prev_len
         ck = cache.key_cache.get(lidx) if isinstance(cache.key_cache, dict) else cache.key_cache[lidx]
         cv = cache.value_cache.get(lidx) if isinstance(cache.value_cache, dict) else cache.value_cache[lidx]
@@ -512,8 +487,6 @@ class BagelExecutionInterceptor:
         if batch_size == 0:
             raise ValueError("forward_ar_step_batch requires at least 1 active request")
         self.install()
-        self.ar_batched_step_calls += 1
-        self.ar_batched_tokens_total += batch_size
         do_update = bool(update_past_key_values)
 
         if not self._supports_packed_ar_gemm():
@@ -594,12 +567,9 @@ class BagelExecutionInterceptor:
                     attn_packed[b : b + 1] = _sdpa_4d(
                         q[b : b + 1], fkb, fvb, scale=sm_scale, enable_gqa=use_gqa
                     ).reshape(1, q_size)
-            self.ar_q1_fast_attn_calls += batch_size
 
             if use_bi:
                 attn_proj = _unpack_add_bias(_run_bi_linear_spec(attn_mod.o_proj, o_spec, attn_packed, return_tuple=True))
-                if o_spec is not None:
-                    self.batch_invariant_gemm_calls += 1
             else:
                 attn_proj = _unpack_add_bias(attn_mod.o_proj(attn_packed))
             hidden = hidden + attn_proj
@@ -630,7 +600,6 @@ class BagelExecutionInterceptor:
                             decoder_layer.mlp.down_proj, down_spec, act_fn(g_out) * u_out, return_tuple=True
                         )
                     )
-                self.batch_invariant_gemm_calls += 2
             else:
                 mlp_out = decoder_layer.mlp(post_norm)
             hidden = hidden + mlp_out
@@ -639,8 +608,6 @@ class BagelExecutionInterceptor:
         lm_h = self.bagel.language_model.lm_head
         if use_bi:
             logits = _run_bi_linear_spec(lm_h, lm_head_spec, normed_h, return_tuple=False)
-            if lm_head_spec is not None:
-                self.batch_invariant_gemm_calls += 1
         else:
             logits = lm_h(normed_h)
         return (logits if return_logits else torch.argmax(logits, dim=-1)), updated_caches
@@ -674,7 +641,6 @@ class BagelExecutionInterceptor:
                     sm_scale = 1.0 / (mod.head_dim**0.5)
                     use_gqa = mod.num_heads != mod.num_kv_heads
                     if q_len == 1:
-                        ic.ar_q1_fast_attn_calls += 1
                         attn_out = _sdpa_4d(q, fk, fv, scale=sm_scale, enable_gqa=use_gqa)
                     elif is_causal and cache_len > 0:
                         k_len = int(fk.shape[0])
@@ -705,43 +671,36 @@ class BagelExecutionInterceptor:
 
         # Arithmetic-invariant sublayer hooks on `post_attention_layernorm` (post-Attn / pre-MLP).
         # Guarded by `ic.is_gen_compute_active` so AR decode reusing the same modules never recurses.
-        for lidx, layer in enumerate(getattr(self.lm_model, "layers", None) or ()):
+        def _sublayer_pre_hook(_mod: Any, _inputs: Any) -> None:
+            preempt = ic._active_preempt
+            if preempt is None or not ic.is_gen_compute_active or preempt.config.mode != "layer_chunk":
+                return
+            ic._active_saw_post_attn = True
+            ev_mid = None
+            if ic._active_layer_use_cuda and ic._active_ev_start is not None:
+                import torch
+
+                ev_mid = torch.cuda.Event(enable_timing=True)
+                ev_mid.record()
+                preempt.record_segment_cuda_events(
+                    SEG_ATTN, ic._active_ev_start, ev_mid, n_tokens=ic._active_n_q
+                )
+            steps = preempt.maybe_yield(step_boundary=False, boundary="post_attn", n_tokens=ic._active_n_q)
+            if steps > 0:
+                ic._active_mid_layer_yielded = True
+                if ic._active_layer_use_cuda:
+                    import torch
+
+                    ev_mlp0 = torch.cuda.Event(enable_timing=True)
+                    ev_mlp0.record()
+                    ic._active_ev_mlp_start = ev_mlp0
+            else:
+                ic._active_ev_mlp_start = ev_mid
+
+        for layer in getattr(self.lm_model, "layers", None) or ():
             post_norm = getattr(layer, "post_attention_layernorm", None)
-            if post_norm is None or not hasattr(post_norm, "register_forward_pre_hook"):
-                continue
-
-            def _make_sublayer_pre_hook(idx: int):
-                def _pre_hook(_mod: Any, _inputs: Any) -> None:
-                    preempt = ic._active_preempt
-                    if preempt is None or not ic.is_gen_compute_active or preempt.config.mode != "layer_chunk":
-                        return
-                    ic._active_saw_post_attn = True
-                    ev_mid = None
-                    if ic._active_layer_use_cuda and ic._active_ev_start is not None:
-                        import torch
-
-                        ev_mid = torch.cuda.Event(enable_timing=True)
-                        ev_mid.record()
-                        preempt.record_segment_cuda_events(
-                            SEG_ATTN, ic._active_ev_start, ev_mid, n_tokens=ic._active_n_q
-                        )
-                    steps = preempt.maybe_yield(
-                        idx, step_boundary=False, boundary="post_attn", n_tokens=ic._active_n_q
-                    )
-                    if steps > 0:
-                        ic._active_mid_layer_yielded = True
-                        if ic._active_layer_use_cuda:
-                            import torch
-
-                            ev_mlp0 = torch.cuda.Event(enable_timing=True)
-                            ev_mlp0.record()
-                            ic._active_ev_mlp_start = ev_mlp0
-                    else:
-                        ic._active_ev_mlp_start = ev_mid
-
-                return _pre_hook
-
-            self._sublayer_hooks.append(post_norm.register_forward_pre_hook(_make_sublayer_pre_hook(lidx)))
+            if post_norm is not None and hasattr(post_norm, "register_forward_pre_hook"):
+                self._sublayer_hooks.append(post_norm.register_forward_pre_hook(_sublayer_pre_hook))
 
         if callable(self._orig_lm_forward):
 
@@ -840,7 +799,7 @@ class BagelExecutionInterceptor:
                                 preempt.record_segment_cuda_events(SEG_LAYER, ev0, ev1, n_tokens=n_q)
                         ic._active_ev_start = None
                         ic._active_ev_mlp_start = None
-                        preempt.maybe_yield(layer_idx, step_boundary=False, boundary="post_layer", n_tokens=n_q)
+                        preempt.maybe_yield(step_boundary=False, boundary="post_layer", n_tokens=n_q)
 
                     if hasattr(lm, "norm"):
                         if use_moe:
@@ -865,8 +824,7 @@ class BagelExecutionInterceptor:
                     ic._gen_depth -= 1
                 preempt = ic._active_preempt
                 if preempt is not None and preempt.config.enabled:
-                    n_layers = len(getattr(ic.lm_model, "layers", ()) or ()) or 28
-                    preempt.maybe_yield(n_layers - 1, step_boundary=True)
+                    preempt.maybe_yield(step_boundary=True)
                 return out
 
             self.bagel.forward = _intercepted_bagel_forward

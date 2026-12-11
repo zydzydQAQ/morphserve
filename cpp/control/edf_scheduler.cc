@@ -22,8 +22,7 @@ inline double FiniteNonNegOr(double v, double fallback) noexcept {
 }  // namespace
 
 EdfScheduler::EdfScheduler(EdfConfig cfg) noexcept
-    : num_layers_(std::max(1, cfg.num_layers)),
-      tpot_slo_ms_(FiniteNonNegOr(cfg.tpot_slo_ms, 101.4)),
+    : tpot_slo_ms_(FiniteNonNegOr(cfg.tpot_slo_ms, 101.4)),
       hard_batch_cap_(cfg.hard_batch_cap > 0 ? cfg.hard_batch_cap : 0) {}
 
 int EdfScheduler::SegmentIndex(SegmentKind kind) noexcept {
@@ -131,11 +130,6 @@ double EdfScheduler::PredictedPrefillMsLocked(int n_in_tokens) const noexcept {
   return pre_c_ms_per_tok_ * static_cast<double>(std::max(1, n_in_tokens));
 }
 
-double EdfScheduler::PredictedPrefillMs(int n_in_tokens) const noexcept {
-  std::lock_guard<std::mutex> lock(mu_);
-  return PredictedPrefillMsLocked(n_in_tokens);
-}
-
 double EdfScheduler::RecordPrefillSample(double dt_ms,
                                          int n_in_tokens) noexcept {
   std::lock_guard<std::mutex> lock(mu_);
@@ -174,11 +168,6 @@ double EdfScheduler::GuardMs(SegmentKind kind) const noexcept {
 
 double EdfScheduler::PrefillGuardMsLocked() const noexcept {
   return kRfc6298K * (pre_sigma_ms_ + ar_sigma_ms_);
-}
-
-double EdfScheduler::PrefillGuardMs() const noexcept {
-  std::lock_guard<std::mutex> lock(mu_);
-  return PrefillGuardMsLocked();
 }
 
 int EdfScheduler::AnalyticalMaxBatchLocked(double override_tpot_slo_ms,

@@ -58,9 +58,7 @@ cf_router_t* cf_router_create(const CfTopologyC* topo,
       rc.max_concurrent_h2d_per_half = std::max(1, cfg->max_concurrent_h2d_per_half);
       rc.allow_cross_half_ship = cfg->allow_cross_half_ship != 0;
       rc.allow_inter_node_ship = cfg->allow_inter_node_ship != 0;
-      if (cfg->state_handoff_ms_override >= 0.0) {
-        rc.state_handoff_ms_override = cfg->state_handoff_ms_override;
-      }
+      rc.use_live_contention = cfg->use_live_contention != 0;
     }
     return new cf_router_handle{std::make_unique<ClusterRouter>(
         std::move(t), PerformanceAtlas::Default(), rc)};
@@ -76,16 +74,12 @@ void cf_router_destroy(cf_router_t* r) {
   }
 }
 
-int cf_router_init_workers(cf_router_t* r, size_t num_gpus, const int* roles,
+int cf_router_init_workers(cf_router_t* r, size_t num_gpus,
                            const double* initial_alphas,
                            const int64_t* kv_free_bytes) {
   if (!r || !r->impl) return CF_CTRL_ERR_INVALID_ARG;
   try {
-    std::vector<WorkerRole> vr(num_gpus, WorkerRole::kHybrid);
-    for (size_t i = 0; i < num_gpus && roles; ++i) {
-      vr[i] = static_cast<WorkerRole>(roles[i]);
-    }
-    r->impl->InitWorkers(vr, CopyArray(initial_alphas, num_gpus),
+    r->impl->InitWorkers(CopyArray(initial_alphas, num_gpus),
                          CopyArray(kv_free_bytes, num_gpus));
     return CF_CTRL_OK;
   } catch (...) {
@@ -99,7 +93,6 @@ int cf_router_get_worker(const cf_router_t* r, int gpu_id, CfWorkerStateC* out) 
     WorkerState ws;
     if (!r->impl->GetWorkerState(gpu_id, &ws)) return CF_CTRL_ERR_INVALID_ARG;
     out->gpu_id = ws.gpu_id;
-    out->role = static_cast<int>(ws.role);
     out->expert_alpha = ws.expert_alpha;
     out->queue_wait_ms = ws.queue_wait_ms;
     out->kv_free_bytes = ws.kv_free_bytes;
@@ -250,8 +243,6 @@ int cf_router_plan_transition(cf_router_t* r, const CfRouteRequestC* req,
     tr.resolution = req->resolution;
     tr.est_dit_ms = req->est_dit_ms;
     tr.now_ms = req->now_ms;
-    tr.src_hold_credit_ms = req->src_hold_credit_ms;
-    tr.src_lock_held = req->src_lock_held != 0;
     tr.gpu_busy = CopyArray(gpu_busy, n_gpus);
     tr.feasible_queue_wait_ms = CopyArray(feasible_queue_wait_ms, n_gpus);
 
@@ -305,13 +296,6 @@ void cf_router_reserve_queue(cf_router_t* r, int gpu_id, double delta_ms) {
 void cf_router_release_queue(cf_router_t* r, int gpu_id, double delta_ms) {
   try {
     if (r && r->impl) r->impl->ReleaseQueue(gpu_id, delta_ms);
-  } catch (...) {
-  }
-}
-
-void cf_router_reserve_kv(cf_router_t* r, int gpu_id, int64_t bytes) {
-  try {
-    if (r && r->impl) r->impl->ReserveKv(gpu_id, bytes);
   } catch (...) {
   }
 }
@@ -402,18 +386,11 @@ void cf_queue_get_stats(const cf_queue_t* q, CfQueueStatsC* out_stats) {
   }
 }
 
-void cf_queue_reset_stats(cf_queue_t* q) {
-  try {
-    if (q && q->impl) q->impl->ResetStats();
-  } catch (...) {
-  }
-}
-
 // --- EdfScheduler C ABI ---
 
-cf_edf_t* cf_edf_create(int num_layers, double tpot_slo_ms, int hard_batch_cap) {
+cf_edf_t* cf_edf_create(double tpot_slo_ms, int hard_batch_cap) {
   try {
-    EdfConfig cfg{num_layers, tpot_slo_ms, hard_batch_cap};
+    EdfConfig cfg{tpot_slo_ms, hard_batch_cap};
     return new cf_edf_handle{std::make_unique<EdfScheduler>(cfg)};
   } catch (...) {
     return nullptr;
@@ -478,27 +455,11 @@ double cf_edf_record_prefill(cf_edf_t* e, double dt_ms, int n_in_tokens) {
   }
 }
 
-double cf_edf_predicted_prefill_ms(const cf_edf_t* e, int n_in_tokens) {
-  try {
-    return (e && e->impl) ? e->impl->PredictedPrefillMs(n_in_tokens) : 0.0;
-  } catch (...) {
-    return 0.0;
-  }
-}
-
 double cf_edf_guard_ms(const cf_edf_t* e, int seg_kind) {
   try {
     return (e && e->impl)
                ? e->impl->GuardMs(static_cast<SegmentKind>(seg_kind))
                : 0.0;
-  } catch (...) {
-    return 0.0;
-  }
-}
-
-double cf_edf_prefill_guard_ms(const cf_edf_t* e) {
-  try {
-    return (e && e->impl) ? e->impl->PrefillGuardMs() : 0.0;
   } catch (...) {
     return 0.0;
   }

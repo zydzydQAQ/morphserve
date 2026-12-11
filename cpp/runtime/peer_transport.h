@@ -37,9 +37,6 @@ class PeerTransport {
                            size_t* out_actual_bytes,
                            double* out_elapsed_ms) = 0;
 
-  virtual Status WaitCudaEvent(void*, void*) { return Status::Ok(); }
-  virtual Status RecordCudaEvent(void*, void*) { return Status::Ok(); }
-  virtual Status SyncTransferStream(void*) { return Status::Ok(); }
   virtual int BoundPort() const noexcept { return -1; }
   virtual Status SetPeerEndpoint(int, const std::string&, int) {
     return Status::InvalidArg("endpoint directory only supported on TCP");
@@ -68,9 +65,6 @@ class NcclPeerAdapter final : public PeerTransport {
   Status RecvBytes(void* dst_ptr, size_t nbytes, int src_rank,
                    void* cuda_stream, bool sync_stream,
                    size_t* out_actual_bytes, double* out_elapsed_ms) override;
-  Status WaitCudaEvent(void* cu_event, void* cuda_stream) override;
-  Status RecordCudaEvent(void* cu_event, void* cuda_stream) override;
-  Status SyncTransferStream(void* cuda_stream) override;
   void Close() noexcept override;
 
  private:
@@ -163,8 +157,6 @@ class InMemoryPeerBus : public std::enable_shared_from_this<InMemoryPeerBus> {
                      size_t nbytes);
   Status PopMessage(int src_rank, int dst_rank, double timeout_s,
                     std::vector<uint8_t>* out);
-  void PutShm(const std::string& name, const void* data, size_t nbytes);
-  std::vector<uint8_t> PopShm(const std::string& name);
 
  private:
   struct PipeQueue {
@@ -175,8 +167,6 @@ class InMemoryPeerBus : public std::enable_shared_from_this<InMemoryPeerBus> {
 
   int world_size_ = 1;
   std::vector<std::unique_ptr<PipeQueue>> pipes_;
-  std::mutex shm_mu_;
-  std::unordered_map<std::string, std::vector<uint8_t>> shm_blobs_;
 };
 
 class InMemoryPeerAdapter final : public PeerTransport {

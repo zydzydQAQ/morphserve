@@ -11,6 +11,7 @@ One principle, two rules, one feasibility theorem:
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 import ctypes
@@ -27,7 +28,6 @@ from ..telemetry import is_oom_exception
 SEG_LAYER = 0
 SEG_ATTN = 1
 SEG_MLP = 2
-MAX_KERNEL_BATCH_CAP = 16
 
 
 def _hw_to_query_tokens(hw_key: int | tuple[int, int] | None) -> int:
@@ -93,19 +93,17 @@ class PreemptionController:
         self,
         config: PreemptConfig,
         *,
-        num_layers: int = 28,
         headroom_ok_fn: Callable[[], bool] | None = None,
         hbm_batch_cap_fn: Callable[[], int] | None = None,
         has_sublayer_boundaries: bool = False,
     ) -> None:
         self.config = config
-        self.num_layers = max(1, int(num_layers))
         self._headroom_ok_fn = headroom_ok_fn
         self._hbm_batch_cap_fn = hbm_batch_cap_fn
         self._has_sublayer_boundaries = bool(has_sublayer_boundaries)
         self._lib = control_lib()
         hard_cap = int(config.max_ar_batch_size) if config.max_ar_batch_size is not None else 0
-        self._edf = self._lib.cf_edf_create(self.num_layers, float(config.tpot_slo_ms), hard_cap)
+        self._edf = self._lib.cf_edf_create(float(config.tpot_slo_ms), hard_cap)
         if not self._edf:
             raise RuntimeError("cf_edf_create returned null")
 
@@ -113,12 +111,12 @@ class PreemptionController:
         self._active_tasks: list[ArDecodeTask] = []
         self._last_boundary_t = 0.0
         self._saw_post_attn_in_layer = False
+        self._cuda_timing_active = False
         self._active_n_tokens = 1
         self._in_ar_yield = False
-        self._pending_cuda_events: list[tuple[int, Any, Any, int]] = []
+        self._pending_cuda_events: deque[tuple[int, Any, Any, int]] = deque()
         self.yields_total = 0
         self.yield_time_ms_total = 0.0
-        self.ar_steps_executed = 0
 
     @property
     def in_ar_yield(self) -> bool:
@@ -164,14 +162,8 @@ class PreemptionController:
     def record_prefill_ms(self, dt_ms: float, n_in_tokens: int = 1) -> float:
         return float(self._lib.cf_edf_record_prefill(self._edf, float(dt_ms), max(1, int(n_in_tokens))))
 
-    def predicted_prefill_ms(self, n_in_tokens: int = 1) -> float:
-        return float(self._lib.cf_edf_predicted_prefill_ms(self._edf, max(1, int(n_in_tokens))))
-
     def guard_ms(self, seg_kind: int = SEG_LAYER) -> float:
         return float(self._lib.cf_edf_guard_ms(self._edf, int(seg_kind)))
-
-    def prefill_guard_ms(self) -> float:
-        return float(self._lib.cf_edf_prefill_guard_ms(self._edf))
 
     def analytical_max_batch(
         self, *, override_tpot_slo_ms: float = -1.0, hbm_batch_cap: int | None = None
@@ -203,26 +195,24 @@ class PreemptionController:
     def record_segment_cuda_events(
         self, seg_kind: int, ev_start: Any, ev_end: Any, *, n_tokens: int = 0
     ) -> None:
-        """Queue non-blocking CUDA timing events for `seg_kind` and drain already-completed events."""
+        """Queue non-blocking CUDA timing events for `seg_kind` and drain completed head events in FIFO order."""
         eff_n = int(n_tokens) if int(n_tokens) > 0 else self._active_n_tokens
+        self._cuda_timing_active = True
         self._pending_cuda_events.append((int(seg_kind), ev_start, ev_end, max(1, eff_n)))
         self._drain_completed_cuda_events()
 
     def _drain_completed_cuda_events(self) -> None:
-        if not self._pending_cuda_events:
-            return
-        remaining: list[tuple[int, Any, Any, int]] = []
-        for seg_kind, ev0, ev1, n_tok in self._pending_cuda_events:
+        while self._pending_cuda_events:
+            seg_kind, ev0, ev1, n_tok = self._pending_cuda_events[0]
             try:
-                if ev1.query():
-                    dt = float(ev0.elapsed_time(ev1))
-                    if math.isfinite(dt) and dt >= 0.0:
-                        self.record_segment_ms(seg_kind, dt, n_tok)
-                else:
-                    remaining.append((seg_kind, ev0, ev1, n_tok))
+                if not ev1.query():
+                    break
+                self._pending_cuda_events.popleft()
+                dt = float(ev0.elapsed_time(ev1))
+                if math.isfinite(dt) and dt >= 0.0:
+                    self.record_segment_ms(seg_kind, dt, n_tok)
             except Exception:
-                pass
-        self._pending_cuda_events = remaining
+                self._pending_cuda_events.popleft()
 
     @contextmanager
     def dit_session(
@@ -233,17 +223,20 @@ class PreemptionController:
     ) -> Iterator["PreemptionController"]:
         """Scope one DiT execution, setting token-normalized query count without resolution buckets."""
         prev_n = self._active_n_tokens
+        prev_cuda_timing = self._cuda_timing_active
         if int(n_tokens) > 0:
             self._active_n_tokens = int(n_tokens)
         elif hw_key is not None:
             self._active_n_tokens = _hw_to_query_tokens(hw_key)
         self._last_boundary_t = time.perf_counter()
         self._saw_post_attn_in_layer = False
+        self._cuda_timing_active = False
         try:
             yield self
         finally:
             self._drain_completed_cuda_events()
             self._active_n_tokens = prev_n
+            self._cuda_timing_active = prev_cuda_timing
 
     def submit_ar(self, task: ArDecodeTask) -> None:
         """Enqueue an interactive AR task to be serviced during DiT yields."""
@@ -326,14 +319,12 @@ class PreemptionController:
 
     def maybe_yield(
         self,
-        layer_idx: int,
         *,
         step_boundary: bool = False,
         boundary: str = "post_layer",
         n_tokens: int = 0,
     ) -> int:
         """Yield check at every arithmetic-invariant DiT boundary (`post_attn`, `post_layer`, or `step_boundary`)."""
-        del layer_idx
         if self._in_ar_yield:
             return 0
         self._drain_completed_cuda_events()
@@ -342,7 +333,7 @@ class PreemptionController:
             self._active_n_tokens = int(n_tokens)
 
         now_s = time.perf_counter()
-        if self._last_boundary_t > 0.0 and not step_boundary and not self._pending_cuda_events:
+        if self._last_boundary_t > 0.0 and not step_boundary and not self._cuda_timing_active:
             dt_ms = max(0.0, (now_s - self._last_boundary_t) * 1000.0)
             if boundary == "post_attn":
                 self.record_segment_ms(SEG_ATTN, dt_ms, eff_n)
@@ -529,7 +520,6 @@ class PreemptionController:
         if steps_done > 0:
             self.yields_total += 1
             self.yield_time_ms_total += dt_ms
-            self.ar_steps_executed += steps_done
 
         if completed:
             with self._lock:
@@ -543,9 +533,12 @@ class PreemptionController:
     def drain_all_ar(self) -> int:
         """Drain all queued AR tasks to completion when no DiT is active."""
         total = 0
-        while self.pending_ar_count() > 0:
-            n = self.service_ar_slice()
-            if n == 0:
+        while True:
+            before = self.pending_ar_count()
+            if before <= 0:
                 break
+            n = self.service_ar_slice()
             total += n
+            if n == 0 and self.pending_ar_count() >= before:
+                break
         return total

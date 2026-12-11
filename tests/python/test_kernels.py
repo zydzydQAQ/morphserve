@@ -8,27 +8,22 @@ import torch
 
 from crossfade.kernels import (
     SharedPrefixCache,
-    apply_batch_invariant_linear,
-    apply_batch_invariant_mlp,
-    apply_batch_invariant_rmsnorm,
     batch_invariant_linear,
     batch_invariant_rmsnorm,
-    batch_invariant_sdpa,
-    clear_loopback_caches,
     cow_fork_context,
     detect_lecp_prefix_len,
+    extract_linear_weight_bias,
+    extract_rmsnorm_weight_eps,
     has_triton_cuda_backend,
+    patchify_gpu,
     pil_bicubic_resize_gpu,
-    pil_bicubic_resize_np,
-    rebind_cow_prefix,
     shared_prefix_cfg_attention,
     shared_prefix_cfg_attention_ref,
-    tv_bicubic_u8_resize_gpu,
 )
 from crossfade.runtime.vmm import VmmKvCache
 
 
-def test_e1_lecp_cow_fork_rebind_and_three_way_cfg_sharing() -> None:
+def test_e1_lecp_cow_fork_and_three_way_cfg_sharing() -> None:
     parent = VmmKvCache(num_layers=2)
     shared_k = torch.randn(40, 2, 8, dtype=torch.float32)
     shared_v = torch.randn(40, 2, 8, dtype=torch.float32)
@@ -39,15 +34,15 @@ def test_e1_lecp_cow_fork_rebind_and_three_way_cfg_sharing() -> None:
     branch_text = cow_fork_context(ctx, prefix_len=36)["past_key_values"]
     branch_img = cow_fork_context(ctx, prefix_len=36)["past_key_values"]
     assert detect_lecp_prefix_len(parent, branch_text) == 36
+    assert branch_text.key_cache[0].data_ptr() == parent.key_cache[0].data_ptr()
 
     merged = SharedPrefixCache.from_branch_caches([parent, branch_text, branch_img], min_shared_tokens=16)
     assert merged.shared_prefix_len == 36
     assert merged.kv_reduction_ratio > 2.5
 
-    # Rebind a cloned child back onto parent storage zero-copy.
+    # Cloned fork isolates storage from parent.
     cloned_child = cow_fork_context(ctx, prefix_len=36, clone_slices=True)["past_key_values"]
-    assert rebind_cow_prefix(parent, cloned_child, prefix_len=36) == 36
-    assert cloned_child.key_cache[0].data_ptr() == parent.key_cache[0].data_ptr()
+    assert cloned_child.key_cache[0].data_ptr() != parent.key_cache[0].data_ptr()
     SharedPrefixCache.clear_memo()
 
 
@@ -57,18 +52,14 @@ def test_e2_pil_bicubic_gpu_matches_pillow_bit_for_bit() -> None:
     pil_ref = np.asarray(Image.fromarray(arr_hwc).resize((40, 40), Image.BICUBIC), dtype=np.uint8)
 
     chw_f32 = np.transpose(arr_hwc, (2, 0, 1)).astype(np.float32)
-    np_out = np.transpose(pil_bicubic_resize_np(chw_f32, 40, 40), (1, 2, 0)).astype(np.uint8)
     gpu_out = pil_bicubic_resize_gpu(torch.from_numpy(chw_f32), 40, 40).permute(1, 2, 0).to(torch.uint8).numpy()
-
-    assert np.array_equal(np_out, pil_ref)
     assert np.array_equal(gpu_out, pil_ref)
 
-    tv_out = tv_bicubic_u8_resize_gpu(torch.from_numpy(np.transpose(arr_hwc, (2, 0, 1))), 32, 32)
-    assert tv_out.shape == (3, 32, 32) and tv_out.dtype == torch.uint8
-    clear_loopback_caches()
+    patches = patchify_gpu(torch.from_numpy(chw_f32), 8)
+    assert patches.shape == (64, 3 * 8 * 8)
 
 
-def test_e3_batch_invariant_linear_rmsnorm_and_sdpa_bit_exact() -> None:
+def test_e3_batch_invariant_linear_and_rmsnorm_bit_exact() -> None:
     torch.manual_seed(7)
     x_batch = torch.randn(4, 128, dtype=torch.bfloat16)
     w = torch.randn(64, 128, dtype=torch.bfloat16)
@@ -84,14 +75,6 @@ def test_e3_batch_invariant_linear_rmsnorm_and_sdpa_bit_exact() -> None:
     for row in range(4):
         rn_b1 = batch_invariant_rmsnorm(x_batch[row : row + 1], rw, force_reference=True)
         assert torch.equal(rn_b1[0], rn_b4[row])
-
-    q = torch.randn(4, 4, 1, 16, dtype=torch.bfloat16)
-    k = torch.randn(4, 4, 12, 16, dtype=torch.bfloat16)
-    v = torch.randn(4, 4, 12, 16, dtype=torch.bfloat16)
-    attn_b4 = batch_invariant_sdpa(q, k, v)
-    for row in range(4):
-        attn_b1 = batch_invariant_sdpa(q[row : row + 1], k[row : row + 1], v[row : row + 1])
-        assert torch.equal(attn_b1[0], attn_b4[row])
 
 
 def test_e1_lossless_cow_cfg_attention_matches_reference() -> None:
@@ -116,13 +99,16 @@ def test_e1_lossless_cow_cfg_attention_matches_reference() -> None:
         assert float((got[b].float() - ref[b].float()).abs().max().item()) < tol
 
 
-def test_e3_triton_cuda_and_module_wrappers_bit_exact() -> None:
+def test_e3_triton_cuda_and_extractor_helpers_bit_exact() -> None:
     import torch.nn as nn
 
     lin = nn.Linear(64, 32, bias=True, dtype=torch.bfloat16)
     x = torch.randn(4, 64, dtype=torch.bfloat16)
-    y_b4 = apply_batch_invariant_linear(lin, x)
-    assert torch.equal(apply_batch_invariant_linear(lin, x[2:3])[0], y_b4[2])
+    wb = extract_linear_weight_bias(lin)
+    assert wb is not None
+    w, b = wb
+    y_b4 = batch_invariant_linear(x, w, b)
+    assert torch.equal(batch_invariant_linear(x[2:3], w, b)[0], y_b4[2])
 
     class _DummyNorm(nn.Module):
         def __init__(self) -> None:
@@ -134,23 +120,11 @@ def test_e3_triton_cuda_and_module_wrappers_bit_exact() -> None:
             return t
 
     norm = _DummyNorm()
-    rn_b4 = apply_batch_invariant_rmsnorm(norm, x)
-    assert torch.equal(apply_batch_invariant_rmsnorm(norm, x[1:2])[0], rn_b4[1])
-
-    class _DummyMlp(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.gate_proj = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
-            self.up_proj = nn.Linear(64, 128, bias=False, dtype=torch.bfloat16)
-            self.down_proj = nn.Linear(128, 64, bias=False, dtype=torch.bfloat16)
-            self.act_fn = nn.SiLU()
-
-        def forward(self, t: torch.Tensor) -> torch.Tensor:
-            return self.down_proj(self.act_fn(self.gate_proj(t)) * self.up_proj(t))
-
-    mlp = _DummyMlp()
-    m_b4 = apply_batch_invariant_mlp(mlp, x)
-    assert torch.equal(apply_batch_invariant_mlp(mlp, x[0:1])[0], m_b4[0])
+    we = extract_rmsnorm_weight_eps(norm)
+    assert we is not None
+    nw, neps = we
+    rn_b4 = batch_invariant_rmsnorm(x, nw, eps=neps)
+    assert torch.equal(batch_invariant_rmsnorm(x[1:2], nw, eps=neps)[0], rn_b4[1])
 
     if has_triton_cuda_backend():
         for dt in (torch.bfloat16, torch.float32):

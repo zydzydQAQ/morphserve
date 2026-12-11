@@ -57,7 +57,6 @@ class GpuWaitQueue {
   QueuePolicy Policy() const;
   void SetPolicy(QueuePolicy policy);
   QueueStats Stats() const;
-  void ResetStats();
 
   std::optional<QueueSelection> PeekNext(const std::vector<QueueWaiter>& waiters,
                                          double now_ms,

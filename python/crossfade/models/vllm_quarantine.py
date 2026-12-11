@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from ..kernels.cfg_prefix_attn import AttnKernelHooks, register_attn_kernel_hooks
+from ..kernels.gpu_loopback import patchify_gpu
 
 
 class FallbackNaiveCache:
@@ -29,10 +30,6 @@ class FallbackNaiveCache:
     @staticmethod
     def merge(caches: Sequence[Any]) -> Any:
         return list(caches)
-
-    @classmethod
-    def from_object(cls, obj: Any) -> Any:
-        return obj
 
 
 @dataclass
@@ -65,17 +62,9 @@ _CFG_PROVIDERS_REGISTERED: bool = False
 _ORIG_MERGE: Callable[[Sequence[Any]], Any] | None = None
 
 
-def resolve_bagel_types(*, fallback_only: bool = False) -> BagelOmniTypes:
+def resolve_bagel_types() -> BagelOmniTypes:
     """Resolve `vllm_omni` BAGEL types once with clean offline fallback."""
     global _CACHED_TYPES
-    if fallback_only:
-        return BagelOmniTypes(
-            naive_cache_cls=FallbackNaiveCache,
-            navit_output_cls=FallbackNavitOutput,
-            sampling_params_cls=FallbackSamplingParams,
-            attn_metadata_cls=None,
-            has_vllm_omni=False,
-        )
     if _CACHED_TYPES is not None:
         return _CACHED_TYPES
 
@@ -120,15 +109,14 @@ def resolve_bagel_types(*, fallback_only: bool = False) -> BagelOmniTypes:
 
 
 def register_cfg_attn_providers() -> AttnKernelHooks:
-    """Register `vllm_omni` FA2 provider and `AttentionMetadata` factory in `cfg_prefix_attn`."""
+    """Register `vllm_omni` `AttentionMetadata` factory in `cfg_prefix_attn`."""
     global _CFG_PROVIDERS_REGISTERED
     types = resolve_bagel_types()
     meta_cls = types.attn_metadata_cls
     meta_factory = (lambda **kwargs: meta_cls(**kwargs)) if meta_cls is not None else None
-    fa2_mods = ("vllm_omni.diffusion.attention.backends.utils.fa", "flash_attn", "vllm.vllm_flash_attn")
-    register_attn_kernel_hooks(attn_meta_factory=meta_factory, fa2_module_names=fa2_mods)
+    register_attn_kernel_hooks(attn_meta_factory=meta_factory)
     _CFG_PROVIDERS_REGISTERED = True
-    return AttnKernelHooks(attn_meta_factory=meta_factory, fa2_module_names=fa2_mods)
+    return AttnKernelHooks(attn_meta_factory=meta_factory)
 
 
 def ensure_cfg_attn_providers_registered() -> None:
@@ -169,17 +157,7 @@ def patch_bagel_vit(pipeline: Any) -> None:
         bt = None
 
     if bt is not None and not getattr(bt, "_cf_patchify_fixed", False):
-        import torch
-
-        def _patchify_pqc(imgs: Any, p: int) -> Any:
-            is_batch = imgs.ndim == 4
-            if not is_batch:
-                imgs = imgs.unsqueeze(0)
-            x = imgs.reshape(imgs.shape[0], 3, imgs.shape[2] // p, p, imgs.shape[3] // p, p)
-            x = torch.einsum("nchpwq->nhwpqc", x).reshape(imgs.shape[0], -1, 3 * p * p)
-            return x if is_batch else x.squeeze(0)
-
-        bt.patchify = _patchify_pqc
+        bt.patchify = patchify_gpu
         bt._cf_patchify_fixed = True
 
     vit = getattr(getattr(pipeline, "bagel", None), "vit_model", None)

@@ -223,19 +223,6 @@ void NumaMirror::UnpinCuda() noexcept {
   pinned_ = false;
 }
 
-Status NumaMirror::StreamH2dGbps(uint64_t dst_dev_ptr, size_t dst_nbytes,
-                                 size_t chunk_bytes, void* cuda_stream,
-                                 double* out_gbps) {
-  if (!addr_) return Status::Runtime("NumaMirror is closed");
-  if (!cuda_pinned_) {
-    Status st = PinCuda(false);
-    if (!st.ok()) return st;
-  }
-  return HostCudaPinner::Instance().StreamH2dChunksGbps(
-      dst_dev_ptr, addr_, std::min(nbytes_, dst_nbytes), chunk_bytes,
-      cuda_stream, out_gbps);
-}
-
 void NumaMirror::Close() noexcept {
   UnpinCuda();
   if (addr_) {

@@ -10,6 +10,7 @@ from crossfade.runtime.memory import (
     HbmBudgetManager,
     ModelMemoryProfile,
     VaeScopePolicy,
+    auto_super_handle_mib,
     compute_vmm_max_pool_bytes,
     resolve_vmm_pool_sizes,
 )
@@ -124,21 +125,44 @@ def test_allocator_scope_fraction_lift_collision_and_direct_swapped_pin() -> Non
 
 
 def test_t2_zero_knob_auto_pool_sizing_driver_calibration_and_full_oom_reclaim() -> None:
-    """Verify T2 zero-knob pool auto-sizing, post-warmup driver reserve calibration, and full OOM reclaim."""
-    # 1. Auto-size VmmConfig defaults (0/0) from model mirror bytes and AR demand; preserve explicit overrides.
-    auto_cfg = resolve_vmm_pool_sizes(
-        VmmConfig(super_pool_mib=0, fine_kv_pool_mib=0, super_handle_mib=64),
+    """Verify T2 zero-knob super-handle & pool auto-sizing, additive quota closure + C++ shrink, and full OOM reclaim."""
+    # 1. Auto-derived super_handle_mib: 64 MiB for BAGEL (~445 MiB/layer), 16 MiB for InternVL-U (~195 MiB/block).
+    assert auto_super_handle_mib([445 * MIB] * 28) == 64
+    assert auto_super_handle_mib([195 * MIB] * 20) == 16
+    assert auto_super_handle_mib([12 * MIB] * 4) == 4
+    assert auto_super_handle_mib([5 * MIB] * 4) == 2
+
+    # 2. Auto-size VmmConfig defaults (0/0/0) from model mirror bytes, AR VMM demand & co-paged super demand.
+    auto_bagel = resolve_vmm_pool_sizes(
+        VmmConfig(super_pool_mib=0, fine_kv_pool_mib=0, super_handle_mib=0),
         total_mirror_bytes=12446 * MIB,
         default_ar_demand_bytes=112 * MIB,
+        preferred_super_handle_mib=64,
     )
-    assert auto_cfg.super_pool_mib == 12480  # ceil(12446 / 64) * 64
-    assert auto_cfg.fine_kv_pool_mib == 112
+    assert auto_bagel.super_handle_mib == 64
+    assert auto_bagel.super_pool_mib == 12480  # ceil(12446 / 64) * 64
+    assert auto_bagel.fine_kv_pool_mib == 112
+
+    auto_ivlu = resolve_vmm_pool_sizes(
+        VmmConfig(super_pool_mib=0, fine_kv_pool_mib=0, super_handle_mib=0, gpu_memory_quota_mib=12288.0),
+        total_mirror_bytes=(3900 + 8000) * MIB,
+        default_ar_demand_bytes=112 * MIB,
+        vmm_kv_demand_bytes=0,
+        vmm_super_demand_bytes=8000 * MIB,
+        preferred_super_handle_mib=16,
+    )
+    assert auto_ivlu.super_handle_mib == 16
+    assert auto_ivlu.fine_kv_pool_mib == 0
+    assert auto_ivlu.super_pool_mib == 8000
+
     explicit_cfg = resolve_vmm_pool_sizes(
-        VmmConfig(super_pool_mib=8192, fine_kv_pool_mib=32, super_handle_mib=16),
+        VmmConfig(super_pool_mib=8192, fine_kv_pool_mib=32, super_handle_mib=2),
         total_mirror_bytes=4352 * MIB,
         default_ar_demand_bytes=112 * MIB,
+        preferred_super_handle_mib=16,
     )
-    assert explicit_cfg.super_pool_mib == 8192 and explicit_cfg.fine_kv_pool_mib == 32
+    assert explicit_cfg.super_handle_mib == 2 and explicit_cfg.super_pool_mib == 8192 and explicit_cfg.fine_kv_pool_mib == 32
+
     no_vmm_cfg = resolve_vmm_pool_sizes(
         VmmConfig(use_vmm=False, super_pool_mib=0, fine_kv_pool_mib=0),
         total_mirror_bytes=12446 * MIB,
@@ -146,13 +170,13 @@ def test_t2_zero_knob_auto_pool_sizing_driver_calibration_and_full_oom_reclaim()
     )
     assert no_vmm_cfg.super_pool_mib == 0 and no_vmm_cfg.fine_kv_pool_mib == 0
 
-    # 2. Live driver reserve calibration updates pt_cap_mib, pt_quota_fraction, and VMM max_pool_bytes.
+    # 3. Exact additive NVML quota closure: R_drv + pt_cap + vmm_max == quota, with C++ pool shrink.
     qcfg = VmmConfig(
-        super_pool_mib=16,
-        fine_kv_pool_mib=8,
+        super_pool_mib=64,
+        fine_kv_pool_mib=16,
         super_handle_mib=8,
-        allow_overflow=True,
-        gpu_memory_quota_mib=1024.0,
+        allow_overflow=False,
+        gpu_memory_quota_mib=128.0,
     )
     vmm = TriPoolVmm(qcfg, device=0, simulated=True)
     mgr = HbmBudgetManager(
@@ -165,16 +189,19 @@ def test_t2_zero_knob_auto_pool_sizing_driver_calibration_and_full_oom_reclaim()
     c1 = VmmKvCache(2, vmm=vmm)
     c2 = VmmKvCache(2, vmm=vmm)
     try:
-        assert mgr.compute_quota_summary()["reserve_mib"] == 0.0
-        assert mgr.compute_quota_summary()["pt_cap_mib"] == 1000.0
-        res_mib = mgr.calibrate_driver_reserve(observed_driver_bytes=256 * MIB)
-        assert res_mib == 256.0
-        assert mgr.compute_quota_summary()["pt_cap_mib"] == 744.0
-        assert mgr.pt_quota_bytes == 744 * MIB
-        # VMM max_pool_bytes updated to quota - driver = 768 MiB -> kv_free_bytes reflects overflow headroom.
-        assert vmm.kv_free_bytes() == 768 * MIB
+        assert vmm.stats().pool_total_bytes == 80 * MIB
+        # Observed R_drv = 32 MiB, W_pt_need = 56 MiB -> avail_for_vmm = 128 - 56 - 32 = 40 MiB < 80 MiB!
+        # Calibration MUST shrink C++ VMM pool to <= 40 MiB and lock pt_cap = 56 MiB (32 + 56 + 40 == 128).
+        res_mib = mgr.calibrate_driver_reserve(observed_driver_bytes=32 * MIB, observed_pt_need_bytes=56 * MIB)
+        assert res_mib == 32.0
+        summary = mgr.compute_quota_summary()
+        assert summary["reserve_mib"] == 32.0
+        assert summary["vmm_pool_mib"] == 40.0
+        assert summary["pt_cap_mib"] == 56.0
+        assert summary["reserve_mib"] + summary["vmm_pool_mib"] + summary["pt_cap_mib"] == summary["quota_mib"]
+        assert vmm.stats().pool_total_bytes <= 40 * MIB
 
-        # 3. Unknown-size OOM retry (`reclaim_headroom(None)`) reclaims ALL unpinned KV sessions in one shot.
+        # 4. Unknown-size OOM retry (`reclaim_headroom(None)`) reclaims ALL unpinned KV sessions in one shot.
         t = torch.ones(4, 2, 16, dtype=torch.float32)
         c1.append_layer(0, t, t)
         c2.append_layer(0, t, t)

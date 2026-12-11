@@ -34,17 +34,16 @@ typedef struct CfTopologyC {
 } CfTopologyC;
 
 typedef struct CfRouterConfigC {
-  int routing_mode;  // 0=dual_path, 1=local_only, 2=static_fission, 3=twostage_shm
+  int routing_mode;  // 0=dual_path, 1=local_only
   int use_h2d_pacer;
   int max_concurrent_h2d_per_half;
   int allow_cross_half_ship;
   int allow_inter_node_ship;
-  double state_handoff_ms_override;  // < 0 uses topology handoff_ms
+  int use_live_contention;  // 1=live physical-domain n_conc, 0=static 1-pair ablation
 } CfRouterConfigC;
 
 typedef struct CfWorkerStateC {
   int gpu_id;
-  int role;  // 0=hybrid, 1=und, 2=gen
   double expert_alpha;
   double queue_wait_ms;
   int64_t kv_free_bytes;
@@ -65,13 +64,11 @@ typedef struct CfRouteRequestC {
   int resolution;
   double est_dit_ms;
   double now_ms;
-  double src_hold_credit_ms;
-  int src_lock_held;
 } CfRouteRequestC;
 
 typedef struct CfRouteDecisionC {
   int path;       // 0=in_place_morph, 1=state_ship
-  int ship_mode;  // 0=none, 1=nccl_dual, 2=nccl_static, 3=shm_static
+  int ship_mode;  // 0=none, 1=nccl_dual
   int src_gpu;
   int dst_gpu;
   double t_ship_ms;
@@ -132,7 +129,7 @@ cf_router_t* cf_router_create(const CfTopologyC* topo,
                               const CfRouterConfigC* cfg);
 void cf_router_destroy(cf_router_t* r);
 
-int cf_router_init_workers(cf_router_t* r, size_t num_gpus, const int* roles,
+int cf_router_init_workers(cf_router_t* r, size_t num_gpus,
                            const double* initial_alphas,
                            const int64_t* kv_free_bytes);
 int cf_router_get_worker(const cf_router_t* r, int gpu_id, CfWorkerStateC* out);
@@ -171,7 +168,6 @@ int cf_router_select_work_steal(const cf_router_t* r, int idle_gpu,
 
 void cf_router_reserve_queue(cf_router_t* r, int gpu_id, double delta_ms);
 void cf_router_release_queue(cf_router_t* r, int gpu_id, double delta_ms);
-void cf_router_reserve_kv(cf_router_t* r, int gpu_id, int64_t bytes);
 void cf_router_release_kv(cf_router_t* r, int gpu_id, int64_t bytes,
                           int has_latest, int64_t latest_kv_free_bytes,
                           int has_seq, int64_t telemetry_seq);
@@ -187,7 +183,6 @@ int cf_queue_select_and_pop(cf_queue_t* q, const CfQueueWaiterC* waiters,
                             int64_t live_free_mem_bytes,
                             CfQueueSelectionC* out_sel);
 void cf_queue_get_stats(const cf_queue_t* q, CfQueueStatsC* out_stats);
-void cf_queue_reset_stats(cf_queue_t* q);
 
 // --- EdfScheduler C ABI ---
 typedef struct CfEdfDiagnosticsC {
@@ -208,7 +203,7 @@ typedef struct CfEdfDiagnosticsC {
   double guard_prefill_ms;
 } CfEdfDiagnosticsC;
 
-cf_edf_t* cf_edf_create(int num_layers, double tpot_slo_ms, int hard_batch_cap);
+cf_edf_t* cf_edf_create(double tpot_slo_ms, int hard_batch_cap);
 void cf_edf_destroy(cf_edf_t* e);
 double cf_edf_record_segment(cf_edf_t* e, int seg_kind, double dt_ms,
                              int n_tokens);
@@ -217,9 +212,7 @@ double cf_edf_predicted_segment_ms(const cf_edf_t* e, int seg_kind,
 double cf_edf_record_ar_batch(cf_edf_t* e, double batch_dt_ms, int batch_width);
 double cf_edf_predicted_ar_step_ms(const cf_edf_t* e, int batch_width);
 double cf_edf_record_prefill(cf_edf_t* e, double dt_ms, int n_in_tokens);
-double cf_edf_predicted_prefill_ms(const cf_edf_t* e, int n_in_tokens);
 double cf_edf_guard_ms(const cf_edf_t* e, int seg_kind);
-double cf_edf_prefill_guard_ms(const cf_edf_t* e);
 int cf_edf_analytical_max_batch(const cf_edf_t* e, double override_tpot_slo_ms,
                                 int hbm_batch_cap);
 int cf_edf_should_yield(const cf_edf_t* e, double now_s,

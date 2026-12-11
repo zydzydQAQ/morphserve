@@ -17,7 +17,7 @@ import time
 import traceback
 from typing import Any, Protocol
 
-from ._ffi import CF_OK, check_runtime_rc, runtime_lib
+from ._ffi import check_runtime_rc, runtime_lib
 from .config import ClusterConfig, TopologySpec
 from .telemetry import read_shmem_kib
 

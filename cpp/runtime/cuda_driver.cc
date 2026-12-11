@@ -122,30 +122,6 @@ Status CudaDriver::Check(CUresult res, const char* what) const {
                                            : Status::Runtime(msg);
 }
 
-Status CudaDriver::MemcpyHtoD(int device, uint64_t dst_va, const void* src_host,
-                              size_t nbytes) const {
-  if (nbytes == 0) return Status::Ok();
-  if (!dst_va || !src_host) return Status::InvalidArg("null HtoD pointer");
-  Status st = Check(cuInit(0), "cuInit");
-  if (!st.ok()) return st;
-  CUdevice dev = 0;
-  st = Check(cuDeviceGet(&dev, device), "cuDeviceGet");
-  if (!st.ok()) return st;
-  CUcontext ctx = nullptr;
-  st = Check(cuDevicePrimaryCtxRetain(&ctx, dev), "cuDevicePrimaryCtxRetain");
-  if (!st.ok()) return st;
-  CUcontext prev = nullptr;
-  const bool got_prev = (cuCtxGetCurrent(&prev) == CUDA_SUCCESS);
-  st = Check(cuCtxSetCurrent(ctx), "cuCtxSetCurrent");
-  if (st.ok()) {
-    st = Check(cuMemcpyHtoD(static_cast<CUdeviceptr>(dst_va), src_host, nbytes),
-               "cuMemcpyHtoD");
-  }
-  if (got_prev) cuCtxSetCurrent(prev);
-  cuDevicePrimaryCtxRelease(dev);
-  return st;
-}
-
 Status CudaDriver::MemcpyDtoH(int device, void* dst_host, uint64_t src_va,
                               size_t nbytes) const {
   if (nbytes == 0) return Status::Ok();
@@ -238,72 +214,6 @@ Status HostCudaPinner::UnregisterHost(void* ptr) noexcept {
   const CUresult rc = drv->cuMemHostUnregister(ptr);
   if (pinned_.erase(ptr) > 0) ReleaseCtxIfIdleLocked(drv);
   return drv->Check(rc, "cuMemHostUnregister");
-}
-
-Status HostCudaPinner::StreamH2dChunksGbps(uint64_t dst_dev_ptr,
-                                           const void* src_host, size_t nbytes,
-                                           size_t chunk_bytes,
-                                           void* cuda_stream,
-                                           double* out_gbps) {
-  if (!out_gbps) return Status::InvalidArg("null out_gbps");
-  if (nbytes == 0) {
-    *out_gbps = 0.0;
-    return Status::Ok();
-  }
-  Status st;
-  CudaDriver* drv = CudaDriver::Get(&st);
-  if (!drv) return st;
-  CUcontext cur_ctx = nullptr;
-  CUcontext retained_temp = nullptr;
-  CUdevice temp_dev = 0;
-  if (drv->cuCtxGetCurrent(&cur_ctx) != CUDA_SUCCESS || !cur_ctx) {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (retained_ctx_) {
-      st = drv->Check(drv->cuCtxSetCurrent(retained_ctx_), "stream_h2d set retained ctx");
-      if (!st.ok()) return st;
-    } else if (drv->cuInit(0) == CUDA_SUCCESS &&
-               drv->cuDeviceGet(&temp_dev, 0) == CUDA_SUCCESS &&
-               drv->cuDevicePrimaryCtxRetain(&retained_temp, temp_dev) == CUDA_SUCCESS) {
-      st = drv->Check(drv->cuCtxSetCurrent(retained_temp), "stream_h2d set temp ctx");
-      if (!st.ok()) {
-        drv->cuDevicePrimaryCtxRelease(temp_dev);
-        return st;
-      }
-    }
-  }
-  struct TempCtxGuard {
-    CudaDriver* drv;
-    CUdevice dev;
-    CUcontext retained;
-    ~TempCtxGuard() noexcept {
-      if (retained) {
-        drv->cuCtxSetCurrent(nullptr);
-        drv->cuDevicePrimaryCtxRelease(dev);
-      }
-    }
-  } temp_guard{drv, temp_dev, retained_temp};
-  CUstream stream = reinterpret_cast<CUstream>(cuda_stream);
-  st = drv->Check(drv->cuStreamSynchronize(stream), "pre-stream_h2d sync");
-  if (!st.ok()) return st;
-  const size_t eff_chunk = std::max<size_t>(4096, chunk_bytes);
-  const auto t0 = std::chrono::steady_clock::now();
-  const auto* src = static_cast<const uint8_t*>(src_host);
-  for (size_t off = 0; off < nbytes; off += eff_chunk) {
-    const size_t sz = std::min(eff_chunk, nbytes - off);
-    st = drv->Check(
-        drv->cuMemcpyHtoDAsync(static_cast<CUdeviceptr>(dst_dev_ptr + off),
-                               src + off, sz, stream),
-        "cuMemcpyHtoDAsync");
-    if (!st.ok()) return st;
-  }
-  st = drv->Check(drv->cuStreamSynchronize(stream), "post-stream_h2d sync");
-  if (!st.ok()) return st;
-  const double dt_s = std::max(
-      1e-6,
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
-          .count());
-  *out_gbps = (static_cast<double>(nbytes) / 1e9) / dt_s;
-  return Status::Ok();
 }
 
 }  // namespace crossfade::runtime

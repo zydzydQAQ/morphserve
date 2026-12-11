@@ -19,13 +19,18 @@ from typing import Any
 
 from ..config import MIB, ClusterConfig
 from ..kernels import (
-    SharedPrefixCache,
     cow_fork_context,
     decode_latent_to_u8_gpu,
     prepare_vae_images_gpu,
     prepare_vit_images_gpu,
 )
-from ..runtime.memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy, resolve_vmm_pool_sizes
+from ..runtime.memory import (
+    HbmBudgetManager,
+    ModelMemoryProfile,
+    VaeScopePolicy,
+    auto_super_handle_mib,
+    resolve_vmm_pool_sizes,
+)
 from ..runtime.preempt import PreemptionController
 from ..runtime.vmm import (
     ExpertPager,
@@ -38,7 +43,6 @@ from ..runtime.vmm import (
 )
 from .bagel_interceptor import BagelExecutionInterceptor
 from .vllm_quarantine import (
-    install_naive_cache_merge_hook,
     load_bagel_pipeline,
     make_sampling_params,
     resolve_bagel_types,
@@ -58,14 +62,32 @@ def _is_real_bagel_pipeline(pipeline: Any) -> bool:
     )
 
 
-def build_bagel_expert_partition(pipeline: Any, *, super_handle_mib: int = 64) -> ExpertPartitionSpec:
+def _resolve_bagel_super_handle_mib(pipeline: Any, configured_mib: int) -> int:
+    """Honor explicit `super_handle_mib > 0`; otherwise derive from `moe_gen` per-layer raw bytes."""
+    if int(configured_mib) > 0:
+        return int(configured_mib)
+    llm = getattr(getattr(pipeline, "bagel", None), "language_model", None)
+    layers = getattr(getattr(llm, "model", llm), "layers", None) or []
+    raw_sizes: list[int] = []
+    for mod in layers:
+        np_fn = getattr(mod, "named_parameters", None)
+        if not callable(np_fn):
+            continue
+        tot = sum(int(p.numel()) * int(p.element_size()) for n, p in np_fn() if "moe_gen" in n)
+        if tot > 0:
+            raw_sizes.append(tot)
+    return auto_super_handle_mib(raw_sizes)
+
+
+def build_bagel_expert_partition(pipeline: Any, *, super_handle_mib: int = 0) -> ExpertPartitionSpec:
     """Identify the 28 BAGEL-7B-MoT generation-expert (`moe_gen`) parameter slabs."""
+    eff_super_mib = _resolve_bagel_super_handle_mib(pipeline, super_handle_mib)
     llm = getattr(getattr(pipeline, "bagel", None), "language_model", None)
     layers = getattr(getattr(llm, "model", llm), "layers", None) or []
     plans, stride_b = build_layer_pack_plans(
         layers,
         param_filter=lambda name: "moe_gen" in name,
-        super_handle_mib=super_handle_mib,
+        super_handle_mib=eff_super_mib,
     )
     return ExpertPartitionSpec(
         name="bagel_moe_gen",
@@ -176,7 +198,8 @@ class BagelBackend:
             pipeline if pipeline is not None else load_bagel_pipeline(self.model_dir, device_index=self.device_index)
         )
         self._is_real_pipeline = _is_real_bagel_pipeline(self.pipeline)
-        self.partition = build_bagel_expert_partition(self.pipeline, super_handle_mib=config.vmm.super_handle_mib)
+        self._super_handle_mib = _resolve_bagel_super_handle_mib(self.pipeline, config.vmm.super_handle_mib)
+        self.partition = build_bagel_expert_partition(self.pipeline, super_handle_mib=self._super_handle_mib)
         self.pager = ExpertPager(self.partition, numa_node=self.numa_node)
 
         self.vmm: TriPoolVmm | None = None
@@ -188,6 +211,7 @@ class BagelBackend:
         self._stream_direct_pins: set[str] = set()
         self._layer_hooks: list[Any] = []
         self._img_cache: dict[str, Any] = {}
+        self._in_mock_dit: bool = False
         self.interceptor: BagelExecutionInterceptor | None = None
 
         if self._is_real_pipeline:
@@ -198,16 +222,13 @@ class BagelBackend:
             self.interceptor.install()
             if config.vmm.use_cow_cfg:
                 self.interceptor.enable_shared_prefix_cfg(min_shared_tokens=32)
-        elif config.vmm.use_cow_cfg:
-            install_naive_cache_merge_hook(
-                lambda caches, orig: SharedPrefixCache.from_branch_caches(caches) if len(caches) >= 2 else orig(caches)
-            )
 
     def memory_profile(self) -> ModelMemoryProfile:
         return ModelMemoryProfile(
             model_family="bagel",
             cuda_nccl_reserve_mib=0.0,
             default_ar_demand_bytes=2 * self.num_dit_layers() * 2 * MIB,
+            preferred_super_handle_mib=self._super_handle_mib,
             vae_scope_policy=VaeScopePolicy(force_always_scope=True),
         )
 
@@ -308,26 +329,20 @@ class BagelBackend:
             sublayer_mods = self.sublayer_boundary_modules()
             preempt.set_sublayer_boundaries(bool(sublayer_mods))
 
-            def _yield_hook(layer_idx: int) -> Any:
-                def _hook(_m: Any, _inp: Any, _out: Any) -> None:
-                    if self.preempt is not None and getattr(self, "_in_mock_dit", False):
-                        self.preempt.maybe_yield(layer_idx, boundary="post_layer")
+            def _yield_hook(_m: Any, _inp: Any, _out: Any) -> None:
+                if self.preempt is not None and self._in_mock_dit:
+                    self.preempt.maybe_yield(boundary="post_layer")
 
-                return _hook
+            def _sublayer_pre_hook(_m: Any, _inp: Any) -> None:
+                if self.preempt is not None and self._in_mock_dit and not self.preempt.in_ar_yield:
+                    self.preempt.maybe_yield(boundary="post_attn")
 
-            def _sublayer_pre_hook(layer_idx: int) -> Any:
-                def _pre(_m: Any, _inp: Any) -> None:
-                    if self.preempt is not None and getattr(self, "_in_mock_dit", False) and not self.preempt.in_ar_yield:
-                        self.preempt.maybe_yield(layer_idx, boundary="post_attn")
-
-                return _pre
-
-            for lidx, mod in enumerate(self.partition.hook_modules):
+            for mod in self.partition.hook_modules:
                 if hasattr(mod, "register_forward_hook"):
-                    self._layer_hooks.append(mod.register_forward_hook(_yield_hook(lidx)))
+                    self._layer_hooks.append(mod.register_forward_hook(_yield_hook))
                 post_norm = getattr(mod, "post_attention_layernorm", None)
                 if post_norm is not None and hasattr(post_norm, "register_forward_pre_hook"):
-                    self._layer_hooks.append(post_norm.register_forward_pre_hook(_sublayer_pre_hook(lidx)))
+                    self._layer_hooks.append(post_norm.register_forward_pre_hook(_sublayer_pre_hook))
 
     def warmup(self) -> None:
         if not self._is_real_pipeline:
@@ -339,9 +354,17 @@ class BagelBackend:
         try:
             import torch
 
+            dev = self._device()
+            vae = getattr(self.pipeline, "vae", None)
+            if vae is not None and callable(getattr(vae, "encode", None)) and getattr(dev, "type", "cpu") == "cuda":
+                with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    dummy = torch.zeros((1, 3, 64, 64), device=dev, dtype=torch.bfloat16)
+                    if self.budget is not None:
+                        self.budget.scoped_vae_call(vae.encode, dummy, is_decode=False, height=64, width=64)
+                    else:
+                        vae.encode(dummy)
             if torch.cuda.is_available():
-                torch.cuda.synchronize(self._device())
-                torch.cuda.reset_peak_memory_stats(self._device())
+                torch.cuda.synchronize(dev)
         except Exception:
             pass
 
@@ -458,7 +481,7 @@ class BagelBackend:
                         new_token_ids=self.pipeline.new_token_ids,
                     )
                 vi = _to_dev(vi)
-                if self.budget is not None and self.budget.is_quota_constrained:
+                if self.budget is not None:
                     img_h, img_w = (int(img_or_u8.shape[-2]), int(img_or_u8.shape[-1])) if (is_u8 and img_or_u8.ndim >= 2) else (
                         int(getattr(img_or_u8, "height", 512)),
                         int(getattr(img_or_u8, "width", 512)),
@@ -662,7 +685,6 @@ class BagelBackend:
         import torch
 
         dev = self._device()
-        dev_type = getattr(dev, "type", "cpu")
         ctx = {"kv_lens": list(sess.kv_lens), "ropes": list(sess.ropes), "past_key_values": sess.cache}
         self._inject_turn_images(
             sess,
@@ -794,7 +816,6 @@ class BagelBackend:
         image_paths: tuple[str, ...] = (),
         use_prev_image: bool = False,
         save_image_path: str = "",
-        dit_slo_slack_ms: float | None = None,
     ) -> dict[str, Any]:
         sess = self._get_session(ctx_id)
         self._ensure_session_resident_or_recompute(sess)
@@ -924,7 +945,6 @@ class BagelBackend:
                 sampling.cfg_img_past_key_values = cfg_img_ctx["past_key_values"]
                 sampling.cfg_img_kv_metadata = {"ropes": cfg_img_ctx["ropes"], "image_shape": [int(height), int(width)]}
 
-            del dit_slo_slack_ms  # Guard 5 removed (negative finding: deferring prefills hurts both SLOs).
             assert self.interceptor is not None
             if self.budget is not None and self.budget.is_quota_constrained:
                 self.budget.flush_torch_cache()
@@ -1043,9 +1063,8 @@ class BagelBackend:
         sess = self._get_session(new_ctx_id)
         sess.kv_lens, sess.ropes = unpack_bagel_kv_context(raw, meta, sess.cache, device=self._device())
 
-    def prepare_stream_send(self, ctx_id: str, *, include_cfg_dup: bool = False) -> tuple[dict[str, Any], list[Any]]:
+    def prepare_stream_send(self, ctx_id: str) -> tuple[dict[str, Any], list[Any]]:
         """Pin `ctx_id` (without forcing H2D swap-in if host-swapped) and export zero-copy chunk views."""
-        del include_cfg_dup
         sess = self._get_session(ctx_id)
         if sess.dropped_for_recompute:
             self._ensure_session_resident_or_recompute(sess)
@@ -1119,20 +1138,14 @@ class BagelBackend:
         if old is not None:
             old.cache.close()
         if self.budget is not None:
-            self.budget.register_cache(new_ctx_id, partial.cache)
+            self.budget.register_cache(
+                new_ctx_id, partial.cache, evict_cb=lambda _s=partial: self._evict_session_on_pressure(_s)
+            )
         return int(meta.get("logical_bytes", partial.cache.logical_bytes()))
 
     def abort_stream_recv(self, new_ctx_id: str, partial: _BagelSessionState) -> None:
         del new_ctx_id
         partial.cache.close()
-
-    def ensure_ctx_resident(self, ctx_id: str) -> int:
-        with self._lock:
-            sess = self._sessions.get(ctx_id)
-        if sess is None:
-            return 0
-        self._ensure_session_resident_or_recompute(sess)
-        return int(sess.cache.logical_bytes())
 
     def mark_thinking(self, ctx_id: str) -> None:
         with self._lock:

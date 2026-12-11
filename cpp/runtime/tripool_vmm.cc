@@ -100,9 +100,17 @@ Status TriPoolVMM::InitPools() {
   st = backend_->ReserveVa(trans_va_bytes, super_bytes_, &transient_va_);
   if (!st.ok()) return st;
 
-  const size_t n_super =
-      (cfg_.super_pool_mib * kMiB) / super_bytes_;
-  const size_t n_fine = (cfg_.fine_kv_pool_mib * kMiB) / min_gran_;
+  size_t n_fine = (cfg_.fine_kv_pool_mib * kMiB) / min_gran_;
+  size_t n_super = (cfg_.super_pool_mib * kMiB) / super_bytes_;
+  if (cfg_.max_pool_bytes > 0) {
+    if (n_fine * min_gran_ > cfg_.max_pool_bytes) {
+      n_fine = cfg_.max_pool_bytes / min_gran_;
+    }
+    const size_t rem_bytes = (cfg_.max_pool_bytes > n_fine * min_gran_)
+                                 ? (cfg_.max_pool_bytes - n_fine * min_gran_)
+                                 : 0;
+    n_super = std::min(n_super, rem_bytes / super_bytes_);
+  }
   free_super_handles_.reserve(n_super);
   free_fine_handles_.reserve(n_fine);
   for (size_t i = 0; i < n_super; ++i) {
@@ -259,7 +267,6 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
       super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
   b.pool_free_bytes = free_super_handles_.size() * super_bytes_ +
                       free_fine_handles_.size() * min_gran_;
-  b.active_kv_bytes = kv_mapped_pages_ * min_gran_;
   uint64_t unpinned = 0;
   uint64_t missing_expert_bytes = 0;
   for (const auto& bank : experts_) {
@@ -273,7 +280,6 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
     }
     if (!bank.pinned) unpinned += res_b;
   }
-  b.expert_unpinned_bytes = unpinned;
   uint64_t avail = b.pool_free_bytes;
   if (!for_dit) avail += unpinned;
   if (cfg_.allow_overflow && cfg_.max_pool_bytes > b.pool_total_bytes) {
@@ -289,10 +295,44 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
 void TriPoolVMM::SetMaxPoolBytes(uint64_t max_pool_bytes) noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   cfg_.max_pool_bytes = max_pool_bytes;
+  if (!initialized_ || !backend_ || max_pool_bytes == 0) return;
+
+  auto total_bytes = [&]() noexcept -> uint64_t {
+    return super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
+  };
+  if (total_bytes() <= max_pool_bytes) return;
+  if (!backend_->EnsureContext().ok()) return;
+
+  auto release_free = [&]() noexcept {
+    while (total_bytes() > max_pool_bytes && !free_super_handles_.empty()) {
+      backend_->ReleasePhysHandle(free_super_handles_.back(), super_bytes_);
+      free_super_handles_.pop_back();
+      --super_pool_total_;
+      if (init_super_handles_ > super_pool_total_) {
+        init_super_handles_ = static_cast<size_t>(super_pool_total_);
+      }
+    }
+    while (total_bytes() > max_pool_bytes && !free_fine_handles_.empty()) {
+      backend_->ReleasePhysHandle(free_fine_handles_.back(), min_gran_);
+      free_fine_handles_.pop_back();
+      --fine_pool_total_;
+      if (base_fine_pages_ > fine_pool_total_) {
+        base_fine_pages_ = static_cast<size_t>(fine_pool_total_);
+      }
+    }
+  };
+
+  release_free();
+  // Drop-Clean evict unpinned tail experts if resident weights exceed calibrated quota.
+  while (total_bytes() > max_pool_bytes) {
+    if (!EvictOneTailExpertLocked(nullptr, /*for_kv=*/false, -1)) break;
+    release_free();
+  }
 }
 
 VmmStats TriPoolVMM::GetStats() {
   std::lock_guard<std::mutex> lock(mu_);
+  if (!initialized_) return VmmStats{};
   const BudgetSnapshot b = ComputeBudgetLocked(false);
   VmmStats s;
   s.pool_total_bytes = b.pool_total_bytes;
@@ -315,37 +355,6 @@ VmmStats TriPoolVMM::GetStats() {
   s.fine_to_super_coalesces = fine_to_super_coalesces_;
   s.expert_map_ns = expert_map_ns_;
   return s;
-}
-
-void TriPoolVMM::ResetSuiteStats() {
-  std::lock_guard<std::mutex> lock(mu_);
-  super_to_fine_carves_ = 0;
-  fine_to_super_coalesces_ = 0;
-  transient_peak_handles_ = transient_mapped_slots_.size();
-  expert_evictions_kv_ = 0;
-  expert_evictions_transient_ = 0;
-  expert_wait_stalls_ = 0;
-  expert_h2d_bytes_ = 0;
-  expert_map_ns_ = 0;
-  kv_swap_outs_ = 0;
-  kv_swap_ins_ = 0;
-  kv_swap_d2h_bytes_ = 0;
-  kv_swap_h2d_bytes_ = 0;
-}
-
-void TriPoolVMM::QuickPoolBytes(uint64_t* pool_total, uint64_t* pool_free,
-                                uint64_t* kv_free) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!initialized_) {
-    if (pool_total) *pool_total = 0;
-    if (pool_free) *pool_free = 0;
-    if (kv_free) *kv_free = 0;
-    return;
-  }
-  const BudgetSnapshot b = ComputeBudgetLocked(false);
-  if (pool_total) *pool_total = b.pool_total_bytes;
-  if (pool_free) *pool_free = b.pool_free_bytes;
-  if (kv_free) *kv_free = b.kv_free_bytes;
 }
 
 uint64_t TriPoolVMM::KvFreeBytes(bool for_dit,
@@ -461,12 +470,6 @@ size_t TriPoolVMM::TryCoalesceOnlineLocked() noexcept {
   return TryCoalesceFineToSuperLocked(max_online);
 }
 
-size_t TriPoolVMM::CoalesceFineToSuper(size_t max_super) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!initialized_ || !backend_->EnsureContext().ok()) return 0;
-  return TryCoalesceFineToSuperLocked(max_super);
-}
-
 size_t TriPoolVMM::ReleaseFreeOverflow(size_t target_bytes) {
   std::lock_guard<std::mutex> lock(mu_);
   if (!initialized_ || !cfg_.allow_overflow || !backend_->EnsureContext().ok()) {
@@ -500,17 +503,31 @@ TriPoolVMM::SuperSlot TriPoolVMM::PopFineBundleLocked() {
   return s;
 }
 
-bool TriPoolVMM::TryGrowSuperHandleLocked(SuperSlot* out) {
-  if (!cfg_.allow_overflow || cfg_.max_pool_bytes == 0) return false;
+Status TriPoolVMM::TryGrowHandleLocked(size_t bytes, bool require_explicit_cap,
+                                       bool check_driver_free, uint64_t* out_h) {
+  if (!cfg_.allow_overflow) return Status::Oom("TriPoolVMM overflow disabled");
+  if (require_explicit_cap && cfg_.max_pool_bytes == 0) {
+    return Status::Oom("no explicit overflow cap");
+  }
   const uint64_t cur_b =
       super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
-  if (cur_b + super_bytes_ > cfg_.max_pool_bytes) return false;
-  if (!backend_->IsSimulated() &&
-      backend_->DriverFreeOverflowBytes() < super_bytes_) {
+  if (cfg_.max_pool_bytes > 0 && cur_b + bytes > cfg_.max_pool_bytes) {
+    return Status::Oom("TriPoolVMM reached max_pool_bytes cap");
+  }
+  if (check_driver_free && !backend_->IsSimulated() &&
+      backend_->DriverFreeOverflowBytes() < bytes) {
+    return Status::Oom("insufficient CUDA driver overflow headroom");
+  }
+  return backend_->CreatePhysHandle(bytes, out_h);
+}
+
+bool TriPoolVMM::TryGrowSuperHandleLocked(SuperSlot* out) {
+  uint64_t h = 0;
+  if (!TryGrowHandleLocked(super_bytes_, /*require_explicit_cap=*/true,
+                           /*check_driver_free=*/true, &h)
+           .ok()) {
     return false;
   }
-  uint64_t h = 0;
-  if (!backend_->CreatePhysHandle(super_bytes_, &h).ok()) return false;
   ++super_pool_total_;
   peak_super_handles_ = std::max(peak_super_handles_, super_pool_total_);
   *out = SuperSlot{h, {}};
@@ -527,17 +544,16 @@ void TriPoolVMM::ReleaseSuperSlotLocked(SuperSlot* slot) {
   }
 }
 
-Status TriPoolVMM::MapSuperSlotLocked(uint64_t slot_va, const SuperSlot& slot,
-                                      bool host_access) {
+Status TriPoolVMM::MapSuperSlotLocked(uint64_t slot_va, const SuperSlot& slot) {
   if (!slot.IsFineBundle()) {
-    return backend_->MapRange(slot_va, super_bytes_, slot.super_h, host_access);
+    return backend_->MapRange(slot_va, super_bytes_, slot.super_h, true);
   }
   size_t mapped = 0;
   for (size_t j = 0; j < slot.fine_hs.size(); ++j) {
     Status st = backend_->MapRange(slot_va + j * min_gran_, min_gran_,
-                                   slot.fine_hs[j], host_access);
+                                   slot.fine_hs[j], true);
     if (!st.ok()) {
-      if (mapped > 0) (void)backend_->UnmapRange(slot_va, mapped * min_gran_, host_access);
+      if (mapped > 0) (void)backend_->UnmapRange(slot_va, mapped * min_gran_, true);
       return st;
     }
     ++mapped;
@@ -552,11 +568,6 @@ Status TriPoolVMM::PopFineHandleLocked(void* stream,
   bool drv_oom = false;
   while (free_fine_handles_.empty()) {
     if (DrainOneQueuedSwapOutLocked(/*allow_online_coalesce=*/false)) continue;
-    const uint64_t cur_b =
-        super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
-    const bool within_cap =
-        cfg_.allow_overflow && cfg_.max_pool_bytes > 0 &&
-        (cur_b + min_gran_) <= cfg_.max_pool_bytes;
     const size_t reserved_super = MissingExpertHandlesLocked(false);
     if (!free_super_handles_.empty() &&
         free_super_handles_.size() > reserved_super) {
@@ -573,24 +584,20 @@ Status TriPoolVMM::PopFineHandleLocked(void* stream,
       }
       continue;
     }
-    bool can_grow = within_cap && !drv_oom;
-    if (can_grow && !backend_->IsSimulated() &&
-        TotalEvictableThinkingPagesLocked(exclude_region_id) > 0 &&
-        backend_->DriverFreeOverflowBytes() < min_gran_) {
-      can_grow = false;
-    }
-    if (can_grow) {
+    if (!drv_oom) {
+      const bool check_drv =
+          TotalEvictableThinkingPagesLocked(exclude_region_id) > 0;
       uint64_t fh = 0;
-      Status st = backend_->CreatePhysHandle(min_gran_, &fh);
+      Status st = TryGrowHandleLocked(min_gran_, /*require_explicit_cap=*/true,
+                                      check_drv, &fh);
       if (st.ok()) {
         free_fine_handles_.push_back(fh);
         ++fine_pool_total_;
         break;
       }
-      if (st.is_oom()) {
+      if (!st.is_oom()) return st;
+      if (cfg_.allow_overflow && cfg_.max_pool_bytes > 0 && !check_drv) {
         drv_oom = true;
-      } else {
-        return st;
       }
     }
     // Unified physical-cost reclamation order (zero regime toggles):
@@ -609,15 +616,12 @@ Status TriPoolVMM::PopFineHandleLocked(void* stream,
     if (EvictOneThinkingKvLocked(stream, exclude_region_id, false)) {
       continue;
     }
-    const uint64_t post_b =
-        super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
-    const bool over_cap =
-        cfg_.max_pool_bytes > 0 && (post_b + min_gran_) > cfg_.max_pool_bytes;
-    if (!cfg_.allow_overflow || over_cap || drv_oom) {
+    if (drv_oom) {
       return Status::Oom("TriPoolVMM physical pool exhausted for KV page");
     }
     uint64_t fh = 0;
-    Status st = backend_->CreatePhysHandle(min_gran_, &fh);
+    Status st = TryGrowHandleLocked(min_gran_, /*require_explicit_cap=*/false,
+                                    /*check_driver_free=*/false, &fh);
     if (!st.ok()) return st;
     free_fine_handles_.push_back(fh);
     ++fine_pool_total_;
@@ -694,16 +698,9 @@ Status TriPoolVMM::AcquireSuperSlotLocked(
     break;
   }
 
-  if (!cfg_.allow_overflow) {
-    return Status::Oom("TriPoolVMM super-handle pool exhausted");
-  }
-  const uint64_t cur_b =
-      super_pool_total_ * super_bytes_ + fine_pool_total_ * min_gran_;
-  if (cfg_.max_pool_bytes > 0 && cur_b + super_bytes_ > cfg_.max_pool_bytes) {
-    return Status::Oom("TriPoolVMM reached max_pool_bytes cap");
-  }
   uint64_t h = 0;
-  Status st = backend_->CreatePhysHandle(super_bytes_, &h);
+  Status st = TryGrowHandleLocked(super_bytes_, /*require_explicit_cap=*/false,
+                                  /*check_driver_free=*/false, &h);
   if (!st.ok()) return st;
   ++super_pool_total_;
   peak_super_handles_ = std::max(peak_super_handles_, super_pool_total_);
@@ -823,7 +820,7 @@ Status TriPoolVMM::ExtendTransientLocked(
   size_t mapped = 0;
   for (size_t i = 0; i < add_handles; ++i) {
     st = MapSuperSlotLocked(transient_va_ + (start_idx + i) * super_bytes_,
-                            acquired[i], true);
+                            acquired[i]);
     if (!st.ok()) break;
     ++mapped;
   }
@@ -941,6 +938,20 @@ Status TriPoolVMM::WaitRegionSwapFinishingLocked(
   if (!initialized_ || stop_streamer_ || !backend_) {
     return Status::Runtime("TriPoolVMM shutting down");
   }
+  return Status::Ok();
+}
+
+Status TriPoolVMM::AcquireValidRegionLocked(int32_t region_id,
+                                            uint64_t alloc_seq,
+                                            std::unique_lock<std::mutex>& lock,
+                                            KvRegion** out_reg) {
+  Status st = WaitRegionSwapFinishingLocked(region_id, alloc_seq, lock);
+  if (!st.ok()) return st;
+  auto& reg = kv_regions_[static_cast<size_t>(region_id)];
+  if (!reg.active || reg.alloc_seq != alloc_seq) {
+    return Status::InvalidArg("kv region freed concurrently");
+  }
+  if (out_reg) *out_reg = &reg;
   return Status::Ok();
 }
 
@@ -1409,14 +1420,14 @@ Status TriPoolVMM::KvSessionMarkActive(uint64_t session_id, void* stream) {
   bool any_h2d = false;
   std::vector<Restored> restored;
   for (const auto& t : targets) {
-    st = WaitRegionSwapFinishingLocked(t.rid, t.alloc_seq, lock);
-    if (!st.ok()) break;
-    if (!initialized_ || stop_streamer_ || !backend_) {
-      st = Status::Runtime("shutting down");
-      break;
+    KvRegion* reg_ptr = nullptr;
+    st = AcquireValidRegionLocked(t.rid, t.alloc_seq, lock, &reg_ptr);
+    if (st.code() == StatusCode::kInvalidArg) {
+      st = Status::Ok();
+      continue;
     }
-    auto& reg = kv_regions_[static_cast<size_t>(t.rid)];
-    if (!reg.active || reg.alloc_seq != t.alloc_seq) continue;
+    if (!st.ok()) break;
+    auto& reg = *reg_ptr;
     if (reg.state == KvState::kSwapQueued) {
       CancelQueuedSwapOutLocked(reg, stream);
     } else if (reg.state == KvState::kSwapped) {
@@ -1465,11 +1476,11 @@ Status TriPoolVMM::KvSessionMarkActive(uint64_t session_id, void* stream) {
   return st;
 }
 
-size_t TriPoolVMM::KvSessionMarkThinking(
+void TriPoolVMM::KvSessionMarkThinking(
     uint64_t session_id, const int32_t* region_ids, const size_t* valid_bytes,
     size_t num_regions, void* stream) {
   std::unique_lock<std::mutex> lock(mu_);
-  if (!initialized_) return 0;
+  if (!initialized_) return;
   if (session_id != 0) {
     if (auto it = kv_sessions_.find(session_id); it != kv_sessions_.end()) {
       it->second.pinned_active = false;
@@ -1487,7 +1498,6 @@ size_t TriPoolVMM::KvSessionMarkThinking(
     reg.evictable_seq = ++evictable_clock_;
     reg.evictable_stream_u64 = reinterpret_cast<uint64_t>(stream);
   }
-  return 0;
 }
 
 bool TriPoolVMM::KvSessionAnySwapped(uint64_t session_id) {
@@ -1560,15 +1570,10 @@ Status TriPoolVMM::KvRegionEnsure(int32_t region_id, size_t needed_bytes,
       (needed_bytes == 0) ? 0 : ((needed_bytes + min_gran_ - 1) / min_gran_);
 
   while (true) {
-    st = WaitRegionSwapFinishingLocked(region_id, alloc_seq, lock);
+    KvRegion* reg_ptr = nullptr;
+    st = AcquireValidRegionLocked(region_id, alloc_seq, lock, &reg_ptr);
     if (!st.ok()) return st;
-    if (!initialized_ || stop_streamer_ || !backend_) {
-      return Status::Runtime("shutting down");
-    }
-    auto& reg = kv_regions_[static_cast<size_t>(region_id)];
-    if (!reg.active || reg.alloc_seq != alloc_seq) {
-      return Status::InvalidArg("kv region freed concurrently");
-    }
+    auto& reg = *reg_ptr;
     if (reg.state == KvState::kSwapQueued) {
       CancelQueuedSwapOutLocked(reg, stream);
       continue;
@@ -1696,10 +1701,11 @@ Status TriPoolVMM::KvRegionsFreeBatch(const int32_t* region_ids, size_t count,
     if (rid < 0 || static_cast<size_t>(rid) >= kv_regions_.size()) continue;
     if (!kv_regions_[static_cast<size_t>(rid)].active) continue;
     const uint64_t seq = kv_regions_[static_cast<size_t>(rid)].alloc_seq;
-    st = WaitRegionSwapFinishingLocked(rid, seq, lock);
+    KvRegion* reg_ptr = nullptr;
+    st = AcquireValidRegionLocked(rid, seq, lock, &reg_ptr);
+    if (st.code() == StatusCode::kInvalidArg) continue;
     if (!st.ok()) return st;
-    auto& reg = kv_regions_[static_cast<size_t>(rid)];
-    if (!reg.active || reg.alloc_seq != seq) continue;
+    auto& reg = *reg_ptr;
 
     if (reg.state == KvState::kSwapQueued && reg.swap_event) {
       (void)backend_->SyncEvent(reg.swap_event);
@@ -1761,32 +1767,6 @@ Status TriPoolVMM::KvRegionSwapOutAsync(int32_t region_id, size_t valid_bytes,
                              valid_bytes, compute_stream);
 }
 
-Status TriPoolVMM::KvRegionSwapInAsync(int32_t region_id, void* target_stream) {
-  std::unique_lock<std::mutex> lock(mu_);
-  if (!initialized_) return Status::Runtime("TriPoolVMM not initialized");
-  if (region_id < 0 || static_cast<size_t>(region_id) >= kv_regions_.size() ||
-      !kv_regions_[static_cast<size_t>(region_id)].active) {
-    return Status::InvalidArg("invalid kv region_id");
-  }
-  const uint64_t seq = kv_regions_[static_cast<size_t>(region_id)].alloc_seq;
-  Status st = backend_->EnsureContext();
-  if (!st.ok()) return st;
-  st = WaitRegionSwapFinishingLocked(region_id, seq, lock);
-  if (!st.ok()) return st;
-  if (!initialized_ || stop_streamer_ || !backend_) {
-    return Status::Runtime("shutting down");
-  }
-  auto& reg = kv_regions_[static_cast<size_t>(region_id)];
-  if (!reg.active || reg.alloc_seq != seq) {
-    return Status::InvalidArg("kv region freed concurrently");
-  }
-  if (reg.state == KvState::kSwapQueued) {
-    CancelQueuedSwapOutLocked(reg, target_stream);
-    return Status::Ok();
-  }
-  return SwapInRegionLocked(region_id, target_stream, &lock, false, nullptr);
-}
-
 bool TriPoolVMM::KvRegionIsSwapped(int32_t region_id) {
   std::lock_guard<std::mutex> lock(mu_);
   if (region_id < 0 || static_cast<size_t>(region_id) >= kv_regions_.size() ||
@@ -1811,15 +1791,10 @@ Status TriPoolVMM::KvRegionHostSwapView(int32_t region_id,
   const uint64_t seq = kv_regions_[static_cast<size_t>(region_id)].alloc_seq;
   Status st = backend_->EnsureContext();
   if (!st.ok()) return st;
-  st = WaitRegionSwapFinishingLocked(region_id, seq, lock);
+  KvRegion* reg_ptr = nullptr;
+  st = AcquireValidRegionLocked(region_id, seq, lock, &reg_ptr);
   if (!st.ok()) return st;
-  if (!initialized_ || stop_streamer_ || !backend_) {
-    return Status::Runtime("shutting down");
-  }
-  auto& reg = kv_regions_[static_cast<size_t>(region_id)];
-  if (!reg.active || reg.alloc_seq != seq) {
-    return Status::InvalidArg("kv region freed concurrently");
-  }
+  auto& reg = *reg_ptr;
   if (reg.state == KvState::kSwapQueued) {
     if (reg.swap_event) {
       st = backend_->SyncEvent(reg.swap_event);
@@ -1992,7 +1967,7 @@ Status TriPoolVMM::MapAndSubmitContiguousLocked(
   const uint64_t t_map0_ns = MonoNowNs();
   size_t mapped = 0;
   for (size_t i = 0; i < total_handles; ++i) {
-    st = MapSuperSlotLocked(batch_va + i * super_bytes_, all_slots[i], true);
+    st = MapSuperSlotLocked(batch_va + i * super_bytes_, all_slots[i]);
     if (!st.ok()) break;
     ++mapped;
   }
@@ -2022,7 +1997,6 @@ Status TriPoolVMM::MapAndSubmitContiguousLocked(
           if (!st.ok()) break;
         }
       }
-      any_h2d = true;
       st = backend_->RecordEvent(lyr.ready_event, h2d_stream_);
       if (!st.ok()) break;
       final_ev = lyr.ready_event;

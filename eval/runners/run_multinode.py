@@ -39,10 +39,9 @@ def verify_cross_node_routing(
     cfg = build_policy("crossfade", num_gpus=world_size, gpus_per_node=gpus_per_node)
     router = ControlRouter(topo, cfg)
     try:
-        roles = ["hybrid" if g == 0 else "gen" for g in range(world_size)]
         alphas = [0.0 if g == 0 else 1.0 for g in range(world_size)]
         kv_free = [20 * GIB for _ in range(world_size)]
-        router.init_workers(roles, alphas, kv_free)
+        router.init_workers(alphas, kv_free)
         for g in range(1, world_size):
             if g != gpus_per_node:
                 router.reserve_queue(g, 4500.0)

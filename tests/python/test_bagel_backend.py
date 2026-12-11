@@ -70,7 +70,7 @@ def test_bagel_partition_kv_pack_roundtrip_and_execution() -> None:
     cfg = ClusterConfig(model_family="bagel", vmm=VmmConfig(use_vmm=False, use_expert_pager=False), preempt=PreemptConfig(mode="layer_chunk"))
     backend = BagelBackend(rank=0, config=cfg, model_dir=Path("."), bench_root=Path("."), pipeline=pipe)
     budget = HbmBudgetManager(cfg.vmm, backend.memory_profile())
-    preempt = PreemptionController(cfg.preempt, num_layers=backend.num_dit_layers())
+    preempt = PreemptionController(cfg.preempt)
     backend.bind_runtime(vmm=None, budget=budget, preempt=preempt, pacer=None)
     try:
         ar = backend.run_ar(ctx_id="b0", prompt="hello world", max_tokens=4)
@@ -236,7 +236,7 @@ def test_bagel_real_interface_ar_dit_and_kv_recompute(tmp_path: Path) -> None:
     backend = BagelBackend(rank=0, config=cfg, model_dir=Path("."), bench_root=tmp_path, pipeline=pipe)
     assert backend._is_real_pipeline
     budget = HbmBudgetManager(cfg.vmm, backend.memory_profile())
-    preempt = PreemptionController(cfg.preempt, num_layers=backend.num_dit_layers())
+    preempt = PreemptionController(cfg.preempt)
     backend.bind_runtime(vmm=None, budget=budget, preempt=preempt, pacer=None)
     try:
         ar = backend.run_ar(ctx_id="rb0", prompt="hello real bagel world", max_tokens=3)
@@ -271,7 +271,7 @@ def test_bagel_demand_driven_cost_aware_eviction_no_eager_swap() -> None:
     vmm = TriPoolVmm(cfg.vmm, device=0, simulated=True)
     backend = BagelBackend(rank=0, config=cfg, model_dir=Path("."), bench_root=Path("."), pipeline=pipe)
     budget = HbmBudgetManager(cfg.vmm, backend.memory_profile(), vmm=vmm)
-    preempt = PreemptionController(cfg.preempt, num_layers=backend.num_dit_layers())
+    preempt = PreemptionController(cfg.preempt)
     backend.bind_runtime(vmm=vmm, budget=budget, preempt=preempt, pacer=None)
     try:
         t = torch.ones(4, 2, 16, dtype=torch.float32)
@@ -350,7 +350,7 @@ def test_bagel_sublayer_post_attn_hook_no_recursion_and_bit_exact() -> None:
     # Preempted run: AR step explicitly invokes `layer.post_attention_layernorm` to test zero recursion.
     from crossfade.runtime.preempt import SEG_ATTN, SEG_MLP
 
-    preempt = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0), num_layers=3)
+    preempt = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0))
     # Seed segment & AR latency so Rule 1 triggers mid-layer yields on fast CPU mock layers too.
     preempt.record_segment_ms(SEG_ATTN, 25.0, 8)
     preempt.record_segment_ms(SEG_MLP, 30.0, 8)

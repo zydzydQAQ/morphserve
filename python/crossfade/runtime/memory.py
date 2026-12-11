@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import gc
@@ -46,11 +46,6 @@ class AllocatorScopeController:
         with self._lock:
             return self._baseline_pt_fraction
 
-    @property
-    def active_pool_stack(self) -> tuple[str, ...]:
-        with self._lock:
-            return tuple(self._active_pool_stack)
-
     def _cuda_ready(self) -> bool:
         if self.simulated:
             return False
@@ -87,10 +82,6 @@ class AllocatorScopeController:
     def is_in_transient_scope(self) -> bool:
         with self._lock:
             return "tripool_arena2" in self._effective_active_tags()
-
-    def is_vllm_cumem_active(self) -> bool:
-        with self._lock:
-            return "vllm_cumem" in self._effective_active_tags()
 
     @contextmanager
     def allocator_scope(
@@ -170,13 +161,38 @@ class ModelMemoryProfile:
 
     `cuda_nccl_reserve_mib == 0.0` (default) auto-measures live CUDA/NCCL/cuBLAS driver bytes
     after warmup via `HbmBudgetManager.calibrate_driver_reserve()`.
+    `vmm_kv_demand_bytes == None` defaults to `default_ar_demand_bytes`; backends whose AR KV
+    lives in PyTorch (e.g., `InternVLUBackend`) set `vmm_kv_demand_bytes = 0`.
     """
 
     model_family: str
     cuda_nccl_reserve_mib: float = 0.0
     default_ar_demand_bytes: int = 2 * MIB
+    vmm_kv_demand_bytes: int | None = None
+    vmm_super_demand_bytes: int | None = None
+    preferred_super_handle_mib: int = 64
     vae_scope_policy: VaeScopePolicy = VaeScopePolicy()
     clone_output_fn: Callable[[Any], Any] | None = None
+
+    @property
+    def effective_vmm_kv_demand_bytes(self) -> int:
+        if self.vmm_kv_demand_bytes is not None:
+            return max(0, int(self.vmm_kv_demand_bytes))
+        return max(0, int(self.default_ar_demand_bytes))
+
+
+def auto_super_handle_mib(raw_layer_bytes: Sequence[int], *, max_pad_ratio: float = 0.125) -> int:
+    """Derive largest power-of-2 super-handle granularity in {2,4,8,16,32,64} MiB keeping slab waste <= 1/8."""
+    sizes = [int(b) for b in raw_layer_bytes if int(b) > 0]
+    total_raw = sum(sizes)
+    if total_raw <= 0:
+        return 64
+    for cand_mib in (64, 32, 16, 8, 4, 2):
+        unit = cand_mib * MIB
+        aligned = sum(((b + unit - 1) // unit) * unit for b in sizes)
+        if float(aligned - total_raw) / float(total_raw) <= float(max_pad_ratio):
+            return cand_mib
+    return 2
 
 
 def resolve_vmm_pool_sizes(
@@ -184,25 +200,45 @@ def resolve_vmm_pool_sizes(
     *,
     total_mirror_bytes: int = 0,
     default_ar_demand_bytes: int = 2 * MIB,
+    vmm_kv_demand_bytes: int | None = None,
+    vmm_super_demand_bytes: int | None = None,
+    preferred_super_handle_mib: int = 64,
 ) -> VmmConfig:
-    """Resolve `super_pool_mib == 0` / `fine_kv_pool_mib == 0` from model structural metadata."""
+    """Resolve `super_handle_mib == 0`, `super_pool_mib == 0`, and `fine_kv_pool_mib == 0` from model metadata."""
     if not vmm_cfg.use_vmm:
         return vmm_cfg
+    unit_mib = int(vmm_cfg.super_handle_mib) if int(vmm_cfg.super_handle_mib) > 0 else max(2, int(preferred_super_handle_mib))
     super_mib = int(vmm_cfg.super_pool_mib)
     fine_mib = int(vmm_cfg.fine_kv_pool_mib)
+    if fine_mib <= 0:
+        kv_demand = (
+            max(0, int(vmm_kv_demand_bytes))
+            if vmm_kv_demand_bytes is not None
+            else max(0, int(default_ar_demand_bytes))
+        )
+        fine_mib = int(math.ceil(kv_demand / float(2 * MIB))) * 2 if kv_demand > 0 else 0
     if super_mib <= 0:
-        unit_mib = max(2, int(vmm_cfg.super_handle_mib))
-        mirror_b = max(0, int(total_mirror_bytes)) if vmm_cfg.use_expert_pager else 0
+        raw_super_b = (
+            max(0, int(vmm_super_demand_bytes))
+            if vmm_super_demand_bytes is not None
+            else max(0, int(total_mirror_bytes))
+        )
+        mirror_b = raw_super_b if vmm_cfg.use_expert_pager else 0
         if mirror_b > 0:
             super_mib = max(unit_mib, int(math.ceil(mirror_b / float(unit_mib * MIB))) * unit_mib)
         else:
             super_mib = unit_mib
-    if fine_mib <= 0:
-        demand_b = max(2 * MIB, int(default_ar_demand_bytes))
-        fine_mib = max(2, int(math.ceil(demand_b / float(2 * MIB))) * 2)
-    if super_mib == vmm_cfg.super_pool_mib and fine_mib == vmm_cfg.fine_kv_pool_mib:
+        quota_mib = float(vmm_cfg.gpu_memory_quota_mib or 0.0)
+        if quota_mib > 0.0:
+            max_super = max(unit_mib, int((quota_mib - float(fine_mib)) // unit_mib) * unit_mib)
+            super_mib = min(super_mib, max_super)
+    if (
+        unit_mib == vmm_cfg.super_handle_mib
+        and super_mib == vmm_cfg.super_pool_mib
+        and fine_mib == vmm_cfg.fine_kv_pool_mib
+    ):
         return vmm_cfg
-    return replace(vmm_cfg, super_pool_mib=super_mib, fine_kv_pool_mib=fine_mib)
+    return replace(vmm_cfg, super_handle_mib=unit_mib, super_pool_mib=super_mib, fine_kv_pool_mib=fine_mib)
 
 
 def _default_clone_output(obj: Any) -> Any:
@@ -229,8 +265,10 @@ def compute_vmm_max_pool_bytes(
     device_index: int = 0,
     simulated: bool = False,
     driver_reserve_mib: float | None = None,
+    pt_need_mib: float = 0.0,
 ) -> int:
-    """Compute C++ `TriPoolVMM` max_pool_bytes cap from quota or live CUDA headroom (zero magic padding)."""
+    """Compute additive C++ `TriPoolVMM` max_pool_bytes cap so `R_drv + pt_cap + vmm_max == quota`."""
+    del device_index
     if not vmm_cfg.use_vmm:
         return 0
     base_pool_mib = float(vmm_cfg.super_pool_mib + vmm_cfg.fine_kv_pool_mib)
@@ -241,10 +279,10 @@ def compute_vmm_max_pool_bytes(
     )
     quota_mib = float(vmm_cfg.gpu_memory_quota_mib or 0.0)
     if quota_mib > 0.0:
-        if not vmm_cfg.allow_overflow:
-            return int(base_pool_mib * MIB)
-        max_vmm_mib = max(base_pool_mib, quota_mib - eff_reserve_mib)
-        return int(max_vmm_mib * MIB)
+        min_slab_mib = float(max(2, int(vmm_cfg.super_handle_mib or profile.preferred_super_handle_mib)))
+        avail_for_vmm = max(min_slab_mib, quota_mib - max(0.0, float(pt_need_mib)) - max(0.0, eff_reserve_mib))
+        eff_vmm_mib = min(base_pool_mib, avail_for_vmm) if not vmm_cfg.allow_overflow else avail_for_vmm
+        return int(max(0.0, eff_vmm_mib) * MIB)
     if simulated:
         return 0
     if not vmm_cfg.allow_overflow:
@@ -278,7 +316,6 @@ class HbmBudgetManager:
         self._total_device_bytes_override = int(total_device_bytes) if total_device_bytes is not None else None
 
         self._lock = threading.RLock()
-        self._pin_cv = threading.Condition(self._lock)
         self._pin_counts: dict[str, int] = {}
         self._direct_swapped_pins: dict[str, int] = {}
         self._pin_release_epoch: int = 0
@@ -295,6 +332,8 @@ class HbmBudgetManager:
         self.pt_quota_bytes: int = 0
         self.pt_quota_fraction: float | None = None
         self.measured_driver_reserve_bytes: int = 0
+        self.measured_pt_need_bytes: int = 0
+        self.calibrated_vmm_max_bytes: int = 0
         self._configure_memory_quota()
 
     @property
@@ -303,27 +342,34 @@ class HbmBudgetManager:
             return float(self.profile.cuda_nccl_reserve_mib)
         return float(self.measured_driver_reserve_bytes) / float(MIB)
 
-    def calibrate_driver_reserve(self, *, observed_driver_bytes: int | None = None) -> float:
-        """Measure live non-PyTorch, non-VMM CUDA/NCCL/cuBLAS driver bytes after warmup and re-apply caps."""
+    def calibrate_driver_reserve(
+        self, *, observed_driver_bytes: int | None = None, observed_pt_need_bytes: int | None = None
+    ) -> float:
+        """Measure live driver bytes (`R_drv`) & PyTorch working-set peak (`W_pt_need`), shrink VMM & lock additive caps."""
+        measured_b = 0
+        measured_pt_b = 0
         if observed_driver_bytes is not None:
             measured_b = max(0, int(observed_driver_bytes))
+            measured_pt_b = max(0, int(observed_pt_need_bytes or 0))
         elif not self.is_simulated:
-            measured_b = 0
             try:
                 import torch
 
                 if torch.cuda.is_available():
                     free_b, total_b = torch.cuda.mem_get_info(self.device_index)
                     pt_res = int(torch.cuda.memory_reserved(self.device_index))
+                    pt_peak = int(torch.cuda.max_memory_reserved(self.device_index))
                     vmm_pool = int(self.vmm.stats().pool_total_bytes) if self.vmm is not None else 0
                     measured_b = max(0, (int(total_b) - int(free_b)) - pt_res - vmm_pool)
+                    measured_pt_b = max(pt_res, pt_peak)
             except Exception:
                 measured_b = 0
+                measured_pt_b = 0
         else:
-            measured_b = 0
+            measured_pt_b = max(0, int(observed_pt_need_bytes or 0))
 
         self.measured_driver_reserve_bytes = measured_b
-        self._configure_memory_quota()
+        self.measured_pt_need_bytes = measured_pt_b
         if self.vmm is not None and self.vmm_cfg.use_vmm:
             new_max = compute_vmm_max_pool_bytes(
                 self.vmm_cfg,
@@ -331,8 +377,11 @@ class HbmBudgetManager:
                 device_index=self.device_index,
                 simulated=self.is_simulated,
                 driver_reserve_mib=self.effective_driver_reserve_mib,
+                pt_need_mib=float(self.measured_pt_need_bytes) / float(MIB),
             )
+            self.calibrated_vmm_max_bytes = int(new_max)
             self.vmm.set_max_pool_bytes(new_max)
+        self._configure_memory_quota()
         return self.effective_driver_reserve_mib
 
     def _detect_total_device_bytes(self) -> int:
@@ -388,7 +437,6 @@ class HbmBudgetManager:
             had = self._pin_counts.pop(ctx_id, 0) + self._direct_swapped_pins.pop(ctx_id, 0)
             if had > 0:
                 self._pin_release_epoch += 1
-                self._pin_cv.notify_all()
 
     def touch(self, ctx_id: str) -> None:
         with self._lock:
@@ -430,7 +478,6 @@ class HbmBudgetManager:
                 if cache is not None:
                     cache.set_pinned(False)
                 self._pin_release_epoch += 1
-                self._pin_cv.notify_all()
             else:
                 self._pin_counts[ctx_id] = rem
 
@@ -442,28 +489,6 @@ class HbmBudgetManager:
             yield
         finally:
             self.pin_release(ctx_id, direct_swapped=direct_swapped)
-
-    def wait_for_pin_release(
-        self,
-        *,
-        epoch_before: int,
-        deadline_s: float,
-        exclude_ctx_ids: Iterable[str] = (),
-        max_wait_s: float = 0.01,
-    ) -> bool:
-        """Wait for a concurrent pin release or epoch advance; returns True if caller should retry reclaim."""
-        excl = set(exclude_ctx_ids)
-        with self._lock:
-            if self._pin_release_epoch != int(epoch_before):
-                return True
-            now_s = time.perf_counter()
-            if now_s >= float(deadline_s):
-                return False
-            other_pinned = any(cnt > 0 and cid not in excl for cid, cnt in self._pin_counts.items())
-            if not other_pinned:
-                return False
-            self._pin_cv.wait(timeout=min(float(max_wait_s), max(0.001, float(deadline_s) - now_s)))
-            return True
 
     def available_kv_bytes(self, *, for_dit: bool = False) -> int:
         if self.vmm is not None:
@@ -593,12 +618,19 @@ class HbmBudgetManager:
 
     def compute_quota_summary(self) -> dict[str, float]:
         quota_mib = float(self.vmm_cfg.gpu_memory_quota_mib or 0.0)
-        vmm_mib = float(self.vmm_cfg.super_pool_mib + self.vmm_cfg.fine_kv_pool_mib) if self.vmm_cfg.use_vmm else 0.0
+        if not self.vmm_cfg.use_vmm:
+            vmm_mib = 0.0
+        elif self.calibrated_vmm_max_bytes > 0:
+            vmm_mib = float(self.calibrated_vmm_max_bytes) / float(MIB)
+        elif self.vmm is not None:
+            vmm_mib = float(self.vmm.stats().pool_total_bytes) / float(MIB)
+        else:
+            vmm_mib = float(self.vmm_cfg.super_pool_mib + self.vmm_cfg.fine_kv_pool_mib)
         reserve_mib = self.effective_driver_reserve_mib
         pt_cap = max(0.0, quota_mib - vmm_mib - reserve_mib) if quota_mib > 0.0 else 0.0
         return {
             "quota_mib": quota_mib,
-            "vmm_pool_mib": vmm_mib,
+            "vmm_pool_mib": round(vmm_mib, 2),
             "reserve_mib": round(reserve_mib, 2),
             "pt_cap_mib": round(pt_cap, 2),
         }

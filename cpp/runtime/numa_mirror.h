@@ -44,9 +44,6 @@ class NumaMirror {
   Status Read(size_t offset, void* dst, size_t len) const;
   Status PinCuda(bool simulated);
   void UnpinCuda() noexcept;
-  Status StreamH2dGbps(uint64_t dst_dev_ptr, size_t dst_nbytes,
-                       size_t chunk_bytes, void* cuda_stream,
-                       double* out_gbps);
   void Close() noexcept;
 
  private:

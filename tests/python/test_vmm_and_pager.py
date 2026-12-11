@@ -133,7 +133,6 @@ def test_real_cuda_tripool_three_arenas_end_to_end(tmp_path: Any) -> None:
         fine_kv_pool_mib=16,
         super_handle_mib=8,
         transient_va_gib=1,
-        kv_va_gib=1,
         allow_overflow=False,
     )
     vmm = TriPoolVmm(cfg, device=0, simulated=False)

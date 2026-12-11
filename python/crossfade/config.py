@@ -18,16 +18,15 @@ from ._ffi import CfRouterConfigC, CfTopologyC, CfVmmConfigC
 
 MIB = 1024**2
 GIB = 1024**3
+DEFAULT_KV_FREE_FALLBACK_BYTES = 16 * GIB
+DEFAULT_STREAM_CHUNK_BYTES = 32 * MIB
 
 ROUTING_MODE_IDS: dict[str, int] = {
     "dual_path": 0,
     "local_only": 1,
-    "static_fission": 2,
-    "twostage_shm": 3,
 }
 MODEL_FAMILY_IDS: dict[str, int] = {"bagel": 0, "internvl_u": 1, "synthetic": 2}
 CPTG_ARCH_IDS: dict[str, int] = {"tight_mot": 0, "bridge_mllm_dit": 1}
-ROLE_IDS: dict[str, int] = {"hybrid": 0, "und": 1, "gen": 2}
 QUEUE_MODE_IDS: dict[str, int] = {"memory_slack": 0, "fcfs": 1}
 
 
@@ -111,8 +110,9 @@ class TopologySpec:
 class VmmConfig:
     """TriPool-VMM memory budget, demand-driven paging policy, and lossless enabler flags.
 
-    `super_pool_mib == 0` / `fine_kv_pool_mib == 0` auto-size from model `total_mirror_bytes`
-    and `default_ar_demand_bytes` inside `ModelWorker` (explicit `> 0` values are honored verbatim).
+    `super_pool_mib == 0`, `fine_kv_pool_mib == 0`, and `super_handle_mib == 0` auto-derive from
+    model structural metadata (`total_mirror_bytes`, raw layer sizes, Arena-1 KV demand) inside
+    `ModelWorker` (explicit `> 0` values are honored verbatim).
     """
 
     use_vmm: bool = True
@@ -124,23 +124,21 @@ class VmmConfig:
     batch_invariant_decode: bool = True
     super_pool_mib: int = 0
     fine_kv_pool_mib: int = 0
-    super_handle_mib: int = 64
+    super_handle_mib: int = 0
     transient_va_gib: int = 16
-    kv_va_gib: int = 16
     allow_overflow: bool = True
     kv_eviction_mode: str = "cost_aware"  # "cost_aware" | "swap" | "recompute"
     gpu_memory_quota_mib: float | None = None
     lazy_host_mirror: bool | None = None
-    use_naive_offload: bool = False
 
     def to_c(self, *, device: int = 0, simulated: bool = False, max_pool_bytes: int = 0) -> CfVmmConfigC:
+        eff_super_handle = int(self.super_handle_mib) if int(self.super_handle_mib) > 0 else 64
         return CfVmmConfigC(
             device=int(device),
             super_pool_mib=int(self.super_pool_mib),
             fine_kv_pool_mib=int(self.fine_kv_pool_mib),
-            super_handle_mib=int(self.super_handle_mib),
+            super_handle_mib=eff_super_handle,
             transient_va_gib=int(self.transient_va_gib),
-            kv_va_gib=int(self.kv_va_gib),
             allow_overflow=1 if self.allow_overflow else 0,
             simulated=1 if simulated else 0,
             materialize_sim_va=1 if simulated else 0,
@@ -180,22 +178,21 @@ class PreemptConfig:
 
 @dataclass(frozen=True)
 class ClusterConfig:
-    """Cluster-wide routing, scheduling, and worker role configuration."""
+    """Cluster-wide routing, scheduling, and symmetric unified-GPU configuration."""
 
     name: str = "crossfade"
     num_gpus: int = 8
     gpus_per_node: int = 8
     model_family: str = "bagel"  # "bagel" | "internvl_u" | "synthetic"
     cptg_arch: str | None = None  # defaults to "bridge_mllm_dit" for internvl_u, else "tight_mot"
-    routing_mode: str = "dual_path"  # "dual_path" | "local_only" | "static_fission" | "twostage_shm"
+    routing_mode: str = "dual_path"  # "dual_path" | "local_only"
     queue_mode: str = "memory_slack"  # "memory_slack" | "fcfs"
     dit_slo_multiplier: float = 3.0  # Workload DiT SLO multiplier (kappa_dit * T_0)
     use_h2d_pacer: bool = True
+    use_live_contention: bool = True
     enable_work_stealing: bool = True
     allow_cross_half_ship: bool = True
     allow_inter_node_ship: bool = True
-    static_und_ranks: tuple[int, ...] = ()
-    static_gen_ranks: tuple[int, ...] = ()
     initial_alphas: tuple[tuple[int, float], ...] = ()
     max_oom_retries: int = 1
     vendor_dir: str | None = None
@@ -212,16 +209,6 @@ class ClusterConfig:
     def initial_alphas_map(self) -> dict[int, float]:
         return {int(k): float(v) for k, v in self.initial_alphas}
 
-    def role_of(self, rank: int) -> str:
-        if self.static_und_ranks and rank in self.static_und_ranks:
-            return "und"
-        if self.static_gen_ranks and rank in self.static_gen_ranks:
-            return "gen"
-        alpha = self.initial_alphas_map.get(rank, 1.0)
-        if alpha >= 0.99:
-            return "hybrid" if self.vmm.use_expert_pager else "gen"
-        return "und" if alpha <= 0.01 else "hybrid"
-
     def to_router_c(self) -> CfRouterConfigC:
         return CfRouterConfigC(
             routing_mode=ROUTING_MODE_IDS[self.routing_mode],
@@ -229,7 +216,7 @@ class ClusterConfig:
             max_concurrent_h2d_per_half=1,
             allow_cross_half_ship=1 if self.allow_cross_half_ship else 0,
             allow_inter_node_ship=1 if self.allow_inter_node_ship else 0,
-            state_handoff_ms_override=-1.0,
+            use_live_contention=1 if self.use_live_contention else 0,
         )
 
     def with_updates(self, **kwargs: Any) -> "ClusterConfig":
@@ -237,8 +224,6 @@ class ClusterConfig:
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
-        d["static_und_ranks"] = list(self.static_und_ranks)
-        d["static_gen_ranks"] = list(self.static_gen_ranks)
         d["initial_alphas"] = [[int(k), float(v)] for k, v in self.initial_alphas]
         return d
 
@@ -247,8 +232,6 @@ class ClusterConfig:
         d = dict(data)
         vmm = VmmConfig.from_dict(d.pop("vmm")) if isinstance(d.get("vmm"), Mapping) else VmmConfig()
         preempt = PreemptConfig.from_dict(d.pop("preempt")) if isinstance(d.get("preempt"), Mapping) else PreemptConfig()
-        d["static_und_ranks"] = tuple(int(x) for x in (d.get("static_und_ranks") or ()))
-        d["static_gen_ranks"] = tuple(int(x) for x in (d.get("static_gen_ranks") or ()))
         raw_alphas = d.get("initial_alphas") or ()
         if isinstance(raw_alphas, Mapping):
             d["initial_alphas"] = tuple((int(k), float(v)) for k, v in raw_alphas.items())

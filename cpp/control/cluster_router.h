@@ -19,14 +19,6 @@ namespace crossfade::control {
 enum class RoutingMode : int {
   kDualPath = 0,
   kLocalOnly = 1,
-  kStaticFission = 2,
-  kTwoStageShm = 3,
-};
-
-enum class WorkerRole : int {
-  kHybrid = 0,
-  kUnd = 1,
-  kGen = 2,
 };
 
 enum class RoutePath : int {
@@ -37,8 +29,6 @@ enum class RoutePath : int {
 enum class ShipMode : int {
   kNone = 0,
   kNcclDual = 1,
-  kNcclStatic = 2,
-  kShmStatic = 3,
 };
 
 enum class ModalityPlan : int {
@@ -54,15 +44,14 @@ struct RouterConfig {
   int max_concurrent_h2d_per_half = 1;
   bool allow_cross_half_ship = true;
   bool allow_inter_node_ship = true;
-  std::optional<double> state_handoff_ms_override;
+  bool use_live_contention = true;
 };
 
 struct WorkerState {
   int gpu_id = 0;
-  WorkerRole role = WorkerRole::kHybrid;
   double expert_alpha = 1.0;
   double queue_wait_ms = 0.0;
-  int64_t kv_free_bytes = 12LL * kGiB;
+  int64_t kv_free_bytes = 16LL * kGiB;
   bool post_evict = false;
   int colocated_ar_b = 0;
   int active_dit_resolution = 0;
@@ -95,8 +84,6 @@ struct TransitionRequest {
   int resolution = 0;
   double est_dit_ms = 0.0;
   double now_ms = 0.0;
-  double src_hold_credit_ms = 0.0;
-  bool src_lock_held = false;
   std::vector<int> gpu_busy;
   std::vector<double> feasible_queue_wait_ms;
 
@@ -141,8 +128,7 @@ class ClusterRouter {
 
   const ClusterTopology& Topology() const noexcept { return topology_; }
 
-  void InitWorkers(const std::vector<WorkerRole>& roles,
-                   const std::vector<double>& initial_alphas,
+  void InitWorkers(const std::vector<double>& initial_alphas,
                    const std::vector<int64_t>& kv_free_bytes);
 
   bool GetWorkerState(int gpu_id, WorkerState* out) const noexcept;
@@ -158,7 +144,6 @@ class ClusterRouter {
   void BeginH2dTransfer(int gpu_id);
   void EndH2dTransfer(int gpu_id);
   int ActiveP2pCount(int src_gpu, int dst_gpu) const noexcept;
-  int ActiveH2dCount(int gpu_id) const noexcept;
 
   // Online RFC 6298 (alpha = 1/8) estimator for full cuMemMap + cuMemSetAccess latency.
   void RecordMapSample(double map_ms, double missing_frac);
@@ -183,17 +168,12 @@ class ClusterRouter {
 
   void ReserveQueue(int gpu_id, double delta_ms);
   void ReleaseQueue(int gpu_id, double delta_ms);
-  void ReserveKv(int gpu_id, int64_t bytes);
   void ReleaseKv(int gpu_id, int64_t bytes,
                  std::optional<int64_t> latest_kv_free_bytes = std::nullopt,
                  std::optional<int64_t> telemetry_seq = std::nullopt);
   void ReassignDitReservation(int old_gpu, int new_gpu, double est_dit_ms,
                               int64_t kv_bytes_to_move,
                               bool release_kv_on_new);
-
-  double AnalyticalCrossoverKvMib(double alpha, int64_t gen_expert_bytes,
-                                  double dit_step1_ms, int src_gpu, int dst_gpu,
-                                  int num_layers = 1) const;
 
  private:
   // Analytical per-PCIe-half H2D slot timeline (zero OS/filesystem deps).
@@ -224,9 +204,6 @@ class ClusterRouter {
                                             const WorkerState& src_w,
                                             const WorkerState& dst_w,
                                             double now_ms) const noexcept;
-  int SelectStaticGenLocked(const TransitionRequest& req,
-                            const std::vector<WorkerState>& eval_w,
-                            const std::vector<int>& gpu_busy) const noexcept;
   RouteDecision DecideDualPathLocked(
       const TransitionRequest& req,
       const std::vector<WorkerState>& eval_w) const noexcept;
@@ -240,8 +217,6 @@ class ClusterRouter {
   std::vector<int64_t> raw_kv_free_bytes_;     // Guarded by mu_.
   std::vector<int64_t> inflight_kv_reserved_;  // Guarded by mu_.
   std::vector<int64_t> last_telemetry_seq_;    // Guarded by mu_.
-  std::vector<int> static_und_ranks_;          // Guarded by mu_.
-  std::vector<int> static_gen_ranks_;          // Guarded by mu_.
   H2dTimeline h2d_timeline_;                   // Guarded by mu_.
   int rr_cursor_ = 0;                          // Guarded by mu_.
 

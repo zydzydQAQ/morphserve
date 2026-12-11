@@ -130,7 +130,6 @@ class CfQueueWaiterC(ctypes.Structure):
         ("est_exec_ms", ctypes.c_double),
         ("slo_deadline_ms", ctypes.c_double),
         ("op_priority", ctypes.c_int),
-        ("bypass_count", ctypes.c_int),
         ("session_slo_intact", ctypes.c_int),
         ("completed_turns", ctypes.c_int),
     ]
@@ -328,7 +327,7 @@ def _bind_control_signatures(lib: ctypes.CDLL) -> None:
         "cf_router_reserve_kv": ([vp, i32, i64], None),
         "cf_router_release_kv": ([vp, i32, i64, i32, i64, i32, i64], None),
         "cf_router_reassign_dit": ([vp, i32, i32, f64, i64, i32], None),
-        "cf_queue_create": ([i32, f64, i32], vp),
+        "cf_queue_create": ([i32], vp),
         "cf_queue_destroy": ([vp], None),
         "cf_queue_select_and_pop": (
             [vp, ctypes.POINTER(CfQueueWaiterC), sz, f64, i64, ctypes.POINTER(CfQueueSelectionC)],

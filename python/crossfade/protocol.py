@@ -32,6 +32,8 @@ class TurnSpec:
     expected_answer: str = ""
     geneval_meta: dict[str, Any] = field(default_factory=dict)
     use_prev_image: bool = False
+    ar_ttft_slo_ms: float = 0.0
+    dit_slo_ms: float = 0.0
 
 
 @dataclass(frozen=True)

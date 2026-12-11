@@ -166,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
                 num_gpus=args.num_gpus,
                 model_family="synthetic" if args.synthetic else "bagel",
                 tpot_slo_ms=prof.ar_tpot_slo_ms(k=args.ar_k, model_family="bagel"),
+                dit_slo_multiplier=float(args.dit_k),
             )
             budget = None
             if args.quota_gib is not None:

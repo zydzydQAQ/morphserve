@@ -103,7 +103,6 @@ typedef struct CfQueueWaiterC {
   double est_exec_ms;
   double slo_deadline_ms;
   int op_priority;
-  int bypass_count;
   int session_slo_intact;
   int completed_turns;
 } CfQueueWaiterC;
@@ -170,10 +169,9 @@ void cf_router_reassign_dit(cf_router_t* r, int old_gpu, int new_gpu,
                             int release_kv_on_new);
 
 // --- GpuWaitQueue C ABI ---
-cf_queue_t* cf_queue_create(int mode, double max_wait_aging_ms,
-                            int max_bypasses);
+cf_queue_t* cf_queue_create(int mode);
 void cf_queue_destroy(cf_queue_t* q);
-int cf_queue_select_and_pop(cf_queue_t* q, CfQueueWaiterC* waiters,
+int cf_queue_select_and_pop(cf_queue_t* q, const CfQueueWaiterC* waiters,
                             size_t count, double now_ms,
                             int64_t live_free_mem_bytes,
                             CfQueueSelectionC* out_sel);

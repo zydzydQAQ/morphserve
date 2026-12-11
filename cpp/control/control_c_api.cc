@@ -288,10 +288,9 @@ void cf_router_reassign_dit(cf_router_t* r, int old_gpu, int new_gpu,
 
 // --- GpuWaitQueue C ABI ---
 
-cf_queue_t* cf_queue_create(int mode, double max_wait_aging_ms,
-                            int max_bypasses) {
+cf_queue_t* cf_queue_create(int mode) {
   try {
-    QueuePolicy p{static_cast<QueueMode>(mode), max_wait_aging_ms, max_bypasses};
+    QueuePolicy p{static_cast<QueueMode>(mode)};
     return new cf_queue_handle{std::make_unique<GpuWaitQueue>(p)};
   } catch (...) {
     return nullptr;
@@ -305,7 +304,7 @@ void cf_queue_destroy(cf_queue_t* q) {
   }
 }
 
-int cf_queue_select_and_pop(cf_queue_t* q, CfQueueWaiterC* waiters,
+int cf_queue_select_and_pop(cf_queue_t* q, const CfQueueWaiterC* waiters,
                             size_t count, double now_ms,
                             int64_t live_free_mem_bytes,
                             CfQueueSelectionC* out_sel) {
@@ -319,21 +318,12 @@ int cf_queue_select_and_pop(cf_queue_t* q, CfQueueWaiterC* waiters,
       v.push_back(QueueWaiter{
           waiters[i].waiter_id, waiters[i].enqueue_ms, waiters[i].est_mem_bytes,
           waiters[i].est_exec_ms, waiters[i].slo_deadline_ms,
-          waiters[i].op_priority, waiters[i].bypass_count,
-          waiters[i].session_slo_intact != 0, waiters[i].completed_turns});
+          waiters[i].op_priority, waiters[i].session_slo_intact != 0,
+          waiters[i].completed_turns});
     }
     auto sel = q->impl->SelectAndPop(v, now_ms, live_free_mem_bytes);
     if (!sel.has_value()) return CF_CTRL_ERR_RUNTIME;
 
-    // Write updated bypass counts back into the remaining slots of `waiters`.
-    for (const auto& rem : v) {
-      for (size_t i = 0; i < count; ++i) {
-        if (waiters[i].waiter_id == rem.waiter_id) {
-          waiters[i].bypass_count = rem.bypass_count;
-          break;
-        }
-      }
-    }
     out_sel->waiter_id = sel->waiter_id;
     out_sel->chosen_index = sel->chosen_index;
     out_sel->reordered = sel->reordered ? 1 : 0;

@@ -309,7 +309,6 @@ class _WaiterEntry:
     op_priority: int
     session_slo_intact: bool
     completed_turns: int
-    bypass_count: int
     steal_meta: dict[str, Any]
     fut: asyncio.Future[int]
 
@@ -322,8 +321,6 @@ class GpuLock:
         gpu_id: int,
         *,
         mode: str = "memory_slack",
-        max_wait_aging_ms: float = 45000.0,
-        max_bypasses: int = 5,
         free_mem_fn: Callable[[int], int] | None = None,
         on_idle_cb: Callable[[int], None] | None = None,
     ) -> None:
@@ -332,11 +329,7 @@ class GpuLock:
         self._free_mem_fn = free_mem_fn
         self._on_idle_cb = on_idle_cb
         self._lib = control_lib()
-        self._handle = self._lib.cf_queue_create(
-            QUEUE_MODE_IDS.get(self.mode, 0),
-            float(max_wait_aging_ms),
-            int(max_bypasses),
-        )
+        self._handle = self._lib.cf_queue_create(QUEUE_MODE_IDS.get(self.mode, 0))
         if not self._handle:
             raise RuntimeError("cf_queue_create returned null")
         self._locked = False
@@ -456,7 +449,6 @@ class GpuLock:
             op_priority=int(op_priority),
             session_slo_intact=bool(session_slo_intact),
             completed_turns=max(0, int(completed_turns)),
-            bypass_count=0,
             steal_meta=dict(steal_meta or {}),
             fut=fut,
         )
@@ -491,7 +483,6 @@ class GpuLock:
                     est_exec_ms=w.est_exec_ms,
                     slo_deadline_ms=w.slo_deadline_ms,
                     op_priority=w.op_priority,
-                    bypass_count=w.bypass_count,
                     session_slo_intact=1 if w.session_slo_intact else 0,
                     completed_turns=w.completed_turns,
                 )
@@ -501,9 +492,6 @@ class GpuLock:
         sel = CfQueueSelectionC()
         rc = int(self._lib.cf_queue_select_and_pop(self._handle, c_arr, n, now_ms, free_mem, ctypes.byref(sel)))
         chosen_idx = int(sel.chosen_index) if rc == 0 and int(sel.chosen_index) < n else 0
-        for idx, w in enumerate(self._waiters):
-            if idx != chosen_idx:
-                w.bypass_count = int(c_arr[idx].bypass_count)
         winner = self._waiters.pop(chosen_idx)
         self._holder_start_ms = now_ms
         self._holder_est_exec_ms = winner.est_exec_ms
@@ -929,6 +917,9 @@ class CrossfadeOrchestrator:
         self._active_dit_height = [0] * n
         self._active_preemptions = [0] * n
         self._work_steals_total = 0
+        # RFC 6298 (alpha=1/8) online per-token AR turn estimator for non-preemptive lock sizing.
+        self._ar_ms_per_tok: float = 0.0
+        self._ar_est_init: bool = False
 
     def _next_cmd_id(self) -> str:
         self._cmd_seq += 1
@@ -976,8 +967,6 @@ class CrossfadeOrchestrator:
             GpuLock(
                 g,
                 mode=self.config.queue_mode,
-                max_wait_aging_ms=self.config.queue_max_aging_ms,
-                max_bypasses=self.config.queue_max_bypasses,
                 free_mem_fn=self._free_mem_for,
                 on_idle_cb=self._on_gpu_idle if self.config.enable_work_stealing else None,
             )
@@ -1089,6 +1078,32 @@ class CrossfadeOrchestrator:
         step_ms = _DEFAULT_DIT_STEP_MS.get((self.config.model_family, res), 100.0)
         return step_ms, step_ms * max(1, int(turn.dit_steps))
 
+    def _est_ar_exec_ms(self, turn: TurnSpec) -> float:
+        return self._ar_ms_per_tok * max(1, int(turn.max_ar_tokens)) if self._ar_est_init else 0.0
+
+    def _record_ar_turn_sample(self, ar_res: dict[str, Any]) -> None:
+        tpots = [float(x) for x in (ar_res.get("tpots_ms") or ())]
+        obs_ms = max(0.0, float(ar_res.get("ttft_ms", 0.0)) + sum(tpots))
+        if obs_ms <= 0.0:
+            return
+        rate = obs_ms / float(max(1, len(tpots) + 1))
+        if not self._ar_est_init:
+            self._ar_ms_per_tok = rate
+            self._ar_est_init = True
+        else:
+            self._ar_ms_per_tok = max(0.0, 0.875 * self._ar_ms_per_tok + 0.125 * rate)
+
+    def _ar_turn_slos_ms(self, turn: TurnSpec) -> tuple[float, float, float]:
+        ttft_slo = float(turn.ar_ttft_slo_ms) if turn.ar_ttft_slo_ms > 0.0 else float(self.config.preempt.ttft_slo_ms)
+        tpot_slo = float(self.config.preempt.tpot_slo_ms)
+        total_slo = ttft_slo + float(max(0, int(turn.max_ar_tokens) - 1)) * tpot_slo
+        return ttft_slo, tpot_slo, total_slo
+
+    def _dit_turn_slo_ms(self, turn: TurnSpec, est_dit_ms: float) -> float:
+        if turn.dit_slo_ms > 0.0:
+            return float(turn.dit_slo_ms)
+        return max(1.0, float(self.config.dit_slo_multiplier)) * max(1.0, float(est_dit_ms))
+
     async def _run_ar_turn(
         self,
         gpu: int,
@@ -1097,9 +1112,13 @@ class CrossfadeOrchestrator:
         *,
         prepare_for_dit: bool,
         use_preempt: bool,
+        session_slo_intact: bool = True,
+        completed_turns: int = 0,
+        est_mem_bytes: int = 0,
     ) -> tuple[dict[str, Any], float, bool]:
         """Execute one AR turn, using `preempt_q` when colocated with an active DiT."""
         t_q0 = time.perf_counter()
+        ttft_slo, tpot_slo, ar_turn_slo = self._ar_turn_slos_ms(turn)
         if use_preempt:
             self._active_preemptions[gpu] += 1
             self.router.set_colocated_ar(gpu, self._active_preemptions[gpu])
@@ -1114,17 +1133,27 @@ class CrossfadeOrchestrator:
                         use_prev_image=turn.use_prev_image,
                         max_ar_tokens=turn.max_ar_tokens,
                         prepare_for_dit=prepare_for_dit,
-                        tpot_slo_ms=self.config.preempt.tpot_slo_ms,
-                        ttft_slo_ms=self.config.preempt.ttft_slo_ms,
+                        tpot_slo_ms=tpot_slo,
+                        ttft_slo_ms=ttft_slo,
                         preemptive=True,
                     ).to_wire(),
                 )
             finally:
                 self._active_preemptions[gpu] = max(0, self._active_preemptions[gpu] - 1)
                 self.router.set_colocated_ar(gpu, self._active_preemptions[gpu])
+            if res.get("status") == "ok":
+                self._record_ar_turn_sample(res)
             return res, 0.0, True
 
-        await self._gpu_locks[gpu].acquire(est_exec_ms=150.0, op_priority=0)
+        now_ms = t_q0 * 1000.0
+        await self._gpu_locks[gpu].acquire(
+            est_mem_bytes=est_mem_bytes,
+            est_exec_ms=self._est_ar_exec_ms(turn),
+            slo_deadline_ms=now_ms + ar_turn_slo,
+            op_priority=0,
+            session_slo_intact=session_slo_intact,
+            completed_turns=completed_turns,
+        )
         q_ms = max(0.0, (time.perf_counter() - t_q0) * 1000.0)
         try:
             res = await self._rpc(
@@ -1137,11 +1166,13 @@ class CrossfadeOrchestrator:
                     use_prev_image=turn.use_prev_image,
                     max_ar_tokens=turn.max_ar_tokens,
                     prepare_for_dit=prepare_for_dit,
-                    tpot_slo_ms=self.config.preempt.tpot_slo_ms,
-                    ttft_slo_ms=self.config.preempt.ttft_slo_ms,
+                    tpot_slo_ms=tpot_slo,
+                    ttft_slo_ms=ttft_slo,
                     preemptive=False,
                 ).to_wire(),
             )
+            if res.get("status") == "ok":
+                self._record_ar_turn_sample(res)
             return res, q_ms, False
         finally:
             self._gpu_locks[gpu].release()
@@ -1177,6 +1208,7 @@ class CrossfadeOrchestrator:
         kv_bytes = 0
         bridge_bytes = 0
         has_src_ctx = False
+        session_slo_intact = True
 
         try:
             for idx, turn in enumerate(session.turns):
@@ -1206,14 +1238,28 @@ class CrossfadeOrchestrator:
                 if plan in ("ar_only", "cot_then_dit"):
                     can_preempt = self.config.preempt.enabled and self._active_dit_ranks[cur_gpu] > 0
                     ar_res, q_ms, was_preempt = await self._run_ar_turn(
-                        cur_gpu, ctx_id, turn, prepare_for_dit=(plan == "cot_then_dit"), use_preempt=can_preempt
+                        cur_gpu,
+                        ctx_id,
+                        turn,
+                        prepare_for_dit=(plan == "cot_then_dit"),
+                        use_preempt=can_preempt,
+                        session_slo_intact=session_slo_intact,
+                        completed_turns=idx,
+                        est_mem_bytes=kv_bytes if has_src_ctx else 0,
                     )
                     if ar_res.get("status") == "oom" and result.oom_retries < self.config.max_oom_retries:
                         result.oom_retries += 1
                         cur_gpu = self.router.select_oom_retry(cur_gpu, self._gpu_busy_vec())
                         ctx_id = f"{session.session_id}_g{cur_gpu}_r{result.oom_retries}"
                         ar_res, q_ms2, was_preempt = await self._run_ar_turn(
-                            cur_gpu, ctx_id, turn, prepare_for_dit=(plan == "cot_then_dit"), use_preempt=False
+                            cur_gpu,
+                            ctx_id,
+                            turn,
+                            prepare_for_dit=(plan == "cot_then_dit"),
+                            use_preempt=False,
+                            session_slo_intact=session_slo_intact,
+                            completed_turns=idx,
+                            est_mem_bytes=0,
                         )
                         q_ms += q_ms2
                     if ar_res.get("status") != "ok":
@@ -1226,6 +1272,9 @@ class CrossfadeOrchestrator:
                     tm.queue_ms += q_ms
                     tm.ar_ttft_ms = round(q_ms + float(ar_res.get("ttft_ms", 0.0)), 2)
                     tm.ar_tpots_ms = [float(x) for x in (ar_res.get("tpots_ms") or ())]
+                    ar_ttft_slo, ar_tpot_slo, _ = self._ar_turn_slos_ms(turn)
+                    if tm.ar_ttft_ms > ar_ttft_slo or (tm.ar_tpots_ms and max(tm.ar_tpots_ms) > ar_tpot_slo):
+                        session_slo_intact = False
                     kv_bytes = int(ar_res.get("kv_bytes", kv_bytes))
                     bridge_bytes = int(ar_res.get("bridge_bytes", bridge_bytes))
                     tm.kv_bytes = kv_bytes
@@ -1317,6 +1366,8 @@ class CrossfadeOrchestrator:
 
                         # Acquire GPU lock (may be stolen onto an idle peer via late-binding work-stealing).
                         t_dq0 = time.perf_counter()
+                        dit_slo_ms = self._dit_turn_slo_ms(turn, est_dit_ms)
+                        dit_deadline_ms = t_dq0 * 1000.0 + dit_slo_ms
                         steal_meta = {
                             "stealable": self.config.enable_work_stealing and self.config.routing_mode == "dual_path",
                             "origin_gpu": cur_gpu,
@@ -1330,7 +1381,9 @@ class CrossfadeOrchestrator:
                         exec_gpu = await self._gpu_locks[cur_gpu].acquire(
                             est_mem_bytes=max(kv_bytes, bridge_bytes) if has_src_ctx else 0,
                             est_exec_ms=est_dit_ms,
+                            slo_deadline_ms=dit_deadline_ms,
                             op_priority=1,
+                            session_slo_intact=session_slo_intact,
                             completed_turns=idx,
                             steal_meta=steal_meta,
                         )
@@ -1376,7 +1429,14 @@ class CrossfadeOrchestrator:
                                     result.path_a_ships += 1
                                     cur_gpu, ctx_id = exec_gpu, new_ctx_id
                                 t_dq1 = time.perf_counter()
-                                await self._gpu_locks[cur_gpu].acquire(est_exec_ms=est_dit_ms, op_priority=1)
+                                await self._gpu_locks[cur_gpu].acquire(
+                                    est_mem_bytes=max(kv_bytes, bridge_bytes) if has_src_ctx else 0,
+                                    est_exec_ms=est_dit_ms,
+                                    slo_deadline_ms=dit_deadline_ms,
+                                    op_priority=1,
+                                    session_slo_intact=session_slo_intact,
+                                    completed_turns=idx,
+                                )
                                 locked_gpu = cur_gpu
                                 dq_ms2 = max(0.0, (time.perf_counter() - t_dq1) * 1000.0)
                                 tm.queue_ms += dq_ms2
@@ -1419,6 +1479,8 @@ class CrossfadeOrchestrator:
 
                         has_src_ctx = not is_last_turn
                         tm.dit_ms = round(dit_q_ms + dit_ship_ms + float(dit_res.get("dit_ms", 0.0)), 2)
+                        if tm.dit_ms > dit_slo_ms:
+                            session_slo_intact = False
                         tm.h2d_weight_ms = float(dit_res.get("h2d_weight_ms", 0.0))
                         tm.vae_ms = float(dit_res.get("vae_ms", 0.0))
                         tm.preempt_yield_ms = float(dit_res.get("preempt_yield_ms", 0.0))

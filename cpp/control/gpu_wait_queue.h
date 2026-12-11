@@ -1,6 +1,8 @@
 // Copyright 2026 Crossfade Authors.
-// Three-bucket causal Moore-Hodgson EDF/SRPT per-GPU wait queue scheduler
-// with deadline-safe memory-fit bypass and bounded anti-starvation aging.
+// Zero-tuned-parameter per-GPU wait queue scheduler:
+// - 0-OOM memory-fit guard with deadlock-free smallest-footprint fallback
+// - Exact Moore-Hodgson (1968) scheduling within feasible buckets (optimal 1 || sum U_j)
+// - Dimensionless self-scaled overdue anti-starvation (t_now - d_j >= d_j - e_j)
 
 #ifndef CROSSFADE_CONTROL_GPU_WAIT_QUEUE_H_
 #define CROSSFADE_CONTROL_GPU_WAIT_QUEUE_H_
@@ -20,8 +22,6 @@ enum class QueueMode : int {
 
 struct QueuePolicy {
   QueueMode mode = QueueMode::kMemorySlack;
-  double max_wait_aging_ms = 45000.0;
-  int max_bypasses = 5;
 };
 
 struct QueueWaiter {
@@ -31,7 +31,6 @@ struct QueueWaiter {
   double est_exec_ms = 0.0;
   double slo_deadline_ms = 0.0;
   int op_priority = 1;  // 0 = AR, 1 = DiT
-  int bypass_count = 0;
   bool session_slo_intact = true;
   int completed_turns = 0;
 };
@@ -64,8 +63,7 @@ class GpuWaitQueue {
                                          double now_ms,
                                          int64_t live_free_mem_bytes) const;
 
-  // Selects next waiter, removes it from `waiters`, increments `bypass_count`
-  // on jumped older waiters, and updates dispatch statistics.
+  // Selects next waiter, removes it from `waiters`, and updates dispatch stats.
   std::optional<QueueSelection> SelectAndPop(std::vector<QueueWaiter>& waiters,
                                              double now_ms,
                                              int64_t live_free_mem_bytes);
@@ -76,8 +74,8 @@ class GpuWaitQueue {
       int64_t live_free_mem_bytes) const;
 
   mutable std::mutex mu_;
-  QueuePolicy policy_;   // Guarded by mu_.
-  QueueStats stats_{};   // Guarded by mu_.
+  QueuePolicy policy_;  // Guarded by mu_.
+  QueueStats stats_{};  // Guarded by mu_.
 };
 
 }  // namespace crossfade::control

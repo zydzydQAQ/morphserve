@@ -179,8 +179,7 @@ class ClusterConfig:
     cptg_arch: str | None = None  # defaults to "bridge_mllm_dit" for internvl_u, else "tight_mot"
     routing_mode: str = "dual_path"  # "dual_path" | "local_only" | "static_fission" | "twostage_shm"
     queue_mode: str = "memory_slack"  # "memory_slack" | "fcfs"
-    queue_max_aging_ms: float = 45000.0
-    queue_max_bypasses: int = 5
+    dit_slo_multiplier: float = 3.0  # Workload DiT SLO multiplier (kappa_dit * T_0)
     use_h2d_pacer: bool = True
     enable_work_stealing: bool = True
     allow_cross_half_ship: bool = True

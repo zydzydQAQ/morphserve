@@ -150,12 +150,13 @@ TEST(ClusterRouter, LateBindingWorkStealingMaximizesPureLatencyGain) {
   EXPECT_EQ(router.SelectWorkSteal(/*idle_gpu=*/8, 0.0, cands), 1);
 }
 
-TEST(GpuWaitQueue, MemoryBypassEdfSrptAndAntiStarvation) {
-  GpuWaitQueue q(QueuePolicy{QueueMode::kMemorySlack, 45000.0, 5});
+TEST(GpuWaitQueue, MemoryBypassMooreHodgsonBucketsAndSelfScaledOverdue) {
+  GpuWaitQueue q(QueuePolicy{QueueMode::kMemorySlack});
 
+  // 1. 0-OOM memory-fit bypass.
   std::vector<QueueWaiter> waiters = {
-      {1, 0.0, 8LL * kGiB, 5000.0, 30000.0, 1, 0, true, 0},
-      {2, 10.0, 1LL * kGiB, 2000.0, 20000.0, 1, 0, true, 1},
+      {1, 0.0, 8LL * kGiB, 5000.0, 30000.0, 1, true, 0},
+      {2, 10.0, 1LL * kGiB, 2000.0, 20000.0, 1, true, 1},
   };
   auto sel = q.SelectAndPop(waiters, 100.0, 2LL * kGiB);
   ASSERT_TRUE(sel.has_value());
@@ -163,16 +164,53 @@ TEST(GpuWaitQueue, MemoryBypassEdfSrptAndAntiStarvation) {
   EXPECT_TRUE(sel->reordered);
   EXPECT_TRUE(sel->memory_bypass);
   ASSERT_EQ(waiters.size(), 1U);
-  EXPECT_EQ(waiters[0].bypass_count, 1);
 
-  std::vector<QueueWaiter> aged = {
-      {10, 0.0, 1LL * kGiB, 8000.0, 20000.0, 1, 0, false, 0},
-      {11, 95000.0, 1LL * kGiB, 1000.0, 120000.0, 1, 0, true, 1},
+  // 2. Deadlock-free fallback when NO waiter fits live_free_mem_bytes (smallest footprint wins).
+  std::vector<QueueWaiter> too_big = {
+      {1, 0.0, 8LL * kGiB, 5000.0, 30000.0, 1, true, 0},
+      {2, 10.0, 4LL * kGiB, 5000.0, 30000.0, 1, true, 0},
   };
-  auto sel2 = q.SelectAndPop(aged, 96000.0, 8LL * kGiB);
-  ASSERT_TRUE(sel2.has_value());
-  EXPECT_EQ(sel2->waiter_id, 10U);
-  EXPECT_TRUE(sel2->starvation_promoted);
+  auto sel_fb = q.PeekNext(too_big, 100.0, 2LL * kGiB);
+  ASSERT_TRUE(sel_fb.has_value());
+  EXPECT_EQ(sel_fb->waiter_id, 2U);
+
+  // 3. Exact Moore-Hodgson (1968): Job 1 (p=15, d=16) has earliest deadline,
+  // but Jobs 2 (p=7, d=17) & 3 (p=7, d=18) can BOTH finish on time (7+7=14<=18).
+  // Moore-Hodgson evicts Job 1 and dispatches Job 2 (maximizing 1 || sum U_j).
+  std::vector<QueueWaiter> mh = {
+      {1, 0.0, 1LL * kGiB, 15.0, 16.0, 1, true, 0},
+      {2, 1.0, 1LL * kGiB, 7.0, 17.0, 1, true, 0},
+      {3, 2.0, 1LL * kGiB, 7.0, 18.0, 1, true, 0},
+  };
+  auto sel_mh = q.PeekNext(mh, 0.0, 8LL * kGiB);
+  ASSERT_TRUE(sel_mh.has_value());
+  EXPECT_EQ(sel_mh->waiter_id, 2U);
+
+  // 4. Bucket 0 (intact session) beats Bucket 1 (broken session), which beats Bucket 2 (late).
+  std::vector<QueueWaiter> buckets = {
+      {1, 0.0, 1LL * kGiB, 5000.0, 4000.0, 1, true, 1},   // Bucket 2 (late: 100+5000 > 4000)
+      {2, 1.0, 1LL * kGiB, 1000.0, 5000.0, 1, false, 1},  // Bucket 1 (feasible, broken session)
+      {3, 2.0, 1LL * kGiB, 2000.0, 8000.0, 1, true, 0},   // Bucket 0 (feasible, intact session)
+  };
+  auto sel_b0 = q.PeekNext(buckets, 100.0, 8LL * kGiB);
+  ASSERT_TRUE(sel_b0.has_value());
+  EXPECT_EQ(sel_b0->waiter_id, 3U);
+
+  // 5. Dimensionless self-scaled overdue anti-starvation (t_now - d_j >= d_j - e_j):
+  // Job 10 has e=0, d=20000 -> budget=20000 -> promotes at t_now >= 40000, not before.
+  std::vector<QueueWaiter> aged = {
+      {10, 0.0, 1LL * kGiB, 8000.0, 20000.0, 1, false, 0},
+      {11, 38000.0, 1LL * kGiB, 1000.0, 58000.0, 1, true, 1},
+  };
+  auto sel_before = q.PeekNext(aged, 39000.0, 8LL * kGiB);
+  ASSERT_TRUE(sel_before.has_value());
+  EXPECT_EQ(sel_before->waiter_id, 11U);
+  EXPECT_FALSE(sel_before->starvation_promoted);
+
+  auto sel_after = q.SelectAndPop(aged, 40000.0, 8LL * kGiB);
+  ASSERT_TRUE(sel_after.has_value());
+  EXPECT_EQ(sel_after->waiter_id, 10U);
+  EXPECT_TRUE(sel_after->starvation_promoted);
 }
 
 TEST(EdfScheduler, Rfc6298FirstSampleTokenNormAndDeadlineCoalescing) {
@@ -291,17 +329,17 @@ TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
   EXPECT_EQ(diag.ar_b_init, 1);
   cf_edf_destroy(edf);
 
-  cf_queue_t* q = cf_queue_create(0, 45000.0, 5);
+  cf_queue_t* q = cf_queue_create(0);
   ASSERT_TRUE(q != nullptr);
   CfQueueWaiterC ws[2] = {
-      {1, 0.0, 4LL * kGiB, 5000.0, 20000.0, 1, 0, 1, 0},
-      {2, 5.0, 1LL * kGiB, 1000.0, 15000.0, 1, 0, 1, 1},
+      {1, 0.0, 4LL * kGiB, 5000.0, 20000.0, 1, 1, 0},
+      {2, 5.0, 1LL * kGiB, 1000.0, 15000.0, 1, 1, 1},
   };
   CfQueueSelectionC sel{};
   EXPECT_EQ(cf_queue_select_and_pop(q, ws, 2, 10.0, 2LL * kGiB, &sel),
             CF_CTRL_OK);
   EXPECT_EQ(sel.waiter_id, 2U);
-  EXPECT_EQ(ws[0].bypass_count, 1);
+  EXPECT_EQ(sel.memory_bypass, 1);
   cf_queue_destroy(q);
 
   // 16-GPU single node splits cleanly into two 8-GPU halves (matching Python).

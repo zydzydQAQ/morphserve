@@ -62,6 +62,7 @@ def build_policy(
     vendor_dir: str | None = None,
     gpu_memory_quota_mib: float | None = None,
     tpot_slo_ms: float = 101.40,
+    dit_slo_multiplier: float = 3.0,
 ) -> ClusterConfig:
     """Build a canonical `(ClusterConfig, VmmConfig, PreemptConfig)` for Crossfade or its LOO ablations."""
     name = "crossfade" if policy_name == "morphserve" else str(policy_name)
@@ -85,6 +86,7 @@ def build_policy(
         model_family=model_family,
         routing_mode="dual_path",
         queue_mode="memory_slack",
+        dit_slo_multiplier=float(dit_slo_multiplier),
         vendor_dir=vendor_dir,
         vmm=vmm,
         preempt=preempt,

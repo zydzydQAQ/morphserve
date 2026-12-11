@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--num-gpus", type=int, default=8)
     ap.add_argument("--constrained-gib", type=float, default=None)
     ap.add_argument("--quota-gib", type=float, default=None)
+    ap.add_argument("--dit-k", type=float, default=3.0)
     ap.add_argument("--think-lo", type=float, default=1.0)
     ap.add_argument("--think-hi", type=float, default=8.0)
     ap.add_argument("--think-median", type=float, default=3.0)
@@ -119,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
                 num_gpus=args.num_gpus,
                 model_family="synthetic" if args.synthetic else "internvl_u",
                 vendor_dir=str(args.vendor_dir) if args.vendor_dir else None,
+                dit_slo_multiplier=float(args.dit_k),
             )
             budget = None
             if eff_quota is not None:
@@ -136,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
                 think_range=think_range,
                 think_median_s=args.think_median,
                 think_sigma=args.think_sigma,
+                dit_k=float(args.dit_k),
             )
             reports.append(rep)
             rep.save_json(indiv)

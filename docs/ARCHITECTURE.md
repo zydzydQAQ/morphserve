@@ -9,7 +9,7 @@ Crossfade separates scheduling policy, GPU memory/transport systems code, and Py
    - Owns **100% of online decision algorithms**:
      - `ClusterTopology` + `PerformanceAtlas`: 4-tier interconnect model (`kSelf`, `kIntraHalf`, `kInterSocket`, `kInterNode`), exact closed-form Eq. (3) two-stage flow-shop recurrence, and analytical AR/DiT colocation stretch (zero hardcoded LUTs).
      - `ClusterRouter`: zero-magic-constant dual-path crossover (Eq. 4 Path A state shipping vs. Path B local-hot / in-place morphing), physical capacity feasibility (`dst.kv_free >= S_st`), late-binding work-stealing via the same Eq. (4) latency-gain objective, per-half-node H2D timeline, and monotonic `telemetry_seq` ledger.
-     - `GpuWaitQueue`: auxiliary per-GPU wait queue (`fcfs` / `memory_slack`).
+     - `GpuWaitQueue`: zero-tuned-parameter per-GPU wait queue (`kMemorySlack` / `kFcfs`) combining a 0-OOM memory-fit guard, exact Moore-Hodgson (1968) scheduling within feasible intact/broken-session buckets, and dimensionless self-scaled overdue anti-starvation ($t_{\text{now}} - d_j \ge d_j - e_j$).
      - `EdfScheduler`: zero-tuned-parameter RFC 6298 ($\alpha=1/8, \beta=1/4, K=4$) sub-step preemption scheduler with token-normalized segment/prefill estimators (`kLayer` / `kAttn` / `kMlp`), latest-safe-boundary yielding (Rule 1), deadline-precedence coalescing with leader safety and analytical $B_{\max}$ (Rule 2), and EDF prefill admission.
    - Exposed exclusively through `control_c_api.h` (`cf_router_*`, `cf_queue_*`, `cf_edf_*`).
 

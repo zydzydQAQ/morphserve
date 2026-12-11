@@ -94,6 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--arrival-pattern", choices=("trace", "gamma"), default="trace")
     ap.add_argument("--arrival-cv", type=float, default=1.0)
     ap.add_argument("--quota-gib", type=float, default=None)
+    ap.add_argument("--dit-k", type=float, default=3.0)
     ap.add_argument("--think-lo", type=float, default=2.0)
     ap.add_argument("--think-hi", type=float, default=25.0)
     ap.add_argument("--think-median", type=float, default=6.0)
@@ -171,6 +172,7 @@ def main(argv: list[str] | None = None) -> int:
                     num_gpus=world_size,
                     gpus_per_node=args.gpus_per_node,
                     model_family="synthetic" if args.backend == "inproc_tcp" else "bagel",
+                    dit_slo_multiplier=float(args.dit_k),
                 )
                 if args.quota_gib is not None:
                     cfg, _ = compute_bagel_quota_config(cfg, constrained_gib=args.quota_gib)

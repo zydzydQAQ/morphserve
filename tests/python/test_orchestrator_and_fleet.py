@@ -131,6 +131,82 @@ def test_gpu_lock_delegates_memory_bypass_to_cpp_queue() -> None:
     assert asyncio.run(_run()) == ["small_128m", "big_2gib"]
 
 
+def test_gpu_lock_moore_hodgson_buckets_and_orchestrator_slo_wiring() -> None:
+    """Verify textbook Moore-Hodgson eviction, intact-session bucket priority, and real deadline/AR-EMA wiring."""
+    async def _run_mh() -> list[str]:
+        lock = GpuLock(0, mode="memory_slack", free_mem_fn=lambda _g: 8 * GIB)
+        order: list[str] = []
+        await lock.acquire(est_exec_ms=10.0)
+        base_ms = time.perf_counter() * 1000.0
+
+        async def _waiter(label: str, exec_ms: float, dl_off_ms: float, intact: bool = True) -> None:
+            await lock.acquire(
+                est_mem_bytes=128 * MIB,
+                est_exec_ms=exec_ms,
+                slo_deadline_ms=base_ms + dl_off_ms,
+                op_priority=1,
+                session_slo_intact=intact,
+            )
+            order.append(label)
+            lock.release()
+
+        # Long earliest-deadline job (150 ms, dl +160) conflicts with two short jobs (70 ms each, dl +170/+180).
+        # Moore-Hodgson evicts `long_150` and runs `short_a` -> `short_b` -> `long_150`.
+        t1 = asyncio.create_task(_waiter("long_150", 150.0, 160.0, True))
+        t2 = asyncio.create_task(_waiter("short_a", 70.0, 170.0, True))
+        t3 = asyncio.create_task(_waiter("short_b", 70.0, 180.0, True))
+        t4 = asyncio.create_task(_waiter("broken_sess", 20.0, 100.0, False))
+        await asyncio.sleep(0.01)
+        lock.release()
+        await asyncio.gather(t1, t2, t3, t4)
+        lock.close()
+        return order
+
+    mh_order = asyncio.run(_run_mh())
+    assert mh_order[:2] == ["short_a", "short_b"]
+    assert mh_order.index("short_b") < mh_order.index("broken_sess")
+
+    # Verify CrossfadeOrchestrator passes positive slo_deadline_ms, updates session_slo_intact, and learns AR rate.
+    cfg = ClusterConfig(
+        name="slo_wire_test",
+        num_gpus=1,
+        gpus_per_node=1,
+        model_family="synthetic",
+        dit_slo_multiplier=3.0,
+    )
+    fleet = InMemoryFleet(cfg, worker_factory=lambda r, c, t, s: _ScriptedWorker(r, c, t, s))
+    orch = CrossfadeOrchestrator(cfg, fleet)
+    seen_acquires: list[dict[str, Any]] = []
+    orch.start()
+    try:
+        orig_acq = orch._gpu_locks[0].acquire
+
+        async def _spy_acquire(**kw: Any) -> int:
+            seen_acquires.append(dict(kw))
+            return await orig_acq(**kw)
+
+        orch._gpu_locks[0].acquire = _spy_acquire  # type: ignore[method-assign]
+        # Turn 0 has tiny ar_ttft_slo_ms=1.0 ms (scripted worker returns 15.0 ms) -> breaks session_slo_intact!
+        sess = SessionSpec(
+            session_id="s_wire",
+            quadrant="interleaved_co_creation",
+            turns=(
+                TurnSpec(0, "ar_only", "hello", max_ar_tokens=3, ar_ttft_slo_ms=1.0),
+                TurnSpec(1, "dit_t2i", "draw", height=512, width=512, dit_steps=4, dit_slo_ms=5000.0),
+            ),
+        )
+        res = asyncio.run(orch.execute_session(sess))
+        assert res.status == "ok"
+        assert len(seen_acquires) >= 2
+        assert seen_acquires[0]["slo_deadline_ms"] > 0.0
+        assert seen_acquires[0]["session_slo_intact"] is True
+        assert seen_acquires[1]["slo_deadline_ms"] > 0.0
+        assert seen_acquires[1]["session_slo_intact"] is False
+        assert orch._ar_est_init and orch._ar_ms_per_tok > 0.0
+    finally:
+        orch.shutdown()
+
+
 def test_control_router_path_a_ship_vs_cross_node_suppression() -> None:
     topo = TopologySpec.a100_default(num_gpus=16, gpus_per_node=8)
     cfg = ClusterConfig(num_gpus=16, gpus_per_node=8, routing_mode="dual_path")

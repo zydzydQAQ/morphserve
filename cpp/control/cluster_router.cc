@@ -118,6 +118,10 @@ void ClusterRouter::InitWorkers(const std::vector<WorkerRole>& roles,
   }
   h2d_timeline_.Reset(topology_.GpuToGroupMap(),
                       config_.max_concurrent_h2d_per_half);
+  active_intra_half_p2p_.clear();
+  active_inter_socket_p2p_.clear();
+  active_inter_node_p2p_ = 0;
+  active_h2d_per_half_.clear();
   rr_cursor_ = 0;
 }
 
@@ -178,11 +182,131 @@ void ClusterRouter::SetActiveDit(int gpu_id, int resolution,
   }
 }
 
+void ClusterRouter::BeginP2pTransfer(int src_gpu, int dst_gpu) {
+  const FabricTier tier = topology_.Tier(src_gpu, dst_gpu);
+  if (tier == FabricTier::kSelf) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (tier == FabricTier::kIntraHalf) {
+    ++active_intra_half_p2p_[topology_.HalfGroupIdOf(src_gpu)];
+  } else if (tier == FabricTier::kInterSocket) {
+    ++active_inter_socket_p2p_[topology_.NodeOf(src_gpu)];
+  } else {
+    ++active_inter_node_p2p_;
+  }
+}
+
+void ClusterRouter::EndP2pTransfer(int src_gpu, int dst_gpu) {
+  const FabricTier tier = topology_.Tier(src_gpu, dst_gpu);
+  if (tier == FabricTier::kSelf) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (tier == FabricTier::kIntraHalf) {
+    auto it = active_intra_half_p2p_.find(topology_.HalfGroupIdOf(src_gpu));
+    if (it != active_intra_half_p2p_.end() && it->second > 0) --it->second;
+  } else if (tier == FabricTier::kInterSocket) {
+    auto it = active_inter_socket_p2p_.find(topology_.NodeOf(src_gpu));
+    if (it != active_inter_socket_p2p_.end() && it->second > 0) --it->second;
+  } else if (active_inter_node_p2p_ > 0) {
+    --active_inter_node_p2p_;
+  }
+}
+
+void ClusterRouter::BeginH2dTransfer(int gpu_id) {
+  if (gpu_id < 0) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  ++active_h2d_per_half_[topology_.HalfGroupIdOf(gpu_id)];
+}
+
+void ClusterRouter::EndH2dTransfer(int gpu_id) {
+  if (gpu_id < 0) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  auto it = active_h2d_per_half_.find(topology_.HalfGroupIdOf(gpu_id));
+  if (it != active_h2d_per_half_.end() && it->second > 0) --it->second;
+}
+
+int ClusterRouter::ActiveP2pLocked(int src_gpu, int dst_gpu) const noexcept {
+  const FabricTier tier = topology_.Tier(src_gpu, dst_gpu);
+  if (tier == FabricTier::kSelf) return 0;
+  if (tier == FabricTier::kIntraHalf) {
+    auto it = active_intra_half_p2p_.find(topology_.HalfGroupIdOf(src_gpu));
+    return (it != active_intra_half_p2p_.end()) ? std::max(0, it->second) : 0;
+  }
+  if (tier == FabricTier::kInterSocket) {
+    auto it = active_inter_socket_p2p_.find(topology_.NodeOf(src_gpu));
+    return (it != active_inter_socket_p2p_.end()) ? std::max(0, it->second) : 0;
+  }
+  return std::max(0, active_inter_node_p2p_);
+}
+
+int ClusterRouter::ActiveH2dLocked(int gpu_id) const noexcept {
+  if (gpu_id < 0) return 0;
+  auto it = active_h2d_per_half_.find(topology_.HalfGroupIdOf(gpu_id));
+  return (it != active_h2d_per_half_.end()) ? std::max(0, it->second) : 0;
+}
+
+int ClusterRouter::ActiveP2pCount(int src_gpu, int dst_gpu) const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return ActiveP2pLocked(src_gpu, dst_gpu);
+}
+
+int ClusterRouter::ActiveH2dCount(int gpu_id) const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return ActiveH2dLocked(gpu_id);
+}
+
+double ClusterRouter::EffectiveP2pWithContentionLocked(
+    int src_gpu, int dst_gpu) const noexcept {
+  const FabricTier tier = topology_.Tier(src_gpu, dst_gpu);
+  const int conc = ActiveP2pLocked(src_gpu, dst_gpu) + 1;
+  return topology_.EffectiveP2pGbps(
+      src_gpu, dst_gpu,
+      (tier == FabricTier::kIntraHalf) ? conc : 1,
+      (tier == FabricTier::kInterSocket) ? conc : 1,
+      (tier == FabricTier::kInterNode) ? conc : 1);
+}
+
+int ClusterRouter::ProspectiveH2dConcurrencyLocked(int gpu_id) const noexcept {
+  if (config_.use_h2d_pacer && config_.max_concurrent_h2d_per_half <= 1) {
+    return 1;
+  }
+  const int raw = ActiveH2dLocked(gpu_id) + 1;
+  if (config_.use_h2d_pacer && config_.max_concurrent_h2d_per_half > 1) {
+    return std::min(config_.max_concurrent_h2d_per_half, raw);
+  }
+  return raw;
+}
+
+void ClusterRouter::RecordMapSample(double map_ms, double missing_frac) {
+  if (!std::isfinite(map_ms) || map_ms < 0.0) return;
+  if (!std::isfinite(missing_frac) || missing_frac <= 1e-4) return;
+  const double full_ms = map_ms / std::clamp(missing_frac, 1e-4, 1.0);
+  if (!std::isfinite(full_ms) || full_ms < 0.0) return;
+  std::lock_guard<std::mutex> lock(mu_);
+  if (!map_overhead_init_) {
+    map_overhead_ms_full_ = full_ms;
+    map_overhead_init_ = true;
+  } else {
+    map_overhead_ms_full_ = 0.875 * map_overhead_ms_full_ + 0.125 * full_ms;
+  }
+}
+
+double ClusterRouter::EstimatedFullMapMs() const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return map_overhead_ms_full_;
+}
+
+void ClusterRouter::SetArTdmParams(double ar_a_ms, double ar_b_ms,
+                                   double tpot_slo_ms) noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  ar_a_ms_ = SafeNonNeg(ar_a_ms);
+  ar_b_ms_ = SafeNonNeg(ar_b_ms);
+  ar_tpot_slo_ms_ = SafeNonNeg(tpot_slo_ms);
+}
+
 int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
   std::lock_guard<std::mutex> lock(mu_);
   const int n = static_cast<int>(workers_.size());
   if (n <= 0) return 0;
-  constexpr int64_t kMinKvBytes = 128LL * kMiB;
+  const int64_t min_kv_bytes = std::max<int64_t>(0, req.min_kv_bytes);
   const int cur = rr_cursor_;
   auto finish = [&](int chosen) {
     rr_cursor_ = (chosen + 1) % n;
@@ -198,15 +322,6 @@ int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
     }
     return SafeNonNeg(workers_[static_cast<size_t>(g)].queue_wait_ms);
   };
-  auto ar_alpha_tier = [&](int g) {
-    const double a = SafeAlpha(workers_[static_cast<size_t>(g)].expert_alpha);
-    return (req.arch == CptgArch::kBridgeMllmDit) ? (a <= 0.01 ? 0 : 1)
-                                                  : (a <= 0.50 ? 0 : 1);
-  };
-  auto dit_alpha_tier = [&](int g) {
-    return (SafeAlpha(workers_[static_cast<size_t>(g)].expert_alpha) > 0.50) ? 0
-                                                                             : 1;
-  };
 
   if ((config_.routing_mode == RoutingMode::kStaticFission ||
        config_.routing_mode == RoutingMode::kTwoStageShm) &&
@@ -215,7 +330,7 @@ int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
     std::sort(cands.begin(), cands.end(), [&](int a, int b) {
       auto key = [&](int g) {
         const auto& w = workers_[static_cast<size_t>(g)];
-        return std::make_tuple(w.kv_free_bytes >= kMinKvBytes ? 0 : 1,
+        return std::make_tuple(w.kv_free_bytes >= min_kv_bytes ? 0 : 1,
                                SafeNonNeg(w.queue_wait_ms), is_busy(g),
                                PosMod(g - cur, n));
       };
@@ -231,8 +346,8 @@ int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
     std::vector<int> idle;
     for (int g = 0; g < n; ++g) {
       const auto& w = workers_[static_cast<size_t>(g)];
-      if (!is_busy(g) && SafeNonNeg(w.queue_wait_ms) <= 1.0 &&
-          w.kv_free_bytes >= kMinKvBytes) {
+      if (!is_busy(g) && SafeNonNeg(w.queue_wait_ms) <= 0.0 &&
+          w.kv_free_bytes >= min_kv_bytes) {
         idle.push_back(g);
       }
     }
@@ -242,12 +357,8 @@ int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
            req.arch != CptgArch::kBridgeMllmDit);
       std::sort(idle.begin(), idle.end(), [&](int a, int b) {
         auto key = [&](int g) {
-          const double prio =
-              is_ar_only
-                  ? static_cast<double>(ar_alpha_tier(g))
-                  : (prefer_high_alpha
-                         ? static_cast<double>(dit_alpha_tier(g))
-                         : SafeAlpha(workers_[static_cast<size_t>(g)].expert_alpha));
+          const double alpha = SafeAlpha(workers_[static_cast<size_t>(g)].expert_alpha);
+          const double prio = prefer_high_alpha ? (1.0 - alpha) : alpha;
           return std::make_tuple(prio, PosMod(g - cur, n));
         };
         return key(a) < key(b);
@@ -258,7 +369,7 @@ int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
       std::vector<int> elig;
       for (int g = 0; g < n; ++g) {
         if (pre_cnt(g) < req.max_preemptions_per_gpu &&
-            workers_[static_cast<size_t>(g)].kv_free_bytes >= kMinKvBytes) {
+            workers_[static_cast<size_t>(g)].kv_free_bytes >= min_kv_bytes) {
           elig.push_back(g);
         }
       }
@@ -266,10 +377,12 @@ int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
         std::sort(elig.begin(), elig.end(), [&](int a, int b) {
           auto key = [&](int g) {
             const int d_cnt = dit_cnt(g);
-            const int p_tier =
-                (d_cnt <= 0) ? 0 : (VecGet(req.active_dit_height, g, 0) >= 1024 ? 2 : 1);
-            return std::make_tuple(pre_cnt(g), p_tier, eff_queue_ms(g),
-                                   is_ar_only ? ar_alpha_tier(g) : 0,
+            const int dit_h =
+                (d_cnt <= 0) ? 0 : std::max(0, VecGet(req.active_dit_height, g, 0));
+            const double alpha =
+                SafeAlpha(workers_[static_cast<size_t>(g)].expert_alpha);
+            return std::make_tuple(pre_cnt(g), dit_h, eff_queue_ms(g),
+                                   is_ar_only ? alpha : 0.0,
                                    PosMod(g - cur, n));
           };
           return key(a) < key(b);
@@ -286,11 +399,10 @@ int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
       const auto& w = workers_[static_cast<size_t>(g)];
       double alpha_key = 0.0;
       if (config_.routing_mode == RoutingMode::kDualPath) {
-        alpha_key = (req.arch == CptgArch::kBridgeMllmDit)
-                        ? SafeAlpha(w.expert_alpha)
-                        : static_cast<double>(dit_alpha_tier(g));
+        const double alpha = SafeAlpha(w.expert_alpha);
+        alpha_key = (req.arch == CptgArch::kBridgeMllmDit) ? alpha : (1.0 - alpha);
       }
-      return std::make_tuple(w.kv_free_bytes >= kMinKvBytes ? 0 : 1,
+      return std::make_tuple(w.kv_free_bytes >= min_kv_bytes ? 0 : 1,
                              eff_queue_ms(g), is_busy(g), alpha_key,
                              PosMod(g - cur, n));
     };
@@ -300,9 +412,11 @@ int ClusterRouter::SelectInitialGpu(const InitialPlaceRequest& req) {
 }
 
 int ClusterRouter::SelectOomRetryGpu(int failed_gpu,
-                                     const std::vector<int>& gpu_busy) const {
+                                     const std::vector<int>& gpu_busy,
+                                     int64_t min_kv_bytes) const {
   std::lock_guard<std::mutex> lock(mu_);
   const int n = static_cast<int>(workers_.size());
+  const int64_t min_kv = std::max<int64_t>(0, min_kv_bytes);
   std::vector<int> cands;
   if ((config_.routing_mode == RoutingMode::kStaticFission ||
        config_.routing_mode == RoutingMode::kTwoStageShm) &&
@@ -320,9 +434,10 @@ int ClusterRouter::SelectOomRetryGpu(int failed_gpu,
   std::sort(cands.begin(), cands.end(), [&](int a, int b) {
     auto key = [&](int g) {
       const auto& w = workers_[static_cast<size_t>(g)];
-      return std::make_tuple(w.kv_free_bytes >= 128LL * kMiB ? 0 : 1,
+      return std::make_tuple(w.kv_free_bytes >= min_kv ? 0 : 1,
                              SafeNonNeg(w.queue_wait_ms),
-                             VecGet(gpu_busy, g, 0) != 0, g);
+                             VecGet(gpu_busy, g, 0) != 0,
+                             -w.kv_free_bytes, g);
     };
     return key(a) < key(b);
   });
@@ -332,17 +447,22 @@ int ClusterRouter::SelectOomRetryGpu(int failed_gpu,
 double ClusterRouter::StretchedQueueWaitMsLocked(
     const TransitionRequest& req, const WorkerState& w) const noexcept {
   const double q_wait = SafeNonNeg(w.queue_wait_ms);
-  const int eff_res =
-      (w.active_dit_resolution > 0) ? w.active_dit_resolution : req.resolution;
-  const double stretch =
-      (w.colocated_ar_b > 0)
-          ? PerformanceAtlas::DitStepStretchFactor(eff_res, w.colocated_ar_b)
-          : 1.0;
+  if (q_wait <= 0.0) return 0.0;
+  double stretch = 1.0;
+  if (w.colocated_ar_b > 0 && ar_a_ms_ > 0.0 && ar_tpot_slo_ms_ > 0.0) {
+    const double t_ar =
+        ar_a_ms_ + ar_b_ms_ * static_cast<double>(std::max(0, w.colocated_ar_b - 1));
+    const double layers = static_cast<double>(std::max(1, req.num_layers));
+    const double t_lay = SafeNonNeg(req.dit_step1_ms) / layers;
+    stretch = PerformanceAtlas::DitStepStretchFactor(
+        w.colocated_ar_b, t_ar, ar_tpot_slo_ms_, t_lay);
+  }
   const double one_dit_ms =
       SafeNonNeg(req.dit_step1_ms) * static_cast<double>(std::max(1, req.dit_total_steps));
   const double rem_ms = SafeNonNeg(w.active_dit_remaining_ms);
   const double active_dit_ms =
-      (rem_ms > 0.0) ? std::min(q_wait, rem_ms) : std::min(q_wait, one_dit_ms);
+      (rem_ms > 0.0) ? std::min(q_wait, rem_ms)
+                     : ((one_dit_ms > 0.0) ? std::min(q_wait, one_dit_ms) : q_wait);
   return q_wait + active_dit_ms * std::max(0.0, stretch - 1.0);
 }
 
@@ -359,16 +479,12 @@ std::pair<double, double> ClusterRouter::EvalPathBLocked(
   const double h2d_wait_ms =
       config_.use_h2d_pacer ? h2d_timeline_.PredictedWaitMs(src_w.gpu_id, now_ms)
                             : 0.0;
-  const int active =
-      (!config_.use_h2d_pacer || config_.max_concurrent_h2d_per_half <= 1)
-          ? 1
-          : std::max(1, src_w.active_h2d_transfers + 1);
+  const int active = ProspectiveH2dConcurrencyLocked(src_w.gpu_id);
   const double bw_h2d = topology_.EffectiveH2dGbps(src_w.gpu_id, active);
-  const int num_layers =
-      (req.model_family == ModelFamily::kInternVlU) ? 20 : atlas_.RefNumLayers();
+  const int num_layers = std::max(1, req.num_layers);
   const MorphStallEstimate est = PerformanceAtlas::EstimatePipelineAnalytical(
       alpha, src_w.post_evict, req.gen_expert_bytes, bw_h2d, req.dit_step1_ms,
-      config_.map_overhead_ms_full, config_.overlap_efficiency, num_layers);
+      map_overhead_ms_full_, num_layers);
   return {Round3(local_q + h2d_wait_ms + est.map_ms + est.exposed_stall_ms),
           Round3(bw_h2d)};
 }
@@ -395,13 +511,7 @@ std::pair<double, double> ClusterRouter::EvalPathALocked(
   }
 
   // Physical Invariant 2: closed-form Eq. (4) contention-aware transfer + peer cost.
-  const int conc =
-      std::max(1, std::min(src_w.p2p_concurrent_links, dst_w.p2p_concurrent_links));
-  const double bw_p2p = topology_.EffectiveP2pGbps(
-      src_w.gpu_id, dst_w.gpu_id,
-      (tier == FabricTier::kIntraHalf) ? conc : 1,
-      (tier == FabricTier::kInterSocket) ? conc : 1,
-      (tier == FabricTier::kInterNode) ? conc : 1);
+  const double bw_p2p = EffectiveP2pWithContentionLocked(src_w.gpu_id, dst_w.gpu_id);
   const double handoff = config_.state_handoff_ms_override.value_or(
       topology_.HandoffMs(src_w.gpu_id, dst_w.gpu_id));
   const double xfer_ms = (state_bytes / 1e9) / bw_p2p * 1000.0 + handoff;
@@ -420,9 +530,8 @@ int ClusterRouter::SelectStaticGenLocked(
     const TransitionRequest& req, const std::vector<WorkerState>& eval_w,
     const std::vector<int>& gpu_busy) const noexcept {
   if (static_gen_ranks_.empty()) return req.src_gpu;
-  const int64_t need_b = std::max<int64_t>(64LL * kMiB, req.EffectiveStateBytes());
-  const double state_b =
-      static_cast<double>(std::max<int64_t>(1LL * kMiB, req.EffectiveStateBytes()));
+  const int64_t need_b = std::max<int64_t>(0, req.EffectiveStateBytes());
+  const double state_b = static_cast<double>(need_b);
   const bool is_shm = (config_.routing_mode == RoutingMode::kTwoStageShm);
 
   int best = static_gen_ranks_.front();
@@ -436,7 +545,7 @@ int ClusterRouter::SelectStaticGenLocked(
     if (is_shm) {
       return std::make_tuple(same_n, kv_ok, Round3(wg_q), busy, tr, g);
     }
-    const double bw = std::max(0.5, topology_.EffectiveP2pGbps(req.src_gpu, g));
+    const double bw = std::max(1e-6, EffectiveP2pWithContentionLocked(req.src_gpu, g));
     const double t_ship =
         (state_b / 1e9) / bw * 1000.0 + topology_.HandoffMs(req.src_gpu, g);
     return std::make_tuple(same_n, kv_ok, Round3(t_ship + wg_q), tr, busy, g);
@@ -526,10 +635,10 @@ bool ClusterRouter::PlanTransition(const TransitionRequest& req,
   } else if (config_.routing_mode == RoutingMode::kStaticFission ||
              config_.routing_mode == RoutingMode::kTwoStageShm) {
     const int dst = SelectStaticGenLocked(req, eval_w, req.gpu_busy);
-    const double bw = topology_.EffectiveP2pGbps(req.src_gpu, dst);
+    const double bw = EffectiveP2pWithContentionLocked(req.src_gpu, dst);
     const double t_ship =
         (static_cast<double>(req.EffectiveStateBytes()) / 1e9) /
-            std::max(0.5, bw) * 1000.0 +
+            std::max(1e-6, bw) * 1000.0 +
         topology_.HandoffMs(req.src_gpu, dst);
     dec.path = RoutePath::kStateShip;
     dec.ship_mode = (config_.routing_mode == RoutingMode::kStaticFission)
@@ -564,14 +673,11 @@ bool ClusterRouter::PlanTransition(const TransitionRequest& req,
           (1.0 - SafeAlpha(dst_w.expert_alpha)) *
           static_cast<double>(std::max<int64_t>(0, req.gen_expert_bytes));
       if (missing > 0.0) {
-        const int active =
-            (config_.max_concurrent_h2d_per_half <= 1)
-                ? 1
-                : std::max(1, dst_w.active_h2d_transfers + 1);
+        const int active = ProspectiveH2dConcurrencyLocked(dec.dst_gpu);
         const double h2d_bw = (dec.path == RoutePath::kStateShip)
                                   ? topology_.EffectiveH2dGbps(dec.dst_gpu, active)
                                   : dec.selected_bw_gbps;
-        const double dma_ms = (missing / 1e9) / std::max(1.0, h2d_bw) * 1000.0;
+        const double dma_ms = (missing / 1e9) / std::max(1e-6, h2d_bw) * 1000.0;
         h2d_timeline_.ReserveSlot(dec.dst_gpu, dma_ms,
                                   req.now_ms + SafeNonNeg(dst_w.queue_wait_ms));
       }
@@ -621,7 +727,8 @@ int ClusterRouter::SelectWorkSteal(
       if (tier == FabricTier::kInterNode && !config_.allow_inter_node_ship) {
         continue;
       }
-      const double bw = std::max(0.5, topology_.EffectiveP2pGbps(origin, idle_gpu));
+      const double bw =
+          std::max(1e-6, EffectiveP2pWithContentionLocked(origin, idle_gpu));
       const double handoff = config_.state_handoff_ms_override.value_or(
           topology_.HandoffMs(origin, idle_gpu));
       t_ship = (static_cast<double>(state_b) / (bw * 1e9)) * 1000.0 + handoff;
@@ -633,6 +740,7 @@ int ClusterRouter::SelectWorkSteal(
     probe_req.model_family = c.model_family;
     probe_req.gen_expert_bytes = c.gen_expert_bytes;
     probe_req.dit_step1_ms = c.dit_step1_ms;
+    probe_req.num_layers = std::max(1, c.num_layers);
     probe_req.resolution = c.resolution;
     WorkerState probe_w = idle_w;
     probe_w.queue_wait_ms = 0.0;
@@ -739,20 +847,23 @@ void ClusterRouter::ReassignDitReservation(int old_gpu, int new_gpu,
 double ClusterRouter::AnalyticalCrossoverKvMib(double alpha,
                                                int64_t gen_expert_bytes,
                                                double dit_step1_ms,
-                                               int src_gpu, int dst_gpu) const {
+                                               int src_gpu, int dst_gpu,
+                                               int num_layers) const {
   std::lock_guard<std::mutex> lock(mu_);
   WorkerState w_src;
   w_src.gpu_id = src_gpu;
   w_src.expert_alpha = SafeAlpha(alpha);
   TransitionRequest req;
   req.src_gpu = src_gpu;
-  req.gen_expert_bytes = (gen_expert_bytes > 0) ? gen_expert_bytes : (12446LL * kMiB);
-  req.dit_step1_ms = (dit_step1_ms > 0.0) ? dit_step1_ms : 287.0;
+  req.gen_expert_bytes = std::max<int64_t>(0, gen_expert_bytes);
+  req.dit_step1_ms = SafeNonNeg(dit_step1_ms);
+  req.num_layers = std::max(1, num_layers);
   const double t_morph_ms = EvalPathBLocked(req, w_src, 0.0).first;
   const double handoff = config_.state_handoff_ms_override.value_or(
       topology_.HandoffMs(src_gpu, dst_gpu));
   const double kv_bytes = (std::max(0.0, t_morph_ms - handoff) / 1000.0) *
-                          topology_.EffectiveP2pGbps(src_gpu, dst_gpu) * 1e9;
+                          EffectiveP2pWithContentionLocked(src_gpu, dst_gpu) *
+                          1e9;
   return std::round((kv_bytes / static_cast<double>(kMiB)) * 10.0) / 10.0;
 }
 

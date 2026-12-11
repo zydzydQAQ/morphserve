@@ -745,6 +745,9 @@ class InternVLUBackend:
             self.vlm_partition.total_mirror_bytes if self.vlm_partition is not None else 0
         )
 
+    def gen_expert_bytes(self) -> int:
+        return self.dit_partition.total_mirror_bytes
+
     def resident_alpha(self) -> float:
         return self.pager.resident_alpha()
 
@@ -1175,6 +1178,8 @@ class InternVLUBackend:
                 "status": "ok",
                 "dit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "h2d_weight_ms": h2d_ms,
+                "map_ms": float(self.pager.last_map_ms),
+                "missing_frac": float(self.pager.last_missing_frac),
                 "vae_ms": vae_ms,
                 "kv_bytes": max(4096, sess.bridge_bytes),
                 "image_path": sess.last_image_path,
@@ -1246,6 +1251,8 @@ class InternVLUBackend:
             "status": "ok",
             "dit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "h2d_weight_ms": round(float(h2d_ms), 2),
+            "map_ms": float(self.pager.last_map_ms),
+            "missing_frac": float(self.pager.last_missing_frac),
             "vae_ms": vae_ms,
             "kv_bytes": max(4096, sess.bridge_bytes),
             "image_path": sess.last_image_path,

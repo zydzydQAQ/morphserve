@@ -43,6 +43,9 @@ class CfTopologyC(ctypes.Structure):
         ("agg_h2d_gbps", ctypes.c_double),
         ("intra_node_handoff_ms", ctypes.c_double),
         ("inter_node_handoff_ms", ctypes.c_double),
+        ("intra_half_cap_gbps", ctypes.c_double),
+        ("inter_socket_cap_gbps", ctypes.c_double),
+        ("inter_node_cap_gbps", ctypes.c_double),
     ]
 
 
@@ -51,8 +54,6 @@ class CfRouterConfigC(ctypes.Structure):
         ("routing_mode", ctypes.c_int),
         ("use_h2d_pacer", ctypes.c_int),
         ("max_concurrent_h2d_per_half", ctypes.c_int),
-        ("map_overhead_ms_full", ctypes.c_double),
-        ("overlap_efficiency", ctypes.c_double),
         ("allow_cross_half_ship", ctypes.c_int),
         ("allow_inter_node_ship", ctypes.c_int),
         ("state_handoff_ms_override", ctypes.c_double),
@@ -65,9 +66,7 @@ class CfWorkerStateC(ctypes.Structure):
         ("role", ctypes.c_int),
         ("expert_alpha", ctypes.c_double),
         ("queue_wait_ms", ctypes.c_double),
-        ("active_h2d_transfers", ctypes.c_int),
         ("kv_free_bytes", ctypes.c_int64),
-        ("p2p_concurrent_links", ctypes.c_int),
         ("post_evict", ctypes.c_int),
         ("colocated_ar_b", ctypes.c_int),
     ]
@@ -83,6 +82,7 @@ class CfRouteRequestC(ctypes.Structure):
         ("gen_expert_bytes", ctypes.c_int64),
         ("dit_step1_ms", ctypes.c_double),
         ("dit_total_steps", ctypes.c_int),
+        ("num_layers", ctypes.c_int),
         ("resolution", ctypes.c_int),
         ("est_dit_ms", ctypes.c_double),
         ("now_ms", ctypes.c_double),
@@ -116,6 +116,7 @@ class CfWorkStealCandC(ctypes.Structure):
         ("state_bytes", ctypes.c_int64),
         ("gen_expert_bytes", ctypes.c_int64),
         ("dit_step1_ms", ctypes.c_double),
+        ("num_layers", ctypes.c_int),
         ("resolution", ctypes.c_int),
         ("arch", ctypes.c_int),
         ("model_family", ctypes.c_int),
@@ -197,6 +198,7 @@ class CfVmmStatsC(ctypes.Structure):
         ("expert_h2d_bytes", ctypes.c_uint64),
         ("super_to_fine_carves", ctypes.c_uint64),
         ("fine_to_super_coalesces", ctypes.c_uint64),
+        ("expert_map_ns", ctypes.c_uint64),
     ]
 
 
@@ -252,6 +254,7 @@ class VmmStats:
     expert_h2d_bytes: int = 0
     super_to_fine_carves: int = 0
     fine_to_super_coalesces: int = 0
+    expert_map_ns: int = 0
 
     @classmethod
     def from_c(cls, raw: CfVmmStatsC) -> "VmmStats":
@@ -315,8 +318,15 @@ def _bind_control_signatures(lib: ctypes.CDLL) -> None:
         "cf_router_update_worker": ([vp, i32, i32, f64, i32, i64, i32, i64], i32),
         "cf_router_set_colocated_ar": ([vp, i32, i32], None),
         "cf_router_set_active_dit": ([vp, i32, i32, f64], None),
-        "cf_router_select_initial_gpu": ([vp, i32, i32, i32, i32, sz, p_i32, p_i32, p_i32, p_i32, p_f64], i32),
-        "cf_router_select_oom_retry": ([vp, i32, sz, p_i32], i32),
+        "cf_router_begin_p2p": ([vp, i32, i32], None),
+        "cf_router_end_p2p": ([vp, i32, i32], None),
+        "cf_router_begin_h2d": ([vp, i32], None),
+        "cf_router_end_h2d": ([vp, i32], None),
+        "cf_router_record_map": ([vp, f64, f64], None),
+        "cf_router_estimated_full_map_ms": ([vp], f64),
+        "cf_router_set_ar_tdm": ([vp, f64, f64, f64], None),
+        "cf_router_select_initial_gpu": ([vp, i32, i32, i32, i32, i64, sz, p_i32, p_i32, p_i32, p_i32, p_f64], i32),
+        "cf_router_select_oom_retry": ([vp, i32, i64, sz, p_i32], i32),
         "cf_router_plan_transition": (
             [vp, ctypes.POINTER(CfRouteRequestC), sz, p_i32, p_f64, ctypes.POINTER(CfRouteDecisionC)],
             i32,

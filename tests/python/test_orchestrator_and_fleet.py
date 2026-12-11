@@ -41,6 +41,9 @@ class _ScriptedWorker:
             "kv_free_bytes": self.kv_free,
             "pt_free_bytes": self.kv_free,
             "supports_stream_transfer": False,
+            "gen_expert_bytes": 512 * MIB,
+            "num_dit_layers": 8,
+            "min_ar_kv_bytes": 2 * MIB,
         }
 
     def enqueue(self, msg: dict[str, Any]) -> None:
@@ -71,10 +74,12 @@ class _ScriptedWorker:
                     "resident_alpha": self.alpha, "kv_free_bytes": self.kv_free, "telemetry_seq": self.seq,
                 })
             elif op == "RUN_DIT":
+                missing_frac = max(0.0, 1.0 - self.alpha)
                 self.alpha = 1.0
                 time.sleep(0.005)
                 self.ack_sink({
                     "cmd_id": cid, "status": "ok", "dit_ms": 25.0, "h2d_weight_ms": 2.0,
+                    "map_ms": round(8.0 * missing_frac, 3), "missing_frac": round(missing_frac, 4),
                     "vae_ms": 3.0, "kv_bytes": self.contexts.get(msg["ctx_id"], 16 * MIB),
                     "image_path": msg.get("save_image_path", ""),
                     "resident_alpha": self.alpha, "kv_free_bytes": self.kv_free, "telemetry_seq": self.seq,
@@ -216,7 +221,7 @@ def test_control_router_path_a_ship_vs_cross_node_suppression() -> None:
         small_req = CfRouteRequestC(
             src_gpu=0, arch=CPTG_ARCH_IDS["tight_mot"], model_family=MODEL_FAMILY_IDS["bagel"],
             kv_bytes=16 * MIB, bridge_bytes=0, gen_expert_bytes=12446 * MIB,
-            dit_step1_ms=287.0, dit_total_steps=20, resolution=1024, est_dit_ms=5000.0,
+            dit_step1_ms=287.0, dit_total_steps=20, num_layers=28, resolution=1024, est_dit_ms=5000.0,
         )
         dec = router.plan_transition(small_req, gpu_busy=[0] * 16)
         assert dec.path == "state_ship"
@@ -490,3 +495,78 @@ def test_paired_nccl_oom_dict_does_not_deadlock_peer() -> None:
     assert settled["recv"] is True
     assert settled["send"] is False
     assert faults and faults[0][0] == [0]
+
+
+def test_t3_zero_knob_contention_map_and_token_norm_dit_estimator() -> None:
+    """Verify T3 zero-knob routing: live P2P contention, RFC 6298 map/DiT token-norm, and snapshot metadata."""
+    # 1. Live inter-node P2P contention flips Path A -> Path B and reverses cleanly on end_p2p.
+    topo = TopologySpec.a100_default(num_gpus=16, gpus_per_node=8)
+    cfg = ClusterConfig(num_gpus=16, gpus_per_node=8, routing_mode="dual_path")
+    router = ControlRouter(topo, cfg)
+    try:
+        router.init_workers(["hybrid"] * 16, [0.0] + [1.0] * 15, [8 * GIB] * 16)
+        for g in range(1, 16):
+            if g != 8:
+                router.reserve_queue(g, 4500.0)
+        mid_req = CfRouteRequestC(
+            src_gpu=0, arch=CPTG_ARCH_IDS["tight_mot"], model_family=MODEL_FAMILY_IDS["bagel"],
+            kv_bytes=512 * MIB, bridge_bytes=0, gen_expert_bytes=12446 * MIB,
+            dit_step1_ms=287.0, dit_total_steps=20, num_layers=28, resolution=1024, est_dit_ms=0.0,
+        )
+        dec_free = router.plan_transition(mid_req, gpu_busy=[0] * 16)
+        assert dec_free.path == "state_ship" and dec_free.dst_gpu == 8
+        router.release_kv(8, dec_free.reserved_kv_bytes)
+
+        router.begin_p2p(1, 9)
+        dec_busy = router.plan_transition(mid_req, gpu_busy=[0] * 16)
+        assert dec_busy.path == "in_place_morph" and dec_busy.dst_gpu == 0
+        router.end_p2p(1, 9)
+
+        assert router.estimated_full_map_ms() == 0.0
+        router.record_map(5.5, 0.5)
+        assert abs(router.estimated_full_map_ms() - 11.0) < 1e-6
+    finally:
+        router.close()
+
+    # 2. Orchestrator loads structural metadata from worker snapshots, learns token-normalized DiT rate
+    #    across unseen 768^2 / 1024^2 resolutions, and propagates cuMemMap & AR TDM samples.
+    ocfg = ClusterConfig(
+        name="t3_online_test",
+        num_gpus=1,
+        gpus_per_node=1,
+        model_family="synthetic",
+        routing_mode="local_only",
+        initial_alphas=((0, 0.0),),
+    )
+    fleet = InMemoryFleet(ocfg, worker_factory=lambda r, c, t, s: _ScriptedWorker(r, c, t, s))
+    orch = CrossfadeOrchestrator(ocfg, fleet)
+    orch.start()
+    try:
+        assert orch._gen_expert_bytes == 512 * MIB
+        assert orch._num_dit_layers == 8
+        assert orch._min_ar_kv_bytes == 2 * MIB
+        # Before any DiT turn, estimate is 0.0 (zero hardcoded prior).
+        assert orch._est_dit_ms(TurnSpec(0, "dit_t2i", "p", height=512, width=512, dit_steps=4)) == (0.0, 0.0)
+
+        sess = SessionSpec(
+            session_id="t3_learn",
+            quadrant="interleaved_co_creation",
+            turns=(
+                TurnSpec(0, "cot_then_dit", "forest", height=512, width=512, dit_steps=4, max_ar_tokens=3),
+            ),
+        )
+        res = asyncio.run(orch.execute_session(sess))
+        assert res.status == "ok"
+        # Pure DiT time = 25 - 2 - 3 = 20 ms over 4 steps -> 5.0 ms/step at 512^2 (1024 tokens).
+        step512, _ = orch._est_dit_ms(TurnSpec(0, "dit_t2i", "p", height=512, width=512, dit_steps=4))
+        step768, _ = orch._est_dit_ms(TurnSpec(0, "dit_t2i", "p", height=768, width=768, dit_steps=4))
+        step1024, _ = orch._est_dit_ms(TurnSpec(0, "dit_t2i", "p", height=1024, width=1024, dit_steps=4))
+        assert abs(step512 - 5.0) < 1e-6
+        assert abs(step768 - 11.25) < 1e-6
+        assert abs(step1024 - 20.0) < 1e-6
+        # Cold GPU 0 morphed with missing_frac=1.0, map_ms=8.0 -> router learned 8.0 ms.
+        assert abs(orch.router.estimated_full_map_ms() - 8.0) < 1e-6
+        # AR turn mean TPOT (12, 14 -> 13.0 ms) initialized TDM ar_a_ms.
+        assert orch._ar_step_a_init and abs(orch._ar_step_a_ms - 13.0) < 1e-6
+    finally:
+        orch.shutdown()

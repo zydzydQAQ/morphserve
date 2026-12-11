@@ -51,12 +51,12 @@ def verify_cross_node_routing(
         bridge_req = CfRouteRequestC(
             src_gpu=0, arch=CPTG_ARCH_IDS["bridge_mllm_dit"], model_family=MODEL_FAMILY_IDS["internvl_u"],
             kv_bytes=24 * MIB, bridge_bytes=24 * MIB, gen_expert_bytes=4352 * MIB,
-            dit_step1_ms=190.0, dit_total_steps=20, resolution=1024, est_dit_ms=3800.0,
+            dit_step1_ms=190.0, dit_total_steps=20, num_layers=20, resolution=1024, est_dit_ms=3800.0,
         )
         bagel_req = CfRouteRequestC(
             src_gpu=0, arch=CPTG_ARCH_IDS["tight_mot"], model_family=MODEL_FAMILY_IDS["bagel"],
             kv_bytes=1536 * MIB, bridge_bytes=0, gen_expert_bytes=12446 * MIB,
-            dit_step1_ms=287.0, dit_total_steps=20, resolution=1024, est_dit_ms=5740.0,
+            dit_step1_ms=287.0, dit_total_steps=20, num_layers=28, resolution=1024, est_dit_ms=5740.0,
         )
         dec_bridge = router.plan_transition(bridge_req, gpu_busy=busy)
         dec_bagel = router.plan_transition(bagel_req, gpu_busy=busy)

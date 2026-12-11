@@ -20,7 +20,7 @@ typedef enum CfRuntimeStatus {
   CF_ERR_INVALID_ARG = 3,
 } CfRuntimeStatus;
 
-// Matches `crossfade::runtime::VmmStats` byte-for-byte (18 core fields).
+// Matches `crossfade::runtime::VmmStats` byte-for-byte (19 core fields).
 typedef struct CfVmmStatsC {
   uint64_t pool_total_bytes;
   uint64_t pool_free_bytes;
@@ -40,6 +40,7 @@ typedef struct CfVmmStatsC {
   uint64_t expert_h2d_bytes;
   uint64_t super_to_fine_carves;
   uint64_t fine_to_super_coalesces;
+  uint64_t expert_map_ns;
 } CfVmmStatsC;
 
 typedef struct CfVmmConfigC {

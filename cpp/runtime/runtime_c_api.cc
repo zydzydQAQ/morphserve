@@ -140,6 +140,8 @@ int cf_vmm_shutdown(cf_vmm_t* h) {
 }
 
 void cf_vmm_get_stats(cf_vmm_t* h, CfVmmStatsC* out) {
+  static_assert(sizeof(VmmStats) == sizeof(CfVmmStatsC),
+                "VmmStats and CfVmmStatsC layout mismatch");
   GuardVoid([&]() {
     if (!h || !h->impl || !out) return;
     const VmmStats s = h->impl->GetStats();

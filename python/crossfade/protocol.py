@@ -134,6 +134,9 @@ class WorkerSnapshot:
     reserved_mib: float = 0.0
     supports_stream_transfer: bool = False
     telemetry_seq: int = 0
+    gen_expert_bytes: int = 0
+    num_dit_layers: int = 0
+    min_ar_kv_bytes: int = 0
 
 
 @dataclass(frozen=True)

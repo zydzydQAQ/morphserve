@@ -334,6 +334,7 @@ VmmStats TriPoolVMM::GetStats() {
   s.expert_h2d_bytes = expert_h2d_bytes_;
   s.super_to_fine_carves = super_to_fine_carves_;
   s.fine_to_super_coalesces = fine_to_super_coalesces_;
+  s.expert_map_ns = expert_map_ns_;
   return s;
 }
 
@@ -346,6 +347,7 @@ void TriPoolVMM::ResetSuiteStats() {
   expert_evictions_transient_ = 0;
   expert_wait_stalls_ = 0;
   expert_h2d_bytes_ = 0;
+  expert_map_ns_ = 0;
   kv_swap_outs_ = 0;
   kv_swap_ins_ = 0;
   kv_swap_d2h_bytes_ = 0;
@@ -2032,6 +2034,7 @@ Status TriPoolVMM::MapAndSubmitContiguousLocked(
   }
 
   auto& bank = experts_[static_cast<size_t>(expert_id)];
+  const uint64_t t_map0_ns = MonoNowNs();
   size_t mapped = 0;
   for (size_t i = 0; i < total_handles; ++i) {
     st = MapSuperSlotLocked(batch_va + i * super_bytes_, all_slots[i], true);
@@ -2039,6 +2042,10 @@ Status TriPoolVMM::MapAndSubmitContiguousLocked(
     ++mapped;
   }
   if (st.ok()) st = backend_->SetAccessRw(batch_va, batch_bytes, true);
+  if (st.ok()) {
+    const uint64_t t_map1_ns = MonoNowNs();
+    if (t_map1_ns >= t_map0_ns) expert_map_ns_ += (t_map1_ns - t_map0_ns);
+  }
 
   bool any_h2d = false;
   void* final_ev = bank.last_h2d_event;

@@ -46,7 +46,9 @@ cf_router_t* cf_router_create(const CfTopologyC* topo,
                    topo->num_gpus, topo->gpus_per_node, topo->intra_half_bw_gbps,
                    topo->inter_socket_bw_gbps, topo->inter_node_bw_gbps,
                    topo->solo_h2d_gbps, topo->agg_h2d_gbps,
-                   topo->intra_node_handoff_ms, topo->inter_node_handoff_ms)
+                   topo->intra_node_handoff_ms, topo->inter_node_handoff_ms,
+                   topo->intra_half_cap_gbps, topo->inter_socket_cap_gbps,
+                   topo->inter_node_cap_gbps)
              : ClusterTopology::A100Pcie8GpuDefault();
 
     RouterConfig rc;
@@ -54,8 +56,6 @@ cf_router_t* cf_router_create(const CfTopologyC* topo,
       rc.routing_mode = static_cast<RoutingMode>(cfg->routing_mode);
       rc.use_h2d_pacer = cfg->use_h2d_pacer != 0;
       rc.max_concurrent_h2d_per_half = std::max(1, cfg->max_concurrent_h2d_per_half);
-      rc.map_overhead_ms_full = cfg->map_overhead_ms_full;
-      rc.overlap_efficiency = cfg->overlap_efficiency;
       rc.allow_cross_half_ship = cfg->allow_cross_half_ship != 0;
       rc.allow_inter_node_ship = cfg->allow_inter_node_ship != 0;
       if (cfg->state_handoff_ms_override >= 0.0) {
@@ -102,9 +102,7 @@ int cf_router_get_worker(const cf_router_t* r, int gpu_id, CfWorkerStateC* out) 
     out->role = static_cast<int>(ws.role);
     out->expert_alpha = ws.expert_alpha;
     out->queue_wait_ms = ws.queue_wait_ms;
-    out->active_h2d_transfers = ws.active_h2d_transfers;
     out->kv_free_bytes = ws.kv_free_bytes;
-    out->p2p_concurrent_links = ws.p2p_concurrent_links;
     out->post_evict = ws.post_evict ? 1 : 0;
     out->colocated_ar_b = ws.colocated_ar_b;
     return CF_CTRL_OK;
@@ -145,11 +143,63 @@ void cf_router_set_active_dit(cf_router_t* r, int gpu_id, int resolution,
   }
 }
 
+void cf_router_begin_p2p(cf_router_t* r, int src_gpu, int dst_gpu) {
+  try {
+    if (r && r->impl) r->impl->BeginP2pTransfer(src_gpu, dst_gpu);
+  } catch (...) {
+  }
+}
+
+void cf_router_end_p2p(cf_router_t* r, int src_gpu, int dst_gpu) {
+  try {
+    if (r && r->impl) r->impl->EndP2pTransfer(src_gpu, dst_gpu);
+  } catch (...) {
+  }
+}
+
+void cf_router_begin_h2d(cf_router_t* r, int gpu_id) {
+  try {
+    if (r && r->impl) r->impl->BeginH2dTransfer(gpu_id);
+  } catch (...) {
+  }
+}
+
+void cf_router_end_h2d(cf_router_t* r, int gpu_id) {
+  try {
+    if (r && r->impl) r->impl->EndH2dTransfer(gpu_id);
+  } catch (...) {
+  }
+}
+
+void cf_router_record_map(cf_router_t* r, double map_ms, double missing_frac) {
+  try {
+    if (r && r->impl) r->impl->RecordMapSample(map_ms, missing_frac);
+  } catch (...) {
+  }
+}
+
+double cf_router_estimated_full_map_ms(const cf_router_t* r) {
+  try {
+    return (r && r->impl) ? r->impl->EstimatedFullMapMs() : 0.0;
+  } catch (...) {
+    return 0.0;
+  }
+}
+
+void cf_router_set_ar_tdm(cf_router_t* r, double ar_a_ms, double ar_b_ms,
+                          double tpot_slo_ms) {
+  try {
+    if (r && r->impl) r->impl->SetArTdmParams(ar_a_ms, ar_b_ms, tpot_slo_ms);
+  } catch (...) {
+  }
+}
+
 int cf_router_select_initial_gpu(
     cf_router_t* r, int modality, int arch, int preemptive,
-    int max_preemptions_per_gpu, size_t n_gpus, const int* gpu_busy,
-    const int* active_dit_ranks, const int* active_preemptions,
-    const int* active_dit_height, const double* feasible_queue_wait_ms) {
+    int max_preemptions_per_gpu, int64_t min_kv_bytes, size_t n_gpus,
+    const int* gpu_busy, const int* active_dit_ranks,
+    const int* active_preemptions, const int* active_dit_height,
+    const double* feasible_queue_wait_ms) {
   if (!r || !r->impl) return -1;
   try {
     InitialPlaceRequest req;
@@ -157,6 +207,7 @@ int cf_router_select_initial_gpu(
     req.arch = static_cast<CptgArch>(arch);
     req.preemptive = preemptive != 0;
     req.max_preemptions_per_gpu = max_preemptions_per_gpu;
+    req.min_kv_bytes = min_kv_bytes;
     req.gpu_busy = CopyArray(gpu_busy, n_gpus);
     req.active_dit_ranks = CopyArray(active_dit_ranks, n_gpus);
     req.active_preemptions = CopyArray(active_preemptions, n_gpus);
@@ -169,10 +220,12 @@ int cf_router_select_initial_gpu(
 }
 
 int cf_router_select_oom_retry(const cf_router_t* r, int failed_gpu,
-                               size_t n_gpus, const int* gpu_busy) {
+                               int64_t min_kv_bytes, size_t n_gpus,
+                               const int* gpu_busy) {
   if (!r || !r->impl) return failed_gpu;
   try {
-    return r->impl->SelectOomRetryGpu(failed_gpu, CopyArray(gpu_busy, n_gpus));
+    return r->impl->SelectOomRetryGpu(failed_gpu, CopyArray(gpu_busy, n_gpus),
+                                      min_kv_bytes);
   } catch (...) {
     return failed_gpu;
   }
@@ -193,6 +246,7 @@ int cf_router_plan_transition(cf_router_t* r, const CfRouteRequestC* req,
     tr.gen_expert_bytes = req->gen_expert_bytes;
     tr.dit_step1_ms = req->dit_step1_ms;
     tr.dit_total_steps = req->dit_total_steps;
+    tr.num_layers = (req->num_layers > 0) ? req->num_layers : 1;
     tr.resolution = req->resolution;
     tr.est_dit_ms = req->est_dit_ms;
     tr.now_ms = req->now_ms;
@@ -230,8 +284,9 @@ int cf_router_select_work_steal(const cf_router_t* r, int idle_gpu,
       v.push_back(WorkStealCandidate{
           cands[i].waiter_id, cands[i].src_gpu, cands[i].origin_gpu,
           cands[i].wait_ahead_ms, cands[i].est_mem_bytes, cands[i].state_bytes,
-          cands[i].gen_expert_bytes, cands[i].dit_step1_ms, cands[i].resolution,
-          static_cast<CptgArch>(cands[i].arch),
+          cands[i].gen_expert_bytes, cands[i].dit_step1_ms,
+          (cands[i].num_layers > 0) ? cands[i].num_layers : 1,
+          cands[i].resolution, static_cast<CptgArch>(cands[i].arch),
           static_cast<ModelFamily>(cands[i].model_family)});
     }
     return r->impl->SelectWorkSteal(idle_gpu, now_ms, v);

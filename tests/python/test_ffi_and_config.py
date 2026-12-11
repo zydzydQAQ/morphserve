@@ -70,7 +70,17 @@ def test_config_roundtrip_and_topology_helpers() -> None:
     assert topo.half_group_id(0) == 0
     assert topo.half_group_id(4) == 1
     assert topo.half_group_id(8) == 2
+    assert topo.intra_half_cap_gbps == 19.67
+    assert topo.inter_socket_cap_gbps == 9.98
+    assert topo.inter_node_cap_gbps == 1.12
     assert TopologySpec.from_dict(topo.to_dict()) == topo
+
+    from crossfade._ffi import CfRouterConfigC, CfWorkerStateC
+
+    rc_fields = {name for name, _ in CfRouterConfigC._fields_}
+    assert "overlap_efficiency" not in rc_fields and "map_overhead_ms_full" not in rc_fields
+    ws_fields = {name for name, _ in CfWorkerStateC._fields_}
+    assert "p2p_concurrent_links" not in ws_fields and "active_h2d_transfers" not in ws_fields
 
     cfg = ClusterConfig(
         name="custom",

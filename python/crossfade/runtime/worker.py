@@ -219,6 +219,9 @@ class ModelWorker:
         with self._seq_lock:
             self._seq += 1
             seq = self._seq
+        gen_exp_fn = getattr(self.backend, "gen_expert_bytes", None)
+        gen_exp_bytes = int(gen_exp_fn()) if callable(gen_exp_fn) else int(self.backend.total_mirror_bytes())
+        mem_prof = self.backend.memory_profile()
         return {
             "rank": self.rank,
             "resident_alpha": round(float(self.backend.resident_alpha()), 4),
@@ -226,6 +229,9 @@ class ModelWorker:
             "pt_free_bytes": int(self.budget.available_pt_bytes()),
             "supports_stream_transfer": bool(self.backend.supports_stream_transfer()),
             "telemetry_seq": seq,
+            "gen_expert_bytes": gen_exp_bytes,
+            "num_dit_layers": int(self.backend.num_dit_layers()),
+            "min_ar_kv_bytes": int(mem_prof.default_ar_demand_bytes),
         }
 
     def enqueue(self, msg: dict[str, Any]) -> None:
@@ -313,11 +319,17 @@ class ModelWorker:
                         step_s = float(fr.pop("step_start_s", task.arrival_s))
                         pre_wait_ms = max(0.0, (step_s - task.arrival_s) * 1000.0)
                         fr["ttft_ms"] = round(pre_wait_ms + float(fr["ttft_ms"]), 2)
+                    diag = self.preempt.diagnostics()
                     res_box = {
                         "status": "ok",
                         "ttft_ms": task.ttft_ms(),
                         "tpots_ms": task.tpots_ms(),
                         "yields": self.preempt.yields_total,
+                        **(
+                            {"ar_a_ms": float(diag["ar_a_ms"]), "ar_b_ms": float(diag["ar_b_ms"])}
+                            if diag.get("ar_a_init")
+                            else {}
+                        ),
                         **fr,
                     }
             self._emit_ack(cid, res_box)

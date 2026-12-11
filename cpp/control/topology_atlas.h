@@ -56,7 +56,8 @@ struct ClusterTopology {
       int world_size, int gpus_per_node, double intra_bw_gbps,
       double socket_bw_gbps, double inter_bw_gbps, double solo_h2d_gbps,
       double agg_h2d_gbps, double intra_handoff_ms = 3.0,
-      double inter_handoff_ms = 8.0);
+      double inter_handoff_ms = 8.0, double intra_cap_gbps = 0.0,
+      double socket_cap_gbps = 0.0, double inter_cap_gbps = 0.0);
 
   int NodeOf(int gpu_id) const noexcept;
   bool SameNode(int gpu_a, int gpu_b) const noexcept;
@@ -86,28 +87,25 @@ struct MorphStallEstimate {
   double hidden_frac = 1.0;
 };
 
-// Pure analytical performance model (Eq. 3 two-stage flow-shop recurrence +
-// first-order AR/DiT colocation stretch; zero hardware lookup tables).
+// Pure analytical performance model (Eq. 3 exact two-stage flow-shop recurrence
+// with eta === 1.0 + zero-knob physical TDM AR/DiT colocation stretch).
 class PerformanceAtlas {
  public:
   static PerformanceAtlas Default() noexcept { return PerformanceAtlas{}; }
-
-  void SetRefNumLayers(int num_layers) noexcept {
-    if (num_layers > 0) ref_num_layers_ = num_layers;
-  }
-  int RefNumLayers() const noexcept { return ref_num_layers_; }
 
   // Eq. (3): Exact two-stage flow-shop recurrence for layer-pipelined morphing.
   static MorphStallEstimate EstimatePipelineAnalytical(
       double alpha_g, bool is_post_evict, int64_t gen_expert_bytes,
       double bw_h2d_gbps, double dit_step1_ms, double map_overhead_ms_full,
-      double overlap_efficiency, int num_layers) noexcept;
+      int num_layers) noexcept;
 
-  static double DitStepStretchFactor(int resolution,
-                                     int colocated_ar_b) noexcept;
-
- private:
-  int ref_num_layers_ = 28;
+  // Zero-knob physical TDM colocation stretch:
+  //   stretch(B) = 1 + t_ar(B) / max(t_lay, D_ar - t_ar(B)).
+  // Reduces to exact TDM D_ar / (D_ar - t_ar) in the feasible regime and caps
+  // naturally at 1 + t_ar / t_lay under saturation; returns 1.0 when unobserved.
+  static double DitStepStretchFactor(int colocated_ar_b, double ar_step_ms,
+                                     double tpot_slo_ms,
+                                     double dit_layer_ms) noexcept;
 };
 
 }  // namespace crossfade::control

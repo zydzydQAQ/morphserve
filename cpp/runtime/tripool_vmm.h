@@ -26,7 +26,7 @@
 
 namespace crossfade::runtime {
 
-// Lean 18-field telemetry POD shared byte-for-byte across C++, C ABI & Python.
+// Lean 19-field telemetry POD shared byte-for-byte across C++, C ABI & Python.
 struct VmmStats {
   uint64_t pool_total_bytes = 0;
   uint64_t pool_free_bytes = 0;
@@ -46,6 +46,7 @@ struct VmmStats {
   uint64_t expert_h2d_bytes = 0;
   uint64_t super_to_fine_carves = 0;
   uint64_t fine_to_super_coalesces = 0;
+  uint64_t expert_map_ns = 0;
 };
 
 struct VmmConfig {
@@ -368,6 +369,7 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   uint64_t expert_evictions_transient_ = 0;
   uint64_t expert_wait_stalls_ = 0;
   uint64_t expert_h2d_bytes_ = 0;
+  uint64_t expert_map_ns_ = 0;
   uint64_t kv_swap_outs_ = 0;
   uint64_t kv_swap_ins_ = 0;
   uint64_t kv_swap_d2h_bytes_ = 0;

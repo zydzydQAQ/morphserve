@@ -52,8 +52,6 @@ struct RouterConfig {
   RoutingMode routing_mode = RoutingMode::kDualPath;
   bool use_h2d_pacer = true;
   int max_concurrent_h2d_per_half = 1;
-  double map_overhead_ms_full = 11.41;
-  double overlap_efficiency = 0.90;
   bool allow_cross_half_ship = true;
   bool allow_inter_node_ship = true;
   std::optional<double> state_handoff_ms_override;
@@ -64,9 +62,7 @@ struct WorkerState {
   WorkerRole role = WorkerRole::kHybrid;
   double expert_alpha = 1.0;
   double queue_wait_ms = 0.0;
-  int active_h2d_transfers = 0;
   int64_t kv_free_bytes = 12LL * kGiB;
-  int p2p_concurrent_links = 1;
   bool post_evict = false;
   int colocated_ar_b = 0;
   int active_dit_resolution = 0;
@@ -77,7 +73,8 @@ struct InitialPlaceRequest {
   ModalityPlan modality = ModalityPlan::kArOnly;
   CptgArch arch = CptgArch::kTightMot;
   bool preemptive = true;
-  int max_preemptions_per_gpu = 4;
+  int max_preemptions_per_gpu = 16;
+  int64_t min_kv_bytes = 0;
   std::vector<int> gpu_busy;
   std::vector<int> active_dit_ranks;
   std::vector<int> active_preemptions;
@@ -91,10 +88,11 @@ struct TransitionRequest {
   ModelFamily model_family = ModelFamily::kBagel;
   int64_t kv_bytes = 0;
   int64_t bridge_bytes = 0;
-  int64_t gen_expert_bytes = 12446LL * kMiB;
-  double dit_step1_ms = 287.0;
-  int dit_total_steps = 20;
-  int resolution = 512;
+  int64_t gen_expert_bytes = 0;
+  double dit_step1_ms = 0.0;
+  int dit_total_steps = 1;
+  int num_layers = 1;
+  int resolution = 0;
   double est_dit_ms = 0.0;
   double now_ms = 0.0;
   double src_hold_credit_ms = 0.0;
@@ -128,9 +126,10 @@ struct WorkStealCandidate {
   double wait_ahead_ms = 0.0;
   int64_t est_mem_bytes = 0;
   int64_t state_bytes = 0;
-  int64_t gen_expert_bytes = 12446LL * kMiB;
-  double dit_step1_ms = 287.0;
-  int resolution = 512;
+  int64_t gen_expert_bytes = 0;
+  double dit_step1_ms = 0.0;
+  int num_layers = 1;
+  int resolution = 0;
   CptgArch arch = CptgArch::kTightMot;
   ModelFamily model_family = ModelFamily::kBagel;
 };
@@ -153,8 +152,25 @@ class ClusterRouter {
   void SetColocatedArCount(int gpu_id, int count);
   void SetActiveDit(int gpu_id, int resolution, double remaining_ms);
 
+  // Live physical-domain in-flight transfer counters for real-time contention pricing.
+  void BeginP2pTransfer(int src_gpu, int dst_gpu);
+  void EndP2pTransfer(int src_gpu, int dst_gpu);
+  void BeginH2dTransfer(int gpu_id);
+  void EndH2dTransfer(int gpu_id);
+  int ActiveP2pCount(int src_gpu, int dst_gpu) const noexcept;
+  int ActiveH2dCount(int gpu_id) const noexcept;
+
+  // Online RFC 6298 (alpha = 1/8) estimator for full cuMemMap + cuMemSetAccess latency.
+  void RecordMapSample(double map_ms, double missing_frac);
+  double EstimatedFullMapMs() const noexcept;
+
+  // Online AR roofline parameters for zero-knob physical TDM colocation stretch.
+  void SetArTdmParams(double ar_a_ms, double ar_b_ms,
+                      double tpot_slo_ms) noexcept;
+
   int SelectInitialGpu(const InitialPlaceRequest& req);
-  int SelectOomRetryGpu(int failed_gpu, const std::vector<int>& gpu_busy) const;
+  int SelectOomRetryGpu(int failed_gpu, const std::vector<int>& gpu_busy,
+                        int64_t min_kv_bytes = 0) const;
 
   // Plans Path A vs Path B via Eqs. (3)–(4) and atomically reserves queue/KV/H2D.
   bool PlanTransition(const TransitionRequest& req, RouteDecision* out);
@@ -176,8 +192,8 @@ class ClusterRouter {
                               bool release_kv_on_new);
 
   double AnalyticalCrossoverKvMib(double alpha, int64_t gen_expert_bytes,
-                                  double dit_step1_ms, int src_gpu,
-                                  int dst_gpu) const;
+                                  double dit_step1_ms, int src_gpu, int dst_gpu,
+                                  int num_layers = 1) const;
 
  private:
   // Analytical per-PCIe-half H2D slot timeline (zero OS/filesystem deps).
@@ -192,6 +208,12 @@ class ClusterRouter {
     std::unordered_map<int, int> gpu_to_group_;
     std::unordered_map<int, std::vector<double>> busy_until_ms_;
   };
+
+  int ActiveP2pLocked(int src_gpu, int dst_gpu) const noexcept;
+  int ActiveH2dLocked(int gpu_id) const noexcept;
+  double EffectiveP2pWithContentionLocked(int src_gpu,
+                                          int dst_gpu) const noexcept;
+  int ProspectiveH2dConcurrencyLocked(int gpu_id) const noexcept;
 
   double StretchedQueueWaitMsLocked(const TransitionRequest& req,
                                     const WorkerState& w) const noexcept;
@@ -222,6 +244,19 @@ class ClusterRouter {
   std::vector<int> static_gen_ranks_;          // Guarded by mu_.
   H2dTimeline h2d_timeline_;                   // Guarded by mu_.
   int rr_cursor_ = 0;                          // Guarded by mu_.
+
+  // Live fabric-domain contention counters (guarded by mu_).
+  std::unordered_map<int, int> active_intra_half_p2p_;
+  std::unordered_map<int, int> active_inter_socket_p2p_;
+  int active_inter_node_p2p_ = 0;
+  std::unordered_map<int, int> active_h2d_per_half_;
+
+  // Online RFC 6298 full cuMemMap estimate & AR TDM parameters (guarded by mu_).
+  double map_overhead_ms_full_ = 0.0;
+  bool map_overhead_init_ = false;
+  double ar_a_ms_ = 0.0;
+  double ar_b_ms_ = 0.0;
+  double ar_tpot_slo_ms_ = 0.0;
 };
 
 }  // namespace crossfade::control

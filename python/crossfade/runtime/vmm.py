@@ -1511,6 +1511,8 @@ class ExpertPager:
         self._generation_active = False
         self._active_pacer_release_cb: Callable[[bool], None] | None = None
         self._active_pacer_thread: threading.Thread | None = None
+        self.last_map_ms: float = 0.0
+        self.last_missing_frac: float = 0.0
 
     def set_wait_gate(self, gate: Callable[[], bool] | None) -> None:
         """Install optional predicate gating module pre-hooks (e.g. skip waiting during AR preemption yields)."""
@@ -1764,12 +1766,17 @@ class ExpertPager:
     @contextmanager
     def generation_mode(self, *, async_prefetch: bool = True) -> Iterator[float]:
         """Pin & stream missing expert layers asynchronously during Step 1, holding `H2dLock` until H2D completes."""
+        self.last_map_ms = 0.0
+        self.last_missing_frac = 0.0
         if self.vmm is None or self.expert_id < 0:
             yield 0.0
             return
 
         vmm = self.vmm
         t0 = time.perf_counter()
+        map_ns_before = int(vmm.stats().expert_map_ns)
+        missing_layers = max(0, self.num_layers - vmm.expert_resident_count(self.expert_id))
+        missing_frac = float(missing_layers) / float(max(1, self.num_layers))
         missing_start = next(
             (i for i in range(self.num_layers) if not vmm.expert_is_resident(self.expert_id, i)),
             self.num_layers,
@@ -1844,6 +1851,10 @@ class ExpertPager:
             with self._lock:
                 try:
                     vmm.expert_sync_h2d(self.expert_id)
+                    if need_h2d:
+                        map_ns_after = int(vmm.stats().expert_map_ns)
+                        self.last_map_ms = round(max(0.0, float(map_ns_after - map_ns_before) / 1e6), 3)
+                        self.last_missing_frac = round(missing_frac, 4)
                 finally:
                     if pinned and not self._lazy_pinned_no_mirror:
                         vmm.expert_set_pinned(self.expert_id, False)

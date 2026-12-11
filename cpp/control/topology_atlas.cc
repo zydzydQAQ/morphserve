@@ -22,13 +22,15 @@ inline double SanitizeNonNeg(double v) noexcept {
 // ==================== ClusterTopology ====================
 
 ClusterTopology ClusterTopology::A100Pcie8GpuDefault() {
-  return FromMeasurements(8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0);
+  return FromMeasurements(8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0, 19.67,
+                          9.98, 1.12);
 }
 
 ClusterTopology ClusterTopology::FromMeasurements(
     int world_size, int gpus_per_node, double intra_bw_gbps,
     double socket_bw_gbps, double inter_bw_gbps, double solo_h2d_gbps,
-    double agg_h2d_gbps, double intra_handoff_ms, double inter_handoff_ms) {
+    double agg_h2d_gbps, double intra_handoff_ms, double inter_handoff_ms,
+    double intra_cap_gbps, double socket_cap_gbps, double inter_cap_gbps) {
   const int n = std::max(1, world_size);
   const int gpn = std::max(1, gpus_per_node);
   const int half_sz = std::max(1, (gpn >= 2) ? (gpn / 2) : 1);
@@ -63,9 +65,12 @@ ClusterTopology ClusterTopology::FromMeasurements(
       out.p2p_bw_gbps[static_cast<size_t>(s)][static_cast<size_t>(d)] = bw;
     }
   }
-  out.intra_half_p2p_cap_gbps = std::max(0.5, intra_bw_gbps);
-  out.cross_half_p2p_cap_gbps = std::max(0.5, socket_bw_gbps);
-  out.inter_node_p2p_cap_gbps = std::max(0.5, inter_bw_gbps);
+  out.intra_half_p2p_cap_gbps =
+      std::max(1e-6, (intra_cap_gbps > 0.0) ? intra_cap_gbps : intra_bw_gbps);
+  out.cross_half_p2p_cap_gbps =
+      std::max(1e-6, (socket_cap_gbps > 0.0) ? socket_cap_gbps : socket_bw_gbps);
+  out.inter_node_p2p_cap_gbps =
+      std::max(1e-6, (inter_cap_gbps > 0.0) ? inter_cap_gbps : inter_bw_gbps);
   out.intra_node_handoff_ms = std::max(0.0, intra_handoff_ms);
   out.inter_node_handoff_ms = std::max(0.0, inter_handoff_ms);
   return out;
@@ -127,8 +132,8 @@ double ClusterTopology::EffectiveH2dGbps(int gpu_id,
   const auto* grp = FindHalfGroup(gpu_id);
   if (!grp) return 8.75;
   const double denom = static_cast<double>(std::max(1, active_h2d_same_half));
-  return std::max(0.5, std::min(grp->solo_h2d_gbps,
-                                grp->aggregate_h2d_gbps / denom));
+  return std::max(1e-6, std::min(grp->solo_h2d_gbps,
+                                 grp->aggregate_h2d_gbps / denom));
 }
 
 double ClusterTopology::EffectiveP2pGbps(int src_gpu, int dst_gpu,
@@ -154,7 +159,7 @@ double ClusterTopology::EffectiveP2pGbps(int src_gpu, int dst_gpu,
     cap = inter_node_p2p_cap_gbps /
           static_cast<double>(std::max(1, concurrent_inter_node));
   }
-  return std::max(0.5, std::min(raw, cap));
+  return std::max(1e-6, std::min(raw, cap));
 }
 
 std::vector<int> ClusterTopology::PeerCandidates(int src_gpu,
@@ -192,14 +197,15 @@ std::unordered_map<int, int> ClusterTopology::GpuToGroupMap() const {
 MorphStallEstimate PerformanceAtlas::EstimatePipelineAnalytical(
     double alpha_g, bool is_post_evict, int64_t gen_expert_bytes,
     double bw_h2d_gbps, double dit_step1_ms, double map_overhead_ms_full,
-    double overlap_efficiency, int num_layers) noexcept {
+    int num_layers) noexcept {
   const double alpha = SanitizeAlpha(alpha_g);
   const double missing_bytes =
       (1.0 - alpha) * static_cast<double>(std::max<int64_t>(0, gen_expert_bytes));
   if (missing_bytes <= 0.0) {
     return MorphStallEstimate{0.0, 0.0, 0.0, 1.0};
   }
-  const double eff_bw = std::isfinite(bw_h2d_gbps) ? std::max(0.1, bw_h2d_gbps) : 0.1;
+  const double eff_bw =
+      std::isfinite(bw_h2d_gbps) ? std::max(1e-6, bw_h2d_gbps) : 1e-6;
   const double raw_h2d_ms = (missing_bytes / 1e9) / eff_bw * 1000.0;
   const double map_ms = SanitizeNonNeg(map_overhead_ms_full) * (1.0 - alpha);
   const double layers = static_cast<double>(std::max(1, num_layers));
@@ -210,8 +216,7 @@ MorphStallEstimate PerformanceAtlas::EstimatePipelineAnalytical(
   }
   const double h = raw_h2d_ms / std::max(1e-6, m);
   const double h_head = (m >= 1.0) ? h : raw_h2d_ms;
-  const double c_eff =
-      SanitizeNonNeg(overlap_efficiency) * (SanitizeNonNeg(dit_step1_ms) / layers);
+  const double c_eff = SanitizeNonNeg(dit_step1_ms) / layers;
   const double stall_head = h_head - p * c_eff;
   const double stall_tail = m * h - (p + std::max(0.0, m - 1.0)) * c_eff;
   const double exposed = std::max({0.0, stall_head, stall_tail});
@@ -220,12 +225,18 @@ MorphStallEstimate PerformanceAtlas::EstimatePipelineAnalytical(
   return MorphStallEstimate{raw_h2d_ms, exposed, map_ms, hidden};
 }
 
-double PerformanceAtlas::DitStepStretchFactor(int resolution,
-                                              int colocated_ar_b) noexcept {
+double PerformanceAtlas::DitStepStretchFactor(int colocated_ar_b,
+                                              double ar_step_ms,
+                                              double tpot_slo_ms,
+                                              double dit_layer_ms) noexcept {
   if (colocated_ar_b <= 0) return 1.0;
-  const double b = static_cast<double>(colocated_ar_b);
-  const double base_pen = (resolution >= 1024) ? 0.22 : 0.44;
-  return 1.0 + base_pen * (1.0 + 0.14 * std::log2(b));
+  const double t_ar = SanitizeNonNeg(ar_step_ms);
+  const double d_ar = SanitizeNonNeg(tpot_slo_ms);
+  if (t_ar <= 0.0 || d_ar <= 0.0) return 1.0;
+  const double t_lay = SanitizeNonNeg(dit_layer_ms);
+  const double denom = std::max(t_lay, d_ar - t_ar);
+  if (denom <= 1e-9) return 1.0;
+  return 1.0 + t_ar / denom;
 }
 
 }  // namespace crossfade::control

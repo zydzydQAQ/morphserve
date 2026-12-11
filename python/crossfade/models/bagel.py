@@ -232,6 +232,9 @@ class BagelBackend:
     def total_mirror_bytes(self) -> int:
         return self.partition.total_mirror_bytes
 
+    def gen_expert_bytes(self) -> int:
+        return self.partition.total_mirror_bytes
+
     def resident_alpha(self) -> float:
         return self.pager.resident_alpha()
 
@@ -844,6 +847,8 @@ class BagelBackend:
                 "status": "ok",
                 "dit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
                 "h2d_weight_ms": h2d_ms,
+                "map_ms": float(self.pager.last_map_ms),
+                "missing_frac": float(self.pager.last_missing_frac),
                 "vae_ms": vae_ms,
                 "kv_bytes": max(4096, sess.cache.logical_bytes()),
                 "image_path": sess.last_image_path,
@@ -1015,6 +1020,8 @@ class BagelBackend:
             "status": "ok",
             "dit_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             "h2d_weight_ms": round(h2d_ms, 2),
+            "map_ms": float(self.pager.last_map_ms),
+            "missing_frac": float(self.pager.last_missing_frac),
             "vae_ms": vae_ms,
             "kv_bytes": max(4096, sess.cache.logical_bytes()),
             "image_path": sess.last_image_path,

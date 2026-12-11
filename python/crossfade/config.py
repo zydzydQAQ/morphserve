@@ -44,6 +44,9 @@ class TopologySpec:
     agg_h2d_gbps: float = 11.04
     intra_node_handoff_ms: float = 3.0
     inter_node_handoff_ms: float = 8.0
+    intra_half_cap_gbps: float = 0.0
+    inter_socket_cap_gbps: float = 0.0
+    inter_node_cap_gbps: float = 0.0
 
     def node_of(self, gpu_id: int) -> int:
         return int(gpu_id) // max(1, int(self.gpus_per_node))
@@ -75,6 +78,9 @@ class TopologySpec:
             agg_h2d_gbps=float(self.agg_h2d_gbps),
             intra_node_handoff_ms=float(self.intra_node_handoff_ms),
             inter_node_handoff_ms=float(self.inter_node_handoff_ms),
+            intra_half_cap_gbps=float(self.intra_half_cap_gbps),
+            inter_socket_cap_gbps=float(self.inter_socket_cap_gbps),
+            inter_node_cap_gbps=float(self.inter_node_cap_gbps),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -87,7 +93,13 @@ class TopologySpec:
 
     @classmethod
     def a100_default(cls, num_gpus: int = 8, gpus_per_node: int = 8) -> "TopologySpec":
-        return cls(num_gpus=int(num_gpus), gpus_per_node=min(int(num_gpus), max(1, int(gpus_per_node))))
+        return cls(
+            num_gpus=int(num_gpus),
+            gpus_per_node=min(int(num_gpus), max(1, int(gpus_per_node))),
+            intra_half_cap_gbps=19.67,
+            inter_socket_cap_gbps=9.98,
+            inter_node_cap_gbps=1.12,
+        )
 
     @classmethod
     def from_json(cls, path: Path) -> "TopologySpec":
@@ -217,8 +229,6 @@ class ClusterConfig:
             routing_mode=ROUTING_MODE_IDS[self.routing_mode],
             use_h2d_pacer=1 if self.use_h2d_pacer else 0,
             max_concurrent_h2d_per_half=1,
-            map_overhead_ms_full=11.41,
-            overlap_efficiency=0.90,
             allow_cross_half_ship=1 if self.allow_cross_half_ship else 0,
             allow_inter_node_ship=1 if self.allow_inter_node_ship else 0,
             state_handoff_ms_override=-1.0,

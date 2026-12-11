@@ -57,15 +57,13 @@ from .protocol import (
     TurnSpec,
 )
 
-# Reference per-model expert bytes and DiT step latencies (A100-40GB defaults).
-_DEFAULT_EXPERT_BYTES = {"bagel": 12446 * MIB, "internvl_u": 4352 * MIB, "synthetic": 512 * MIB}
-_DEFAULT_DIT_STEP_MS = {
-    ("bagel", 512): 242.0,
-    ("bagel", 1024): 934.0,
-    ("internvl_u", 512): 92.0,
-    ("internvl_u", 1024): 245.0,
-    ("synthetic", 512): 10.0,
-    ("synthetic", 1024): 20.0,
+_MODALITY_PLAN_IDS: dict[str, int] = {
+    "ar_only": 0,
+    "cot_then_dit": 1,
+    "dit_t2i": 2,
+    "dit_edit": 3,
+    "ar": 0,
+    "dit": 2,
 }
 
 
@@ -171,6 +169,27 @@ class ControlRouter:
     def set_active_dit(self, gpu_id: int, resolution: int, remaining_ms: float) -> None:
         self._lib.cf_router_set_active_dit(self._handle, int(gpu_id), int(resolution), float(remaining_ms))
 
+    def begin_p2p(self, src_gpu: int, dst_gpu: int) -> None:
+        self._lib.cf_router_begin_p2p(self._handle, int(src_gpu), int(dst_gpu))
+
+    def end_p2p(self, src_gpu: int, dst_gpu: int) -> None:
+        self._lib.cf_router_end_p2p(self._handle, int(src_gpu), int(dst_gpu))
+
+    def begin_h2d(self, gpu_id: int) -> None:
+        self._lib.cf_router_begin_h2d(self._handle, int(gpu_id))
+
+    def end_h2d(self, gpu_id: int) -> None:
+        self._lib.cf_router_end_h2d(self._handle, int(gpu_id))
+
+    def record_map(self, map_ms: float, missing_frac: float) -> None:
+        self._lib.cf_router_record_map(self._handle, float(map_ms), float(missing_frac))
+
+    def estimated_full_map_ms(self) -> float:
+        return float(self._lib.cf_router_estimated_full_map_ms(self._handle))
+
+    def set_ar_tdm(self, ar_a_ms: float, ar_b_ms: float, tpot_slo_ms: float) -> None:
+        self._lib.cf_router_set_ar_tdm(self._handle, float(ar_a_ms), float(ar_b_ms), float(tpot_slo_ms))
+
     def select_initial_gpu(
         self,
         *,
@@ -183,9 +202,10 @@ class ControlRouter:
         active_preemptions: Sequence[int],
         active_dit_height: Sequence[int],
         feasible_queue_wait_ms: Sequence[float] | None = None,
+        min_kv_bytes: int = 0,
     ) -> int:
         n = self.num_gpus
-        mod_id = 0 if modality == "ar" else 1
+        mod_id = _MODALITY_PLAN_IDS.get(str(modality), 0)
         c_busy = (ctypes.c_int * n)(*(int(x) for x in gpu_busy))
         c_dit = (ctypes.c_int * n)(*(int(x) for x in active_dit_ranks))
         c_pre = (ctypes.c_int * n)(*(int(x) for x in active_preemptions))
@@ -202,6 +222,7 @@ class ControlRouter:
                 CPTG_ARCH_IDS.get(arch, 0),
                 1 if preemptive else 0,
                 int(max_preemptions_per_gpu),
+                max(0, int(min_kv_bytes)),
                 n,
                 c_busy,
                 c_dit,
@@ -211,10 +232,12 @@ class ControlRouter:
             )
         )
 
-    def select_oom_retry(self, failed_gpu: int, gpu_busy: Sequence[int]) -> int:
+    def select_oom_retry(self, failed_gpu: int, gpu_busy: Sequence[int], *, min_kv_bytes: int = 0) -> int:
         n = self.num_gpus
         c_busy = (ctypes.c_int * n)(*(int(x) for x in gpu_busy))
-        return int(self._lib.cf_router_select_oom_retry(self._handle, int(failed_gpu), n, c_busy))
+        return int(
+            self._lib.cf_router_select_oom_retry(self._handle, int(failed_gpu), max(0, int(min_kv_bytes)), n, c_busy)
+        )
 
     def plan_transition(
         self,
@@ -393,6 +416,7 @@ class GpuLock:
                     state_bytes=int(meta.get("state_bytes", 0)),
                     gen_expert_bytes=int(meta.get("gen_expert_bytes", 0)),
                     dit_step1_ms=float(meta.get("dit_step1_ms", 0.0)),
+                    num_layers=max(1, int(meta.get("num_layers", 1))),
                     resolution=int(meta.get("resolution", 512)),
                     arch=CPTG_ARCH_IDS.get(str(meta.get("arch", "tight_mot")), 0),
                     model_family=MODEL_FAMILY_IDS.get(str(meta.get("model_family", "bagel")), 0),
@@ -519,6 +543,8 @@ class StateShipper:
         stream_chunk_bytes: int = 32 * MIB,
         on_fault: Callable[[list[int], str], None] | None = None,
         peer_settle_timeout_s: float = 10.0,
+        on_p2p_begin: Callable[[int, int], None] | None = None,
+        on_p2p_end: Callable[[int, int], None] | None = None,
     ) -> None:
         self._rpc = rpc
         self._gpu_locks = gpu_locks
@@ -532,6 +558,8 @@ class StateShipper:
         self.stream_chunk_bytes = int(stream_chunk_bytes)
         self._on_fault = on_fault
         self._peer_settle_timeout_s = max(0.05, float(peer_settle_timeout_s))
+        self._on_p2p_begin = on_p2p_begin
+        self._on_p2p_end = on_p2p_end
 
     @staticmethod
     def _unlink_shm(name: str) -> None:
@@ -554,49 +582,55 @@ class StateShipper:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Run paired send/recv RPCs with bounded peer settle to avoid freeing active NCCL buffers."""
         settled["send"] = settled["recv"] = False
-        s_task = asyncio.create_task(self._rpc(src_gpu, TransferCmd(self._next_cmd_id(), send_op, send_kw).to_wire()))
-        r_task = asyncio.create_task(self._rpc(dst_gpu, TransferCmd(self._next_cmd_id(), recv_op, recv_kw).to_wire()))
+        if self._on_p2p_begin is not None:
+            self._on_p2p_begin(src_gpu, dst_gpu)
         try:
-            done, pending = await asyncio.wait({s_task, r_task}, return_when=asyncio.FIRST_COMPLETED)
-            first_failed = False
-            for t in done:
-                if t.cancelled() or t.exception() is not None:
-                    first_failed = True
-                else:
-                    val = t.result()
-                    if isinstance(val, dict) and val.get("status") != "ok":
+            s_task = asyncio.create_task(self._rpc(src_gpu, TransferCmd(self._next_cmd_id(), send_op, send_kw).to_wire()))
+            r_task = asyncio.create_task(self._rpc(dst_gpu, TransferCmd(self._next_cmd_id(), recv_op, recv_kw).to_wire()))
+            try:
+                done, pending = await asyncio.wait({s_task, r_task}, return_when=asyncio.FIRST_COMPLETED)
+                first_failed = False
+                for t in done:
+                    if t.cancelled() or t.exception() is not None:
                         first_failed = True
-            if pending:
-                wait_s = self._peer_settle_timeout_s if first_failed else max(60.0, self._peer_settle_timeout_s * 4.0)
-                _done2, still = await asyncio.wait(pending, timeout=wait_s)
-                if still:
-                    hung = [src_gpu if t is s_task else dst_gpu for t in still]
-                    for t in still:
+                    else:
+                        val = t.result()
+                        if isinstance(val, dict) and val.get("status") != "ok":
+                            first_failed = True
+                if pending:
+                    wait_s = self._peer_settle_timeout_s if first_failed else max(60.0, self._peer_settle_timeout_s * 4.0)
+                    _done2, still = await asyncio.wait(pending, timeout=wait_s)
+                    if still:
+                        hung = [src_gpu if t is s_task else dst_gpu for t in still]
+                        for t in still:
+                            t.cancel()
+                        await asyncio.gather(*still, return_exceptions=True)
+                        if self._on_fault is not None:
+                            self._on_fault(hung, f"paired NCCL {src_gpu}->{dst_gpu} peer settle timeout")
+            except BaseException:
+                for t, key in ((s_task, "send"), (r_task, "recv")):
+                    if t.done() and not t.cancelled():
+                        settled[key] = True
+                    else:
                         t.cancel()
-                    await asyncio.gather(*still, return_exceptions=True)
-                    if self._on_fault is not None:
-                        self._on_fault(hung, f"paired NCCL {src_gpu}->{dst_gpu} peer settle timeout")
-        except BaseException:
-            for t, key in ((s_task, "send"), (r_task, "recv")):
-                if t.done() and not t.cancelled():
-                    settled[key] = True
-                else:
-                    t.cancel()
-            await asyncio.gather(s_task, r_task, return_exceptions=True)
-            raise
+                await asyncio.gather(s_task, r_task, return_exceptions=True)
+                raise
 
-        s_res, r_res = await asyncio.gather(s_task, r_task, return_exceptions=True)
-        settled["send"] = not s_task.cancelled()
-        settled["recv"] = not r_task.cancelled()
-        if isinstance(s_res, asyncio.CancelledError):
-            s_res = {"status": "error", "error": "peer_settle_timeout"}
-        if isinstance(r_res, asyncio.CancelledError):
-            r_res = {"status": "error", "error": "peer_settle_timeout"}
-        if isinstance(s_res, BaseException):
-            raise s_res
-        if isinstance(r_res, BaseException):
-            raise r_res
-        return s_res, r_res
+            s_res, r_res = await asyncio.gather(s_task, r_task, return_exceptions=True)
+            settled["send"] = not s_task.cancelled()
+            settled["recv"] = not r_task.cancelled()
+            if isinstance(s_res, asyncio.CancelledError):
+                s_res = {"status": "error", "error": "peer_settle_timeout"}
+            if isinstance(r_res, asyncio.CancelledError):
+                r_res = {"status": "error", "error": "peer_settle_timeout"}
+            if isinstance(s_res, BaseException):
+                raise s_res
+            if isinstance(r_res, BaseException):
+                raise r_res
+            return s_res, r_res
+        finally:
+            if self._on_p2p_end is not None:
+                self._on_p2p_end(src_gpu, dst_gpu)
 
     @asynccontextmanager
     async def ship_nccl(
@@ -917,9 +951,19 @@ class CrossfadeOrchestrator:
         self._active_dit_height = [0] * n
         self._active_preemptions = [0] * n
         self._work_steals_total = 0
-        # RFC 6298 (alpha=1/8) online per-token AR turn estimator for non-preemptive lock sizing.
+        # Structural model metadata populated from worker handshake snapshots (zero hardcoded model tables).
+        self._gen_expert_bytes: int = 0
+        self._num_dit_layers: int = 1
+        self._min_ar_kv_bytes: int = 0
+        # RFC 6298 (alpha=1/8) online estimators for non-preemptive AR sizing, AR TDM stretch & DiT step time.
         self._ar_ms_per_tok: float = 0.0
         self._ar_est_init: bool = False
+        self._ar_step_a_ms: float = 0.0
+        self._ar_step_a_init: bool = False
+        self._ar_step_b_ms: float = 0.0
+        self._ar_step_b_init: bool = False
+        self._dit_ms_per_step_tok: float = 0.0
+        self._dit_est_init: bool = False
 
     def _next_cmd_id(self) -> str:
         self._cmd_seq += 1
@@ -984,6 +1028,8 @@ class CrossfadeOrchestrator:
             next_cmd_id=self._next_cmd_id,
             cptg_arch=self.config.resolved_arch,
             on_fault=self._on_fault,
+            on_p2p_begin=self.router.begin_p2p,
+            on_p2p_end=self.router.end_p2p,
         )
 
     def _on_ack(self, msg: dict[str, Any]) -> None:
@@ -1052,6 +1098,17 @@ class CrossfadeOrchestrator:
         alphas = [float((workers.get(r) or {}).get("resident_alpha", self.config.initial_alphas_map.get(r, 1.0))) for r in range(n)]
         kv_frees = [int((workers.get(r) or {}).get("kv_free_bytes", default_free)) for r in range(n)]
         self._supports_stream = {r: bool((workers.get(r) or {}).get("supports_stream_transfer", False)) for r in range(n)}
+        self._gen_expert_bytes = 0
+        self._num_dit_layers = 1
+        self._min_ar_kv_bytes = 0
+        for r in range(n):
+            info = workers.get(r) or {}
+            if self._gen_expert_bytes <= 0 and int(info.get("gen_expert_bytes", 0)) > 0:
+                self._gen_expert_bytes = int(info["gen_expert_bytes"])
+            if self._num_dit_layers <= 1 and int(info.get("num_dit_layers", 0)) > 0:
+                self._num_dit_layers = int(info["num_dit_layers"])
+            if self._min_ar_kv_bytes <= 0 and int(info.get("min_ar_kv_bytes", 0)) > 0:
+                self._min_ar_kv_bytes = int(info["min_ar_kv_bytes"])
         self.router.init_workers(roles, alphas, kv_frees)
         self._init_async_primitives()
         self._started = True
@@ -1073,10 +1130,33 @@ class CrossfadeOrchestrator:
         now_ms = time.perf_counter() * 1000.0
         return [lk.estimated_wait_ms(now_ms) for lk in self._gpu_locks]
 
+    @staticmethod
+    def _dit_query_tokens(turn: TurnSpec) -> int:
+        return max(1, max(1, int(turn.height) // 16) * max(1, int(turn.width) // 16))
+
     def _est_dit_ms(self, turn: TurnSpec) -> tuple[float, float]:
-        res = 1024 if max(turn.height, turn.width) >= 1024 else 512
-        step_ms = _DEFAULT_DIT_STEP_MS.get((self.config.model_family, res), 100.0)
-        return step_ms, step_ms * max(1, int(turn.dit_steps))
+        if not self._dit_est_init:
+            return 0.0, 0.0
+        n_q = self._dit_query_tokens(turn)
+        step_ms = self._dit_ms_per_step_tok * float(n_q)
+        return step_ms, step_ms * float(max(1, int(turn.dit_steps)))
+
+    def _record_dit_turn_sample(self, turn: TurnSpec, dit_res: Mapping[str, Any]) -> None:
+        total_ms = float(dit_res.get("dit_ms", 0.0))
+        h2d_ms = float(dit_res.get("h2d_weight_ms", 0.0))
+        vae_ms = float(dit_res.get("vae_ms", 0.0))
+        pre_ms = float(dit_res.get("preempt_yield_ms", 0.0))
+        pure_ms = max(0.0, total_ms - h2d_ms - vae_ms - pre_ms)
+        if pure_ms <= 0.0:
+            return
+        steps = max(1, int(turn.dit_steps))
+        n_q = self._dit_query_tokens(turn)
+        rate = pure_ms / float(steps * n_q)
+        if not self._dit_est_init:
+            self._dit_ms_per_step_tok = rate
+            self._dit_est_init = True
+        else:
+            self._dit_ms_per_step_tok = max(0.0, 0.875 * self._dit_ms_per_step_tok + 0.125 * rate)
 
     def _est_ar_exec_ms(self, turn: TurnSpec) -> float:
         return self._ar_ms_per_tok * max(1, int(turn.max_ar_tokens)) if self._ar_est_init else 0.0
@@ -1084,14 +1164,49 @@ class CrossfadeOrchestrator:
     def _record_ar_turn_sample(self, ar_res: dict[str, Any]) -> None:
         tpots = [float(x) for x in (ar_res.get("tpots_ms") or ())]
         obs_ms = max(0.0, float(ar_res.get("ttft_ms", 0.0)) + sum(tpots))
-        if obs_ms <= 0.0:
-            return
-        rate = obs_ms / float(max(1, len(tpots) + 1))
-        if not self._ar_est_init:
-            self._ar_ms_per_tok = rate
-            self._ar_est_init = True
-        else:
-            self._ar_ms_per_tok = max(0.0, 0.875 * self._ar_ms_per_tok + 0.125 * rate)
+        if obs_ms > 0.0:
+            rate = obs_ms / float(max(1, len(tpots) + 1))
+            if not self._ar_est_init:
+                self._ar_ms_per_tok = rate
+                self._ar_est_init = True
+            else:
+                self._ar_ms_per_tok = max(0.0, 0.875 * self._ar_ms_per_tok + 0.125 * rate)
+
+        # Feed AR roofline parameters (a, b, D_ar) to ClusterRouter for physical TDM colocation stretch.
+        if "ar_a_ms" in ar_res and float(ar_res["ar_a_ms"]) > 0.0:
+            obs_a = float(ar_res["ar_a_ms"])
+            if not self._ar_step_a_init:
+                self._ar_step_a_ms = obs_a
+                self._ar_step_a_init = True
+            else:
+                self._ar_step_a_ms = max(0.0, 0.875 * self._ar_step_a_ms + 0.125 * obs_a)
+            obs_b = max(0.0, float(ar_res.get("ar_b_ms", 0.0)))
+            if obs_b > 0.0:
+                if not self._ar_step_b_init:
+                    self._ar_step_b_ms = obs_b
+                    self._ar_step_b_init = True
+                else:
+                    self._ar_step_b_ms = max(0.0, 0.875 * self._ar_step_b_ms + 0.125 * obs_b)
+        elif tpots:
+            mean_tpot = sum(tpots) / float(len(tpots))
+            if mean_tpot > 0.0:
+                bw = max(1, int(ar_res.get("batch_width", 1)))
+                if bw == 1:
+                    if not self._ar_step_a_init:
+                        self._ar_step_a_ms = mean_tpot
+                        self._ar_step_a_init = True
+                    else:
+                        self._ar_step_a_ms = max(0.0, 0.875 * self._ar_step_a_ms + 0.125 * mean_tpot)
+                elif self._ar_step_a_init:
+                    obs_b = max(0.0, (mean_tpot - self._ar_step_a_ms) / float(bw - 1))
+                    if not self._ar_step_b_init:
+                        self._ar_step_b_ms = obs_b
+                        self._ar_step_b_init = True
+                    else:
+                        self._ar_step_b_ms = max(0.0, 0.875 * self._ar_step_b_ms + 0.125 * obs_b)
+
+        if self._ar_step_a_init:
+            self.router.set_ar_tdm(self._ar_step_a_ms, self._ar_step_b_ms, float(self.config.preempt.tpot_slo_ms))
 
     def _ar_turn_slos_ms(self, turn: TurnSpec) -> tuple[float, float, float]:
         ttft_slo = float(turn.ar_ttft_slo_ms) if turn.ar_ttft_slo_ms > 0.0 else float(self.config.preempt.ttft_slo_ms)
@@ -1102,7 +1217,9 @@ class CrossfadeOrchestrator:
     def _dit_turn_slo_ms(self, turn: TurnSpec, est_dit_ms: float) -> float:
         if turn.dit_slo_ms > 0.0:
             return float(turn.dit_slo_ms)
-        return max(1.0, float(self.config.dit_slo_multiplier)) * max(1.0, float(est_dit_ms))
+        if est_dit_ms > 0.0:
+            return max(1.0, float(self.config.dit_slo_multiplier)) * float(est_dit_ms)
+        return 0.0
 
     async def _run_ar_turn(
         self,
@@ -1192,17 +1309,18 @@ class CrossfadeOrchestrator:
             return result
 
         first_plan = session.turns[0].modality_plan
-        init_mod = "ar" if first_plan in ("ar_only", "cot_then_dit") else "dit"
+        is_first_ar = first_plan in ("ar_only", "cot_then_dit")
         cur_gpu = self.router.select_initial_gpu(
-            modality=init_mod,
+            modality=first_plan,
             arch=self.config.resolved_arch,
-            preemptive=self.config.preempt.enabled and init_mod == "ar",
+            preemptive=self.config.preempt.enabled and is_first_ar,
             max_preemptions_per_gpu=int(self.config.preempt.max_ar_batch_size or 16),
             gpu_busy=self._gpu_busy_vec(),
             active_dit_ranks=self._active_dit_ranks,
             active_preemptions=self._active_preemptions,
             active_dit_height=self._active_dit_height,
             feasible_queue_wait_ms=self._queue_wait_vec(),
+            min_kv_bytes=self._min_ar_kv_bytes,
         )
         ctx_id = f"{session.session_id}_g{cur_gpu}"
         kv_bytes = 0
@@ -1249,7 +1367,9 @@ class CrossfadeOrchestrator:
                     )
                     if ar_res.get("status") == "oom" and result.oom_retries < self.config.max_oom_retries:
                         result.oom_retries += 1
-                        cur_gpu = self.router.select_oom_retry(cur_gpu, self._gpu_busy_vec())
+                        cur_gpu = self.router.select_oom_retry(
+                            cur_gpu, self._gpu_busy_vec(), min_kv_bytes=self._min_ar_kv_bytes
+                        )
                         ctx_id = f"{session.session_id}_g{cur_gpu}_r{result.oom_retries}"
                         ar_res, q_ms2, was_preempt = await self._run_ar_turn(
                             cur_gpu,
@@ -1296,9 +1416,10 @@ class CrossfadeOrchestrator:
                         model_family=MODEL_FAMILY_IDS.get(self.config.model_family, 0),
                         kv_bytes=kv_bytes if has_src_ctx else 0,
                         bridge_bytes=bridge_bytes if has_src_ctx else 0,
-                        gen_expert_bytes=_DEFAULT_EXPERT_BYTES.get(self.config.model_family, 512 * MIB),
+                        gen_expert_bytes=self._gen_expert_bytes,
                         dit_step1_ms=step_ms,
                         dit_total_steps=max(1, int(turn.dit_steps)),
+                        num_layers=self._num_dit_layers,
                         resolution=max(turn.height, turn.width),
                         est_dit_ms=est_dit_ms,
                         now_ms=time.perf_counter() * 1000.0,
@@ -1367,13 +1488,14 @@ class CrossfadeOrchestrator:
                         # Acquire GPU lock (may be stolen onto an idle peer via late-binding work-stealing).
                         t_dq0 = time.perf_counter()
                         dit_slo_ms = self._dit_turn_slo_ms(turn, est_dit_ms)
-                        dit_deadline_ms = t_dq0 * 1000.0 + dit_slo_ms
+                        dit_deadline_ms = (t_dq0 * 1000.0 + dit_slo_ms) if dit_slo_ms > 0.0 else 0.0
                         steal_meta = {
                             "stealable": self.config.enable_work_stealing and self.config.routing_mode == "dual_path",
                             "origin_gpu": cur_gpu,
                             "state_bytes": max(kv_bytes, bridge_bytes) if has_src_ctx else 0,
-                            "gen_expert_bytes": _DEFAULT_EXPERT_BYTES.get(self.config.model_family, 512 * MIB),
+                            "gen_expert_bytes": self._gen_expert_bytes,
                             "dit_step1_ms": step_ms,
+                            "num_layers": self._num_dit_layers,
                             "resolution": max(turn.height, turn.width),
                             "arch": self.config.resolved_arch,
                             "model_family": self.config.model_family,
@@ -1447,6 +1569,9 @@ class CrossfadeOrchestrator:
                         self._active_dit_ranks[cur_gpu] += 1
                         self._active_dit_height[cur_gpu] = max(turn.height, turn.width)
                         self.router.set_active_dit(cur_gpu, max(turn.height, turn.width), est_dit_ms)
+                        morph_h2d_active = float(self.router.get_worker(cur_gpu).expert_alpha) < 0.999
+                        if morph_h2d_active:
+                            self.router.begin_h2d(cur_gpu)
                         try:
                             dit_res = await self._rpc(
                                 cur_gpu,
@@ -1465,6 +1590,8 @@ class CrossfadeOrchestrator:
                                 ).to_wire(),
                             )
                         finally:
+                            if morph_h2d_active:
+                                self.router.end_h2d(cur_gpu)
                             self._active_dit_ranks[cur_gpu] = max(0, self._active_dit_ranks[cur_gpu] - 1)
                             if self._active_dit_ranks[cur_gpu] == 0:
                                 self._active_dit_height[cur_gpu] = 0
@@ -1478,8 +1605,12 @@ class CrossfadeOrchestrator:
                             break
 
                         has_src_ctx = not is_last_turn
+                        self._record_dit_turn_sample(turn, dit_res)
+                        missing_frac = float(dit_res.get("missing_frac", 0.0))
+                        if missing_frac > 1e-4 and "map_ms" in dit_res:
+                            self.router.record_map(float(dit_res["map_ms"]), missing_frac)
                         tm.dit_ms = round(dit_q_ms + dit_ship_ms + float(dit_res.get("dit_ms", 0.0)), 2)
-                        if tm.dit_ms > dit_slo_ms:
+                        if dit_slo_ms > 0.0 and tm.dit_ms > dit_slo_ms:
                             session_slo_intact = False
                         tm.h2d_weight_ms = float(dit_res.get("h2d_weight_ms", 0.0))
                         tm.vae_ms = float(dit_res.get("vae_ms", 0.0))

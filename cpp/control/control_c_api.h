@@ -28,14 +28,15 @@ typedef struct CfTopologyC {
   double agg_h2d_gbps;
   double intra_node_handoff_ms;
   double inter_node_handoff_ms;
+  double intra_half_cap_gbps;    // <= 0 defaults to intra_half_bw_gbps
+  double inter_socket_cap_gbps;  // <= 0 defaults to inter_socket_bw_gbps
+  double inter_node_cap_gbps;    // <= 0 defaults to inter_node_bw_gbps
 } CfTopologyC;
 
 typedef struct CfRouterConfigC {
   int routing_mode;  // 0=dual_path, 1=local_only, 2=static_fission, 3=twostage_shm
   int use_h2d_pacer;
   int max_concurrent_h2d_per_half;
-  double map_overhead_ms_full;
-  double overlap_efficiency;
   int allow_cross_half_ship;
   int allow_inter_node_ship;
   double state_handoff_ms_override;  // < 0 uses topology handoff_ms
@@ -46,9 +47,7 @@ typedef struct CfWorkerStateC {
   int role;  // 0=hybrid, 1=und, 2=gen
   double expert_alpha;
   double queue_wait_ms;
-  int active_h2d_transfers;
   int64_t kv_free_bytes;
-  int p2p_concurrent_links;
   int post_evict;
   int colocated_ar_b;
 } CfWorkerStateC;
@@ -62,6 +61,7 @@ typedef struct CfRouteRequestC {
   int64_t gen_expert_bytes;
   double dit_step1_ms;
   int dit_total_steps;
+  int num_layers;
   int resolution;
   double est_dit_ms;
   double now_ms;
@@ -91,6 +91,7 @@ typedef struct CfWorkStealCandC {
   int64_t state_bytes;
   int64_t gen_expert_bytes;
   double dit_step1_ms;
+  int num_layers;
   int resolution;
   int arch;
   int model_family;
@@ -142,14 +143,24 @@ int cf_router_update_worker(cf_router_t* r, int gpu_id, int has_alpha,
 void cf_router_set_colocated_ar(cf_router_t* r, int gpu_id, int count);
 void cf_router_set_active_dit(cf_router_t* r, int gpu_id, int resolution,
                               double remaining_ms);
+void cf_router_begin_p2p(cf_router_t* r, int src_gpu, int dst_gpu);
+void cf_router_end_p2p(cf_router_t* r, int src_gpu, int dst_gpu);
+void cf_router_begin_h2d(cf_router_t* r, int gpu_id);
+void cf_router_end_h2d(cf_router_t* r, int gpu_id);
+void cf_router_record_map(cf_router_t* r, double map_ms, double missing_frac);
+double cf_router_estimated_full_map_ms(const cf_router_t* r);
+void cf_router_set_ar_tdm(cf_router_t* r, double ar_a_ms, double ar_b_ms,
+                          double tpot_slo_ms);
 
 int cf_router_select_initial_gpu(
     cf_router_t* r, int modality, int arch, int preemptive,
-    int max_preemptions_per_gpu, size_t n_gpus, const int* gpu_busy,
-    const int* active_dit_ranks, const int* active_preemptions,
-    const int* active_dit_height, const double* feasible_queue_wait_ms);
+    int max_preemptions_per_gpu, int64_t min_kv_bytes, size_t n_gpus,
+    const int* gpu_busy, const int* active_dit_ranks,
+    const int* active_preemptions, const int* active_dit_height,
+    const double* feasible_queue_wait_ms);
 int cf_router_select_oom_retry(const cf_router_t* r, int failed_gpu,
-                               size_t n_gpus, const int* gpu_busy);
+                               int64_t min_kv_bytes, size_t n_gpus,
+                               const int* gpu_busy);
 int cf_router_plan_transition(cf_router_t* r, const CfRouteRequestC* req,
                               size_t n_gpus, const int* gpu_busy,
                               const double* feasible_queue_wait_ms,

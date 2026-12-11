@@ -58,6 +58,11 @@ class SyntheticBackend:
     def total_mirror_bytes(self) -> int:
         return self._num_layers * 2 * MIB
 
+    def gen_expert_bytes(self) -> int:
+        if self.pager is not None:
+            return int(self.pager.total_mirror_bytes)
+        return self.total_mirror_bytes()
+
     def resident_alpha(self) -> float:
         if self.pager is not None and self.pager.vmm is not None:
             return self.pager.resident_alpha()
@@ -210,6 +215,8 @@ class SyntheticBackend:
             "status": "ok",
             "dit_ms": dit_ms,
             "h2d_weight_ms": h2d_ms,
+            "map_ms": float(self.pager.last_map_ms) if self.pager is not None else 0.0,
+            "missing_frac": float(self.pager.last_missing_frac) if self.pager is not None else 0.0,
             "vae_ms": vae_ms,
             "kv_bytes": max(4096, ctx["kv_bytes"]),
             "image_path": save_image_path,

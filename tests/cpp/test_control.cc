@@ -17,7 +17,7 @@ using namespace crossfade::control;
 
 TEST(TopologyAtlas, TiersAndFlowShopRecurrence) {
   const auto topo = ClusterTopology::FromMeasurements(
-      16, 8, 10.6, 9.55, 1.12, 12.32, 11.07, 3.0, 8.0);
+      16, 8, 10.6, 9.55, 1.12, 12.32, 11.07, 3.0, 8.0, 19.67, 9.98, 1.12);
   EXPECT_EQ(topo.Tier(0, 0), FabricTier::kSelf);
   EXPECT_EQ(topo.Tier(0, 3), FabricTier::kIntraHalf);
   EXPECT_EQ(topo.Tier(0, 5), FabricTier::kInterSocket);
@@ -26,8 +26,17 @@ TEST(TopologyAtlas, TiersAndFlowShopRecurrence) {
   EXPECT_NEAR(topo.HandoffMs(0, 8), 8.0, 1e-6);
   EXPECT_NEAR(topo.EffectiveH2dGbps(0, 1), 11.07, 1e-6);
   EXPECT_NEAR(topo.EffectiveH2dGbps(0, 2), 5.535, 1e-3);
+  // Aggregate P2P cap vs single-pair bandwidth: 2 intra-half flows share 19.67 GB/s -> 9.835 GB/s.
+  EXPECT_NEAR(topo.EffectiveP2pGbps(0, 1, 1, 1, 1), 10.6, 1e-6);
+  EXPECT_NEAR(topo.EffectiveP2pGbps(0, 1, 2, 1, 1), 9.835, 1e-3);
+  EXPECT_NEAR(topo.EffectiveP2pGbps(0, 8, 1, 1, 2), 0.56, 1e-3);
+  // No artificial 0.5 GB/s floor on slow links.
+  const auto slow = ClusterTopology::FromMeasurements(
+      4, 2, 0.2, 0.2, 0.1, 0.2, 0.2, 1.0, 5.0);
+  EXPECT_NEAR(slow.EffectiveP2pGbps(0, 2, 1, 1, 1), 0.1, 1e-6);
+  EXPECT_NEAR(slow.EffectiveP2pGbps(0, 2, 1, 1, 2), 0.05, 1e-6);
 
-  // Eq. (3) pure analytical flow-shop recurrence (zero LUTs).
+  // Eq. (3) pure analytical flow-shop recurrence (eta === 1.0, zero LUTs).
   struct Case {
     double alpha;
     bool post_evict;
@@ -42,8 +51,7 @@ TEST(TopologyAtlas, TiersAndFlowShopRecurrence) {
   };
   for (const auto& tc : kCases) {
     const auto est = PerformanceAtlas::EstimatePipelineAnalytical(
-        tc.alpha, tc.post_evict, 12446LL * kMiB, 11.07, tc.step1_ms, 11.41, 0.90,
-        28);
+        tc.alpha, tc.post_evict, 12446LL * kMiB, 11.07, tc.step1_ms, 11.41, 28);
     if (tc.expect_zero) {
       EXPECT_NEAR(est.exposed_stall_ms, 0.0, 1e-6);
     } else {
@@ -53,13 +61,16 @@ TEST(TopologyAtlas, TiersAndFlowShopRecurrence) {
       }
     }
   }
-  EXPECT_GT(PerformanceAtlas::DitStepStretchFactor(512, 4), 1.5);
-  EXPECT_NEAR(PerformanceAtlas::DitStepStretchFactor(512, 0), 1.0, 1e-6);
+  // Zero-knob physical TDM stretch: feasible regime vs saturated regime vs unobserved.
+  EXPECT_NEAR(PerformanceAtlas::DitStepStretchFactor(0, 50.0, 100.0, 10.0), 1.0, 1e-6);
+  EXPECT_NEAR(PerformanceAtlas::DitStepStretchFactor(2, 0.0, 100.0, 10.0), 1.0, 1e-6);
+  EXPECT_NEAR(PerformanceAtlas::DitStepStretchFactor(1, 50.0, 100.0, 10.0), 2.0, 1e-6);
+  EXPECT_NEAR(PerformanceAtlas::DitStepStretchFactor(4, 95.0, 100.0, 10.0), 10.5, 1e-6);
 }
 
 TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
   auto topo = ClusterTopology::FromMeasurements(
-      16, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0);
+      16, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0, 19.67, 9.98, 1.12);
   RouterConfig cfg;
   ClusterRouter router(topo, PerformanceAtlas::Default(), cfg);
 
@@ -73,6 +84,10 @@ TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
   TransitionRequest req;
   req.src_gpu = 0;
   req.kv_bytes = 16LL * kMiB;
+  req.gen_expert_bytes = 12446LL * kMiB;
+  req.dit_step1_ms = 287.0;
+  req.dit_total_steps = 20;
+  req.num_layers = 28;
   req.est_dit_ms = 5000.0;
   RouteDecision dec;
   ASSERT_TRUE(router.PlanTransition(req, &dec));
@@ -92,8 +107,8 @@ TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
 
   // Pure Eq. (4) cross-node bandwidth pricing (no 128 MiB magic cap):
   // when all intra-node peers are busy (4500 ms) and only cross-node GPU 8 is idle,
-  // 24 MiB bridge ships cross-node (~30 ms < ~262 ms morph), whereas 1.5 GiB KV
-  // stays local (~1446 ms > ~945 ms morph).
+  // 24 MiB bridge ships cross-node (~30 ms < ~250 ms morph), whereas 1.5 GiB KV
+  // stays local (~1446 ms > ~905 ms morph).
   router.ReleaseQueue(dec.dst_gpu, 5000.0);
   router.ReleaseKv(dec.dst_gpu, dec.reserved_kv_bytes);
   for (int g = 1; g < 16; ++g) {
@@ -106,6 +121,8 @@ TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
   bridge_req.bridge_bytes = 24LL * kMiB;
   bridge_req.gen_expert_bytes = 4352LL * kMiB;
   bridge_req.dit_step1_ms = 190.0;
+  bridge_req.dit_total_steps = 20;
+  bridge_req.num_layers = 20;
   bridge_req.resolution = 1024;
   bridge_req.est_dit_ms = 3800.0;
   RouteDecision bridge_dec;
@@ -122,17 +139,78 @@ TEST(ClusterRouter, ZeroMagicDualPathCrossoverAndTelemetryMonotonicity) {
   heavy_kv_req.kv_bytes = 1536LL * kMiB;
   heavy_kv_req.gen_expert_bytes = 12446LL * kMiB;
   heavy_kv_req.dit_step1_ms = 287.0;
+  heavy_kv_req.dit_total_steps = 20;
+  heavy_kv_req.num_layers = 28;
   heavy_kv_req.resolution = 1024;
   heavy_kv_req.est_dit_ms = 5740.0;
   RouteDecision heavy_dec;
   ASSERT_TRUE(router.PlanTransition(heavy_kv_req, &heavy_dec));
   EXPECT_EQ(heavy_dec.path, RoutePath::kInPlaceMorph);
   EXPECT_EQ(heavy_dec.dst_gpu, 0);
+  router.ReleaseQueue(0, 5740.0);
+
+  // Live physical-domain P2P contention flips medium KV (512 MiB) from Path A to Path B.
+  TransitionRequest mid_kv_req = heavy_kv_req;
+  mid_kv_req.kv_bytes = 512LL * kMiB;
+  mid_kv_req.est_dit_ms = 0.0;   // Probe without mutating queue wait.
+  mid_kv_req.now_ms = 2000.0;    // After heavy_kv_req's H2D slot finishes.
+  RouteDecision mid_free;
+  ASSERT_TRUE(router.PlanTransition(mid_kv_req, &mid_free));
+  EXPECT_EQ(mid_free.path, RoutePath::kStateShip);
+  EXPECT_EQ(mid_free.dst_gpu, 8);
+  router.ReleaseKv(8, mid_free.reserved_kv_bytes);
+
+  router.BeginP2pTransfer(1, 9);  // Active inter-node flow halves effective NIC BW to 0.56 GB/s.
+  EXPECT_EQ(router.ActiveP2pCount(0, 8), 1);
+  RouteDecision mid_contended;
+  ASSERT_TRUE(router.PlanTransition(mid_kv_req, &mid_contended));
+  EXPECT_EQ(mid_contended.path, RoutePath::kInPlaceMorph);
+  EXPECT_EQ(mid_contended.dst_gpu, 0);
+  router.EndP2pTransfer(1, 9);
+  EXPECT_EQ(router.ActiveP2pCount(0, 8), 0);
+
+  // Online RFC 6298 cuMemMap estimator: starts at 0.0, first-sample init, alpha=1/8 update.
+  EXPECT_NEAR(router.EstimatedFullMapMs(), 0.0, 1e-12);
+  router.RecordMapSample(5.5, 0.5);
+  EXPECT_NEAR(router.EstimatedFullMapMs(), 11.0, 1e-6);
+  router.RecordMapSample(19.0, 1.0);
+  EXPECT_NEAR(router.EstimatedFullMapMs(), 12.0, 1e-6);
+
+  // Continuous alpha & exact queue_wait_ms <= 0.0 placement (no 0.01/0.50/1.0/1024 cliffs).
+  ClusterRouter cont_router(
+      ClusterTopology::FromMeasurements(4, 4, 10.6, 9.55, 1.12, 11.04, 11.04),
+      PerformanceAtlas::Default(), RouterConfig{});
+  cont_router.InitWorkers(std::vector<WorkerRole>(4, WorkerRole::kHybrid),
+                          {0.40, 0.20, 0.60, 0.85},
+                          std::vector<int64_t>(4, 4LL * kGiB));
+  InitialPlaceRequest ar_req;
+  ar_req.modality = ModalityPlan::kArOnly;
+  ar_req.arch = CptgArch::kTightMot;
+  ar_req.min_kv_bytes = 64LL * kMiB;
+  ar_req.gpu_busy = {0, 0, 0, 0};
+  // Continuous alpha ascending picks GPU 1 (alpha=0.20 < 0.40).
+  EXPECT_EQ(cont_router.SelectInitialGpu(ar_req), 1);
+
+  InitialPlaceRequest cot_req = ar_req;
+  cot_req.modality = ModalityPlan::kCotThenDit;
+  // Continuous 1 - alpha ascending picks GPU 3 (alpha=0.85 > 0.60).
+  EXPECT_EQ(cont_router.SelectInitialGpu(cot_req), 3);
+
+  // Continuous active_dit_height ordering under preemption: 512 < 768 < 1024.
+  InitialPlaceRequest pre_req;
+  pre_req.modality = ModalityPlan::kArOnly;
+  pre_req.preemptive = true;
+  pre_req.max_preemptions_per_gpu = 4;
+  pre_req.gpu_busy = {1, 1, 1, 1};
+  pre_req.active_dit_ranks = {1, 1, 1, 1};
+  pre_req.active_preemptions = {0, 0, 0, 0};
+  pre_req.active_dit_height = {1024, 768, 512, 1024};
+  EXPECT_EQ(cont_router.SelectInitialGpu(pre_req), 2);
 }
 
 TEST(ClusterRouter, LateBindingWorkStealingMaximizesPureLatencyGain) {
   auto topo = ClusterTopology::FromMeasurements(
-      16, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0);
+      16, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0, 19.67, 9.98, 1.12);
   RouterConfig cfg;
   ClusterRouter router(topo, PerformanceAtlas::Default(), cfg);
   router.InitWorkers(std::vector<WorkerRole>(16, WorkerRole::kHybrid),
@@ -141,10 +219,10 @@ TEST(ClusterRouter, LateBindingWorkStealingMaximizesPureLatencyGain) {
 
   std::vector<WorkStealCandidate> cands = {
       // Heavy cross-node KV (1.5 GiB -> ~1446 ms ship) with 1000 ms wait: negative gain.
-      {1, 0, 0, 1000.0, 1536LL * kMiB, 1536LL * kMiB, 12446LL * kMiB, 287.0, 512,
-       CptgArch::kTightMot, ModelFamily::kBagel},
+      {1, 0, 0, 1000.0, 1536LL * kMiB, 1536LL * kMiB, 12446LL * kMiB, 287.0, 28,
+       512, CptgArch::kTightMot, ModelFamily::kBagel},
       // Compact cross-node bridge (1 MiB -> ~9 ms ship) with 5000 ms wait: ~4991 ms gain.
-      {2, 0, 0, 5000.0, 64LL * kMiB, 1LL * kMiB, 4096LL * kMiB, 200.0, 512,
+      {2, 0, 0, 5000.0, 64LL * kMiB, 1LL * kMiB, 4096LL * kMiB, 200.0, 20, 512,
        CptgArch::kBridgeMllmDit, ModelFamily::kInternVlU},
   };
   EXPECT_EQ(router.SelectWorkSteal(/*idle_gpu=*/8, 0.0, cands), 1);
@@ -295,8 +373,8 @@ TEST(EdfScheduler, Rfc6298FirstSampleTokenNormAndDeadlineCoalescing) {
 }
 
 TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
-  CfTopologyC topo{8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0};
-  CfRouterConfigC cfg{0, 1, 1, 11.41, 0.90, 1, 1, -1.0};
+  CfTopologyC topo{8, 8, 10.6, 9.55, 1.12, 11.04, 11.04, 3.0, 8.0, 19.67, 9.98, 1.12};
+  CfRouterConfigC cfg{0, 1, 1, 1, 1, -1.0};
   cf_router_t* r = cf_router_create(&topo, &cfg);
   ASSERT_TRUE(r != nullptr);
 
@@ -306,8 +384,14 @@ TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
                               8LL * kGiB, 8LL * kGiB, 8LL * kGiB, 8LL * kGiB};
   EXPECT_EQ(cf_router_init_workers(r, 8, roles, alphas, kv_free), CF_CTRL_OK);
 
-  CfRouteRequestC req{0, 0, 0, 8LL * kMiB, 0, 12446LL * kMiB, 287.0, 20, 512,
-                      5000.0, 0.0, 0.0, 0};
+  cf_router_record_map(r, 6.0, 0.5);
+  EXPECT_NEAR(cf_router_estimated_full_map_ms(r), 12.0, 1e-6);
+  cf_router_set_ar_tdm(r, 50.0, 4.0, 101.4);
+  cf_router_begin_p2p(r, 0, 1);
+  cf_router_end_p2p(r, 0, 1);
+
+  CfRouteRequestC req{0, 0, 0, 8LL * kMiB, 0, 12446LL * kMiB, 287.0, 20, 28,
+                      512, 5000.0, 0.0, 0.0, 0};
   CfRouteDecisionC dec{};
   EXPECT_EQ(cf_router_plan_transition(r, &req, 0, nullptr, nullptr, &dec),
             CF_CTRL_OK);

@@ -52,6 +52,9 @@ class SyntheticBackend:
     def num_dit_layers(self) -> int:
         return self._num_layers
 
+    def sublayer_boundary_modules(self) -> list[Any]:
+        return []
+
     def total_mirror_bytes(self) -> int:
         return self._num_layers * 2 * MIB
 
@@ -193,10 +196,10 @@ class SyntheticBackend:
         if self.pager is not None and self.pager.vmm is not None:
             with self.pager.generation_mode() as stall:
                 h2d_ms = stall
-                self._run_dit_loop(dit_steps)
+                self._run_dit_loop(dit_steps, hw_key=(height, width))
         else:
             self._alpha = 1.0
-            self._run_dit_loop(dit_steps)
+            self._run_dit_loop(dit_steps, hw_key=(height, width))
 
         t_vae0 = time.perf_counter()
         if self.budget is not None:
@@ -212,17 +215,24 @@ class SyntheticBackend:
             "image_path": save_image_path,
         }
 
-    def _run_dit_loop(self, dit_steps: int) -> None:
+    def _run_dit_loop(self, dit_steps: int, *, hw_key: tuple[int, int] = (512, 512)) -> None:
+        if self.preempt is not None:
+            with self.preempt.dit_session(hw_key=hw_key):
+                for _step in range(max(1, int(dit_steps))):
+                    for lidx in range(self._num_layers):
+                        if self.pager is not None:
+                            self.pager.wait_layer(lidx)
+                        if self._layer_sleep_s > 0.0:
+                            time.sleep(self._layer_sleep_s)
+                        self.preempt.maybe_yield(lidx, step_boundary=False)
+                    self.preempt.maybe_yield(self._num_layers - 1, step_boundary=True)
+            return
         for _step in range(max(1, int(dit_steps))):
             for lidx in range(self._num_layers):
                 if self.pager is not None:
                     self.pager.wait_layer(lidx)
                 if self._layer_sleep_s > 0.0:
                     time.sleep(self._layer_sleep_s)
-                if self.preempt is not None:
-                    self.preempt.maybe_yield(lidx, step_boundary=False)
-            if self.preempt is not None:
-                self.preempt.maybe_yield(self._num_layers - 1, step_boundary=True)
 
     def pack_context(self, ctx_id: str, *, release_after_pack: bool = False) -> tuple[bytes, dict[str, Any]]:
         with self._lock:

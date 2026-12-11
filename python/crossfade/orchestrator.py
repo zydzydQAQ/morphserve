@@ -1115,6 +1115,7 @@ class CrossfadeOrchestrator:
                         max_ar_tokens=turn.max_ar_tokens,
                         prepare_for_dit=prepare_for_dit,
                         tpot_slo_ms=self.config.preempt.tpot_slo_ms,
+                        ttft_slo_ms=self.config.preempt.ttft_slo_ms,
                         preemptive=True,
                     ).to_wire(),
                 )
@@ -1137,6 +1138,7 @@ class CrossfadeOrchestrator:
                     max_ar_tokens=turn.max_ar_tokens,
                     prepare_for_dit=prepare_for_dit,
                     tpot_slo_ms=self.config.preempt.tpot_slo_ms,
+                    ttft_slo_ms=self.config.preempt.ttft_slo_ms,
                     preemptive=False,
                 ).to_wire(),
             )
@@ -1164,7 +1166,7 @@ class CrossfadeOrchestrator:
             modality=init_mod,
             arch=self.config.resolved_arch,
             preemptive=self.config.preempt.enabled and init_mod == "ar",
-            max_preemptions_per_gpu=self.config.preempt.max_ar_batch_size,
+            max_preemptions_per_gpu=int(self.config.preempt.max_ar_batch_size or 16),
             gpu_busy=self._gpu_busy_vec(),
             active_dit_ranks=self._active_dit_ranks,
             active_preemptions=self._active_preemptions,

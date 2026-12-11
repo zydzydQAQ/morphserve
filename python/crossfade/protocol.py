@@ -58,6 +58,8 @@ class ArCmd:
     max_ar_tokens: int = 48
     prepare_for_dit: bool = False
     tpot_slo_ms: float = 101.40
+    ttft_slo_ms: float = 0.0
+    n_in_tokens: int = 0
     preemptive: bool = False
     seed: int = 42
 

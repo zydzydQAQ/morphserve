@@ -26,7 +26,7 @@ from ..kernels import (
     extract_rmsnorm_weight_eps,
     shared_prefix_cfg_attention,
 )
-from ..runtime.preempt import PreemptionController
+from ..runtime.preempt import SEG_ATTN, SEG_LAYER, SEG_MLP, PreemptionController
 from ..runtime.vmm import VmmKvCache
 from .vllm_quarantine import (
     ensure_cfg_attn_providers_registered,
@@ -158,7 +158,7 @@ _UNSET: Any = object()
 class BagelExecutionInterceptor:
     """Permanent per-pipeline coordinator owning `gen` pager/preempt/CFG hooks & packed `und` AR decode."""
 
-    def __init__(self, pipeline: Any, *, batch_invariant_decode: bool = False) -> None:
+    def __init__(self, pipeline: Any, *, batch_invariant_decode: bool = True) -> None:
         self.pipeline = pipeline
         self.bagel = pipeline.bagel
         lm_outer = getattr(self.bagel, "language_model", None)
@@ -173,6 +173,13 @@ class BagelExecutionInterceptor:
         self._orig_bagel_forward: Any = None
         self._orig_forward_unds: list[tuple[Any, Any]] = []
         self._orig_forward_gens: list[tuple[Any, Any]] = []
+        self._sublayer_hooks: list[Any] = []
+        self._active_n_q: int = 1
+        self._active_layer_use_cuda: bool = False
+        self._active_ev_start: Any = None
+        self._active_ev_mlp_start: Any = None
+        self._active_saw_post_attn: bool = False
+        self._active_mid_layer_yielded: bool = False
 
         self._cfg_enabled = False
         self._cfg_active = False
@@ -217,6 +224,15 @@ class BagelExecutionInterceptor:
         self._supports_packed_ar_cache = None
         self._ar_layer_plan_cache = None
         SharedPrefixCache.clear_memo()
+
+    def sublayer_boundary_modules(self) -> list[Any]:
+        """Return arithmetic-invariant post-attention boundary modules (`post_attention_layernorm`) per layer."""
+        mods: list[Any] = []
+        for layer in getattr(self.lm_model, "layers", None) or ():
+            post_norm = getattr(layer, "post_attention_layernorm", None)
+            if post_norm is not None and hasattr(post_norm, "register_forward_pre_hook"):
+                mods.append(post_norm)
+        return mods
 
     @property
     def is_gen_compute_active(self) -> bool:
@@ -687,6 +703,46 @@ class BagelExecutionInterceptor:
         self._orig_bagel_forward = getattr(self.bagel, "forward", None)
         self._install_und_attn_hooks()
 
+        # Arithmetic-invariant sublayer hooks on `post_attention_layernorm` (post-Attn / pre-MLP).
+        # Guarded by `ic.is_gen_compute_active` so AR decode reusing the same modules never recurses.
+        for lidx, layer in enumerate(getattr(self.lm_model, "layers", None) or ()):
+            post_norm = getattr(layer, "post_attention_layernorm", None)
+            if post_norm is None or not hasattr(post_norm, "register_forward_pre_hook"):
+                continue
+
+            def _make_sublayer_pre_hook(idx: int):
+                def _pre_hook(_mod: Any, _inputs: Any) -> None:
+                    preempt = ic._active_preempt
+                    if preempt is None or not ic.is_gen_compute_active or preempt.config.mode != "layer_chunk":
+                        return
+                    ic._active_saw_post_attn = True
+                    ev_mid = None
+                    if ic._active_layer_use_cuda and ic._active_ev_start is not None:
+                        import torch
+
+                        ev_mid = torch.cuda.Event(enable_timing=True)
+                        ev_mid.record()
+                        preempt.record_segment_cuda_events(
+                            SEG_ATTN, ic._active_ev_start, ev_mid, n_tokens=ic._active_n_q
+                        )
+                    steps = preempt.maybe_yield(
+                        idx, step_boundary=False, boundary="post_attn", n_tokens=ic._active_n_q
+                    )
+                    if steps > 0:
+                        ic._active_mid_layer_yielded = True
+                        if ic._active_layer_use_cuda:
+                            import torch
+
+                            ev_mlp0 = torch.cuda.Event(enable_timing=True)
+                            ev_mlp0.record()
+                            ic._active_ev_mlp_start = ev_mlp0
+                    else:
+                        ic._active_ev_mlp_start = ev_mid
+
+                return _pre_hook
+
+            self._sublayer_hooks.append(post_norm.register_forward_pre_hook(_make_sublayer_pre_hook(lidx)))
+
         if callable(self._orig_lm_forward):
 
             def _intercepted_lm_forward(*args: Any, **kwargs: Any) -> Any:
@@ -740,14 +796,30 @@ class BagelExecutionInterceptor:
                     except Exception:
                         use_cuda_events = False
 
+                    n_q = 1
+                    if hasattr(packed_query_sequence, "shape") and len(packed_query_sequence.shape) >= 1:
+                        shp = packed_query_sequence.shape
+                        n_q = max(1, int(shp[0]) * int(shp[1])) if len(shp) >= 3 else max(1, int(shp[0]))
+                    elif query_lens is not None:
+                        try:
+                            n_q = max(1, int(sum(int(x) for x in query_lens)))
+                        except Exception:
+                            n_q = 1
+                    ic._active_n_q = n_q
+                    ic._active_layer_use_cuda = use_cuda_events
+
                     for layer_idx, decoder_layer in enumerate(lm.layers):
                         if ic.pager is not None and callable(getattr(ic.pager, "wait_layer_if_needed", None)):
                             ic.pager.wait_layer_if_needed(layer_idx)
                         ev0 = ev1 = None
+                        ic._active_saw_post_attn = False
+                        ic._active_mid_layer_yielded = False
+                        ic._active_ev_mlp_start = None
                         if use_cuda_events:
                             ev0 = torch.cuda.Event(enable_timing=True)
                             ev1 = torch.cuda.Event(enable_timing=True)
                             ev0.record()
+                        ic._active_ev_start = ev0
                         packed_query_sequence, past_key_values = decoder_layer(
                             hidden_states=packed_query_sequence,
                             encoder_hidden_states=None,
@@ -760,8 +832,15 @@ class BagelExecutionInterceptor:
                         )
                         if ev0 is not None and ev1 is not None:
                             ev1.record()
-                            preempt.record_layer_cuda_events(ev0, ev1)
-                        preempt.maybe_yield(layer_idx, step_boundary=False)
+                            if ic._active_saw_post_attn and ic._active_ev_mlp_start is not None:
+                                preempt.record_segment_cuda_events(
+                                    SEG_MLP, ic._active_ev_mlp_start, ev1, n_tokens=n_q
+                                )
+                            if not ic._active_mid_layer_yielded:
+                                preempt.record_segment_cuda_events(SEG_LAYER, ev0, ev1, n_tokens=n_q)
+                        ic._active_ev_start = None
+                        ic._active_ev_mlp_start = None
+                        preempt.maybe_yield(layer_idx, step_boundary=False, boundary="post_layer", n_tokens=n_q)
 
                     if hasattr(lm, "norm"):
                         if use_moe:
@@ -803,6 +882,12 @@ class BagelExecutionInterceptor:
             attn_mod._forward_und = orig_und
         self._orig_forward_unds.clear()
         self.clear_workspace_caches()
+        for h in self._sublayer_hooks:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._sublayer_hooks.clear()
         if not self._installed:
             return
         if self._orig_lm_forward is not None:
@@ -827,6 +912,7 @@ class BagelExecutionInterceptor:
         if eff_pager is not None:
             self.bind_pager(eff_pager)
         prev_preempt = self._active_preempt
+        prev_sublayer = preempt.has_sublayer_boundaries if preempt is not None else False
         h2d_stall_ms = 0.0
         with ExitStack() as stack:
             if eff_pager is not None:
@@ -834,10 +920,13 @@ class BagelExecutionInterceptor:
             if use_cfg_patch and self._cfg_enabled:
                 stack.enter_context(self.shared_prefix_cfg_scope(reset_stats=reset_cfg_stats))
             if preempt is not None:
+                preempt.set_sublayer_boundaries(bool(self._sublayer_hooks))
                 stack.enter_context(preempt.dit_session(hw_key=hw_key))
                 self._active_preempt = preempt
             try:
                 yield h2d_stall_ms
             finally:
                 self._active_preempt = prev_preempt
+                if preempt is not None:
+                    preempt.set_sublayer_boundaries(prev_sublayer)
                 SharedPrefixCache.clear_memo()

@@ -366,12 +366,9 @@ void cf_queue_reset_stats(cf_queue_t* q) {
 
 // --- EdfScheduler C ABI ---
 
-cf_edf_t* cf_edf_create(int num_layers, double tpot_slo_ms, double guard_ms,
-                        double init_layer_ms, double init_ar_step_ms,
-                        int max_microbatch_cap) {
+cf_edf_t* cf_edf_create(int num_layers, double tpot_slo_ms, int hard_batch_cap) {
   try {
-    EdfConfig cfg{num_layers, tpot_slo_ms, guard_ms,
-                  init_layer_ms, init_ar_step_ms, max_microbatch_cap};
+    EdfConfig cfg{num_layers, tpot_slo_ms, hard_batch_cap};
     return new cf_edf_handle{std::make_unique<EdfScheduler>(cfg)};
   } catch (...) {
     return nullptr;
@@ -385,55 +382,25 @@ void cf_edf_destroy(cf_edf_t* e) {
   }
 }
 
-void cf_edf_set_state(cf_edf_t* e, double tpot_slo_ms, double guard_ms,
-                      double ema_layer_ms, double ema_ar_step_ms,
-                      int max_microbatch_cap) {
-  try {
-    if (e && e->impl) {
-      e->impl->SetState(tpot_slo_ms, guard_ms, ema_layer_ms, ema_ar_step_ms,
-                        max_microbatch_cap);
-    }
-  } catch (...) {
-  }
-}
-
-void cf_edf_get_emas(const cf_edf_t* e, double* out_ema_layer_ms,
-                     double* out_ema_ar_step_ms) {
-  try {
-    if (e && e->impl) e->impl->GetEmas(out_ema_layer_ms, out_ema_ar_step_ms);
-  } catch (...) {
-  }
-}
-
-int cf_edf_adaptive_chunk_layers(const cf_edf_t* e, double override_tpot_slo_ms,
-                                 int active_batch_width) {
+double cf_edf_record_segment(cf_edf_t* e, int seg_kind, double dt_ms,
+                             int n_tokens) {
   try {
     return (e && e->impl)
-               ? e->impl->AdaptiveChunkLayers(override_tpot_slo_ms,
-                                              active_batch_width)
-               : 1;
+               ? e->impl->RecordSegmentSample(
+                     static_cast<SegmentKind>(seg_kind), dt_ms, n_tokens)
+               : 0.0;
   } catch (...) {
-    return 1;
+    return 0.0;
   }
 }
 
-int cf_edf_select_quantum_tier(const cf_edf_t* e, double override_tpot_slo_ms,
-                               int active_batch_width, double layer_ms,
-                               double cfg_branch_ms, double sublayer_ms) {
+double cf_edf_predicted_segment_ms(const cf_edf_t* e, int seg_kind,
+                                   int n_tokens) {
   try {
     return (e && e->impl)
-               ? static_cast<int>(e->impl->SelectQuantumTier(
-                     override_tpot_slo_ms, active_batch_width, layer_ms,
-                     cfg_branch_ms, sublayer_ms))
-               : 0;
-  } catch (...) {
-    return 0;
-  }
-}
-
-double cf_edf_record_layer(cf_edf_t* e, double layer_dt_ms) {
-  try {
-    return (e && e->impl) ? e->impl->RecordLayerSample(layer_dt_ms) : 0.0;
+               ? e->impl->PredictedSegmentMs(static_cast<SegmentKind>(seg_kind),
+                                             n_tokens)
+               : 0.0;
   } catch (...) {
     return 0.0;
   }
@@ -441,8 +408,9 @@ double cf_edf_record_layer(cf_edf_t* e, double layer_dt_ms) {
 
 double cf_edf_record_ar_batch(cf_edf_t* e, double batch_dt_ms, int batch_width) {
   try {
-    return (e && e->impl) ? e->impl->RecordArBatchSample(batch_dt_ms, batch_width)
-                          : 0.0;
+    return (e && e->impl)
+               ? e->impl->RecordArBatchSample(batch_dt_ms, batch_width)
+               : 0.0;
   } catch (...) {
     return 0.0;
   }
@@ -456,13 +424,76 @@ double cf_edf_predicted_ar_step_ms(const cf_edf_t* e, int batch_width) {
   }
 }
 
+double cf_edf_record_prefill(cf_edf_t* e, double dt_ms, int n_in_tokens) {
+  try {
+    return (e && e->impl) ? e->impl->RecordPrefillSample(dt_ms, n_in_tokens)
+                          : 0.0;
+  } catch (...) {
+    return 0.0;
+  }
+}
+
+double cf_edf_predicted_prefill_ms(const cf_edf_t* e, int n_in_tokens) {
+  try {
+    return (e && e->impl) ? e->impl->PredictedPrefillMs(n_in_tokens) : 0.0;
+  } catch (...) {
+    return 0.0;
+  }
+}
+
+double cf_edf_guard_ms(const cf_edf_t* e, int seg_kind) {
+  try {
+    return (e && e->impl)
+               ? e->impl->GuardMs(static_cast<SegmentKind>(seg_kind))
+               : 0.0;
+  } catch (...) {
+    return 0.0;
+  }
+}
+
+double cf_edf_prefill_guard_ms(const cf_edf_t* e) {
+  try {
+    return (e && e->impl) ? e->impl->PrefillGuardMs() : 0.0;
+  } catch (...) {
+    return 0.0;
+  }
+}
+
+int cf_edf_analytical_max_batch(const cf_edf_t* e, double override_tpot_slo_ms,
+                                int hbm_batch_cap) {
+  try {
+    return (e && e->impl)
+               ? e->impl->AnalyticalMaxBatch(override_tpot_slo_ms, hbm_batch_cap)
+               : 1;
+  } catch (...) {
+    return 1;
+  }
+}
+
 int cf_edf_should_yield(const cf_edf_t* e, double now_s,
-                        double earliest_deadline_s, double next_unit_ms,
-                        int active_batch_width) {
+                        double earliest_deadline_s, int next_seg_kind,
+                        int n_tokens, int active_batch_width) {
   try {
     return (e && e->impl &&
-            e->impl->ShouldYield(now_s, earliest_deadline_s, next_unit_ms,
-                                 active_batch_width))
+            e->impl->ShouldYield(now_s, earliest_deadline_s,
+                                 static_cast<SegmentKind>(next_seg_kind),
+                                 n_tokens, active_batch_width))
+               ? 1
+               : 0;
+  } catch (...) {
+    return 0;
+  }
+}
+
+int cf_edf_should_yield_prefill(const cf_edf_t* e, double now_s,
+                                double prefill_deadline_s, int next_seg_kind,
+                                int seg_n_tokens, int prefill_n_in_tokens) {
+  try {
+    return (e && e->impl &&
+            e->impl->ShouldYieldForPrefill(
+                now_s, prefill_deadline_s,
+                static_cast<SegmentKind>(next_seg_kind), seg_n_tokens,
+                prefill_n_in_tokens))
                ? 1
                : 0;
   } catch (...) {
@@ -471,8 +502,9 @@ int cf_edf_should_yield(const cf_edf_t* e, double now_s,
 }
 
 int cf_edf_select_microbatch(const cf_edf_t* e, double now_s,
-                             const double* deadlines_s, size_t num_tasks,
-                             int force_all_urgent, size_t* out_due_indices,
+                             const double* deadlines_s,
+                             const double* tpot_slos_ms, size_t num_tasks,
+                             int hbm_batch_cap, size_t* out_due_indices,
                              size_t* out_due_count,
                              size_t* out_deferred_indices,
                              size_t* out_deferred_count) {
@@ -482,8 +514,8 @@ int cf_edf_select_microbatch(const cf_edf_t* e, double now_s,
   try {
     std::vector<size_t> due;
     std::vector<size_t> def;
-    e->impl->SelectMicrobatch(now_s, deadlines_s, num_tasks,
-                              force_all_urgent != 0, &due, &def);
+    e->impl->SelectMicrobatch(now_s, deadlines_s, tpot_slos_ms, num_tasks,
+                              hbm_batch_cap, &due, &def);
     *out_due_count = due.size();
     *out_deferred_count = def.size();
     if (out_due_indices) {
@@ -495,6 +527,51 @@ int cf_edf_select_microbatch(const cf_edf_t* e, double now_s,
     return CF_CTRL_OK;
   } catch (...) {
     return CF_CTRL_ERR_RUNTIME;
+  }
+}
+
+int cf_edf_should_admit_prefill(const cf_edf_t* e, double now_s,
+                                double prefill_deadline_s, int n_in_tokens,
+                                double earliest_decode_deadline_s,
+                                int live_decode_count) {
+  try {
+    return (e && e->impl &&
+            e->impl->ShouldAdmitPrefill(now_s, prefill_deadline_s, n_in_tokens,
+                                        earliest_decode_deadline_s,
+                                        live_decode_count))
+               ? 1
+               : 0;
+  } catch (...) {
+    return 0;
+  }
+}
+
+void cf_edf_get_diagnostics(const cf_edf_t* e, CfEdfDiagnosticsC* out_diag) {
+  if (!out_diag) return;
+  try {
+    if (!e || !e->impl) {
+      *out_diag = CfEdfDiagnosticsC{};
+      return;
+    }
+    const EdfDiagnostics d = e->impl->Diagnostics();
+    for (int i = 0; i < kNumSegmentKinds; ++i) {
+      out_diag->seg_c_ms_per_tok[i] = d.seg_c_ms_per_tok[i];
+      out_diag->seg_sigma_ms[i] = d.seg_sigma_ms[i];
+      out_diag->seg_init[i] = d.seg_init[i];
+    }
+    out_diag->ar_a_ms = d.ar_a_ms;
+    out_diag->ar_b_ms = d.ar_b_ms;
+    out_diag->ar_sigma_ms = d.ar_sigma_ms;
+    out_diag->ar_a_init = d.ar_a_init;
+    out_diag->ar_b_init = d.ar_b_init;
+    out_diag->pre_c_ms_per_tok = d.pre_c_ms_per_tok;
+    out_diag->pre_sigma_ms = d.pre_sigma_ms;
+    out_diag->pre_init = d.pre_init;
+    out_diag->guard_layer_ms = d.guard_layer_ms;
+    out_diag->guard_attn_ms = d.guard_attn_ms;
+    out_diag->guard_mlp_ms = d.guard_mlp_ms;
+    out_diag->guard_prefill_ms = d.guard_prefill_ms;
+  } catch (...) {
   }
 }
 

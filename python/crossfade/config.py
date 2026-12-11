@@ -105,7 +105,7 @@ class VmmConfig:
     use_shared_numa_mirror: bool = True
     use_cow_cfg: bool = True
     use_gpu_loopback: bool = True
-    batch_invariant_decode: bool = False
+    batch_invariant_decode: bool = True
     super_pool_mib: int = 14336
     fine_kv_pool_mib: int = 256
     super_handle_mib: int = 64
@@ -148,12 +148,12 @@ class VmmConfig:
 
 @dataclass(frozen=True)
 class PreemptConfig:
-    """Sub-step EDF preemption settings (Algorithm 1)."""
+    """Sub-step EDF preemption settings (zero tuned knobs; RFC 6298 online estimators)."""
 
     mode: str = "layer_chunk"  # "layer_chunk" | "step_preemptive" | "non_preemptive"
     tpot_slo_ms: float = 101.40
-    guard_ms: float = 12.0
-    max_ar_batch_size: int = 8
+    ttft_slo_ms: float = 250.0
+    max_ar_batch_size: int | None = None  # None = analytical B_max (<=16); set 1 for -Coalesce ablation
 
     @property
     def enabled(self) -> bool:

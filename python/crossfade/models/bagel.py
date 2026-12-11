@@ -218,6 +218,17 @@ class BagelBackend:
     def num_dit_layers(self) -> int:
         return self.partition.num_layers or BAGEL_NUM_LAYERS
 
+    def sublayer_boundary_modules(self) -> list[Any]:
+        """Return arithmetic-invariant post-attention boundary modules (`post_attention_layernorm`) per layer."""
+        if self.interceptor is not None:
+            return self.interceptor.sublayer_boundary_modules()
+        mods: list[Any] = []
+        for mod in self.partition.hook_modules:
+            post_norm = getattr(mod, "post_attention_layernorm", None)
+            if post_norm is not None and hasattr(post_norm, "register_forward_pre_hook"):
+                mods.append(post_norm)
+        return mods
+
     def total_mirror_bytes(self) -> int:
         return self.partition.total_mirror_bytes
 
@@ -287,18 +298,32 @@ class BagelBackend:
 
         if self.interceptor is not None:
             self.interceptor.bind_pager(self.pager)
+            preempt.set_sublayer_boundaries(bool(self.interceptor.sublayer_boundary_modules()))
         else:
-            # Lightweight fake-pipeline path: attach forward hooks directly onto mock layers.
+            # Lightweight fake-pipeline path: attach layer & optional post_attention_layernorm hooks.
+            sublayer_mods = self.sublayer_boundary_modules()
+            preempt.set_sublayer_boundaries(bool(sublayer_mods))
+
             def _yield_hook(layer_idx: int) -> Any:
                 def _hook(_m: Any, _inp: Any, _out: Any) -> None:
-                    if self.preempt is not None:
-                        self.preempt.maybe_yield(layer_idx)
+                    if self.preempt is not None and getattr(self, "_in_mock_dit", False):
+                        self.preempt.maybe_yield(layer_idx, boundary="post_layer")
 
                 return _hook
+
+            def _sublayer_pre_hook(layer_idx: int) -> Any:
+                def _pre(_m: Any, _inp: Any) -> None:
+                    if self.preempt is not None and getattr(self, "_in_mock_dit", False) and not self.preempt.in_ar_yield:
+                        self.preempt.maybe_yield(layer_idx, boundary="post_attn")
+
+                return _pre
 
             for lidx, mod in enumerate(self.partition.hook_modules):
                 if hasattr(mod, "register_forward_hook"):
                     self._layer_hooks.append(mod.register_forward_hook(_yield_hook(lidx)))
+                post_norm = getattr(mod, "post_attention_layernorm", None)
+                if post_norm is not None and hasattr(post_norm, "register_forward_pre_hook"):
+                    self._layer_hooks.append(post_norm.register_forward_pre_hook(_sublayer_pre_hook(lidx)))
 
     def warmup(self) -> None:
         if not self._is_real_pipeline:
@@ -778,11 +803,23 @@ class BagelBackend:
             with self.pager.generation_mode() as stall_ms:
                 h2d_ms = stall_ms
                 gen_img = getattr(self.pipeline, "generate_image", None)
-                latent_or_img = (
-                    gen_img(prompt, height=height, width=width, num_inference_steps=dit_steps, seed=seed)
-                    if callable(gen_img)
-                    else None
-                )
+                self._in_mock_dit = True
+                try:
+                    if self.preempt is not None:
+                        with self.preempt.dit_session(hw_key=(height, width)):
+                            latent_or_img = (
+                                gen_img(prompt, height=height, width=width, num_inference_steps=dit_steps, seed=seed)
+                                if callable(gen_img)
+                                else None
+                            )
+                    else:
+                        latent_or_img = (
+                            gen_img(prompt, height=height, width=width, num_inference_steps=dit_steps, seed=seed)
+                            if callable(gen_img)
+                            else None
+                        )
+                finally:
+                    self._in_mock_dit = False
             t_vae0 = time.perf_counter()
             bagel = getattr(self.pipeline, "bagel", None)
             vae = getattr(self.pipeline, "vae", None)

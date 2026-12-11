@@ -112,10 +112,17 @@ class ModelWorker:
             vmm=self.vmm,
             device_index=self.device_index,
         )
+        sublayer_mods = (
+            backend.sublayer_boundary_modules() if hasattr(backend, "sublayer_boundary_modules") else []
+        )
         self.preempt = PreemptionController(
             config.preempt,
             num_layers=backend.num_dit_layers(),
             headroom_ok_fn=lambda: self.budget.available_kv_bytes(for_dit=False) >= mem_profile.default_ar_demand_bytes,
+            hbm_batch_cap_fn=lambda: max(
+                1, int(self.budget.available_kv_bytes(for_dit=False) // max(1, mem_profile.default_ar_demand_bytes))
+            ),
+            has_sublayer_boundaries=bool(sublayer_mods),
         )
 
         bind_sig = inspect.signature(self.backend.bind_runtime)
@@ -263,17 +270,30 @@ class ModelWorker:
         if msg.get("preemptive") and self.config.preempt.enabled:
             # Pin `ctx_id` for the full preemptive AR lifecycle and run prepare/step/finalize strictly on the
             # main GPU thread inside `PreemptionController` so CUDA contexts never race across threads.
+            prompt_str = str(msg.get("prompt", ""))
+            img_paths = tuple(msg.get("image_paths") or ())
+            use_prev = bool(msg.get("use_prev_image", False))
+            raw_ttft = float(msg.get("ttft_slo_ms") or 0.0)
+            ttft_slo = raw_ttft if raw_ttft > 0.0 else float(self.config.preempt.ttft_slo_ms)
+            raw_n_in = int(msg.get("n_in_tokens") or 0)
+            if raw_n_in > 0:
+                n_in_tokens = raw_n_in
+            else:
+                n_imgs = len(img_paths) + (1 if use_prev else 0)
+                n_in_tokens = max(1, len(prompt_str) // 4) + n_imgs * 256
             with self.budget.pin_context(ctx_id):
                 task = ArDecodeTask(
                     req_id=cid,
                     ctx_id=ctx_id,
                     max_tokens=int(msg.get("max_ar_tokens", 48)),
                     tpot_slo_ms=float(msg.get("tpot_slo_ms", self.config.preempt.tpot_slo_ms)),
+                    ttft_slo_ms=ttft_slo,
+                    n_in_tokens=n_in_tokens,
                     prepare_fn=lambda: self.backend.begin_ar_decode(
                         ctx_id=ctx_id,
-                        prompt=str(msg.get("prompt", "")),
-                        image_paths=tuple(msg.get("image_paths") or ()),
-                        use_prev_image=bool(msg.get("use_prev_image", False)),
+                        prompt=prompt_str,
+                        image_paths=img_paths,
+                        use_prev_image=use_prev,
                         max_tokens=int(msg.get("max_ar_tokens", 48)),
                         prepare_for_dit=bool(msg.get("prepare_for_dit", False)),
                     ),

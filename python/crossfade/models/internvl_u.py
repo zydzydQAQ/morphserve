@@ -780,6 +780,10 @@ class InternVLUBackend:
                 mirror_offset=vlm_off,
             )
 
+    def sublayer_boundary_modules(self) -> list[Any]:
+        """InternVL-U DiT blocks (~20.3 ms at 1024^2) satisfy layer-boundary feasibility without sublayer splits."""
+        return []
+
     def bind_runtime(
         self,
         *,

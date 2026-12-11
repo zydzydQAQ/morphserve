@@ -181,32 +181,56 @@ void cf_queue_get_stats(const cf_queue_t* q, CfQueueStatsC* out_stats);
 void cf_queue_reset_stats(cf_queue_t* q);
 
 // --- EdfScheduler C ABI ---
-cf_edf_t* cf_edf_create(int num_layers, double tpot_slo_ms, double guard_ms,
-                        double init_layer_ms, double init_ar_step_ms,
-                        int max_microbatch_cap);
+typedef struct CfEdfDiagnosticsC {
+  double seg_c_ms_per_tok[3];
+  double seg_sigma_ms[3];
+  int seg_init[3];
+  double ar_a_ms;
+  double ar_b_ms;
+  double ar_sigma_ms;
+  int ar_a_init;
+  int ar_b_init;
+  double pre_c_ms_per_tok;
+  double pre_sigma_ms;
+  int pre_init;
+  double guard_layer_ms;
+  double guard_attn_ms;
+  double guard_mlp_ms;
+  double guard_prefill_ms;
+} CfEdfDiagnosticsC;
+
+cf_edf_t* cf_edf_create(int num_layers, double tpot_slo_ms, int hard_batch_cap);
 void cf_edf_destroy(cf_edf_t* e);
-void cf_edf_set_state(cf_edf_t* e, double tpot_slo_ms, double guard_ms,
-                      double ema_layer_ms, double ema_ar_step_ms,
-                      int max_microbatch_cap);
-void cf_edf_get_emas(const cf_edf_t* e, double* out_ema_layer_ms,
-                     double* out_ema_ar_step_ms);
-int cf_edf_adaptive_chunk_layers(const cf_edf_t* e, double override_tpot_slo_ms,
-                                 int active_batch_width);
-int cf_edf_select_quantum_tier(const cf_edf_t* e, double override_tpot_slo_ms,
-                               int active_batch_width, double layer_ms,
-                               double cfg_branch_ms, double sublayer_ms);
-double cf_edf_record_layer(cf_edf_t* e, double layer_dt_ms);
+double cf_edf_record_segment(cf_edf_t* e, int seg_kind, double dt_ms,
+                             int n_tokens);
+double cf_edf_predicted_segment_ms(const cf_edf_t* e, int seg_kind,
+                                   int n_tokens);
 double cf_edf_record_ar_batch(cf_edf_t* e, double batch_dt_ms, int batch_width);
 double cf_edf_predicted_ar_step_ms(const cf_edf_t* e, int batch_width);
+double cf_edf_record_prefill(cf_edf_t* e, double dt_ms, int n_in_tokens);
+double cf_edf_predicted_prefill_ms(const cf_edf_t* e, int n_in_tokens);
+double cf_edf_guard_ms(const cf_edf_t* e, int seg_kind);
+double cf_edf_prefill_guard_ms(const cf_edf_t* e);
+int cf_edf_analytical_max_batch(const cf_edf_t* e, double override_tpot_slo_ms,
+                                int hbm_batch_cap);
 int cf_edf_should_yield(const cf_edf_t* e, double now_s,
-                        double earliest_deadline_s, double next_unit_ms,
-                        int active_batch_width);
+                        double earliest_deadline_s, int next_seg_kind,
+                        int n_tokens, int active_batch_width);
+int cf_edf_should_yield_prefill(const cf_edf_t* e, double now_s,
+                                double prefill_deadline_s, int next_seg_kind,
+                                int seg_n_tokens, int prefill_n_in_tokens);
 int cf_edf_select_microbatch(const cf_edf_t* e, double now_s,
-                             const double* deadlines_s, size_t num_tasks,
-                             int force_all_urgent, size_t* out_due_indices,
+                             const double* deadlines_s,
+                             const double* tpot_slos_ms, size_t num_tasks,
+                             int hbm_batch_cap, size_t* out_due_indices,
                              size_t* out_due_count,
                              size_t* out_deferred_indices,
                              size_t* out_deferred_count);
+int cf_edf_should_admit_prefill(const cf_edf_t* e, double now_s,
+                                double prefill_deadline_s, int n_in_tokens,
+                                double earliest_decode_deadline_s,
+                                int live_decode_count);
+void cf_edf_get_diagnostics(const cf_edf_t* e, CfEdfDiagnosticsC* out_diag);
 
 #ifdef __cplusplus
 }  // extern "C"

@@ -24,14 +24,17 @@ def test_control_and_runtime_libraries_load_independently() -> None:
     assert clib is not None
     assert rlib is not None
 
-    # Exercise live C++ EdfScheduler via binary C ABI.
-    edf = clib.cf_edf_create(28, 100.0, 4.0, 12.0, 18.0, 8)
+    # Exercise live C++ EdfScheduler via binary C ABI (zero tuned knobs).
+    edf = clib.cf_edf_create(28, 100.0, 0)
     assert edf
     try:
-        chunk = int(clib.cf_edf_adaptive_chunk_layers(edf, 0.0, 1))
-        assert 1 <= chunk <= 28
-        pred = float(clib.cf_edf_predicted_ar_step_ms(edf, 4))
-        assert pred > 0.0
+        assert clib.cf_edf_predicted_ar_step_ms(edf, 1) == 0.0
+        assert float(clib.cf_edf_record_segment(edf, 0, 10.0, 1024)) == pytest.approx(10.0)
+        assert float(clib.cf_edf_predicted_segment_ms(edf, 0, 2304)) == pytest.approx(22.5)
+        assert float(clib.cf_edf_record_ar_batch(edf, 20.0, 1)) == pytest.approx(20.0)
+        assert float(clib.cf_edf_record_ar_batch(edf, 32.0, 4)) == pytest.approx(32.0)
+        assert float(clib.cf_edf_predicted_ar_step_ms(edf, 4)) == pytest.approx(32.0)
+        assert 1 <= int(clib.cf_edf_analytical_max_batch(edf, -1.0, 0)) <= 16
     finally:
         clib.cf_edf_destroy(edf)
 
@@ -83,6 +86,8 @@ def test_config_roundtrip_and_topology_helpers() -> None:
     assert cfg.resolved_arch == "bridge_mllm_dit"
     assert cfg.role_of(0) == "und"
     assert cfg.role_of(2) == "gen"
+    assert VmmConfig().batch_invariant_decode is True
+    assert PreemptConfig().max_ar_batch_size is None
     assert ClusterConfig.from_dict(cfg.to_dict()) == cfg
 
 

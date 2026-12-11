@@ -175,38 +175,85 @@ TEST(GpuWaitQueue, MemoryBypassEdfSrptAndAntiStarvation) {
   EXPECT_TRUE(sel2->starvation_promoted);
 }
 
-TEST(EdfScheduler, AdaptiveChunkHierarchicalQuantumAndCoalescing) {
-  EdfScheduler edf(EdfConfig{28, 101.4, 12.0, 10.0, 50.0, 8});
-  // Eq. (1): floor((101.4 - 50.0 - 12.0) / 10.0) = 3.
-  EXPECT_EQ(edf.AdaptiveChunkLayers(-1.0, 1), 3);
-  EXPECT_LE(edf.AdaptiveChunkLayers(-1.0, 4), 3);
+TEST(EdfScheduler, Rfc6298FirstSampleTokenNormAndDeadlineCoalescing) {
+  EdfScheduler edf(EdfConfig{28, 101.4, 0});
 
-  // Hierarchical quantum selection under CUDA Graph (14.2 ms AR, 2 ms guard).
-  EdfScheduler cg_edf(EdfConfig{28, 50.0, 2.0, 10.2, 14.2, 8});
-  EXPECT_EQ(cg_edf.SelectQuantumTier(50.0, 1, 10.2, 3.7, 2.6),
-            PreemptionQuantum::kLayer);
-  EXPECT_EQ(cg_edf.SelectQuantumTier(50.0, 1, 40.6, 14.2, 9.3),
-            PreemptionQuantum::kCfgBranch);
-  EXPECT_EQ(cg_edf.SelectQuantumTier(28.4, 1, 40.6, 14.2, 9.3),
-            PreemptionQuantum::kSubLayer);
+  // Zero hardcoded priors before any real sample is observed.
+  EXPECT_NEAR(edf.PredictedSegmentMs(SegmentKind::kLayer, 1024), 0.0, 1e-12);
+  EXPECT_NEAR(edf.PredictedArStepMs(1), 0.0, 1e-12);
+  EXPECT_NEAR(edf.GuardMs(SegmentKind::kLayer), 0.0, 1e-12);
 
-  // Eq. (2) + Algorithm 1: close follower coalesces, far follower defers.
+  // First-sample initialization + token-normalized scaling across unseen 768^2 and 1024^2.
+  EXPECT_NEAR(edf.RecordSegmentSample(SegmentKind::kLayer, 10.0, 1024), 10.0, 1e-6);
+  EXPECT_NEAR(edf.PredictedSegmentMs(SegmentKind::kLayer, 2304), 22.5, 1e-6);  // 768^2 = 2.25x
+  EXPECT_NEAR(edf.PredictedSegmentMs(SegmentKind::kLayer, 4096), 40.0, 1e-6);  // 1024^2 = 4.0x
+
+  // Separate Attn / MLP sublayer segment tracking.
+  EXPECT_NEAR(edf.RecordSegmentSample(SegmentKind::kAttn, 3.5, 1024), 3.5, 1e-6);
+  EXPECT_NEAR(edf.RecordSegmentSample(SegmentKind::kMlp, 6.5, 1024), 6.5, 1e-6);
+  EXPECT_NEAR(edf.PredictedSegmentMs(SegmentKind::kMlp, 4096), 26.0, 1e-6);
+
+  // AR roofline linear estimator: first B=1 initializes a, first B>1 initializes b.
+  EXPECT_NEAR(edf.RecordArBatchSample(50.0, 1), 50.0, 1e-6);
+  EXPECT_NEAR(edf.RecordArBatchSample(62.0, 4), 62.0, 1e-6);  // b = (62 - 50)/3 = 4.0 ms
+  EXPECT_NEAR(edf.PredictedArStepMs(2), 54.0, 1e-6);
+
+  // RFC 6298 guard adapts to observed jitter (alpha=1/8, beta=1/4, K=4).
+  for (int i = 0; i < 8; ++i) {
+    edf.RecordSegmentSample(SegmentKind::kLayer, (i % 2 == 0) ? 12.0 : 8.0, 1024);
+  }
+  const double grd = edf.GuardMs(SegmentKind::kLayer);
+  EXPECT_GT(grd, 1.0);
+  EXPECT_LT(grd, 25.0);
+
+  // Feasibility theorem & latest-safe-boundary yield check.
+  EdfScheduler clean(EdfConfig{28, 101.4, 0});
+  clean.RecordSegmentSample(SegmentKind::kLayer, 10.0, 1024);
+  clean.RecordSegmentSample(SegmentKind::kAttn, 3.5, 1024);
+  clean.RecordSegmentSample(SegmentKind::kMlp, 6.5, 1024);
+  clean.RecordArBatchSample(50.0, 1);
+  clean.RecordArBatchSample(62.0, 4);  // a=50, b=4, sigma=0 -> t_grd=0
+  EXPECT_TRUE(clean.IsFeasible(40.0, 101.4, 1, SegmentKind::kLayer));
+  EXPECT_FALSE(clean.IsFeasible(40.0, 88.0, 1, SegmentKind::kLayer));
+  EXPECT_TRUE(clean.IsFeasible(26.0, 88.0, 1, SegmentKind::kMlp));
+
+  // Analytical B_max = min(1 + floor((101.4 - 50) / 4), hbm_cap, 16) = min(13, 16) = 13.
+  EXPECT_EQ(clean.AnalyticalMaxBatch(-1.0, 0), 13);
+  EXPECT_EQ(clean.AnalyticalMaxBatch(-1.0, 5), 5);
+  EdfScheduler no_coal(EdfConfig{28, 101.4, 1});
+  no_coal.RecordArBatchSample(50.0, 1);
+  EXPECT_EQ(no_coal.AnalyticalMaxBatch(-1.0, 0), 1);
+
+  // Rule 1: latest safe boundary (1024^2 MLP=26 ms, AR=50 ms -> yield iff slack <= 76 ms).
   const double now_s = 10.0;
-  const double deadlines[3] = {10.055, 10.080, 10.250};
+  EXPECT_FALSE(clean.ShouldYield(now_s, now_s + 0.080, SegmentKind::kMlp, 4096, 1));
+  EXPECT_TRUE(clean.ShouldYield(now_s, now_s + 0.075, SegmentKind::kMlp, 4096, 1));
+
+  // Rule 2: deadline-precedence coalescing (d'_lead = 10.0 + (50 + 101.4)/1000 = 10.1514).
+  // Anti-phase same-SLO peer at 10.120 (< 10.1514) coalesces; loose-SLO peer at 10.250 defers.
+  const double deadlines[3] = {10.060, 10.120, 10.250};
+  const double slos[3] = {101.4, 101.4, 300.0};
   std::vector<size_t> due;
   std::vector<size_t> deferred;
-  edf.SelectMicrobatch(now_s, deadlines, 3, false, &due, &deferred);
+  clean.SelectMicrobatch(now_s, deadlines, slos, 3, 0, &due, &deferred);
   ASSERT_EQ(due.size(), 2U);
   EXPECT_EQ(due[0], 0U);
   EXPECT_EQ(due[1], 1U);
   ASSERT_EQ(deferred.size(), 1U);
   EXPECT_EQ(deferred[0], 2U);
 
-  // Leader protection: if batching breaks feasible solo leader, reject follower.
+  // Leader protection: if batching (54 ms) breaks feasible solo leader (51 ms slack), reject follower.
   const double tight_dl[2] = {10.051, 10.060};
-  edf.SelectMicrobatch(now_s, tight_dl, 2, false, &due, &deferred);
+  const double tight_slos[2] = {101.4, 101.4};
+  clean.SelectMicrobatch(now_s, tight_dl, tight_slos, 2, 0, &due, &deferred);
   ASSERT_EQ(due.size(), 1U);
   EXPECT_EQ(due[0], 0U);
+
+  // EDF prefill admission: fits decode laxity (100 - 50 = 50 ms) vs deferred vs earliest overall.
+  clean.RecordPrefillSample(20.0, 100);  // 0.2 ms/tok
+  EXPECT_TRUE(clean.ShouldAdmitPrefill(now_s, now_s + 0.250, 100, now_s + 0.100, 1));   // 20 <= 50
+  EXPECT_FALSE(clean.ShouldAdmitPrefill(now_s, now_s + 0.250, 400, now_s + 0.100, 1));  // 80 > 50
+  EXPECT_TRUE(clean.ShouldAdmitPrefill(now_s, now_s + 0.090, 400, now_s + 0.100, 1));   // earliest overall
 }
 
 TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
@@ -230,10 +277,18 @@ TEST(ControlCApi, BinaryAbiSmokeAndWideNodeHalfGroup) {
   EXPECT_NE(dec.dst_gpu, 0);
   cf_router_destroy(r);
 
-  cf_edf_t* edf = cf_edf_create(28, 101.4, 12.0, 10.0, 50.0, 8);
+  cf_edf_t* edf = cf_edf_create(28, 101.4, 0);
   ASSERT_TRUE(edf != nullptr);
-  EXPECT_EQ(cf_edf_adaptive_chunk_layers(edf, -1.0, 1), 3);
-  EXPECT_EQ(cf_edf_select_quantum_tier(edf, 28.4, 1, 40.6, 14.2, 9.3), 2);
+  EXPECT_NEAR(cf_edf_record_segment(edf, 0, 10.0, 1024), 10.0, 1e-6);
+  EXPECT_NEAR(cf_edf_predicted_segment_ms(edf, 0, 2304), 22.5, 1e-6);
+  EXPECT_NEAR(cf_edf_record_ar_batch(edf, 50.0, 1), 50.0, 1e-6);
+  EXPECT_NEAR(cf_edf_record_ar_batch(edf, 62.0, 4), 62.0, 1e-6);
+  EXPECT_EQ(cf_edf_analytical_max_batch(edf, -1.0, 0), 13);
+  CfEdfDiagnosticsC diag{};
+  cf_edf_get_diagnostics(edf, &diag);
+  EXPECT_EQ(diag.seg_init[0], 1);
+  EXPECT_EQ(diag.ar_a_init, 1);
+  EXPECT_EQ(diag.ar_b_init, 1);
   cf_edf_destroy(edf);
 
   cf_queue_t* q = cf_queue_create(0, 45000.0, 5);

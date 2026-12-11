@@ -1,4 +1,4 @@
-"""Interface tests for `PreemptionController` backed by C++17 `EdfScheduler`."""
+"""Interface tests for zero-knob `PreemptionController` backed by C++17 RFC 6298 `EdfScheduler`."""
 
 from __future__ import annotations
 
@@ -6,43 +6,173 @@ import time
 import pytest
 
 from crossfade.config import PreemptConfig
-from crossfade.runtime.preempt import ArDecodeTask, PreemptionController
+from crossfade.runtime.preempt import SEG_ATTN, SEG_LAYER, SEG_MLP, ArDecodeTask, PreemptionController
 
 
-def test_preemption_controller_yields_services_ar_and_updates_emas() -> None:
-    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0, guard_ms=4.0, max_ar_batch_size=4), num_layers=28)
+def test_first_sample_init_token_norm_and_rfc6298_guard_convergence() -> None:
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4), num_layers=28)
     try:
-        steps = [0]
+        # Zero hardcoded priors before first observation.
+        diag0 = ctrl.diagnostics()
+        assert not diag0["seg_init"][SEG_LAYER]
+        assert not diag0["ar_a_init"]
+        assert ctrl.guard_ms(SEG_LAYER) == 0.0
+        assert ctrl.predicted_segment_ms(SEG_LAYER, 1024) == 0.0
 
-        def _step() -> tuple[int, bool]:
-            steps[0] += 1
-            return 100 + steps[0], steps[0] >= 3
+        # First sample initializes directly; unseen 640^2 / 768^2 / 1024^2 scale linearly with tokens.
+        assert ctrl.record_segment_ms(SEG_LAYER, 10.0, 1024) == pytest.approx(10.0)
+        assert ctrl.predicted_segment_ms(SEG_LAYER, 1600) == pytest.approx(15.625)  # 640^2
+        assert ctrl.predicted_segment_ms(SEG_LAYER, 2304) == pytest.approx(22.5)    # 768^2
+        assert ctrl.predicted_segment_ms(SEG_LAYER, 4096) == pytest.approx(40.0)    # 1024^2
 
-        task = ArDecodeTask(
-            req_id="r0", ctx_id="c0", max_tokens=3, tpot_slo_ms=50.0, step_fn=_step, arrival_s=time.perf_counter() - 0.1
-        )
-        ctrl.submit_ar(task)
-        assert ctrl.pending_ar_count() == 1
+        # Separate Attn / MLP sublayer coefficients.
+        assert ctrl.record_segment_ms(SEG_ATTN, 3.5, 1024) == pytest.approx(3.5)
+        assert ctrl.record_segment_ms(SEG_MLP, 6.5, 1024) == pytest.approx(6.5)
+        assert ctrl.predicted_segment_ms(SEG_MLP, 4096) == pytest.approx(26.0)
 
-        # Simulate layer execution triggering yields until AR task finishes.
-        for li in range(28):
-            ctrl.maybe_yield(li, step_boundary=False)
-            if task.finished:
-                break
-        if not task.finished:
-            ctrl.drain_all_ar()
-
-        assert task.finished
-        assert task.generated_tokens == [101, 102, 103]
-        assert ctrl.ar_steps_executed == 3
-        assert ctrl.yields_total >= 1
-        ema_l, ema_ar = ctrl.get_emas()
-        assert ema_l > 0.0 and ema_ar > 0.0
+        # Jitter drives RFC 6298 guard (K=4, beta=1/4) up automatically; clean samples decay it back down.
+        for i in range(12):
+            ctrl.record_segment_ms(SEG_LAYER, 12.0 if i % 2 == 0 else 8.0, 1024)
+        noisy_guard = ctrl.guard_ms(SEG_LAYER)
+        assert noisy_guard > 4.0
+        for _ in range(32):
+            ctrl.record_segment_ms(SEG_LAYER, 10.0, 1024)
+        calm_guard = ctrl.guard_ms(SEG_LAYER)
+        assert calm_guard < noisy_guard * 0.25
     finally:
         ctrl.close()
 
 
-def test_preemption_guards_headroom_and_oom_rollback() -> None:
+def test_deadline_precedence_coalescing_phase_lock_leader_safety_and_analytical_bmax() -> None:
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4), num_layers=28)
+    try:
+        ctrl.record_ar_batch_ms(50.0, 1)
+        ctrl.record_ar_batch_ms(62.0, 4)  # a=50, b=4 -> B_slo = 1 + floor(51.4 / 4) = 13
+        assert ctrl.analytical_max_batch() == 13
+        assert ctrl.analytical_max_batch(hbm_batch_cap=6) == 6
+        assert ctrl.analytical_max_batch(override_tpot_slo_ms=500.0) == 16  # BI-Triton kernel cap
+
+        # Anti-phase same-SLO tasks across [0, D_ar] all coalesce into the leader's batch (full phase lock).
+        now_s = 100.0
+        t_lead = ArDecodeTask("r0", "c0", max_tokens=4, tpot_slo_ms=101.4, prepared=True, last_step_s=now_s - 0.0414)
+        t_anti = ArDecodeTask("r1", "c1", max_tokens=4, tpot_slo_ms=101.4, prepared=True, last_step_s=now_s - 0.005)
+        t_loose = ArDecodeTask("r2", "c2", max_tokens=4, tpot_slo_ms=300.0, prepared=True, last_step_s=now_s)
+        due = ctrl.select_due_indices(now_s, [t_lead, t_anti, t_loose])
+        assert due == [0, 1]
+
+        # Leader-safety invariant: solo-feasible leader (51 ms slack >= 50 ms) rejects follower pushing batch to 54 ms.
+        t_tight = ArDecodeTask("rt", "ct", max_tokens=4, tpot_slo_ms=101.4, prepared=True, last_step_s=now_s - 0.0504)
+        due_tight = ctrl.select_due_indices(now_s, [t_tight, t_anti])
+        assert due_tight == [0]
+
+        # Hard batch cap = 1 cleanly disables coalescing (-Coalesce ablation).
+        no_coal = PreemptionController(
+            PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4, max_ar_batch_size=1), num_layers=28
+        )
+        try:
+            no_coal.record_ar_batch_ms(50.0, 1)
+            assert no_coal.analytical_max_batch() == 1
+            assert no_coal.select_due_indices(now_s, [t_lead, t_anti]) == [0]
+        finally:
+            no_coal.close()
+    finally:
+        ctrl.close()
+
+
+def test_latest_safe_boundary_yield_at_post_attn_and_post_layer() -> None:
+    ctrl = PreemptionController(
+        PreemptConfig(mode="layer_chunk", tpot_slo_ms=90.0),
+        num_layers=28,
+        has_sublayer_boundaries=True,
+    )
+    try:
+        # 1024^2: Attn=14 ms, MLP=26 ms, Layer=40 ms, AR=50 ms.
+        ctrl.record_segment_ms(SEG_LAYER, 40.0, 4096)
+        ctrl.record_segment_ms(SEG_ATTN, 14.0, 4096)
+        ctrl.record_segment_ms(SEG_MLP, 26.0, 4096)
+        ctrl.record_ar_batch_ms(50.0, 1)
+
+        now_s = 200.0
+        # Remaining slack = 70 ms:
+        # - At post_layer (next=Attn 14 ms): 14 + 50 = 64 < 70 -> do NOT yield yet (safe to run Attn).
+        # - At post_attn  (next=MLP 26 ms):  26 + 50 = 76 >= 70 -> YIELD right before MLP!
+        task = ArDecodeTask(
+            "r0", "c0", max_tokens=2, tpot_slo_ms=90.0, prepared=True, last_step_s=now_s - 0.020
+        )
+        ctrl.submit_ar(task)
+        assert not ctrl.should_yield(now_s, next_seg_kind=SEG_ATTN, n_tokens=4096)
+        assert ctrl.should_yield(now_s, next_seg_kind=SEG_MLP, n_tokens=4096)
+    finally:
+        ctrl.close()
+
+
+def test_edf_prefill_admission_and_zero_decode_ema_contamination() -> None:
+    ctrl = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4, ttft_slo_ms=250.0), num_layers=28)
+    try:
+        ctrl.record_ar_batch_ms(40.0, 1)
+        ctrl.record_prefill_ms(20.0, 100)  # 0.2 ms/tok
+
+        key = object()
+        batch_calls: list[int] = []
+
+        def _batch_step(handles: list[dict[str, int]]) -> list[tuple[int, bool]]:
+            batch_calls.append(len(handles))
+            out: list[tuple[int, bool]] = []
+            for h in handles:
+                h["n"] += 1
+                out.append((200 + h["n"], h["n"] >= 3))
+            return out
+
+        now_s = time.perf_counter()
+        h1, h2 = {"n": 0}, {"n": 0}
+        t1 = ArDecodeTask(
+            req_id="b1", ctx_id="c1", max_tokens=3, tpot_slo_ms=101.4,
+            step_fn=lambda: _batch_step([h1])[0],
+            batch_key=key, batch_handle=h1, batch_step_fn=_batch_step,
+            prepared=True, last_step_s=now_s - 0.06,
+        )
+        t2 = ArDecodeTask(
+            req_id="b2", ctx_id="c2", max_tokens=3, tpot_slo_ms=101.4,
+            step_fn=lambda: _batch_step([h2])[0],
+            batch_key=key, batch_handle=h2, batch_step_fn=_batch_step,
+            prepared=True, last_step_s=now_s - 0.01,
+        )
+
+        # Short text prefill (100 tok -> 20 ms <= ~61 ms decode laxity): admitted!
+        short_pre = ArDecodeTask(
+            req_id="p_short", ctx_id="cs", max_tokens=2, tpot_slo_ms=101.4,
+            ttft_slo_ms=250.0, n_in_tokens=100,
+            prepare_fn=lambda: {"step_fn": lambda: (901, False)},
+            arrival_s=now_s,
+        )
+        # Heavy ViT prefill (2000 tok -> 400 ms >> decode laxity, far TTFT deadline): deferred!
+        heavy_pre = ArDecodeTask(
+            req_id="p_heavy", ctx_id="ch", max_tokens=2, tpot_slo_ms=101.4,
+            ttft_slo_ms=2800.0, n_in_tokens=2000,
+            prepare_fn=lambda: {"step_fn": lambda: (902, True)},
+            arrival_s=now_s,
+        )
+        for t in (t1, t2, short_pre, heavy_pre):
+            ctrl.submit_ar(t)
+
+        n_serviced = ctrl.service_ar_slice()
+        assert n_serviced == 3  # b1 + b2 coalesced + p_short admitted; p_heavy deferred
+        assert batch_calls == [2]
+        assert short_pre.prepared
+        assert not heavy_pre.prepared
+
+        # Now make p_heavy's TTFT deadline earliest overall -> EDF admits it immediately.
+        heavy_pre.arrival_s = time.perf_counter() - 5.0
+        ctrl.service_ar_slice()
+        assert heavy_pre.prepared and heavy_pre.finished
+
+        # Prefill time must NOT poison decode AR step latency estimate.
+        assert ctrl.predicted_ar_step_ms(1) < 42.0
+    finally:
+        ctrl.close()
+
+
+def test_preemption_guards_headroom_oom_rollback_and_modes() -> None:
     allow_headroom = [False]
     ctrl = PreemptionController(
         PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0),
@@ -56,128 +186,35 @@ def test_preemption_guards_headroom_and_oom_rollback() -> None:
             raise RuntimeError("CUDA out of memory during AR step")
 
         task = ArDecodeTask(
-            req_id="r_oom",
-            ctx_id="c_oom",
-            max_tokens=4,
-            tpot_slo_ms=50.0,
-            step_fn=_oom_step,
-            rollback_fn=lambda: rolled_back.__setitem__(0, True),
-            arrival_s=time.perf_counter() - 0.1,
+            req_id="r_oom", ctx_id="c_oom", max_tokens=4, tpot_slo_ms=50.0,
+            step_fn=_oom_step, rollback_fn=lambda: rolled_back.__setitem__(0, True),
+            prepared=True, arrival_s=time.perf_counter() - 0.1,
         )
         ctrl.submit_ar(task)
 
-        # Guard 1 blocks yield while headroom is unavailable.
         assert ctrl.maybe_yield(7, step_boundary=True) == 0
         assert not task.finished
 
-        # Enable headroom -> Guard 4 catches OOM and rolls back KV cleanly.
         allow_headroom[0] = True
         ctrl.maybe_yield(7, step_boundary=True)
-        assert task.finished
-        assert rolled_back[0]
+        assert task.finished and rolled_back[0]
         assert "out of memory" in task.error.lower()
     finally:
         ctrl.close()
 
-
-@pytest.mark.parametrize("mode", ["non_preemptive", "step_preemptive"])
-def test_non_preemptive_and_step_preemptive_modes(mode: str) -> None:
-    ctrl = PreemptionController(PreemptConfig(mode=mode, tpot_slo_ms=20.0), num_layers=8)
-    try:
-        task = ArDecodeTask(
-            req_id="r1", ctx_id="c1", max_tokens=1, tpot_slo_ms=20.0,
-            step_fn=lambda: (42, True), arrival_s=time.perf_counter() - 0.1,
-        )
-        ctrl.submit_ar(task)
-        assert ctrl.maybe_yield(3, step_boundary=False) == 0
-        step_serviced = ctrl.maybe_yield(7, step_boundary=True)
-        if mode == "non_preemptive":
-            assert step_serviced == 0
-        else:
-            assert step_serviced == 1
-            assert task.finished
-    finally:
-        ctrl.close()
-
-
-def test_hierarchical_quantum_selection_and_resolution_buckets() -> None:
-    # CUDA-Graph AR regime (14.2 ms B=1, 2 ms guard):
-    # - 512^2 (10.2 ms/layer) fits kLayer at both 50 ms SLA and strict 28.4 ms 2x CG.
-    # - 1024^2 (40.6 ms/layer, 14.2 ms CFG-branch, 9.3 ms sublayer) refines to cfg_branch (50 ms)
-    #   and sublayer (28.4 ms 2x CG), matching live A100 measurements.
-    ctrl = PreemptionController(
-        PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0, guard_ms=2.0),
-        num_layers=28,
-        init_layer_ms=10.2,
-        init_ar_step_ms=14.2,
-    )
-    try:
-        assert ctrl.select_quantum_tier(override_tpot_slo_ms=50.0, layer_ms=10.2, cfg_branch_ms=3.7, sublayer_ms=2.6) == "layer"
-        assert ctrl.select_quantum_tier(override_tpot_slo_ms=28.4, layer_ms=10.2, cfg_branch_ms=3.7, sublayer_ms=2.6) == "layer"
-        assert ctrl.select_quantum_tier(override_tpot_slo_ms=50.0, layer_ms=40.6, cfg_branch_ms=14.2, sublayer_ms=9.3) == "cfg_branch"
-        assert ctrl.select_quantum_tier(override_tpot_slo_ms=28.4, layer_ms=40.6, cfg_branch_ms=14.2, sublayer_ms=9.3) == "sublayer"
-
-        task = ArDecodeTask(
-            req_id="r_res", ctx_id="c_res", max_tokens=2, tpot_slo_ms=50.0,
-            step_fn=lambda: (7, False), arrival_s=time.perf_counter() - 0.1,
-        )
-        ctrl.submit_ar(task)
-        with ctrl.dit_session(hw_key=(1024, 1024)):
-            assert ctrl.maybe_yield(27, step_boundary=True) == 1
-        assert len(task.generated_tokens) == 1
-    finally:
-        ctrl.close()
-
-
-def test_preemption_coalesces_prepared_microbatch_and_isolates_prefill_ema() -> None:
-    ctrl = PreemptionController(
-        PreemptConfig(mode="layer_chunk", tpot_slo_ms=101.4, guard_ms=12.0, max_ar_batch_size=4),
-        num_layers=28,
-        init_ar_step_ms=51.0,
-    )
-    try:
-        key = object()
-        batch_calls: list[int] = []
-
-        def _batch_step(handles: list[dict[str, int]]) -> list[tuple[int, bool]]:
-            batch_calls.append(len(handles))
-            out: list[tuple[int, bool]] = []
-            for h in handles:
-                h["n"] += 1
-                out.append((200 + h["n"], h["n"] >= 2))
-            return out
-
-        h1, h2 = {"n": 0}, {"n": 0}
-        t1 = ArDecodeTask(
-            req_id="b1", ctx_id="c1", max_tokens=2, tpot_slo_ms=101.4,
-            step_fn=lambda: _batch_step([h1])[0],
-            batch_key=key, batch_handle=h1, batch_step_fn=_batch_step,
-            prepared=True, arrival_s=time.perf_counter() - 0.1,
-        )
-        t2 = ArDecodeTask(
-            req_id="b2", ctx_id="c2", max_tokens=2, tpot_slo_ms=101.4,
-            step_fn=lambda: _batch_step([h2])[0],
-            batch_key=key, batch_handle=h2, batch_step_fn=_batch_step,
-            prepared=True, arrival_s=time.perf_counter() - 0.1,
-        )
-
-        def _slow_prepare() -> dict[str, object]:
-            time.sleep(0.06)
-            return {"step_fn": lambda: (999, True)}
-
-        t3 = ArDecodeTask(
-            req_id="p3", ctx_id="c3", max_tokens=1, tpot_slo_ms=101.4,
-            prepare_fn=_slow_prepare, arrival_s=time.perf_counter() - 0.1,
-        )
-        ctrl.submit_ar(t1)
-        ctrl.submit_ar(t2)
-        ctrl.submit_ar(t3)
-
-        n_serviced = ctrl.service_ar_slice(force_all=True)
-        assert n_serviced == 3
-        assert batch_calls == [2]
-        assert t3.finished
-        _, ema_ar = ctrl.get_emas()
-        assert ema_ar < 52.0
-    finally:
-        ctrl.close()
+    for mode in ("non_preemptive", "step_preemptive"):
+        c2 = PreemptionController(PreemptConfig(mode=mode, tpot_slo_ms=20.0), num_layers=8)
+        try:
+            t = ArDecodeTask(
+                req_id="r1", ctx_id="c1", max_tokens=1, tpot_slo_ms=20.0,
+                step_fn=lambda: (42, True), prepared=True, arrival_s=time.perf_counter() - 0.1,
+            )
+            c2.submit_ar(t)
+            assert c2.maybe_yield(3, step_boundary=False) == 0
+            serviced = c2.maybe_yield(7, step_boundary=True)
+            if mode == "non_preemptive":
+                assert serviced == 0
+            else:
+                assert serviced == 1 and t.finished
+        finally:
+            c2.close()

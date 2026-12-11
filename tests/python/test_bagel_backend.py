@@ -296,3 +296,92 @@ def test_bagel_demand_driven_cost_aware_eviction_no_eager_swap() -> None:
         backend.close()
         preempt.close()
         vmm.close()
+
+
+def test_bagel_sublayer_post_attn_hook_no_recursion_and_bit_exact() -> None:
+    """Verify `post_attention_layernorm` forward_pre_hook yields mid-layer, never recurses during AR, and stays bit-exact."""
+    import time
+    from crossfade.models.bagel_interceptor import BagelExecutionInterceptor
+    from crossfade.models.internvl_u import InternVLUBackend
+    from crossfade.runtime.preempt import ArDecodeTask
+
+    class _SplitMoTLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.input_layernorm = nn.LayerNorm(16)
+            self.self_attn = nn.Linear(16, 16)
+            self.post_attention_layernorm = nn.LayerNorm(16)
+            self.mlp = nn.Linear(16, 16)
+
+        def forward(self, hidden_states: torch.Tensor, **kwargs: object) -> tuple[torch.Tensor, object]:
+            pkv = kwargs.get("past_key_values")
+            h = hidden_states + self.self_attn(self.input_layernorm(hidden_states))
+            h = h + self.mlp(self.post_attention_layernorm(h))
+            return h, pkv
+
+    class _SplitLM(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = nn.ModuleList([_SplitMoTLayer() for _ in range(3)])
+            self.norm = nn.LayerNorm(16)
+            self.use_moe = False
+
+        def forward(self, *, packed_query_sequence: torch.Tensor, past_key_values: object = None, mode: str = "gen", **kwargs: object):
+            from crossfade.models.vllm_quarantine import make_navit_output
+
+            del kwargs, mode
+            h = packed_query_sequence
+            for layer in self.layers:
+                h, past_key_values = layer(hidden_states=h, past_key_values=past_key_values)
+            return make_navit_output(self.norm(h), past_key_values)
+
+    torch.manual_seed(2026)
+    lm = _SplitLM()
+    pipe = type("Pipe", (), {"bagel": type("B", (), {"language_model": lm})(), "device": torch.device("cpu")})()
+    ic = BagelExecutionInterceptor(pipe)
+    assert ic.batch_invariant_decode is True
+    assert len(ic.sublayer_boundary_modules()) == 3
+    ic.install()
+
+    x = torch.randn(8, 16)
+    # Solo reference output (no preemption).
+    solo_out = lm.forward(packed_query_sequence=x.clone(), past_key_values=None, mode="gen").packed_query_sequence
+
+    # Preempted run: AR step explicitly invokes `layer.post_attention_layernorm` to test zero recursion.
+    from crossfade.runtime.preempt import SEG_ATTN, SEG_MLP
+
+    preempt = PreemptionController(PreemptConfig(mode="layer_chunk", tpot_slo_ms=50.0), num_layers=3)
+    # Seed segment & AR latency so Rule 1 triggers mid-layer yields on fast CPU mock layers too.
+    preempt.record_segment_ms(SEG_ATTN, 25.0, 8)
+    preempt.record_segment_ms(SEG_MLP, 30.0, 8)
+    preempt.record_ar_batch_ms(25.0, 1)
+    ar_post_norm_calls = [0]
+    saw_mid_layer_yield = [False]
+    try:
+        def _ar_step() -> tuple[int, bool]:
+            # Reusing the exact same `post_attention_layernorm` module during AR must NOT trigger sublayer hook recursion!
+            _ = lm.layers[0].post_attention_layernorm(torch.ones(1, 16))
+            if ic._active_saw_post_attn:
+                saw_mid_layer_yield[0] = True
+            ar_post_norm_calls[0] += 1
+            return 77 + ar_post_norm_calls[0], ar_post_norm_calls[0] >= 2
+
+        task = ArDecodeTask(
+            req_id="sub_ar", ctx_id="sub_c", max_tokens=2, tpot_slo_ms=50.0,
+            step_fn=_ar_step, prepared=True, arrival_s=time.perf_counter() - 1.0,
+        )
+        preempt.submit_ar(task)
+        with ic.generation_session(preempt=preempt, use_cfg_patch=False, hw_key=(512, 512)):
+            preempt_out = lm.forward(packed_query_sequence=x.clone(), past_key_values=None, mode="gen").packed_query_sequence
+
+        assert task.finished
+        assert saw_mid_layer_yield[0]
+        assert ar_post_norm_calls[0] == 2
+        assert preempt.yields_total >= 2
+        assert torch.equal(solo_out, preempt_out)
+    finally:
+        preempt.close()
+        ic.uninstall()
+
+    # InternVL-U explicitly declares no sublayer boundaries (blocks are already Tier-0 feasible).
+    assert InternVLUBackend.sublayer_boundary_modules(object()) == []  # type: ignore[arg-type]

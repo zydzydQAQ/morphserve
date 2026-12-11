@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from .memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy
-from .preempt import ArDecodeTask, PreemptionController
+from .preempt import SEG_ATTN, SEG_LAYER, SEG_MLP, ArDecodeTask, PreemptionController
 from .vmm import (
     ExpertPager,
     ExpertPartitionSpec,
@@ -31,6 +31,9 @@ __all__ = [
     "ParamSlice",
     "PeerTransport",
     "PreemptionController",
+    "SEG_ATTN",
+    "SEG_LAYER",
+    "SEG_MLP",
     "TriPoolVmm",
     "VaeScopePolicy",
     "VmmKvCache",

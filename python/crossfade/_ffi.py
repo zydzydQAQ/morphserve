@@ -155,6 +155,26 @@ class CfQueueStatsC(ctypes.Structure):
     ]
 
 
+class CfEdfDiagnosticsC(ctypes.Structure):
+    _fields_ = [
+        ("seg_c_ms_per_tok", ctypes.c_double * 3),
+        ("seg_sigma_ms", ctypes.c_double * 3),
+        ("seg_init", ctypes.c_int * 3),
+        ("ar_a_ms", ctypes.c_double),
+        ("ar_b_ms", ctypes.c_double),
+        ("ar_sigma_ms", ctypes.c_double),
+        ("ar_a_init", ctypes.c_int),
+        ("ar_b_init", ctypes.c_int),
+        ("pre_c_ms_per_tok", ctypes.c_double),
+        ("pre_sigma_ms", ctypes.c_double),
+        ("pre_init", ctypes.c_int),
+        ("guard_layer_ms", ctypes.c_double),
+        ("guard_attn_ms", ctypes.c_double),
+        ("guard_mlp_ms", ctypes.c_double),
+        ("guard_prefill_ms", ctypes.c_double),
+    ]
+
+
 # ==================== Plane 2: Runtime C ABI structs ====================
 
 
@@ -316,17 +336,22 @@ def _bind_control_signatures(lib: ctypes.CDLL) -> None:
         ),
         "cf_queue_get_stats": ([vp, ctypes.POINTER(CfQueueStatsC)], None),
         "cf_queue_reset_stats": ([vp], None),
-        "cf_edf_create": ([i32, f64, f64, f64, f64, i32], vp),
+        "cf_edf_create": ([i32, f64, i32], vp),
         "cf_edf_destroy": ([vp], None),
-        "cf_edf_set_state": ([vp, f64, f64, f64, f64, i32], None),
-        "cf_edf_get_emas": ([vp, p_f64, p_f64], None),
-        "cf_edf_adaptive_chunk_layers": ([vp, f64, i32], i32),
-        "cf_edf_select_quantum_tier": ([vp, f64, i32, f64, f64, f64], i32),
-        "cf_edf_record_layer": ([vp, f64], f64),
+        "cf_edf_record_segment": ([vp, i32, f64, i32], f64),
+        "cf_edf_predicted_segment_ms": ([vp, i32, i32], f64),
         "cf_edf_record_ar_batch": ([vp, f64, i32], f64),
         "cf_edf_predicted_ar_step_ms": ([vp, i32], f64),
-        "cf_edf_should_yield": ([vp, f64, f64, f64, i32], i32),
-        "cf_edf_select_microbatch": ([vp, f64, p_f64, sz, i32, p_sz, p_sz, p_sz, p_sz], i32),
+        "cf_edf_record_prefill": ([vp, f64, i32], f64),
+        "cf_edf_predicted_prefill_ms": ([vp, i32], f64),
+        "cf_edf_guard_ms": ([vp, i32], f64),
+        "cf_edf_prefill_guard_ms": ([vp], f64),
+        "cf_edf_analytical_max_batch": ([vp, f64, i32], i32),
+        "cf_edf_should_yield": ([vp, f64, f64, i32, i32, i32], i32),
+        "cf_edf_should_yield_prefill": ([vp, f64, f64, i32, i32, i32], i32),
+        "cf_edf_select_microbatch": ([vp, f64, p_f64, p_f64, sz, i32, p_sz, p_sz, p_sz, p_sz], i32),
+        "cf_edf_should_admit_prefill": ([vp, f64, f64, i32, f64, i32], i32),
+        "cf_edf_get_diagnostics": ([vp, ctypes.POINTER(CfEdfDiagnosticsC)], None),
     }
     for name, (argtypes, restype) in sigs.items():
         fn = getattr(lib, name)

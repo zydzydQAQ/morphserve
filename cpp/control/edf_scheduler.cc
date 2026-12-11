@@ -24,106 +24,64 @@ inline double FiniteNonNegOr(double v, double fallback) noexcept {
 EdfScheduler::EdfScheduler(EdfConfig cfg) noexcept
     : num_layers_(std::max(1, cfg.num_layers)),
       tpot_slo_ms_(FiniteNonNegOr(cfg.tpot_slo_ms, 101.4)),
-      guard_ms_(FiniteNonNegOr(cfg.guard_ms, 12.0)),
-      ema_layer_ms_(FiniteNonNegOr(cfg.init_layer_ms, 10.5)),
-      ema_ar_base_ms_(FiniteNonNegOr(cfg.init_ar_step_ms, 51.0)),
-      max_microbatch_cap_(std::max(1, cfg.max_microbatch_cap)) {}
+      hard_batch_cap_(cfg.hard_batch_cap > 0 ? cfg.hard_batch_cap : 0) {}
 
-void EdfScheduler::SetState(double tpot_slo_ms, double guard_ms,
-                            double ema_layer_ms, double ema_ar_step_ms,
-                            int max_microbatch_cap) noexcept {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (std::isfinite(tpot_slo_ms) && tpot_slo_ms >= 0.0) tpot_slo_ms_ = tpot_slo_ms;
-  if (std::isfinite(guard_ms) && guard_ms >= 0.0) guard_ms_ = guard_ms;
-  if (std::isfinite(ema_layer_ms) && ema_layer_ms >= 0.0) ema_layer_ms_ = ema_layer_ms;
-  if (std::isfinite(ema_ar_step_ms) && ema_ar_step_ms >= 0.0) {
-    ema_ar_base_ms_ = ema_ar_step_ms;
-  }
-  if (max_microbatch_cap > 0) max_microbatch_cap_ = max_microbatch_cap;
+int EdfScheduler::SegmentIndex(SegmentKind kind) noexcept {
+  const int raw = static_cast<int>(kind);
+  return (raw >= 0 && raw < kNumSegmentKinds) ? raw : 0;
 }
 
-void EdfScheduler::GetEmas(double* out_ema_layer_ms,
-                           double* out_ema_ar_step_ms) const noexcept {
+double EdfScheduler::PredictedSegmentMsLocked(SegmentKind kind,
+                                              int n_tokens) const noexcept {
+  const int idx = SegmentIndex(kind);
+  const double n = static_cast<double>(std::max(1, n_tokens));
+  if (seg_init_[idx]) return seg_c_ms_per_tok_[idx] * n;
+  // Smooth cold-start fallback if only full-layer warmup was observed so far.
+  if (idx != 0 && seg_init_[0]) return 0.5 * seg_c_ms_per_tok_[0] * n;
+  return 0.0;
+}
+
+double EdfScheduler::PredictedSegmentMs(SegmentKind kind,
+                                        int n_tokens) const noexcept {
   std::lock_guard<std::mutex> lock(mu_);
-  if (out_ema_layer_ms) *out_ema_layer_ms = ema_layer_ms_;
-  if (out_ema_ar_step_ms) *out_ema_ar_step_ms = ema_ar_base_ms_;
+  return PredictedSegmentMsLocked(kind, n_tokens);
+}
+
+double EdfScheduler::RecordSegmentSample(SegmentKind kind, double dt_ms,
+                                         int n_tokens) noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  const int idx = SegmentIndex(kind);
+  const int safe_n = std::max(1, n_tokens);
+  if (!std::isfinite(dt_ms) || dt_ms < 0.0) {
+    return PredictedSegmentMsLocked(kind, safe_n);
+  }
+  const double n = static_cast<double>(safe_n);
+  const double obs_c = dt_ms / n;
+  if (!seg_init_[idx]) {
+    seg_c_ms_per_tok_[idx] = obs_c;
+    seg_sigma_ms_[idx] = 0.0;
+    seg_init_[idx] = true;
+  } else {
+    const double pred = seg_c_ms_per_tok_[idx] * n;
+    const double err = std::fabs(dt_ms - pred);
+    seg_sigma_ms_[idx] =
+        (1.0 - kRfc6298Beta) * seg_sigma_ms_[idx] + kRfc6298Beta * err;
+    seg_c_ms_per_tok_[idx] =
+        std::max(0.0, (1.0 - kRfc6298Alpha) * seg_c_ms_per_tok_[idx] +
+                          kRfc6298Alpha * obs_c);
+  }
+  return seg_c_ms_per_tok_[idx] * n;
 }
 
 double EdfScheduler::PredictedArStepMsLocked(int batch_width) const noexcept {
+  if (!ar_a_init_) return 0.0;
   const int extra = std::max(0, batch_width - 1);
-  return ema_ar_base_ms_ + ema_ar_per_extra_ms_ * static_cast<double>(extra);
+  return ar_a_ms_ + ar_b_ms_ * static_cast<double>(extra);
 }
 
 double EdfScheduler::PredictedArStepMs(int batch_width) const noexcept {
   std::lock_guard<std::mutex> lock(mu_);
   return PredictedArStepMsLocked(batch_width);
-}
-
-int EdfScheduler::AdaptiveChunkLayersLocked(
-    double override_tpot_slo_ms, int active_batch_width) const noexcept {
-  const double slo =
-      (std::isfinite(override_tpot_slo_ms) && override_tpot_slo_ms > 0.0)
-          ? override_tpot_slo_ms
-          : tpot_slo_ms_;
-  const double budget_ms =
-      std::max(0.0, slo - PredictedArStepMsLocked(active_batch_width) - guard_ms_);
-  if (!std::isfinite(ema_layer_ms_) || ema_layer_ms_ <= 0.0) return 1;
-  const double ratio = budget_ms / ema_layer_ms_;
-  if (!std::isfinite(ratio) || ratio >= static_cast<double>(num_layers_)) {
-    return num_layers_;
-  }
-  return std::max(1, std::min(num_layers_, static_cast<int>(std::floor(ratio))));
-}
-
-int EdfScheduler::AdaptiveChunkLayers(double override_tpot_slo_ms,
-                                      int active_batch_width) const noexcept {
-  std::lock_guard<std::mutex> lock(mu_);
-  return AdaptiveChunkLayersLocked(override_tpot_slo_ms, active_batch_width);
-}
-
-PreemptionQuantum EdfScheduler::SelectQuantumTier(
-    double override_tpot_slo_ms, int active_batch_width, double layer_ms,
-    double cfg_branch_ms, double sublayer_ms) const noexcept {
-  std::lock_guard<std::mutex> lock(mu_);
-  const double slo =
-      (std::isfinite(override_tpot_slo_ms) && override_tpot_slo_ms > 0.0)
-          ? override_tpot_slo_ms
-          : tpot_slo_ms_;
-  const double budget_ms =
-      slo - PredictedArStepMsLocked(active_batch_width) - guard_ms_;
-  const double q_layer =
-      (std::isfinite(layer_ms) && layer_ms > 0.0) ? layer_ms : ema_layer_ms_;
-  if (q_layer <= budget_ms) return PreemptionQuantum::kLayer;
-  if (std::isfinite(cfg_branch_ms) && cfg_branch_ms > 0.0 &&
-      cfg_branch_ms <= budget_ms) {
-    return PreemptionQuantum::kCfgBranch;
-  }
-  if (std::isfinite(sublayer_ms) && sublayer_ms > 0.0) {
-    return PreemptionQuantum::kSubLayer;
-  }
-  return (std::isfinite(cfg_branch_ms) && cfg_branch_ms > 0.0)
-             ? PreemptionQuantum::kCfgBranch
-             : PreemptionQuantum::kLayer;
-}
-
-double EdfScheduler::CoalesceWindowMsLocked(int cand_batch_width) const noexcept {
-  const int width = std::max(1, cand_batch_width);
-  const int k_eff = std::max(1, AdaptiveChunkLayersLocked(-1.0, width));
-  return PredictedArStepMsLocked(width) +
-         static_cast<double>(k_eff) * ema_layer_ms_ + guard_ms_;
-}
-
-double EdfScheduler::CoalesceWindowMs(int cand_batch_width) const noexcept {
-  std::lock_guard<std::mutex> lock(mu_);
-  return CoalesceWindowMsLocked(cand_batch_width);
-}
-
-double EdfScheduler::RecordLayerSample(double layer_dt_ms) noexcept {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (std::isfinite(layer_dt_ms) && layer_dt_ms >= 0.0) {
-    ema_layer_ms_ = 0.7 * ema_layer_ms_ + 0.3 * layer_dt_ms;
-  }
-  return ema_layer_ms_;
 }
 
 double EdfScheduler::RecordArBatchSample(double batch_dt_ms,
@@ -133,34 +91,169 @@ double EdfScheduler::RecordArBatchSample(double batch_dt_ms,
     return PredictedArStepMsLocked(batch_width);
   }
   if (batch_width <= 1) {
-    ema_ar_base_ms_ = 0.5 * ema_ar_base_ms_ + 0.5 * batch_dt_ms;
-    return ema_ar_base_ms_;
+    if (!ar_a_init_) {
+      ar_a_ms_ = batch_dt_ms;
+      ar_sigma_ms_ = 0.0;
+      ar_a_init_ = true;
+    } else {
+      const double err = std::fabs(batch_dt_ms - ar_a_ms_);
+      ar_sigma_ms_ =
+          (1.0 - kRfc6298Beta) * ar_sigma_ms_ + kRfc6298Beta * err;
+      ar_a_ms_ = std::max(
+          0.0, (1.0 - kRfc6298Alpha) * ar_a_ms_ + kRfc6298Alpha * batch_dt_ms);
+    }
+    return PredictedArStepMsLocked(1);
   }
+
   const double extra = static_cast<double>(batch_width - 1);
-  const double prev_per_extra = ema_ar_per_extra_ms_;
-  const double obs = std::clamp((batch_dt_ms - ema_ar_base_ms_) / extra, 0.0, 25.0);
-  ema_ar_per_extra_ms_ = 0.7 * ema_ar_per_extra_ms_ + 0.3 * obs;
-  const double implied_base = std::max(0.5, batch_dt_ms - prev_per_extra * extra);
-  ema_ar_base_ms_ = 0.85 * ema_ar_base_ms_ + 0.15 * implied_base;
+  if (!ar_a_init_) {
+    ar_a_ms_ = batch_dt_ms;
+    ar_sigma_ms_ = 0.0;
+    ar_a_init_ = true;
+    return PredictedArStepMsLocked(batch_width);
+  }
+  const double obs_b = std::max(0.0, (batch_dt_ms - ar_a_ms_) / extra);
+  if (!ar_b_init_) {
+    ar_b_ms_ = obs_b;
+    ar_b_init_ = true;
+  } else {
+    const double pred = ar_a_ms_ + ar_b_ms_ * extra;
+    const double err = std::fabs(batch_dt_ms - pred);
+    ar_sigma_ms_ = (1.0 - kRfc6298Beta) * ar_sigma_ms_ + kRfc6298Beta * err;
+    ar_b_ms_ = std::max(
+        0.0, (1.0 - kRfc6298Alpha) * ar_b_ms_ + kRfc6298Alpha * obs_b);
+  }
   return PredictedArStepMsLocked(batch_width);
 }
 
+double EdfScheduler::PredictedPrefillMsLocked(int n_in_tokens) const noexcept {
+  if (!pre_init_) return 0.0;
+  return pre_c_ms_per_tok_ * static_cast<double>(std::max(1, n_in_tokens));
+}
+
+double EdfScheduler::PredictedPrefillMs(int n_in_tokens) const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return PredictedPrefillMsLocked(n_in_tokens);
+}
+
+double EdfScheduler::RecordPrefillSample(double dt_ms,
+                                         int n_in_tokens) noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  const int safe_n = std::max(1, n_in_tokens);
+  if (!std::isfinite(dt_ms) || dt_ms < 0.0) {
+    return PredictedPrefillMsLocked(safe_n);
+  }
+  const double n = static_cast<double>(safe_n);
+  const double obs_c = dt_ms / n;
+  if (!pre_init_) {
+    pre_c_ms_per_tok_ = obs_c;
+    pre_sigma_ms_ = 0.0;
+    pre_init_ = true;
+  } else {
+    const double pred = pre_c_ms_per_tok_ * n;
+    const double err = std::fabs(dt_ms - pred);
+    pre_sigma_ms_ =
+        (1.0 - kRfc6298Beta) * pre_sigma_ms_ + kRfc6298Beta * err;
+    pre_c_ms_per_tok_ = std::max(
+        0.0, (1.0 - kRfc6298Alpha) * pre_c_ms_per_tok_ + kRfc6298Alpha * obs_c);
+  }
+  return pre_c_ms_per_tok_ * n;
+}
+
+double EdfScheduler::GuardMsLocked(SegmentKind kind) const noexcept {
+  const int idx = SegmentIndex(kind);
+  const double sig_seg =
+      seg_init_[idx] ? seg_sigma_ms_[idx] : (seg_init_[0] ? seg_sigma_ms_[0] : 0.0);
+  return kRfc6298K * (sig_seg + ar_sigma_ms_);
+}
+
+double EdfScheduler::GuardMs(SegmentKind kind) const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return GuardMsLocked(kind);
+}
+
+double EdfScheduler::PrefillGuardMsLocked() const noexcept {
+  return kRfc6298K * (pre_sigma_ms_ + ar_sigma_ms_);
+}
+
+double EdfScheduler::PrefillGuardMs() const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return PrefillGuardMsLocked();
+}
+
+int EdfScheduler::AnalyticalMaxBatchLocked(double override_tpot_slo_ms,
+                                           int hbm_batch_cap) const noexcept {
+  int cap = kMaxKernelBatchCap;
+  if (hard_batch_cap_ > 0) cap = std::min(cap, hard_batch_cap_);
+  if (hbm_batch_cap > 0) cap = std::min(cap, hbm_batch_cap);
+  cap = std::max(1, cap);
+
+  const double slo =
+      (std::isfinite(override_tpot_slo_ms) && override_tpot_slo_ms > 0.0)
+          ? override_tpot_slo_ms
+          : tpot_slo_ms_;
+  if (!ar_a_init_) return cap;
+  const double rem = slo - ar_a_ms_ - GuardMsLocked(SegmentKind::kLayer);
+  if (rem < 0.0) return 1;
+  if (!ar_b_init_ || ar_b_ms_ <= 0.0) return cap;
+  const double extra_f = std::floor(rem / ar_b_ms_);
+  if (!std::isfinite(extra_f) || extra_f >= static_cast<double>(cap)) return cap;
+  return std::max(1, std::min(cap, 1 + static_cast<int>(extra_f)));
+}
+
+int EdfScheduler::AnalyticalMaxBatch(double override_tpot_slo_ms,
+                                     int hbm_batch_cap) const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  return AnalyticalMaxBatchLocked(override_tpot_slo_ms, hbm_batch_cap);
+}
+
+bool EdfScheduler::IsFeasible(double max_gap_ms, double override_tpot_slo_ms,
+                              int batch_width, SegmentKind kind) const noexcept {
+  if (!std::isfinite(max_gap_ms) || max_gap_ms < 0.0) return false;
+  std::lock_guard<std::mutex> lock(mu_);
+  const double slo =
+      (std::isfinite(override_tpot_slo_ms) && override_tpot_slo_ms > 0.0)
+          ? override_tpot_slo_ms
+          : tpot_slo_ms_;
+  const double budget = slo - PredictedArStepMsLocked(batch_width) - GuardMsLocked(kind);
+  return max_gap_ms <= budget;
+}
+
 bool EdfScheduler::ShouldYield(double now_s, double earliest_deadline_s,
-                               double next_unit_ms,
+                               SegmentKind next_kind, int n_tokens,
                                int active_batch_width) const noexcept {
   if (!std::isfinite(now_s) || std::isnan(earliest_deadline_s)) return false;
   if (std::isinf(earliest_deadline_s)) return earliest_deadline_s < 0.0;
-  const double safe_unit_ms = FiniteNonNegOr(next_unit_ms, 0.0);
   std::lock_guard<std::mutex> lock(mu_);
+  const double next_seg_ms = PredictedSegmentMsLocked(next_kind, n_tokens);
   const double predicted_finish_ms =
-      (now_s - earliest_deadline_s) * 1000.0 + safe_unit_ms +
-      PredictedArStepMsLocked(active_batch_width) + guard_ms_;
+      (now_s - earliest_deadline_s) * 1000.0 + next_seg_ms +
+      PredictedArStepMsLocked(active_batch_width) + GuardMsLocked(next_kind);
+  return predicted_finish_ms >= 0.0;
+}
+
+bool EdfScheduler::ShouldYieldForPrefill(double now_s, double prefill_deadline_s,
+                                         SegmentKind next_kind, int seg_n_tokens,
+                                         int prefill_n_in_tokens) const noexcept {
+  if (!std::isfinite(now_s) || std::isnan(prefill_deadline_s)) return false;
+  if (std::isinf(prefill_deadline_s)) return prefill_deadline_s < 0.0;
+  std::lock_guard<std::mutex> lock(mu_);
+  const double next_seg_ms = PredictedSegmentMsLocked(next_kind, seg_n_tokens);
+  const double pre_ms = PredictedPrefillMsLocked(prefill_n_in_tokens);
+  const double ar1_ms = PredictedArStepMsLocked(1);
+  const int idx = SegmentIndex(next_kind);
+  const double sig_seg =
+      seg_init_[idx] ? seg_sigma_ms_[idx] : (seg_init_[0] ? seg_sigma_ms_[0] : 0.0);
+  const double guard_ms = kRfc6298K * (sig_seg + pre_sigma_ms_ + ar_sigma_ms_);
+  const double predicted_finish_ms =
+      (now_s - prefill_deadline_s) * 1000.0 + next_seg_ms + pre_ms + ar1_ms +
+      guard_ms;
   return predicted_finish_ms >= 0.0;
 }
 
 void EdfScheduler::SelectMicrobatch(
-    double now_s, const double* deadlines_s, size_t num_tasks,
-    bool force_all_urgent, std::vector<size_t>* out_due_indices,
+    double now_s, const double* deadlines_s, const double* tpot_slos_ms,
+    size_t num_tasks, int hbm_batch_cap, std::vector<size_t>* out_due_indices,
     std::vector<size_t>* out_deferred_indices) const {
   if (out_due_indices) out_due_indices->clear();
   if (out_deferred_indices) out_deferred_indices->clear();
@@ -177,15 +270,23 @@ void EdfScheduler::SelectMicrobatch(
   });
 
   std::lock_guard<std::mutex> lock(mu_);
-  const size_t max_serve = static_cast<size_t>(std::max(1, max_microbatch_cap_));
-  const double earliest_slack_ms = (norm_dl(deadlines_s[ordered[0]]) - safe_now) * 1000.0;
-  const bool earliest_feasible_solo = (earliest_slack_ms >= PredictedArStepMsLocked(1));
+  const size_t leader_idx = ordered[0];
+  const double leader_dl_s = norm_dl(deadlines_s[leader_idx]);
+  const double leader_slo_ms =
+      (tpot_slos_ms != nullptr && std::isfinite(tpot_slos_ms[leader_idx]) &&
+       tpot_slos_ms[leader_idx] > 0.0)
+          ? tpot_slos_ms[leader_idx]
+          : tpot_slo_ms_;
+  const size_t max_serve =
+      static_cast<size_t>(AnalyticalMaxBatchLocked(leader_slo_ms, hbm_batch_cap));
+  const double earliest_slack_ms = (leader_dl_s - safe_now) * 1000.0;
+  const bool earliest_feasible_solo =
+      (earliest_slack_ms >= PredictedArStepMsLocked(1));
 
   size_t due_count = 0;
   for (size_t rank = 0; rank < ordered.size(); ++rank) {
     const size_t idx = ordered[rank];
-    const double slack_ms = (norm_dl(deadlines_s[idx]) - safe_now) * 1000.0;
-    if (force_all_urgent || rank == 0) {
+    if (rank == 0) {
       if (out_due_indices) out_due_indices->push_back(idx);
       ++due_count;
       continue;
@@ -194,18 +295,72 @@ void EdfScheduler::SelectMicrobatch(
       if (out_deferred_indices) out_deferred_indices->push_back(idx);
       continue;
     }
+    const double dl_j = norm_dl(deadlines_s[idx]);
+    // Rule 2: coalesce iff d_j < d'_lead = now + hat_t_ar(|S|) + D_ar^lead
+    // (also admitting identical-deadline peers when hat_t_ar == 0 on cold start).
+    const double d_prime_lead_s =
+        safe_now +
+        (PredictedArStepMsLocked(static_cast<int>(due_count)) + leader_slo_ms) /
+            1000.0;
     const int cand_width = static_cast<int>(due_count) + 1;
     const double pred_cand_ms = PredictedArStepMsLocked(cand_width);
-    const double w_coal_ms = CoalesceWindowMsLocked(cand_width);
     const bool breaks_leader =
         earliest_feasible_solo && (pred_cand_ms > earliest_slack_ms);
-    if (slack_ms <= w_coal_ms && !breaks_leader) {
+    const bool precedes_next_leader =
+        (dl_j < d_prime_lead_s) || (dl_j <= leader_dl_s);
+    if (precedes_next_leader && !breaks_leader) {
       if (out_due_indices) out_due_indices->push_back(idx);
       ++due_count;
     } else {
       if (out_deferred_indices) out_deferred_indices->push_back(idx);
     }
   }
+}
+
+bool EdfScheduler::ShouldAdmitPrefill(double now_s, double prefill_deadline_s,
+                                      int n_in_tokens,
+                                      double earliest_decode_deadline_s,
+                                      int live_decode_count) const noexcept {
+  if (live_decode_count <= 0) return true;
+  if (!std::isfinite(now_s) || std::isnan(prefill_deadline_s)) return false;
+  if (std::isnan(earliest_decode_deadline_s) ||
+      std::isinf(earliest_decode_deadline_s)) {
+    return earliest_decode_deadline_s > 0.0 || std::isnan(earliest_decode_deadline_s);
+  }
+  // Condition (b): prefill's own deadline is earliest overall.
+  if (prefill_deadline_s <= earliest_decode_deadline_s) return true;
+  // Condition (a): hat_t_pre + t_grd_pre <= min remaining decode laxity.
+  std::lock_guard<std::mutex> lock(mu_);
+  const double min_decode_slack_ms =
+      (earliest_decode_deadline_s - now_s) * 1000.0;
+  const double decode_laxity_ms =
+      min_decode_slack_ms - PredictedArStepMsLocked(live_decode_count);
+  const double prefill_need_ms =
+      PredictedPrefillMsLocked(n_in_tokens) + PrefillGuardMsLocked();
+  return prefill_need_ms <= decode_laxity_ms;
+}
+
+EdfDiagnostics EdfScheduler::Diagnostics() const noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  EdfDiagnostics d;
+  for (int i = 0; i < kNumSegmentKinds; ++i) {
+    d.seg_c_ms_per_tok[i] = seg_c_ms_per_tok_[i];
+    d.seg_sigma_ms[i] = seg_sigma_ms_[i];
+    d.seg_init[i] = seg_init_[i] ? 1 : 0;
+  }
+  d.ar_a_ms = ar_a_ms_;
+  d.ar_b_ms = ar_b_ms_;
+  d.ar_sigma_ms = ar_sigma_ms_;
+  d.ar_a_init = ar_a_init_ ? 1 : 0;
+  d.ar_b_init = ar_b_init_ ? 1 : 0;
+  d.pre_c_ms_per_tok = pre_c_ms_per_tok_;
+  d.pre_sigma_ms = pre_sigma_ms_;
+  d.pre_init = pre_init_ ? 1 : 0;
+  d.guard_layer_ms = GuardMsLocked(SegmentKind::kLayer);
+  d.guard_attn_ms = GuardMsLocked(SegmentKind::kAttn);
+  d.guard_mlp_ms = GuardMsLocked(SegmentKind::kMlp);
+  d.guard_prefill_ms = PrefillGuardMsLocked();
+  return d;
 }
 
 }  // namespace crossfade::control

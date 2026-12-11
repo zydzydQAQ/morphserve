@@ -53,9 +53,6 @@ typedef struct CfVmmConfigC {
   int allow_overflow;
   int simulated;
   int materialize_sim_va;
-  double kv_swap_high_watermark;
-  double kv_swap_low_watermark;
-  double kv_swap_min_idle_s;
   uint64_t max_pool_bytes;
 } CfVmmConfigC;
 
@@ -92,6 +89,7 @@ uint64_t cf_vmm_kv_free_bytes(cf_vmm_t* h, int for_dit,
                               uint64_t extra_driver_free_bytes);
 size_t cf_vmm_coalesce_fine_to_super(cf_vmm_t* h, size_t max_super);
 size_t cf_vmm_release_free_overflow(cf_vmm_t* h, size_t target_bytes);
+void cf_vmm_set_max_pool_bytes(cf_vmm_t* h, uint64_t max_pool_bytes);
 
 void cf_vmm_scope_begin(cf_vmm_t* h);
 int cf_vmm_scope_end(cf_vmm_t* h, void* stream);
@@ -106,17 +104,11 @@ int cf_vmm_kv_session_mark_active(cf_vmm_t* h, uint64_t session_id,
 size_t cf_vmm_kv_session_mark_thinking(cf_vmm_t* h, uint64_t session_id,
                                        const int32_t* region_ids,
                                        const size_t* valid_bytes,
-                                       size_t num_regions,
-                                       int trigger_watermark, void* stream);
+                                       size_t num_regions, void* stream);
 int cf_vmm_kv_session_any_swapped(cf_vmm_t* h, uint64_t session_id);
 size_t cf_vmm_reclaim_thinking_kv(cf_vmm_t* h, size_t target_bytes, int sync,
                                   const uint64_t* exclude_sessions,
                                   size_t n_excludes, void* stream);
-size_t cf_vmm_maybe_evict_watermark(cf_vmm_t* h, int sync,
-                                    const uint64_t* exclude_sessions,
-                                    size_t n_excludes,
-                                    size_t extra_needed_bytes, int for_dit,
-                                    void* stream);
 
 int32_t cf_vmm_kv_region_alloc(cf_vmm_t* h, size_t max_va_bytes,
                                uint64_t session_id);

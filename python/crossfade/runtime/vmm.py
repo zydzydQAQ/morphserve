@@ -182,36 +182,17 @@ class TriPoolVmm:
             return 0
         return int(self._lib.cf_vmm_coalesce_fine_to_super(self._handle, int(max_super)))
 
-    def release_free_overflow(self, target_bytes: int) -> int:
-        if self._closed or not self._handle:
-            return 0
-        return int(self._lib.cf_vmm_release_free_overflow(self._handle, int(target_bytes)))
+    _SIZE_MAX = (1 << (ctypes.sizeof(ctypes.c_size_t) * 8)) - 1
 
-    def maybe_evict_watermark(
-        self,
-        *,
-        sync: bool = False,
-        exclude_sessions: Sequence[int] = (),
-        extra_needed_bytes: int = 0,
-        for_dit: bool = False,
-        stream_ptr: int = 0,
-    ) -> int:
+    def release_free_overflow(self, target_bytes: int | None = None) -> int:
         if self._closed or not self._handle:
             return 0
-        n = len(exclude_sessions)
-        c_ex = (ctypes.c_uint64 * n)(*(int(x) for x in exclude_sessions)) if n else None
-        eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
-        return int(
-            self._lib.cf_vmm_maybe_evict_watermark(
-                self._handle,
-                1 if sync else 0,
-                c_ex,
-                n,
-                int(max(0, extra_needed_bytes)),
-                1 if for_dit else 0,
-                ctypes.c_void_p(eff_s),
-            )
-        )
+        eff = self._SIZE_MAX if target_bytes is None else max(0, int(target_bytes))
+        return int(self._lib.cf_vmm_release_free_overflow(self._handle, eff))
+
+    def set_max_pool_bytes(self, max_pool_bytes: int) -> None:
+        if not self._closed and self._handle:
+            self._lib.cf_vmm_set_max_pool_bytes(self._handle, max(0, int(max_pool_bytes)))
 
     def wrap_va_u8(self, ptr: int, nbytes: int) -> Any:
         """Create a zero-copy `uint8` view (CUDA Tensor on real GPU, `memoryview` on simulated VMM)."""
@@ -237,7 +218,6 @@ class TriPoolVmm:
             ctrl.release_torch_cache()
 
         with alloc_cm:
-            self.maybe_evict_watermark(sync=False, stream_ptr=eff_s)
             pool = None
             if self._pluggable is not None:
                 import torch
@@ -266,7 +246,7 @@ class TriPoolVmm:
                 end_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
                 rc = int(self._lib.cf_vmm_scope_end(self._handle, ctypes.c_void_p(end_s)))
                 if self.config.allow_overflow and not self.is_simulated and at_root:
-                    self.release_free_overflow(64 * 1024 * MIB)
+                    self.release_free_overflow()
                 if rc != CF_OK and not unwinding:
                     check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
 
@@ -280,7 +260,6 @@ class TriPoolVmm:
     ) -> Any:
         """Execute `fn` in Arena-2 `MemPool`, then clone output into default PyTorch HBM BEFORE unmapping Arena 2."""
         explicit_s = int(stream_ptr or 0)
-        eff_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
         ctrl = self._allocator_ctrl
         want_lift = bool(ctrl is not None and getattr(ctrl, "baseline_pt_fraction", None) is not None)
         alloc_cm = ctrl.allocator_scope("tripool_arena2", lift_memory_fraction=want_lift) if ctrl is not None else nullcontext()
@@ -289,7 +268,6 @@ class TriPoolVmm:
             ctrl.release_torch_cache()
 
         with alloc_cm:
-            self.maybe_evict_watermark(sync=False, stream_ptr=eff_s)
             pool = None
             if self._pluggable is not None:
                 import torch
@@ -326,7 +304,7 @@ class TriPoolVmm:
                 end_s = explicit_s if explicit_s else (0 if self.is_simulated else _current_stream_ptr(self.device))
                 rc = int(self._lib.cf_vmm_scope_end(self._handle, ctypes.c_void_p(end_s)))
                 if self.config.allow_overflow and not self.is_simulated and at_root:
-                    self.release_free_overflow(64 * 1024 * MIB)
+                    self.release_free_overflow()
                 if rc != CF_OK and not unwinding:
                     check_runtime_rc(rc, "cf_vmm_scope_end", self._lib)
 
@@ -353,7 +331,6 @@ class TriPoolVmm:
         region_ids: Sequence[int],
         valid_bytes: Sequence[int],
         *,
-        trigger_watermark: bool = True,
         stream_ptr: int = 0,
     ) -> int:
         n = len(region_ids)
@@ -362,7 +339,7 @@ class TriPoolVmm:
         eff_s = int(stream_ptr) if stream_ptr else (0 if self.is_simulated else _current_stream_ptr(self.device))
         return int(
             self._lib.cf_vmm_kv_session_mark_thinking(
-                self._handle, int(session_id), c_rids, c_vb, n, 1 if trigger_watermark else 0, ctypes.c_void_p(eff_s)
+                self._handle, int(session_id), c_rids, c_vb, n, ctypes.c_void_p(eff_s)
             )
         )
 
@@ -997,7 +974,7 @@ class VmmKvCache:
             except VmmOutOfMemoryError:
                 pass
         if callable(self._reclaim_cb):
-            self._reclaim_cb(max(256 * MIB, needed_bytes))
+            self._reclaim_cb(max(2 * MIB, needed_bytes))
         self.vmm.kv_region_ensure(rid, needed_bytes, stream_ptr=stream_ptr)
 
     def _ensure_capacity_view(
@@ -1247,7 +1224,7 @@ class VmmKvCache:
         """Pin/unpin VMM session without forcing H2D swap-in (for direct host-to-NCCL streaming)."""
         self.set_pinned(pinned)
 
-    def mark_thinking(self, *, trigger_watermark: bool = False, stream_ptr: int = 0) -> int:
+    def mark_thinking(self, *, stream_ptr: int = 0) -> int:
         """Mark all Arena-1 regions as evictable during think-time WITHOUT eager PCIe swap-out."""
         if self.vmm is None or self._swapped or not self._regions or self._session_id <= 0:
             return 0
@@ -1264,7 +1241,6 @@ class VmmKvCache:
             self._session_id,
             rids,
             vbytes,
-            trigger_watermark=trigger_watermark,
             stream_ptr=stream_ptr,
         )
 
@@ -1305,7 +1281,7 @@ class VmmKvCache:
         try:
             _do_swap_in()
         except VmmOutOfMemoryError:
-            need_b = max(256 * MIB, self.logical_bytes())
+            need_b = max(2 * MIB, self.logical_bytes())
             self.vmm.reclaim_thinking_kv(need_b, sync=True, exclude_sessions=excl, stream_ptr=stream_ptr)
             if callable(self._reclaim_cb):
                 self._reclaim_cb(need_b)

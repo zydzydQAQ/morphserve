@@ -25,7 +25,7 @@ from ..kernels import (
     prepare_vae_images_gpu,
     prepare_vit_images_gpu,
 )
-from ..runtime.memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy
+from ..runtime.memory import HbmBudgetManager, ModelMemoryProfile, VaeScopePolicy, resolve_vmm_pool_sizes
 from ..runtime.preempt import PreemptionController
 from ..runtime.vmm import (
     ExpertPager,
@@ -204,14 +204,10 @@ class BagelBackend:
             )
 
     def memory_profile(self) -> ModelMemoryProfile:
-        if (self.config.vmm.gpu_memory_quota_mib or 0.0) > 0.0:
-            reserve = 2816.0 if self.config.num_gpus <= 1 else 4864.0
-        else:
-            reserve = 1216.0 if self.config.num_gpus <= 1 else 1408.0
         return ModelMemoryProfile(
             model_family="bagel",
-            cuda_nccl_reserve_mib=reserve,
-            default_ar_demand_bytes=112 * MIB,
+            cuda_nccl_reserve_mib=0.0,
+            default_ar_demand_bytes=2 * self.num_dit_layers() * 2 * MIB,
             vae_scope_policy=VaeScopePolicy(force_always_scope=True),
         )
 
@@ -238,7 +234,7 @@ class BagelBackend:
     def resident_alpha(self) -> float:
         return self.pager.resident_alpha()
 
-    def prepare_for_vmm_init(self) -> None:
+    def prepare_for_vmm_init(self, *, resolved_vmm: Any | None = None) -> None:
         """Stage `moe_gen` weights to CPU before `TriPoolVmm` pre-allocation if GPU headroom is tight."""
         if not (self._is_real_pipeline and self.config.vmm.use_vmm and self.config.vmm.use_expert_pager):
             return
@@ -249,7 +245,12 @@ class BagelBackend:
             if not torch.cuda.is_available():
                 return
             free_b, _ = torch.cuda.mem_get_info(self.device_index)
-            need_b = int(self.config.vmm.super_pool_mib + self.config.vmm.fine_kv_pool_mib + 1024) * MIB
+            eff_vmm = resolved_vmm or resolve_vmm_pool_sizes(
+                self.config.vmm,
+                total_mirror_bytes=self.total_mirror_bytes(),
+                default_ar_demand_bytes=self.memory_profile().default_ar_demand_bytes,
+            )
+            need_b = int(eff_vmm.super_pool_mib + eff_vmm.fine_kv_pool_mib) * MIB
             if free_b >= need_b:
                 return
             moved = False
@@ -1144,7 +1145,7 @@ class BagelBackend:
             sess.dropped_for_recompute = True
         else:
             # Demand-driven Arena-1 eviction: mark regions evictable without eager PCIe swap.
-            sess.cache.mark_thinking(trigger_watermark=False)
+            sess.cache.mark_thinking()
 
     def release_context(self, ctx_id: str) -> None:
         with self._lock:

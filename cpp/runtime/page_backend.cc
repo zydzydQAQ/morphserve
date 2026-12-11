@@ -97,9 +97,7 @@ uint64_t CudaPageAdapter::DriverFreeOverflowBytes() const noexcept {
   const CUresult rc = drv->cuMemGetInfo(&free_b, &total_b);
   if (switched && got_prev) drv->cuCtxSetCurrent(prev);
   if (rc != CUDA_SUCCESS) return 0;
-  const uint64_t reserve =
-      std::min<uint64_t>(1536ULL << 20, static_cast<uint64_t>(total_b) / 16ULL);
-  return (free_b > reserve) ? (static_cast<uint64_t>(free_b) - reserve) : 0ULL;
+  return static_cast<uint64_t>(free_b);
 }
 
 Status CudaPageAdapter::EnsureContext() {

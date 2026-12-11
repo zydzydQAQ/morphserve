@@ -13,7 +13,7 @@ from typing import Any
 from ..config import MIB, ClusterConfig
 from ..protocol import CHANNEL_MAIN, CHANNEL_PREEMPT, CHANNEL_XFER
 from ..telemetry import GpuNvmlPoller, is_oom_exception
-from .memory import HbmBudgetManager, compute_vmm_max_pool_bytes
+from .memory import HbmBudgetManager, compute_vmm_max_pool_bytes, resolve_vmm_pool_sizes
 from .preempt import ArDecodeTask, PreemptionController
 from .vmm import H2dLock, NumaMirror, PeerTransport, TriPoolVmm
 
@@ -91,23 +91,32 @@ class ModelWorker:
         self.device_index = int(getattr(backend, "device_index", 0))
 
         mem_profile = backend.memory_profile()
+        resolved_vmm = resolve_vmm_pool_sizes(
+            config.vmm,
+            total_mirror_bytes=int(backend.total_mirror_bytes()),
+            default_ar_demand_bytes=int(mem_profile.default_ar_demand_bytes),
+        )
         self.vmm: TriPoolVmm | None = None
-        if config.vmm.use_vmm:
+        if resolved_vmm.use_vmm:
             prep_vmm = getattr(backend, "prepare_for_vmm_init", None)
             if callable(prep_vmm):
-                prep_vmm()
+                prep_sig = inspect.signature(prep_vmm)
+                if "resolved_vmm" in prep_sig.parameters:
+                    prep_vmm(resolved_vmm=resolved_vmm)
+                else:
+                    prep_vmm()
             simulated = config.model_family == "synthetic"
             max_pool_bytes = compute_vmm_max_pool_bytes(
-                config.vmm, mem_profile, device_index=self.device_index, simulated=simulated
+                resolved_vmm, mem_profile, device_index=self.device_index, simulated=simulated
             )
             self.vmm = TriPoolVmm(
-                config.vmm,
+                resolved_vmm,
                 device=self.device_index,
                 simulated=simulated,
                 max_pool_bytes=max_pool_bytes,
             )
         self.budget = HbmBudgetManager(
-            config.vmm,
+            resolved_vmm,
             mem_profile,
             vmm=self.vmm,
             device_index=self.device_index,
@@ -208,7 +217,7 @@ class ModelWorker:
                 except Exception as exc:
                     if not is_oom_exception(exc) or attempt == 1:
                         raise
-                    self.budget.reclaim_headroom(max(need_cap, 256 * MIB))
+                    self.budget.reclaim_headroom(need_cap)
 
     def _use_gpu_tensor_wire(self) -> bool:
         return bool(self.transport is not None and getattr(self.transport, "is_nccl", False))
@@ -216,6 +225,7 @@ class ModelWorker:
     def warmup_and_snapshot(self) -> dict[str, Any]:
         self._poller.start()
         self.backend.warmup()
+        self.budget.calibrate_driver_reserve()
         with self._seq_lock:
             self._seq += 1
             seq = self._seq
@@ -267,7 +277,7 @@ class ModelWorker:
             except Exception as exc:
                 if not is_oom_exception(exc) or attempt == 1:
                     return {"status": "oom" if is_oom_exception(exc) else "error", "error": f"{type(exc).__name__}: {exc}"}
-                self.budget.reclaim_headroom(512 * MIB, exclude_ctx_ids=(ctx_id,))
+                self.budget.reclaim_headroom(None, exclude_ctx_ids=(ctx_id,))
         return {"status": "oom", "error": "oom_exhausted"}
 
     def _handle_ar(self, msg: dict[str, Any]) -> None:
@@ -397,7 +407,9 @@ class ModelWorker:
                 if msg.get("expect_ack", False):
                     self._emit_ack(cid, {"status": "ok"})
             elif op == "RECLAIM_HEADROOM":
-                freed = self.budget.reclaim_headroom(int(msg.get("needed_bytes", 512 * MIB)))
+                raw_need = msg.get("needed_bytes")
+                need_arg = int(raw_need) if raw_need is not None and int(raw_need) > 0 else None
+                freed = self.budget.reclaim_headroom(need_arg)
                 self._emit_ack(cid, {"status": "ok", "reclaimed_bytes": freed})
 
     def _ensure_gpu_u8_tensor(self, raw: Any) -> Any:

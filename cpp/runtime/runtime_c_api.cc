@@ -113,9 +113,6 @@ cf_vmm_t* cf_vmm_create(const CfVmmConfigC* cfg) {
       vc.allow_overflow = cfg->allow_overflow != 0;
       vc.simulated = cfg->simulated != 0;
       vc.materialize_sim_va = cfg->materialize_sim_va != 0;
-      vc.kv_swap_high_watermark = cfg->kv_swap_high_watermark;
-      vc.kv_swap_low_watermark = cfg->kv_swap_low_watermark;
-      vc.kv_swap_min_idle_s = cfg->kv_swap_min_idle_s;
       vc.max_pool_bytes = cfg->max_pool_bytes;
     }
     std::shared_ptr<TriPoolVMM> inst;
@@ -185,6 +182,12 @@ size_t cf_vmm_release_free_overflow(cf_vmm_t* h, size_t target_bytes) {
   });
 }
 
+void cf_vmm_set_max_pool_bytes(cf_vmm_t* h, uint64_t max_pool_bytes) {
+  GuardVoid([&]() {
+    if (h && h->impl) h->impl->SetMaxPoolBytes(max_pool_bytes);
+  });
+}
+
 void cf_vmm_scope_begin(cf_vmm_t* h) {
   GuardVoid([&]() {
     if (h && h->impl) h->impl->ScopeBegin();
@@ -247,13 +250,11 @@ int cf_vmm_kv_session_mark_active(cf_vmm_t* h, uint64_t session_id,
 size_t cf_vmm_kv_session_mark_thinking(cf_vmm_t* h, uint64_t session_id,
                                        const int32_t* region_ids,
                                        const size_t* valid_bytes,
-                                       size_t num_regions,
-                                       int trigger_watermark, void* stream) {
+                                       size_t num_regions, void* stream) {
   return GuardValue<size_t>(0, [&]() -> size_t {
     return (h && h->impl)
                ? h->impl->KvSessionMarkThinking(session_id, region_ids,
-                                                valid_bytes, num_regions,
-                                                trigger_watermark != 0, stream)
+                                                valid_bytes, num_regions, stream)
                : 0;
   });
 }
@@ -271,20 +272,6 @@ size_t cf_vmm_reclaim_thinking_kv(cf_vmm_t* h, size_t target_bytes, int sync,
     return (h && h->impl)
                ? h->impl->ReclaimThinkingKv(target_bytes, sync != 0,
                                             exclude_sessions, n_excludes, stream)
-               : 0;
-  });
-}
-
-size_t cf_vmm_maybe_evict_watermark(cf_vmm_t* h, int sync,
-                                    const uint64_t* exclude_sessions,
-                                    size_t n_excludes,
-                                    size_t extra_needed_bytes, int for_dit,
-                                    void* stream) {
-  return GuardValue<size_t>(0, [&]() -> size_t {
-    return (h && h->impl)
-               ? h->impl->MaybeEvictWatermark(sync != 0, exclude_sessions,
-                                              n_excludes, extra_needed_bytes,
-                                              for_dit != 0, stream)
                : 0;
   });
 }

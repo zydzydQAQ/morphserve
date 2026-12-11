@@ -15,10 +15,10 @@ Crossfade separates scheduling policy, GPU memory/transport systems code, and Py
 
 2. **Plane 2 — Systems Runtime (`cpp/runtime/` -> `libcrossfade_runtime.so`)**:
    - Pure C++17 + dynamic `libcuda.so` (`dlopen`), zero scheduling policy dependencies, zero JSON, zero exceptions (explicit `Status` + `CF_ERR_OOM`).
-   - Owns **TriPool-VMM** (`tripool_vmm.{h,cc}`), unified physical slab pool divided dynamically across:
-     - **Arena 1 (KV Cache)**: 2 MiB demand-paged contiguous VA regions with strict demand-driven cost-aware eviction (zero-PCIe drop/recompute for text-only sessions, async pinned-host swap for image-bearing sessions; zero eager swap on think pauses).
-     - **Arena 2 (Scoped Transient / VAE)**: `CUDAPluggableAllocator` (`cf_alloc` / `cf_free`) transient `MemPool` unconditionally scoping VAE calls and unmapping synchronously after output cloning.
-     - **Arena 3 (Generation Experts)**: 64 MiB (BAGEL) or 16 MiB (InternVL-U) super-handles with zero-D2H Drop-Clean eviction streamed asynchronously from NUMA-pinned `memfd` mirrors (`NumaMirror`) under per-PCIe-half-node `H2dLock`.
+   - Owns **TriPool-VMM** (`tripool_vmm.{h,cc}`), unified physical slab pool auto-sized from model structural metadata (`total_mirror_bytes` + $2 L \times 2\text{ MiB}$ AR demand) with live post-warmup driver reserve calibration, 1-super-page online fine-to-super coalescing hysteresis (`2 * sub_pages_`), and three dynamic arenas:
+     - **Arena 1 (KV Cache)**: 2 MiB demand-paged contiguous VA regions with strictly demand-driven pure `(thinking, last_access_ns)` LRU eviction (zero watermarks or idle-time cliffs; zero-PCIe drop/recompute for text-only sessions, async pinned-host swap for image-bearing sessions; host pinned cache bounded by physical pool scale).
+     - **Arena 2 (Scoped Transient / VAE)**: `CUDAPluggableAllocator` (`cf_alloc` / `cf_free`) transient `MemPool` unconditionally scoping VAE calls, releasing all free overflow (`SIZE_MAX`) on `ScopeEnd`, and unmapping synchronously after output cloning.
+     - **Arena 3 (Generation Experts)**: 64 MiB (BAGEL) or 16 MiB (InternVL-U) super-handles with zero-D2H Drop-Clean eviction streamed asynchronously from NUMA-pinned `memfd` mirrors (`NumaMirror`) under per-PCIe-half-node `H2dLock`, reporting exact `cuMemMap + cuMemSetAccess` timing (`expert_map_ns`).
    - Owns `PeerTransport` (`NcclPeerAdapter`, `TcpPeerAdapter`, `InMemoryPeerAdapter`) and `PageBackend` (`CudaPageAdapter`, `HostMmapPageAdapter`).
    - Exposed exclusively through `runtime_c_api.h` (`cf_vmm_*`, `cf_mirror_*`, `cf_h2d_lock_*`, `cf_transport_*`, `cf_alloc`/`cf_free`).
 

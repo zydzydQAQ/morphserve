@@ -109,7 +109,11 @@ class TopologySpec:
 
 @dataclass(frozen=True)
 class VmmConfig:
-    """TriPool-VMM memory budget, paging policy, and lossless enabler flags."""
+    """TriPool-VMM memory budget, demand-driven paging policy, and lossless enabler flags.
+
+    `super_pool_mib == 0` / `fine_kv_pool_mib == 0` auto-size from model `total_mirror_bytes`
+    and `default_ar_demand_bytes` inside `ModelWorker` (explicit `> 0` values are honored verbatim).
+    """
 
     use_vmm: bool = True
     use_expert_pager: bool = True
@@ -118,16 +122,13 @@ class VmmConfig:
     use_cow_cfg: bool = True
     use_gpu_loopback: bool = True
     batch_invariant_decode: bool = True
-    super_pool_mib: int = 14336
-    fine_kv_pool_mib: int = 256
+    super_pool_mib: int = 0
+    fine_kv_pool_mib: int = 0
     super_handle_mib: int = 64
     transient_va_gib: int = 16
     kv_va_gib: int = 16
     allow_overflow: bool = True
     kv_eviction_mode: str = "cost_aware"  # "cost_aware" | "swap" | "recompute"
-    kv_swap_high_watermark: float = 0.85
-    kv_swap_low_watermark: float = 0.65
-    kv_swap_min_idle_s: float = 0.5
     gpu_memory_quota_mib: float | None = None
     lazy_host_mirror: bool | None = None
     use_naive_offload: bool = False
@@ -143,9 +144,6 @@ class VmmConfig:
             allow_overflow=1 if self.allow_overflow else 0,
             simulated=1 if simulated else 0,
             materialize_sim_va=1 if simulated else 0,
-            kv_swap_high_watermark=float(self.kv_swap_high_watermark),
-            kv_swap_low_watermark=float(self.kv_swap_low_watermark),
-            kv_swap_min_idle_s=float(self.kv_swap_min_idle_s),
             max_pool_bytes=int(max_pool_bytes),
         )
 

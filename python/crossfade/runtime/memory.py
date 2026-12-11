@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import gc
+import math
 import threading
 import time
 from typing import Any, Iterator
@@ -165,13 +166,43 @@ class VaeScopePolicy:
 
 @dataclass(frozen=True)
 class ModelMemoryProfile:
-    """Declarative model-specific memory metadata consumed by `HbmBudgetManager`."""
+    """Declarative model-specific memory metadata consumed by `HbmBudgetManager`.
+
+    `cuda_nccl_reserve_mib == 0.0` (default) auto-measures live CUDA/NCCL/cuBLAS driver bytes
+    after warmup via `HbmBudgetManager.calibrate_driver_reserve()`.
+    """
 
     model_family: str
-    cuda_nccl_reserve_mib: float = 1408.0
-    default_ar_demand_bytes: int = 112 * MIB
+    cuda_nccl_reserve_mib: float = 0.0
+    default_ar_demand_bytes: int = 2 * MIB
     vae_scope_policy: VaeScopePolicy = VaeScopePolicy()
     clone_output_fn: Callable[[Any], Any] | None = None
+
+
+def resolve_vmm_pool_sizes(
+    vmm_cfg: VmmConfig,
+    *,
+    total_mirror_bytes: int = 0,
+    default_ar_demand_bytes: int = 2 * MIB,
+) -> VmmConfig:
+    """Resolve `super_pool_mib == 0` / `fine_kv_pool_mib == 0` from model structural metadata."""
+    if not vmm_cfg.use_vmm:
+        return vmm_cfg
+    super_mib = int(vmm_cfg.super_pool_mib)
+    fine_mib = int(vmm_cfg.fine_kv_pool_mib)
+    if super_mib <= 0:
+        unit_mib = max(2, int(vmm_cfg.super_handle_mib))
+        mirror_b = max(0, int(total_mirror_bytes)) if vmm_cfg.use_expert_pager else 0
+        if mirror_b > 0:
+            super_mib = max(unit_mib, int(math.ceil(mirror_b / float(unit_mib * MIB))) * unit_mib)
+        else:
+            super_mib = unit_mib
+    if fine_mib <= 0:
+        demand_b = max(2 * MIB, int(default_ar_demand_bytes))
+        fine_mib = max(2, int(math.ceil(demand_b / float(2 * MIB))) * 2)
+    if super_mib == vmm_cfg.super_pool_mib and fine_mib == vmm_cfg.fine_kv_pool_mib:
+        return vmm_cfg
+    return replace(vmm_cfg, super_pool_mib=super_mib, fine_kv_pool_mib=fine_mib)
 
 
 def _default_clone_output(obj: Any) -> Any:
@@ -197,33 +228,28 @@ def compute_vmm_max_pool_bytes(
     *,
     device_index: int = 0,
     simulated: bool = False,
+    driver_reserve_mib: float | None = None,
 ) -> int:
-    """Compute C++ `TriPoolVMM` max_pool_bytes cap for quota or physical GPU PyTorch headroom."""
+    """Compute C++ `TriPoolVMM` max_pool_bytes cap from quota or live CUDA headroom (zero magic padding)."""
     if not vmm_cfg.use_vmm:
         return 0
     base_pool_mib = float(vmm_cfg.super_pool_mib + vmm_cfg.fine_kv_pool_mib)
+    eff_reserve_mib = (
+        float(driver_reserve_mib)
+        if driver_reserve_mib is not None
+        else float(profile.cuda_nccl_reserve_mib)
+    )
     quota_mib = float(vmm_cfg.gpu_memory_quota_mib or 0.0)
     if quota_mib > 0.0:
         if not vmm_cfg.allow_overflow:
             return int(base_pool_mib * MIB)
-        max_vmm_mib = max(base_pool_mib, quota_mib - float(profile.cuda_nccl_reserve_mib))
+        max_vmm_mib = max(base_pool_mib, quota_mib - eff_reserve_mib)
         return int(max_vmm_mib * MIB)
     if simulated:
         return 0
     if not vmm_cfg.allow_overflow:
         return int(base_pool_mib * MIB)
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            free_b, _total_b = torch.cuda.mem_get_info(int(device_index))
-            # Keep guaranteed HBM headroom for PyTorch + NCCL while still giving Arena-2
-            # Scoped-VAE enough temporary ceiling (~19.5 GiB on 40 GB BAGEL) before
-            # `release_free_overflow` snaps the pool back to base size on ScopeEnd.
-            reserve_b = int((2048.0 + float(profile.cuda_nccl_reserve_mib)) * MIB)
-            return int(max(int(base_pool_mib * MIB), max(0, int(free_b) - reserve_b)))
-    except Exception:
-        pass
+    # Unconstrained overflow is bounded directly by live `cuMemGetInfo` in `DriverFreeOverflowBytes()`.
     return 0
 
 
@@ -268,7 +294,46 @@ class HbmBudgetManager:
 
         self.pt_quota_bytes: int = 0
         self.pt_quota_fraction: float | None = None
+        self.measured_driver_reserve_bytes: int = 0
         self._configure_memory_quota()
+
+    @property
+    def effective_driver_reserve_mib(self) -> float:
+        if float(self.profile.cuda_nccl_reserve_mib) > 0.0:
+            return float(self.profile.cuda_nccl_reserve_mib)
+        return float(self.measured_driver_reserve_bytes) / float(MIB)
+
+    def calibrate_driver_reserve(self, *, observed_driver_bytes: int | None = None) -> float:
+        """Measure live non-PyTorch, non-VMM CUDA/NCCL/cuBLAS driver bytes after warmup and re-apply caps."""
+        if observed_driver_bytes is not None:
+            measured_b = max(0, int(observed_driver_bytes))
+        elif not self.is_simulated:
+            measured_b = 0
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    free_b, total_b = torch.cuda.mem_get_info(self.device_index)
+                    pt_res = int(torch.cuda.memory_reserved(self.device_index))
+                    vmm_pool = int(self.vmm.stats().pool_total_bytes) if self.vmm is not None else 0
+                    measured_b = max(0, (int(total_b) - int(free_b)) - pt_res - vmm_pool)
+            except Exception:
+                measured_b = 0
+        else:
+            measured_b = 0
+
+        self.measured_driver_reserve_bytes = measured_b
+        self._configure_memory_quota()
+        if self.vmm is not None and self.vmm_cfg.use_vmm:
+            new_max = compute_vmm_max_pool_bytes(
+                self.vmm_cfg,
+                self.profile,
+                device_index=self.device_index,
+                simulated=self.is_simulated,
+                driver_reserve_mib=self.effective_driver_reserve_mib,
+            )
+            self.vmm.set_max_pool_bytes(new_max)
+        return self.effective_driver_reserve_mib
 
     def _detect_total_device_bytes(self) -> int:
         if self._total_device_bytes_override is not None and self._total_device_bytes_override > 0:
@@ -424,8 +489,15 @@ class HbmBudgetManager:
             return self.pt_quota_bytes
         return self.available_kv_bytes(for_dit=False)
 
-    def reclaim_headroom(self, needed_bytes: int, *, exclude_ctx_ids: Iterable[str] = ()) -> int:
-        """Reclaim HBM via (1) unpinned LRU KV swap/drop, (2) VMM overflow release, (3) PyTorch cache flush."""
+    def reclaim_headroom(
+        self, needed_bytes: int | None = None, *, exclude_ctx_ids: Iterable[str] = ()
+    ) -> int:
+        """Reclaim HBM via (1) unpinned LRU KV swap/drop, (2) VMM overflow release, (3) PyTorch cache flush.
+
+        Pass `needed_bytes=None` (or `< 0`) on unknown-size OOM retries to reclaim all unpinned KV and free overflow.
+        """
+        reclaim_all = needed_bytes is None or int(needed_bytes) < 0
+        target_b = 0 if reclaim_all else max(0, int(needed_bytes))
         excluded = set(exclude_ctx_ids)
         reclaimed = 0
         with self._lock:
@@ -441,7 +513,7 @@ class HbmBudgetManager:
                 key=lambda x: x[0],
             )
         for _ts, cid, cache in cands:
-            if reclaimed >= needed_bytes:
+            if not reclaim_all and reclaimed >= target_b:
                 break
             with self._lock:
                 evict_cb = self._evict_cbs.get(cid)
@@ -457,7 +529,7 @@ class HbmBudgetManager:
                 self.kv_reclaims += 1
 
         if (
-            reclaimed < needed_bytes
+            (reclaim_all or reclaimed < target_b)
             and self.pager is not None
             and getattr(self.pager, "_lazy_pinned_no_mirror", False)
         ):
@@ -466,7 +538,7 @@ class HbmBudgetManager:
             except Exception:
                 pass
         if self.vmm is not None:
-            reclaimed += self.vmm.release_free_overflow(max(int(needed_bytes), 64 * MIB))
+            reclaimed += self.vmm.release_free_overflow(None if reclaim_all else target_b)
         self.flush_torch_cache()
         return reclaimed
 
@@ -516,16 +588,17 @@ class HbmBudgetManager:
                     raise
                 if self.pager is not None and getattr(self.pager, "_lazy_pinned_no_mirror", False):
                     self.pager.materialize_host_mirror_from_vmm()
-                self.reclaim_headroom(1024 * MIB)
+                self.reclaim_headroom(None)
         raise RuntimeError("scoped_vae_call unreachable")
 
     def compute_quota_summary(self) -> dict[str, float]:
         quota_mib = float(self.vmm_cfg.gpu_memory_quota_mib or 0.0)
         vmm_mib = float(self.vmm_cfg.super_pool_mib + self.vmm_cfg.fine_kv_pool_mib) if self.vmm_cfg.use_vmm else 0.0
-        pt_cap = max(0.0, quota_mib - vmm_mib - self.profile.cuda_nccl_reserve_mib) if quota_mib > 0.0 else 0.0
+        reserve_mib = self.effective_driver_reserve_mib
+        pt_cap = max(0.0, quota_mib - vmm_mib - reserve_mib) if quota_mib > 0.0 else 0.0
         return {
             "quota_mib": quota_mib,
             "vmm_pool_mib": vmm_mib,
-            "reserve_mib": self.profile.cuda_nccl_reserve_mib,
+            "reserve_mib": round(reserve_mib, 2),
             "pt_cap_mib": round(pt_cap, 2),
         }

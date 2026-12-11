@@ -15,7 +15,6 @@ namespace {
 
 constexpr size_t kMiB = 1ULL << 20;
 constexpr size_t kGiB = 1ULL << 30;
-constexpr size_t kMaxIdleHostPinnedBytes = 512ULL << 20;
 
 inline size_t AlignUp(size_t v, size_t a) noexcept {
   return (a <= 1) ? v : ((v + a - 1) / a) * a;
@@ -124,6 +123,8 @@ Status TriPoolVMM::InitPools() {
     ++fine_pool_total_;
   }
   base_fine_pages_ = n_fine;
+  max_idle_host_pinned_bytes_ =
+      std::max(super_bytes_, base_fine_pages_ * min_gran_);
 
   initialized_ = true;
   stop_streamer_ = false;
@@ -260,7 +261,6 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
                       free_fine_handles_.size() * min_gran_;
   b.active_kv_bytes = kv_mapped_pages_ * min_gran_;
   uint64_t unpinned = 0;
-  uint64_t pinned = 0;
   uint64_t missing_expert_bytes = 0;
   for (const auto& bank : experts_) {
     uint64_t res_b = 0;
@@ -271,25 +271,9 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
         missing_expert_bytes += lyr.stride_bytes;
       }
     }
-    if (bank.pinned) {
-      pinned += res_b;
-    } else {
-      unpinned += res_b;
-    }
+    if (!bank.pinned) unpinned += res_b;
   }
   b.expert_unpinned_bytes = unpinned;
-  const uint64_t transient_b = transient_mapped_slots_.size() * super_bytes_;
-  const uint64_t fixed = pinned + transient_b;
-  const uint64_t eff_total = (cfg_.max_pool_bytes > 0)
-                                 ? std::max(b.pool_total_bytes, cfg_.max_pool_bytes)
-                                 : b.pool_total_bytes;
-  b.kv_budget_bytes = (eff_total > fixed) ? (eff_total - fixed) : 0ULL;
-  b.high_wm_bytes = static_cast<uint64_t>(
-      static_cast<double>(b.kv_budget_bytes) *
-      std::clamp(cfg_.kv_swap_high_watermark, 0.1, 0.99));
-  b.low_wm_bytes = static_cast<uint64_t>(
-      static_cast<double>(b.kv_budget_bytes) *
-      std::clamp(cfg_.kv_swap_low_watermark, 0.05, 0.95));
   uint64_t avail = b.pool_free_bytes;
   if (!for_dit) avail += unpinned;
   if (cfg_.allow_overflow && cfg_.max_pool_bytes > b.pool_total_bytes) {
@@ -302,14 +286,9 @@ TriPoolVMM::BudgetSnapshot TriPoolVMM::ComputeBudgetLocked(
   return b;
 }
 
-size_t TriPoolVMM::WatermarkReclaimTargetLocked(
-    bool for_dit, size_t extra_bytes) const noexcept {
-  const BudgetSnapshot b = ComputeBudgetLocked(for_dit);
-  const uint64_t projected = b.active_kv_bytes + extra_bytes;
-  if (b.high_wm_bytes == 0 || projected <= b.high_wm_bytes) return 0;
-  return (projected > b.low_wm_bytes)
-             ? static_cast<size_t>(projected - b.low_wm_bytes)
-             : 0;
+void TriPoolVMM::SetMaxPoolBytes(uint64_t max_pool_bytes) noexcept {
+  std::lock_guard<std::mutex> lock(mu_);
+  cfg_.max_pool_bytes = max_pool_bytes;
 }
 
 VmmStats TriPoolVMM::GetStats() {
@@ -1018,7 +997,7 @@ void TriPoolVMM::ReleaseHostPinnedLocked(void* ptr, size_t cap) {
   if (!ptr || cap == 0) return;
   free_host_blocks_[cap].push_back(ptr);
   free_host_pinned_bytes_ += cap;
-  TrimIdleHostPinnedLocked(kMaxIdleHostPinnedBytes);
+  TrimIdleHostPinnedLocked(max_idle_host_pinned_bytes_);
 }
 
 void TriPoolVMM::TrimIdleHostPinnedLocked(size_t max_idle_bytes) {
@@ -1299,23 +1278,17 @@ size_t TriPoolVMM::ReclaimThinkingKvLocked(
   if (exclude_sessions) {
     excludes.insert(exclude_sessions, exclude_sessions + n_excludes);
   }
+  // Pure (thinking, last_access_ns) LRU eviction with zero idle-time cliff.
   struct ReclaimCand {
     int tier;
     uint64_t last_access_ns;
     uint64_t sid;
   };
-  const uint64_t now_ns = MonoNowNs();
-  const uint64_t min_idle_ns = static_cast<uint64_t>(
-      std::max(0.0, cfg_.kv_swap_min_idle_s) * 1e9);
   std::vector<ReclaimCand> candidates;
   candidates.reserve(kv_sessions_.size());
   for (const auto& [sid, sess] : kv_sessions_) {
     if (sess.pinned_active || excludes.count(sid)) continue;
-    const bool idle_ok =
-        (min_idle_ns == 0) ||
-        (now_ns >= sess.last_access_ns &&
-         (now_ns - sess.last_access_ns) >= min_idle_ns);
-    const int tier = (sess.thinking && idle_ok) ? 0 : (sess.thinking ? 1 : 2);
+    const int tier = sess.thinking ? 0 : 1;
     candidates.push_back(ReclaimCand{tier, sess.last_access_ns, sid});
   }
   std::sort(candidates.begin(), candidates.end(),
@@ -1425,8 +1398,6 @@ Status TriPoolVMM::KvSessionMarkActive(uint64_t session_id, void* stream) {
 
   Status st = backend_->EnsureContext();
   if (!st.ok()) return st;
-  const size_t wm = WatermarkReclaimTargetLocked(false, need_bytes);
-  if (wm > 0) ReclaimThinkingKvLocked(wm, false, &session_id, 1, stream, lock);
 
   std::sort(targets.begin(), targets.end(),
             [](const Target& a, const Target& b) { return a.rid < b.rid; });
@@ -1496,7 +1467,7 @@ Status TriPoolVMM::KvSessionMarkActive(uint64_t session_id, void* stream) {
 
 size_t TriPoolVMM::KvSessionMarkThinking(
     uint64_t session_id, const int32_t* region_ids, const size_t* valid_bytes,
-    size_t num_regions, bool trigger_watermark, void* stream) {
+    size_t num_regions, void* stream) {
   std::unique_lock<std::mutex> lock(mu_);
   if (!initialized_) return 0;
   if (session_id != 0) {
@@ -1516,10 +1487,7 @@ size_t TriPoolVMM::KvSessionMarkThinking(
     reg.evictable_seq = ++evictable_clock_;
     reg.evictable_stream_u64 = reinterpret_cast<uint64_t>(stream);
   }
-  if (!trigger_watermark) return 0;
-  const size_t wm = WatermarkReclaimTargetLocked(false, 0);
-  if (wm == 0 || !backend_->EnsureContext().ok()) return 0;
-  return ReclaimThinkingKvLocked(wm, false, nullptr, 0, stream, lock);
+  return 0;
 }
 
 bool TriPoolVMM::KvSessionAnySwapped(uint64_t session_id) {
@@ -1538,19 +1506,6 @@ size_t TriPoolVMM::ReclaimThinkingKv(size_t target_bytes, bool sync,
   if (!initialized_ || !backend_->EnsureContext().ok()) return 0;
   return ReclaimThinkingKvLocked(target_bytes, sync, exclude_sessions,
                                  n_excludes, stream, lock);
-}
-
-size_t TriPoolVMM::MaybeEvictWatermark(bool sync,
-                                       const uint64_t* exclude_sessions,
-                                       size_t n_excludes,
-                                       size_t extra_needed_bytes, bool for_dit,
-                                       void* stream) {
-  std::unique_lock<std::mutex> lock(mu_);
-  if (!initialized_ || !backend_->EnsureContext().ok()) return 0;
-  const size_t wm = WatermarkReclaimTargetLocked(for_dit, extra_needed_bytes);
-  return (wm > 0) ? ReclaimThinkingKvLocked(wm, sync, exclude_sessions,
-                                            n_excludes, stream, lock)
-                  : 0;
 }
 
 Status TriPoolVMM::KvRegionAlloc(size_t max_va_bytes, uint64_t session_id,

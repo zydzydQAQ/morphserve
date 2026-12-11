@@ -75,12 +75,17 @@ def test_config_roundtrip_and_topology_helpers() -> None:
     assert topo.inter_node_cap_gbps == 1.12
     assert TopologySpec.from_dict(topo.to_dict()) == topo
 
-    from crossfade._ffi import CfRouterConfigC, CfWorkerStateC
+    from crossfade._ffi import CfRouterConfigC, CfVmmConfigC, CfWorkerStateC
 
     rc_fields = {name for name, _ in CfRouterConfigC._fields_}
     assert "overlap_efficiency" not in rc_fields and "map_overhead_ms_full" not in rc_fields
     ws_fields = {name for name, _ in CfWorkerStateC._fields_}
     assert "p2p_concurrent_links" not in ws_fields and "active_h2d_transfers" not in ws_fields
+    vc_fields = {name for name, _ in CfVmmConfigC._fields_}
+    assert "kv_swap_high_watermark" not in vc_fields
+    assert "kv_swap_low_watermark" not in vc_fields
+    assert "kv_swap_min_idle_s" not in vc_fields
+    assert VmmConfig().super_pool_mib == 0 and VmmConfig().fine_kv_pool_mib == 0
 
     cfg = ClusterConfig(
         name="custom",

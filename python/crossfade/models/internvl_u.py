@@ -590,10 +590,10 @@ def build_internvlu_vlm_partition(
             install_module_hooks=bool(hook_modules),
         )
 
-    # FFD fallback bin packing.
+    # FFD fallback bin packing (sized to the largest single parameter aligned to super-handle).
     seen: set[int] = set()
     uniq = _collect_unique(vlm, "", seen)
-    target_min = max(max((x[3] for x in uniq), default=4096), 256 * MIB)
+    target_min = max((x[3] for x in uniq), default=super_b)
     stride_b = _round_super(target_min)
     bin_offs: list[int] = []
     bin_slices: list[list[ParamSlice]] = []
@@ -728,11 +728,23 @@ class InternVLUBackend:
         self._sessions: dict[str, _InternVLUSession] = {}
         self._hooks: list[Any] = []
 
+    def _vlm_num_layers(self) -> int:
+        vlm = getattr(self.pipeline, "vlm", None)
+        lm = getattr(vlm, "language_model", vlm)
+        cfg = getattr(lm, "config", None)
+        n = int(getattr(cfg, "num_hidden_layers", 0) or 0)
+        if n > 0:
+            return n
+        layers = getattr(getattr(lm, "model", lm), "layers", None)
+        if layers is not None and len(layers) > 0:
+            return len(layers)
+        return self.num_dit_layers()
+
     def memory_profile(self) -> ModelMemoryProfile:
         return ModelMemoryProfile(
             model_family="internvl_u",
-            cuda_nccl_reserve_mib=1024.0,
-            default_ar_demand_bytes=384 * MIB,
+            cuda_nccl_reserve_mib=0.0,
+            default_ar_demand_bytes=2 * self._vlm_num_layers() * 2 * MIB,
             vae_scope_policy=VaeScopePolicy(force_always_scope=True),
             clone_output_fn=clone_diffusers_output,
         )

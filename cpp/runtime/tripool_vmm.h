@@ -51,17 +51,14 @@ struct VmmStats {
 
 struct VmmConfig {
   int device = 0;
-  size_t super_pool_mib = 14336;
-  size_t fine_kv_pool_mib = 256;
+  size_t super_pool_mib = 0;
+  size_t fine_kv_pool_mib = 0;
   size_t super_handle_mib = 64;
   size_t transient_va_gib = 16;
   size_t kv_va_gib = 16;
   bool allow_overflow = false;
   bool simulated = false;
   bool materialize_sim_va = false;
-  double kv_swap_high_watermark = 0.85;
-  double kv_swap_low_watermark = 0.65;
-  double kv_swap_min_idle_s = 1.0;
   uint64_t max_pool_bytes = 0;
 };
 
@@ -85,6 +82,7 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   uint64_t KvFreeBytes(bool for_dit, uint64_t extra_driver_free_bytes = 0);
   size_t CoalesceFineToSuper(size_t max_super = SIZE_MAX);
   size_t ReleaseFreeOverflow(size_t target_bytes = SIZE_MAX);
+  void SetMaxPoolBytes(uint64_t max_pool_bytes) noexcept;
 
   // --- Arena 2: Scoped Transient Scratchpad (`CUDAPluggableAllocator`) ---
   void ScopeBegin();
@@ -99,14 +97,11 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   Status KvSessionMarkActive(uint64_t session_id, void* stream);
   size_t KvSessionMarkThinking(uint64_t session_id, const int32_t* region_ids,
                                const size_t* valid_bytes, size_t num_regions,
-                               bool trigger_watermark, void* stream);
+                               void* stream);
   bool KvSessionAnySwapped(uint64_t session_id);
   size_t ReclaimThinkingKv(size_t target_bytes, bool sync,
                            const uint64_t* exclude_sessions, size_t n_excludes,
                            void* stream);
-  size_t MaybeEvictWatermark(bool sync, const uint64_t* exclude_sessions,
-                             size_t n_excludes, size_t extra_needed_bytes,
-                             bool for_dit, void* stream);
 
   Status KvRegionAlloc(size_t max_va_bytes, uint64_t session_id,
                        int32_t* out_region_id);
@@ -223,9 +218,6 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
     uint64_t pool_free_bytes = 0;
     uint64_t active_kv_bytes = 0;
     uint64_t expert_unpinned_bytes = 0;
-    uint64_t kv_budget_bytes = 0;
-    uint64_t high_wm_bytes = 0;
-    uint64_t low_wm_bytes = 0;
     uint64_t kv_free_bytes = 0;
   };
 
@@ -238,7 +230,6 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
 
   // --- Physical Page Pool internals ---
   BudgetSnapshot ComputeBudgetLocked(bool for_dit) const noexcept;
-  size_t WatermarkReclaimTargetLocked(bool for_dit, size_t extra_bytes) const noexcept;
   size_t MissingExpertHandlesLocked(bool pinned_or_loading_only) const noexcept;
   Status CarveOneSuperHandleLocked();
   Status PopFineHandleLocked(void* stream, std::unique_lock<std::mutex>* opt_lock,
@@ -342,6 +333,7 @@ class TriPoolVMM : public std::enable_shared_from_this<TriPoolVMM> {
   uint64_t next_region_alloc_seq_ = 1;
   std::map<size_t, std::vector<void*>> free_host_blocks_;
   uint64_t free_host_pinned_bytes_ = 0;
+  size_t max_idle_host_pinned_bytes_ = 0;
   uint64_t evictable_clock_ = 0;
   uint64_t kv_mapped_pages_ = 0;
   uint64_t kv_swapped_pages_ = 0;

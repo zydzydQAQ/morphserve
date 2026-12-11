@@ -192,6 +192,29 @@ TEST(TriPoolVmm, KvSessionSwapRoundTripPreservesBytes) {
     EXPECT_EQ(restored[i], static_cast<uint8_t>((i * 31) & 0xFF));
   }
   EXPECT_GE(vmm->GetStats().kv_swap_ins, 1U);
+  // Pure demand-driven mark-thinking never eagerly swaps; pure LRU picks oldest thinking session first.
+  const uint64_t sid_old = vmm->KvSessionCreate();
+  const uint64_t sid_new = vmm->KvSessionCreate();
+  int32_t rid_old = -1;
+  int32_t rid_new = -1;
+  ASSERT_TRUE(vmm->KvRegionAlloc(8ULL << 20, sid_old, &rid_old).ok());
+  ASSERT_TRUE(vmm->KvRegionAlloc(8ULL << 20, sid_new, &rid_new).ok());
+  uint64_t va_tmp = 0;
+  ASSERT_TRUE(vmm->KvRegionEnsure(rid_old, 2ULL << 20, nullptr, &va_tmp).ok());
+  ASSERT_TRUE(vmm->KvRegionEnsure(rid_new, 2ULL << 20, nullptr, &va_tmp).ok());
+  const size_t vb = 2ULL << 20;
+  EXPECT_EQ(vmm->KvSessionMarkThinking(sid_old, &rid_old, &vb, 1, nullptr), 0U);
+  EXPECT_EQ(vmm->KvSessionMarkThinking(sid_new, &rid_new, &vb, 1, nullptr), 0U);
+  EXPECT_FALSE(vmm->KvSessionAnySwapped(sid_old));
+  EXPECT_FALSE(vmm->KvSessionAnySwapped(sid_new));
+  EXPECT_EQ(vmm->ReclaimThinkingKv(2ULL << 20, true, nullptr, 0, nullptr), 2ULL << 20);
+  EXPECT_TRUE(vmm->KvSessionAnySwapped(sid_old));
+  EXPECT_FALSE(vmm->KvSessionAnySwapped(sid_new));
+  ASSERT_TRUE(vmm->KvRegionsFreeBatch(&rid_old, 1, nullptr).ok());
+  ASSERT_TRUE(vmm->KvRegionsFreeBatch(&rid_new, 1, nullptr).ok());
+  vmm->KvSessionDestroy(sid_old);
+  vmm->KvSessionDestroy(sid_new);
+
   ASSERT_TRUE(vmm->KvRegionsFreeBatch(&rid, 1, nullptr).ok());
   vmm->KvSessionDestroy(sid);
 }
@@ -307,13 +330,14 @@ TEST(RuntimeTransport, NumaMirrorH2dLockAndPeerTransports) {
 }
 
 TEST(RuntimeCApi, BinaryAbiErrorCodesAndHandles) {
-  CfVmmConfigC cfg{0, 64, 8, 16, 1, 1, 0, 1, 1, 0.85, 0.65, 1.0, 0};
+  CfVmmConfigC cfg{0, 64, 8, 16, 1, 1, 0, 1, 1, 0};
   cf_vmm_t* vmm = cf_vmm_create(&cfg);
   ASSERT_TRUE(vmm != nullptr);
 
   CfVmmStatsC st{};
   cf_vmm_get_stats(vmm, &st);
   EXPECT_EQ(st.pool_total_bytes, (64ULL + 8ULL) << 20);
+  cf_vmm_set_max_pool_bytes(vmm, 96ULL << 20);
 
   // Invalid region ID reports CF_ERR_INVALID_ARG via TLS.
   EXPECT_EQ(cf_vmm_kv_region_ensure(vmm, 999, 4096, nullptr), 0U);

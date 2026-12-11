@@ -44,7 +44,7 @@ class SyntheticBackend:
     def memory_profile(self) -> ModelMemoryProfile:
         return ModelMemoryProfile(
             model_family="synthetic",
-            cuda_nccl_reserve_mib=64.0,
+            cuda_nccl_reserve_mib=0.0,
             default_ar_demand_bytes=2 * MIB,
             vae_scope_policy=VaeScopePolicy(force_always_scope=False),
         )
@@ -266,7 +266,7 @@ class SyntheticBackend:
         with self._lock:
             ctx = self._contexts.get(ctx_id)
         if ctx is not None and self.config.vmm.kv_eviction_mode != "recompute":
-            ctx["cache"].mark_thinking(trigger_watermark=False)
+            ctx["cache"].mark_thinking()
 
     def release_context(self, ctx_id: str) -> None:
         with self._lock:

@@ -11,6 +11,7 @@ from crossfade.runtime.memory import (
     ModelMemoryProfile,
     VaeScopePolicy,
     compute_vmm_max_pool_bytes,
+    resolve_vmm_pool_sizes,
 )
 from crossfade.runtime.vmm import TriPoolVmm, VmmKvCache
 
@@ -119,4 +120,70 @@ def test_allocator_scope_fraction_lift_collision_and_direct_swapped_pin() -> Non
         assert not mgr.is_pinned("ctx_s")
         assert mgr.pin_release_epoch == ep0 + 1
     finally:
+        vmm.close()
+
+
+def test_t2_zero_knob_auto_pool_sizing_driver_calibration_and_full_oom_reclaim() -> None:
+    """Verify T2 zero-knob pool auto-sizing, post-warmup driver reserve calibration, and full OOM reclaim."""
+    # 1. Auto-size VmmConfig defaults (0/0) from model mirror bytes and AR demand; preserve explicit overrides.
+    auto_cfg = resolve_vmm_pool_sizes(
+        VmmConfig(super_pool_mib=0, fine_kv_pool_mib=0, super_handle_mib=64),
+        total_mirror_bytes=12446 * MIB,
+        default_ar_demand_bytes=112 * MIB,
+    )
+    assert auto_cfg.super_pool_mib == 12480  # ceil(12446 / 64) * 64
+    assert auto_cfg.fine_kv_pool_mib == 112
+    explicit_cfg = resolve_vmm_pool_sizes(
+        VmmConfig(super_pool_mib=8192, fine_kv_pool_mib=32, super_handle_mib=16),
+        total_mirror_bytes=4352 * MIB,
+        default_ar_demand_bytes=112 * MIB,
+    )
+    assert explicit_cfg.super_pool_mib == 8192 and explicit_cfg.fine_kv_pool_mib == 32
+    no_vmm_cfg = resolve_vmm_pool_sizes(
+        VmmConfig(use_vmm=False, super_pool_mib=0, fine_kv_pool_mib=0),
+        total_mirror_bytes=12446 * MIB,
+        default_ar_demand_bytes=112 * MIB,
+    )
+    assert no_vmm_cfg.super_pool_mib == 0 and no_vmm_cfg.fine_kv_pool_mib == 0
+
+    # 2. Live driver reserve calibration updates pt_cap_mib, pt_quota_fraction, and VMM max_pool_bytes.
+    qcfg = VmmConfig(
+        super_pool_mib=16,
+        fine_kv_pool_mib=8,
+        super_handle_mib=8,
+        allow_overflow=True,
+        gpu_memory_quota_mib=1024.0,
+    )
+    vmm = TriPoolVmm(qcfg, device=0, simulated=True)
+    mgr = HbmBudgetManager(
+        qcfg,
+        ModelMemoryProfile(model_family="bagel"),  # cuda_nccl_reserve_mib=0.0 (auto)
+        vmm=vmm,
+        simulated=True,
+        total_device_bytes=2048 * MIB,
+    )
+    c1 = VmmKvCache(2, vmm=vmm)
+    c2 = VmmKvCache(2, vmm=vmm)
+    try:
+        assert mgr.compute_quota_summary()["reserve_mib"] == 0.0
+        assert mgr.compute_quota_summary()["pt_cap_mib"] == 1000.0
+        res_mib = mgr.calibrate_driver_reserve(observed_driver_bytes=256 * MIB)
+        assert res_mib == 256.0
+        assert mgr.compute_quota_summary()["pt_cap_mib"] == 744.0
+        assert mgr.pt_quota_bytes == 744 * MIB
+        # VMM max_pool_bytes updated to quota - driver = 768 MiB -> kv_free_bytes reflects overflow headroom.
+        assert vmm.kv_free_bytes() == 768 * MIB
+
+        # 3. Unknown-size OOM retry (`reclaim_headroom(None)`) reclaims ALL unpinned KV sessions in one shot.
+        t = torch.ones(4, 2, 16, dtype=torch.float32)
+        c1.append_layer(0, t, t)
+        c2.append_layer(0, t, t)
+        mgr.register_cache("c1", c1)
+        mgr.register_cache("c2", c2)
+        freed = mgr.reclaim_headroom(None)
+        assert freed > 0
+        assert c1.is_swapped and c2.is_swapped
+    finally:
+        c1.close()
+        c2.close()
         vmm.close()
